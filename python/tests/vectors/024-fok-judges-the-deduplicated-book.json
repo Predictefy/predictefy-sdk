@@ -1,0 +1,37 @@
+{
+  "id": "024",
+  "rule": 1,
+  "name": "a FOK is judged against the deduplicated book",
+  "note": "Vector 012's dirty ladder with an all-or-nothing order. The two copies of $0.50 are one lot of 100, the default cap allows 25 of it, and 25 is short of the 50 this FOK needs — so it rejects and consumes nothing. A port that gives each copy its own allowance finds 50 and FILLS; so do one that sums the copies into a 500-share lot and one that keeps the larger copy. The count of dropped copies is reported either way, because a caller that sees a book this dirty should know.",
+  "input": {
+    "venue": "sxbet",
+    "nowMs": 1757000001000,
+    "order": { "side": "buy", "price": 0.6, "remaining": 50, "tif": "FOK", "resting": false },
+    "book": {
+      "tsRecv": 1757000000000,
+      "bids": [],
+      "asks": [
+        { "price": 0.5, "size": 100 },
+        { "price": 0.5, "size": 400 }
+      ]
+    }
+  },
+  "expected": {
+    "fills": [],
+    "filledSize": 0,
+    "remaining": 50,
+    "disposition": "rejected",
+    "consumed": {},
+    "duplicateLevelsDropped": 1,
+    "orderFee": {
+      "perFillFee": 0,
+      "orderMinimum": 0,
+      "fixedFee": 0,
+      "orderLevelDue": false,
+      "total": 0,
+      "feeModel": "verified",
+      "denomination": "cash",
+      "evidence": "verified"
+    }
+  }
+}

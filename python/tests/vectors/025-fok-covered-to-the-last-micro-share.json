@@ -1,0 +1,90 @@
+{
+  "id": "025",
+  "rule": 1,
+  "name": "a FOK the ladder covers to the last micro-share fills",
+  "note": "The old float walk could add back up 1.9e-9 short and disagree across ports. Both ports now floor each level's available liquidity to whole micro-shares and allocate integer takes against the order's grid total. The final take is 1225047.552837 shares, consumed at that exact grid size, and filledSize is 7861464.483842. Remaining is (orderMicro - plannedMicro) / 1e6 = 0. No float take sum decides coverage or settlement.",
+  "input": {
+    "venue": "sxbet",
+    "nowMs": 1757000001000,
+    "config": { "participationCap": 1 },
+    "order": {
+      "side": "buy",
+      "price": 0.0003,
+      "remaining": 7861464.483842,
+      "tif": "FOK",
+      "resting": false
+    },
+    "book": {
+      "tsRecv": 1757000000000,
+      "bids": [],
+      "asks": [
+        { "price": 0.0001, "size": 2890962.60968 },
+        { "price": 0.0002, "size": 2971516.509206 },
+        { "price": 0.00025, "size": 773937.812119 },
+        { "price": 0.0003, "size": 1225049.577566 }
+      ]
+    }
+  },
+  "expected": {
+    "fills": [
+      {
+        "price": 0.0001,
+        "size": 2890962.60968,
+        "fee": 0,
+        "feeModel": "verified",
+        "liquidity": "taker",
+        "rule": "marketable_walk",
+        "bookTs": 1757000000000
+      },
+      {
+        "price": 0.0002,
+        "size": 2971516.509206,
+        "fee": 0,
+        "feeModel": "verified",
+        "liquidity": "taker",
+        "rule": "marketable_walk",
+        "bookTs": 1757000000000
+      },
+      {
+        "price": 0.00025,
+        "size": 773937.812119,
+        "fee": 0,
+        "feeModel": "verified",
+        "liquidity": "taker",
+        "rule": "marketable_walk",
+        "bookTs": 1757000000000
+      },
+      {
+        "price": 0.0003,
+        "size": 1225047.552837,
+        "fee": 0,
+        "feeModel": "verified",
+        "liquidity": "taker",
+        "rule": "marketable_walk",
+        "bookTs": 1757000000000
+      }
+    ],
+    "filledSize": 7861464.483842,
+    "remaining": 0,
+    "disposition": "filled",
+    "consumed": {
+      "ask": [
+        [0.0001, 2890962.60968],
+        [0.0002, 2971516.509206],
+        [0.00025, 773937.812119],
+        [0.0003, 1225047.552837]
+      ]
+    },
+    "duplicateLevelsDropped": 0,
+    "orderFee": {
+      "perFillFee": 0,
+      "orderMinimum": 0,
+      "fixedFee": 0,
+      "orderLevelDue": true,
+      "total": 0,
+      "feeModel": "verified",
+      "denomination": "cash",
+      "evidence": "verified"
+    }
+  }
+}

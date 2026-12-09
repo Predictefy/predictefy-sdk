@@ -1,0 +1,53 @@
+{
+  "id": "030",
+  "rule": 1,
+  "name": "an off-grid order size floors onto the grid instead of over-filling",
+  "note": "Opus L4 review 7 F2. A caller's own size need not be a multiple of a micro-share: a strategy sizing by dollars asks for 1000 / 0.37 = 2702.702702702703 shares. numeric(20,6) is the finest quantity that exists, so the model must resolve that onto its grid before it can plan — and resolving to the NEAREST micro-share resolved it UPWARD, so the order filled 2702.702703, which is 2.97e-7 shares MORE than it asked for. The grid is a FLOOR for a caller's quantity: 2702702702 micro-shares. The ladder here holds exactly that floored quantity, so the FOK's coverage decision discriminates too — a port that rounds to the nearest micro-share is one micro-share short of its own inflated total and REJECTS this order outright, consuming nothing. Venue level sizes were already floored (availableAt), and a size below one whole micro-share is refused at intake with its own message rather than doubled.",
+  "input": {
+    "venue": "sxbet",
+    "nowMs": 1757000001000,
+    "config": { "participationCap": 1 },
+    "order": {
+      "side": "buy",
+      "price": 0.4,
+      "remaining": 2702.702702702703,
+      "tif": "FOK",
+      "resting": false
+    },
+    "book": {
+      "tsRecv": 1757000000000,
+      "bids": [],
+      "asks": [{ "price": 0.37, "size": 2702.702702 }]
+    }
+  },
+  "expected": {
+    "fills": [
+      {
+        "price": 0.37,
+        "size": 2702.702702,
+        "fee": 0,
+        "feeModel": "verified",
+        "liquidity": "taker",
+        "rule": "marketable_walk",
+        "bookTs": 1757000000000
+      }
+    ],
+    "filledSize": 2702.702702,
+    "remaining": 0,
+    "disposition": "filled",
+    "consumed": {
+      "ask": [[0.37, 2702.702702]]
+    },
+    "duplicateLevelsDropped": 0,
+    "orderFee": {
+      "perFillFee": 0,
+      "orderMinimum": 0,
+      "fixedFee": 0,
+      "orderLevelDue": true,
+      "total": 0,
+      "feeModel": "verified",
+      "denomination": "cash",
+      "evidence": "verified"
+    }
+  }
+}

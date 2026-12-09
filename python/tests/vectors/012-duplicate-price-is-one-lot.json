@@ -1,0 +1,47 @@
+{
+  "id": "012",
+  "rule": 3,
+  "name": "a repeated price is one lot, and the copies are dropped",
+  "note": "A ladder may carry the same price twice — the book-bus decoder accepts duplicate levels — and each copy used to get its OWN participation allowance while sharing one lot, so the cap applied once per level instead of once per price. The copies are DROPPED, never summed: a repeat is far likelier a decoder artifact than genuine extra depth, and summing would let a dirty book inflate the liquidity the model believes in. The FIRST occurrence wins — keeping the largest would be the same optimism by another route — so the lot is 100 shares and the default 25 percent cap takes 25 of it. The second copy is deliberately the LARGER one: a port that walks the copies separately fills 25 twice, a port that sums them fills 100, and a port that keeps the largest fills 100. All three are red here. No config: the default cap is what this proves.",
+  "input": {
+    "venue": "sxbet",
+    "nowMs": 1757000001000,
+    "order": { "side": "buy", "price": 0.6, "remaining": 100, "tif": "GTC", "resting": false },
+    "book": {
+      "tsRecv": 1757000000000,
+      "bids": [],
+      "asks": [
+        { "price": 0.5, "size": 100 },
+        { "price": 0.5, "size": 400 }
+      ]
+    }
+  },
+  "expected": {
+    "fills": [
+      {
+        "price": 0.5,
+        "size": 25,
+        "fee": 0,
+        "feeModel": "verified",
+        "liquidity": "taker",
+        "rule": "marketable_walk",
+        "bookTs": 1757000000000
+      }
+    ],
+    "filledSize": 25,
+    "remaining": 75,
+    "disposition": "open",
+    "consumed": { "ask": [[0.5, 25]] },
+    "duplicateLevelsDropped": 1,
+    "orderFee": {
+      "perFillFee": 0,
+      "orderMinimum": 0,
+      "fixedFee": 0,
+      "orderLevelDue": false,
+      "total": 0,
+      "feeModel": "verified",
+      "denomination": "cash",
+      "evidence": "verified"
+    }
+  }
+}

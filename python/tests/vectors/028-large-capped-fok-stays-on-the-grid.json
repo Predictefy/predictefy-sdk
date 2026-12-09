@@ -1,0 +1,188 @@
+{
+  "id": "028",
+  "rule": 1,
+  "name": "a large capped FOK never exceeds its integer order total",
+  "note": "Codex L4 pass 4 F1. The old walk planned each take as a float and added them back up: across these ten levels the sum landed on 890255261.7963915, one micro-share PAST the order, so a covered fill-or-kill settled with filledSize above its own size and remaining -0.000001. Both ports now floor each level's available liquidity to whole micro-shares and allocate integer takes out of the order's 890255261796391 micro-shares, so the running total can never pass it. The takes sum to exactly that, filledSize is 890255261.796391 and remaining is 0. Fees and consumption use the same integer-derived sizes. Every quantity here is inside MAX_MODEL_SHARES, where a share float still carries a single micro-share; the originally reported 2.9e9-share order is outside it and now raises FillModelInputError instead.",
+  "input": {
+    "venue": "sxbet",
+    "nowMs": 1757000001000,
+    "config": {
+      "participationCap": 0.25
+    },
+    "order": {
+      "side": "buy",
+      "price": 0.6,
+      "remaining": 890255261.796391,
+      "tif": "FOK",
+      "resting": false
+    },
+    "book": {
+      "tsRecv": 1757000000000,
+      "bids": [],
+      "asks": [
+        {
+          "price": 0.05,
+          "size": 435242938.603287
+        },
+        {
+          "price": 0.1,
+          "size": 401708327.391071
+        },
+        {
+          "price": 0.15,
+          "size": 435437677.852935
+        },
+        {
+          "price": 0.2,
+          "size": 477607401.709555
+        },
+        {
+          "price": 0.25,
+          "size": 447938328.628147
+        },
+        {
+          "price": 0.3,
+          "size": 408670942.787648
+        },
+        {
+          "price": 0.35,
+          "size": 405895448.975612
+        },
+        {
+          "price": 0.4,
+          "size": 224735441.766928
+        },
+        {
+          "price": 0.45,
+          "size": 276687748.759096
+        },
+        {
+          "price": 0.5,
+          "size": 367682849.114729
+        }
+      ]
+    }
+  },
+  "expected": {
+    "fills": [
+      {
+        "price": 0.05,
+        "size": 108810734.650821,
+        "fee": 0,
+        "feeModel": "verified",
+        "liquidity": "taker",
+        "rule": "marketable_walk",
+        "bookTs": 1757000000000
+      },
+      {
+        "price": 0.1,
+        "size": 100427081.847767,
+        "fee": 0,
+        "feeModel": "verified",
+        "liquidity": "taker",
+        "rule": "marketable_walk",
+        "bookTs": 1757000000000
+      },
+      {
+        "price": 0.15,
+        "size": 108859419.463233,
+        "fee": 0,
+        "feeModel": "verified",
+        "liquidity": "taker",
+        "rule": "marketable_walk",
+        "bookTs": 1757000000000
+      },
+      {
+        "price": 0.2,
+        "size": 119401850.427388,
+        "fee": 0,
+        "feeModel": "verified",
+        "liquidity": "taker",
+        "rule": "marketable_walk",
+        "bookTs": 1757000000000
+      },
+      {
+        "price": 0.25,
+        "size": 111984582.157036,
+        "fee": 0,
+        "feeModel": "verified",
+        "liquidity": "taker",
+        "rule": "marketable_walk",
+        "bookTs": 1757000000000
+      },
+      {
+        "price": 0.3,
+        "size": 102167735.696912,
+        "fee": 0,
+        "feeModel": "verified",
+        "liquidity": "taker",
+        "rule": "marketable_walk",
+        "bookTs": 1757000000000
+      },
+      {
+        "price": 0.35,
+        "size": 101473862.243903,
+        "fee": 0,
+        "feeModel": "verified",
+        "liquidity": "taker",
+        "rule": "marketable_walk",
+        "bookTs": 1757000000000
+      },
+      {
+        "price": 0.4,
+        "size": 56183860.441732,
+        "fee": 0,
+        "feeModel": "verified",
+        "liquidity": "taker",
+        "rule": "marketable_walk",
+        "bookTs": 1757000000000
+      },
+      {
+        "price": 0.45,
+        "size": 69171937.189774,
+        "fee": 0,
+        "feeModel": "verified",
+        "liquidity": "taker",
+        "rule": "marketable_walk",
+        "bookTs": 1757000000000
+      },
+      {
+        "price": 0.5,
+        "size": 11774197.677825,
+        "fee": 0,
+        "feeModel": "verified",
+        "liquidity": "taker",
+        "rule": "marketable_walk",
+        "bookTs": 1757000000000
+      }
+    ],
+    "filledSize": 890255261.796391,
+    "remaining": 0,
+    "disposition": "filled",
+    "consumed": {
+      "ask": [
+        [0.05, 108810734.650821],
+        [0.1, 100427081.847767],
+        [0.15, 108859419.463233],
+        [0.2, 119401850.427388],
+        [0.25, 111984582.157036],
+        [0.3, 102167735.696912],
+        [0.35, 101473862.243903],
+        [0.4, 56183860.441732],
+        [0.45, 69171937.189774],
+        [0.5, 11774197.677825]
+      ]
+    },
+    "duplicateLevelsDropped": 0,
+    "orderFee": {
+      "perFillFee": 0,
+      "orderMinimum": 0,
+      "fixedFee": 0,
+      "orderLevelDue": true,
+      "total": 0,
+      "feeModel": "verified",
+      "denomination": "cash",
+      "evidence": "verified"
+    }
+  }
+}

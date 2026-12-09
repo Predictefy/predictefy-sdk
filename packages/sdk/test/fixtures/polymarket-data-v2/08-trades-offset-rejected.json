@@ -1,0 +1,13 @@
+{
+  "path": "/v2/trades?limit=1&offset=0",
+  "status": 400,
+  "body": {
+    "error": "'offset' is not a query param on this API: pages are cursor-only, pass 'cursor' from a prior response's next_cursor",
+    "code": "invalid_request",
+    "retryable": false,
+    "trace_id": "d91267b228f1471386d0a46a7e7ac49d"
+  },
+  "headers": {
+    "content-type": "application/json"
+  }
+}

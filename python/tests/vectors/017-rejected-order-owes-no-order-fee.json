@@ -1,0 +1,35 @@
+{
+  "id": "017",
+  "rule": 4,
+  "name": "an order that filled nothing owes no order-level fee",
+  "note": "A published minimum is a fee on a TRADE, not on an attempt. This FOK finds 10 shares against its 20 and rejects, so opinion's $0.25 minimum does not apply — every orderFee component is zero. The label still says how a fee here would have been proven, so a port cannot answer this vector with a constant. A port that charges the minimum on every order it sees bills $0.25 for a trade that never happened.",
+  "input": {
+    "venue": "opinion",
+    "nowMs": 1757000001000,
+    "config": { "participationCap": 1 },
+    "order": { "side": "buy", "price": 0.6, "remaining": 20, "tif": "FOK", "resting": false },
+    "book": {
+      "tsRecv": 1757000000000,
+      "bids": [],
+      "asks": [{ "price": 0.5, "size": 10 }]
+    }
+  },
+  "expected": {
+    "fills": [],
+    "filledSize": 0,
+    "remaining": 20,
+    "disposition": "rejected",
+    "consumed": {},
+    "duplicateLevelsDropped": 0,
+    "orderFee": {
+      "perFillFee": 0,
+      "orderMinimum": 0.25,
+      "fixedFee": 0,
+      "orderLevelDue": false,
+      "total": 0,
+      "feeModel": "verified",
+      "denomination": "cash",
+      "evidence": "estimated"
+    }
+  }
+}

@@ -1,0 +1,70 @@
+{
+  "index": 1,
+  "id": "transfer_spot_usdc_to_named_dex",
+  "kind": "hyperliquid_transfer",
+  "description": "Move USDC from Hypercore spot to the named prediction-builder DEX.",
+  "action": {
+    "type": "sendAsset",
+    "hyperliquidChain": "Mainnet",
+    "signatureChainId": "0xa4b1",
+    "destination": "0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
+    "sourceDex": "spot",
+    "destinationDex": "prediction-builder",
+    "token": "USDC:0x6d1e7cde53ba9467b783cb7c530ce054",
+    "amount": "14.5",
+    "fromSubAccount": "",
+    "nonce": 1777000000000
+  },
+  "nonce": 1777000000000,
+  "typedData": {
+    "domain": {
+      "name": "HyperliquidSignTransaction",
+      "version": "1",
+      "chainId": 42161,
+      "verifyingContract": "0x0000000000000000000000000000000000000000"
+    },
+    "types": {
+      "HyperliquidTransaction:SendAsset": [
+        { "name": "hyperliquidChain", "type": "string" },
+        { "name": "destination", "type": "string" },
+        { "name": "sourceDex", "type": "string" },
+        { "name": "destinationDex", "type": "string" },
+        { "name": "token", "type": "string" },
+        { "name": "amount", "type": "string" },
+        { "name": "fromSubAccount", "type": "string" },
+        { "name": "nonce", "type": "uint64" }
+      ],
+      "EIP712Domain": [
+        { "name": "name", "type": "string" },
+        { "name": "version", "type": "string" },
+        { "name": "chainId", "type": "uint256" },
+        { "name": "verifyingContract", "type": "address" }
+      ]
+    },
+    "primaryType": "HyperliquidTransaction:SendAsset",
+    "message": {
+      "hyperliquidChain": "Mainnet",
+      "destination": "0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
+      "sourceDex": "spot",
+      "destinationDex": "prediction-builder",
+      "token": "USDC:0x6d1e7cde53ba9467b783cb7c530ce054",
+      "amount": "14.5",
+      "fromSubAccount": "",
+      "nonce": 1777000000000
+    }
+  },
+  "agentAlternative": {
+    "signableByApprovedAgent": true,
+    "action": {
+      "type": "agentSendAsset",
+      "destination": "0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
+      "sourceDex": "spot",
+      "destinationDex": "prediction-builder",
+      "token": "USDC:0x6d1e7cde53ba9467b783cb7c530ce054",
+      "amount": "14.5",
+      "fromSubAccount": "",
+      "nonce": 1777000000000
+    },
+    "nonce": 1777000000000
+  }
+}

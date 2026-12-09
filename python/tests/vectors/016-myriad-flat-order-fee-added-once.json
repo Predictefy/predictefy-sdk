@@ -1,0 +1,62 @@
+{
+  "id": "016",
+  "rule": 4,
+  "name": "myriad's flat per-transaction charge is added once for the order",
+  "note": "Myriad publishes a flat $0.0085 app fee per transaction on top of the per-fill rate. This two-level walk pays 2 percent of trade value on each level ($0.10 and $0.11, the AMM ceiling a paper fill cannot attest away) and exactly ONE $0.0085. A port that adds it per fill charges $0.017 of app fee; one that drops it charges none and still calls the fills verified.",
+  "input": {
+    "venue": "myriad",
+    "nowMs": 1757000001000,
+    "config": { "participationCap": 1 },
+    "order": { "side": "buy", "price": 0.6, "remaining": 20, "tif": "GTC", "resting": false },
+    "book": {
+      "tsRecv": 1757000000000,
+      "bids": [],
+      "asks": [
+        { "price": 0.5, "size": 10 },
+        { "price": 0.55, "size": 10 }
+      ]
+    }
+  },
+  "expected": {
+    "fills": [
+      {
+        "price": 0.5,
+        "size": 10,
+        "fee": 0.1,
+        "feeModel": "verified",
+        "liquidity": "taker",
+        "rule": "marketable_walk",
+        "bookTs": 1757000000000
+      },
+      {
+        "price": 0.55,
+        "size": 10,
+        "fee": 0.11,
+        "feeModel": "verified",
+        "liquidity": "taker",
+        "rule": "marketable_walk",
+        "bookTs": 1757000000000
+      }
+    ],
+    "filledSize": 20,
+    "remaining": 0,
+    "disposition": "filled",
+    "consumed": {
+      "ask": [
+        [0.5, 10],
+        [0.55, 10]
+      ]
+    },
+    "duplicateLevelsDropped": 0,
+    "orderFee": {
+      "perFillFee": 0.21,
+      "orderMinimum": 0,
+      "fixedFee": 0.0085,
+      "orderLevelDue": true,
+      "total": 0.2185,
+      "feeModel": "verified",
+      "denomination": "cash",
+      "evidence": "estimated"
+    }
+  }
+}

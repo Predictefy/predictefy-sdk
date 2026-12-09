@@ -1,0 +1,80 @@
+{
+  "path": "/v2/trades?condition=0x64a9df860b300856abcd90b865e4dfcec3cb51fda37d4cdcbb7343700b6c2bd2&limit=3",
+  "status": 200,
+  "body": {
+    "data": [
+      {
+        "proxy_wallet": "0xWALLET4",
+        "side": "SELL",
+        "token_id": "42981755785452177705860948628268015267045367923824523381715764935156699458400",
+        "condition_id": "0x64a9df860b300856abcd90b865e4dfcec3cb51fda37d4cdcbb7343700b6c2bd2",
+        "size": 45.45,
+        "price": 0.99,
+        "timestamp": 1794024924,
+        "title": "Bitcoin Up or Down - November 6, 11:10PM-11:15PM ET",
+        "slug": "btc-updown-5m-1794024600",
+        "icon": "https://polymarket-upload.s3.us-east-2.amazonaws.com/BTC+fullsize.png",
+        "event_slug": "btc-updown-5m-1794024600",
+        "outcome": "Down",
+        "outcome_index": 1,
+        "name": "",
+        "pseudonym": "",
+        "bio": "",
+        "profile_image": "",
+        "profile_image_optimized": "",
+        "transaction_hash": "0xTX4"
+      },
+      {
+        "proxy_wallet": "0xWALLET5",
+        "side": "SELL",
+        "token_id": "42981755785452177705860948628268015267045367923824523381715764935156699458400",
+        "condition_id": "0x64a9df860b300856abcd90b865e4dfcec3cb51fda37d4cdcbb7343700b6c2bd2",
+        "size": 3.54,
+        "price": 0.99,
+        "timestamp": 1794024916,
+        "title": "Bitcoin Up or Down - November 6, 11:10PM-11:15PM ET",
+        "slug": "btc-updown-5m-1794024600",
+        "icon": "https://polymarket-upload.s3.us-east-2.amazonaws.com/BTC+fullsize.png",
+        "event_slug": "btc-updown-5m-1794024600",
+        "outcome": "Down",
+        "outcome_index": 1,
+        "name": "REDACTED_16",
+        "pseudonym": "REDACTED_17",
+        "bio": "",
+        "profile_image": "",
+        "profile_image_optimized": "",
+        "transaction_hash": "0xTX5"
+      },
+      {
+        "proxy_wallet": "0xWALLET6",
+        "side": "SELL",
+        "token_id": "42981755785452177705860948628268015267045367923824523381715764935156699458400",
+        "condition_id": "0x64a9df860b300856abcd90b865e4dfcec3cb51fda37d4cdcbb7343700b6c2bd2",
+        "size": 352.81,
+        "price": 0.99,
+        "timestamp": 1794024892,
+        "title": "Bitcoin Up or Down - November 6, 11:10PM-11:15PM ET",
+        "slug": "btc-updown-5m-1794024600",
+        "icon": "https://polymarket-upload.s3.us-east-2.amazonaws.com/BTC+fullsize.png",
+        "event_slug": "btc-updown-5m-1794024600",
+        "outcome": "Down",
+        "outcome_index": 1,
+        "name": "REDACTED_20",
+        "pseudonym": "REDACTED_21",
+        "bio": "",
+        "profile_image": "",
+        "profile_image_optimized": "",
+        "transaction_hash": "0xTX6"
+      }
+    ],
+    "pagination": {
+      "limit": 3,
+      "offset": 0,
+      "has_more": true,
+      "next_cursor": "CURSOR_2"
+    }
+  },
+  "headers": {
+    "content-type": "application/json"
+  }
+}

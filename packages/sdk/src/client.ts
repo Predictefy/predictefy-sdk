@@ -1,0 +1,4581 @@
+// client.ts — the public SDK surface. Familiar exchange-style ergonomics:
+//   const client = new Predictefy({ apiKey });
+//   await client.polymarket.fetchMarkets({ limit: 10 });
+//   await client.exchange('kalshi').fetchOrderBook({ outcomeId });
+//   await client.router.fetchMarkets({ query: 'fed' });
+// Every method is a thin typed call over the hosted REST API — zero venue logic here.
+import { HttpClient, sleepUntilAborted, type SuccessEnvelope } from './http.js';
+import { NetworkError, PredictefyError, ValidationError } from './errors.js';
+import { executionArtifactDigest, signClobOrder } from './signers.js';
+import { AccountClient } from './account/index.js';
+import { FundingClient } from './funding/index.js';
+import { SdkVolumeReporter } from './volume-reporter.js';
+import { createVenueAccountsClient, type VenueAccountsClient } from './venue-accounts/index.js';
+import { signKalshiCallerRequest } from './venue-accounts/kalshi-caller-signed.js';
+import { signNovigCallerRequest } from './venue-accounts/novig-caller-signed.js';
+// The NDJSON replay path lives in its own module: its body is not a JSON envelope, so it
+// cannot go through HttpClient.request. Aliased so the class methods below read clearly.
+import {
+  historyReplay as replayPage,
+  historyReplayPages as replayPageWalk,
+  type HistoryReplayPage,
+  type HistoryReplayParams,
+  type HistoryReplayTransport,
+  type ReplayKind,
+  type ReplayRowFor,
+} from './history-replay.js';
+import type {
+  CompareFixturePricesParams,
+  FetchFixturePriceHistoryParams,
+  FixturePriceHistory,
+  FixturePriceHistoryDegradedReason,
+  FixturePriceHistoryMeta,
+  FixturePriceHistoryResult,
+  SportsCompetition,
+  SportsCompetitionsParams,
+  SportsFacets,
+  SportsFacetsParams,
+  SportsFacetsResult,
+  SportsFixtureDetail,
+  SportsFixtureListRow,
+  SportsFixtureMeta,
+  SportsFixtureResult,
+  SportsFixtureRow,
+  SportsFixturesParams,
+  SportsLaunchesData,
+  SportsListOf,
+  SportsMarketBlock,
+  SportsMeta,
+  SportsPage,
+  SportsPageOf,
+  SportsScreenMeta,
+  SportsScreenParams,
+  SportsTeam,
+  SportsTeamsParams,
+} from './sports.js';
+import type {
+  PmScannerArbitrageParams,
+  PmScannerArbitragePage,
+  PmScannerBestOddsParams,
+  PmScannerBestOddsRow,
+  PmScannerLineMovementRow,
+  PmScannerLineMovementsParams,
+  PmScannerLowHoldParams,
+  PmScannerLowHoldRow,
+  PmScannerMiddleRow,
+  PmScannerMiddlesParams,
+  PmScannerPage,
+  PmScannerPlusEvParams,
+  PmScannerPlusEvRow,
+} from './pm-scanner.js';
+import { classifyPmScannerBody, isPmScannerArbitrageItem, pmScannerQuery } from './pm-scanner.js';
+import type {
+  ArchivedOrderBookSeries,
+  ArchivedOrderBookSeriesMeta,
+  ArbitrageAssessment,
+  BillingPortalSession,
+  BookEvent,
+  BookEventsMeta,
+  BookEventsParams,
+  CanonicalCategory,
+  CanonicalTag,
+  CheckoutParams,
+  CheckoutSession,
+  ClaimCheckoutParams,
+  ClaimCheckoutResult,
+  Cluster,
+  ClusterDetail,
+  ClustersParams,
+  DiscrepanciesParams,
+  DiscrepancyHistoryEntry,
+  DiscrepancyHistoryParams,
+  EventMetadata,
+  EventMatchResult,
+  EventMatchesParams,
+  ExchangeName,
+  ExecutionPriceResult,
+  ExecuteSqlParams,
+  FetchArbitrageParams,
+  FetchEventMetadataParams,
+  FetchEventParams,
+  FetchEventsParams,
+  FetchFeedHistoricalPricesParams,
+  FetchMarketParams,
+  FetchMarketsParams,
+  FetchMoversParams,
+  FetchOHLCVParams,
+  FetchPortfolioParams,
+  FetchOrderBookParams,
+  FetchOrderBookRangeParams,
+  FetchOrderBookSingleParams,
+  FetchSeriesParams,
+  FetchTradesParams,
+  FetchVenueMetricsParams,
+  HistoryMeta,
+  HolderRow,
+  HoldersParams,
+  IndicativeDiscrepancy,
+  LeaderboardRow,
+  MappingPair,
+  MappingResult,
+  MoverMarket,
+  OrderBook,
+  OrderBookUpdate,
+  OrderSide,
+  PageOf,
+  ResponseMeta,
+  TradePage,
+  // Paper trading (/v1/paper/*)
+  PaperAccount,
+  PaperAccountResetParams,
+  PaperFill,
+  PaperListMeta,
+  PaperListParams,
+  PaperOrder,
+  PaperOrdersParams,
+  PaperPage,
+  PaperPortfolio,
+  PaperPosition,
+  PlacePaperOrderParams,
+  PriceCandle,
+  PriceCandleSeries,
+  PortfolioResponse,
+  PriceUpdate,
+  FeedTicker,
+  SdkWebSocket,
+  StreamPriceFrame,
+  StreamTrade,
+  Trade,
+  TradeUpdate,
+  UnifiedEvent,
+  UnifiedMarket,
+  UnifiedSeries,
+  ArbitrageUpdate,
+  StreamArbitrageDeltaFrame,
+  StreamArbitrageFrame,
+  StreamArbitrageSnapshotFrame,
+  StreamArbitrageV2Frame,
+  StreamErrorFrame,
+  WatchArbitrageOptions,
+  WatchAllOrderBooksParams,
+  WatchFeedTickerParams,
+  WatchOrderBookParams,
+  WatchOrderBooksParams,
+  WatchPricesParams,
+  WatchStreamOptions,
+  WatchTradesParams,
+  WebSocketCtor,
+  // Cross-match / router verbs
+  CompareMarketPricesParams,
+  FetchHedgesParams,
+  FetchMarketMatchesParams,
+  FetchMatchedMarketsParams,
+  FetchMatchedEventClustersParams,
+  FetchMatchedMarketClustersParams,
+  FetchRelatedMarketsParams,
+  HedgeCandidate,
+  MatchResult,
+  MatchedMarketPair,
+  MatchedEventCluster,
+  MatchedMarketCluster,
+  PriceComparison,
+  QualifyDiscrepancyParams,
+  QualificationResponse,
+  RelatedMarket,
+  // A6 filter verbs
+  MarketFilterCriteria,
+  EventFilterCriteria,
+  ExecAckOrderParams,
+  ExecAccountReadParams,
+  ExecBuildOrderParams,
+  ExecBuildOrderResult,
+  ExecCallerAuthRequest,
+  ExecKalshiCallerSignedCancelParams,
+  ExecKalshiCallerSignedParams,
+  ExecKalshiCallerSignedSubmitParams,
+  ExecNovigCallerSignedBatchCancelParams,
+  ExecNovigCallerSignedCancelParams,
+  ExecNovigCallerSignedParams,
+  ExecNovigCallerSignedSubmitParams,
+  ExecCreateOrderResult,
+  ExecCreateOrderOptions,
+  ExecClobSignSubmitParams,
+  ExecArtifactConfirmer,
+  ExecClobSubmitFields,
+  ExecCancelOrderParams,
+  ExecBatchCancelParams,
+  ExecBatchCancelResult,
+  ExecCancelAllLimitlessOrdersParams,
+  ExecCancelOpenOrdersParams,
+  ExecDryRunBuild,
+  ExecDryRunBuildResult,
+  ExecDryRunGroupBuild,
+  ExecDryRunGroupBuildResult,
+  ExecMultiOrderLeg,
+  ExecOrderGroupResult,
+  ExecExecutionResult,
+  ExecFetchOrderParams,
+  ExecListParams,
+  ExecModifyOrderParams,
+  ExecPosition,
+  ExecPrecheckOrderParams,
+  ExecPrecheckOrderResult,
+  ExecRefreshOrderStatusParams,
+  ExecReservationDTO,
+  ExecReserveOrderParams,
+  ExecResult,
+  ExecSigner,
+  ClobTypedDataSigner,
+  ExecSubmitOrderParams,
+  ExecTrade,
+  ExecVenueCapability,
+  ExecutionDTO,
+  // Conditional (take-profit / stop-loss) orders
+  ConditionalCancelParams,
+  ConditionalListMeta,
+  ConditionalListParams,
+  ConditionalOrder,
+  ConditionalReportParams,
+  ExecArmConditionalParams,
+  ServeConditionalOptions,
+  // Data Feeds REST namespace
+  FeedDirectoryEntry,
+  FeedMarket,
+  FeedOHLCV,
+  FeedOHLCVParams,
+  FeedOrderBookParams,
+  FeedOracleHistoryParams,
+  FeedOracleRoundParams,
+  FeedTickerParams,
+  FeedTickersParams,
+  OracleRound,
+  // Platform: subscriptions + webhooks
+  CreateWebhookParams,
+  SubscribeParams,
+  SmartMoneyParams,
+  SmartMoneyRow,
+  SqlResult,
+  TopTradersParams,
+  TraderLeaderboardParams,
+  TraderListParams,
+  TraderTrade,
+  UsageParams,
+  UsageSnapshot,
+  WalletProfile,
+  WebhookEndpoint,
+  WebhookEndpointRotated,
+  WebhookEndpointWithSecret,
+  WebhookDeliveriesPage,
+  WebhookDeliveriesParams,
+  VenueMetricsResponse,
+} from './types.js';
+import type {
+  FetchSparklinesOptions,
+  SparklineBatch,
+  SparklineMeta,
+  SparklineRequestItem,
+  SparklineSeries,
+} from './types.js';
+import type { VenueCredentials } from './venue-accounts/index.js';
+// A8 capability map (grouped separately to keep the parallel SDK edits rebase-clean).
+import type { ExchangeHas } from './types.js';
+
+/** The hosted Predictefy Unified Data API.
+ *  Legacy Railway host: https://data.predictefy.com remains supported
+ *  when callers pass it explicitly through `baseUrl`. */
+export const DEFAULT_BASE_URL = 'https://data.predictefy.com';
+
+/** The hosted Predictefy WebSocket streaming service (order books/trades + Data
+ *  Feeds watch* reference tickers). A SEPARATE origin from the REST API. */
+export const DEFAULT_STREAM_URL = 'wss://stream.predictefy.com/v1/stream';
+
+/** The hosted Predictefy execution service. Pass this explicitly as `execBaseUrl`;
+ *  execution never falls back to the reads API or becomes an implicit default.
+ *  Legacy Railway host: https://exec.predictefy.com remains
+ *  supported when callers pass it explicitly through `execBaseUrl`. */
+export const PREDICTEFY_EXEC_BASE_URL = 'https://exec.predictefy.com';
+const STREAM_MAX_SUBS_PER_CONN = 50;
+
+export interface PredictefyOptions {
+  /** API key. Falls back to the PREDICTEFY_API_KEY environment variable. */
+  apiKey?: string;
+  /** API origin (default: the hosted production API). */
+  baseUrl?: string;
+  /** Execution service origin. Pass `PREDICTEFY_EXEC_BASE_URL` to opt in to the hosted
+   *  service; there is deliberately no implicit default and reads does not proxy exec. */
+  execBaseUrl?: string;
+  /**
+   * Venue credentials for direct client-side account access and trading.
+   * These credentials are never sent to Predictefy reads, stream, or exec origins.
+   */
+  venueCredentials?: VenueCredentials;
+  /**
+   * Predictefy-issued account alias (`acct_` plus 32 hexadecimal characters) used for
+   * best-effort volume reporting of accepted venue-direct orders. Reporting is inactive
+   * until the service enables intake, and venue orders are not reported without this alias.
+   */
+  volumeAccountAlias?: string;
+  /** Advanced/testing override for Rain's direct venue API origin. */
+  rainApiUrl?: string;
+  /** Advanced/testing override for Hyperliquid's direct public API origin. */
+  hyperliquidBaseUrl?: string;
+  /** Auto-retry GET requests once on 429, honoring Retry-After (default true).
+   *  POSTs (batch books, execution price, checkout) are never auto-retried. */
+  retryOn429?: boolean;
+  /** Injectable transport for Predictefy-hosted requests. It never receives venue credentials. */
+  fetch?: typeof fetch;
+  /** User-Agent for API, exec and history replay requests (default `predictefy-sdk/<version>`).
+   *  The CLI and the MCP server pass their own `predictefy-<name>/<version>` so the API can
+   *  count adoption by client. Direct venue requests never carry it. */
+  userAgent?: string;
+  /**
+   * Trusted transport for direct venue requests. It may receive venue API credentials and signed
+   * authentication headers, so do not use an observability proxy or other untrusted wrapper.
+   * Defaults to the platform fetch independently of `fetch`.
+   */
+  venueFetch?: typeof fetch;
+  /** Injectable venue clock for deterministic direct-signing tests. */
+  venueClock?: () => number;
+  /** Injectable delay used by the 429 retry (tests). */
+  sleep?: (ms: number) => Promise<void>;
+  /** Hosted WebSocket stream origin for watchFeedTicker (default the hosted stream
+   *  service — a SEPARATE origin from baseUrl). */
+  streamUrl?: string;
+  /** Injectable WebSocket constructor for watchFeedTicker (tests / runtimes without a
+   *  global WebSocket). Defaults to globalThis.WebSocket (Node 22+ / browsers). */
+  webSocket?: WebSocketCtor;
+}
+
+/** Unwrap {success,data,meta?,page?}: return data with page/meta/nextCursor attached. */
+function unwrapList<T>(env: SuccessEnvelope<T[]>): PageOf<T> {
+  const out = env.data as PageOf<T>;
+  if (env.page !== undefined) out.page = env.page;
+  if (env.meta !== undefined) out.meta = env.meta;
+  const next = env.nextCursor ?? env.page?.nextCursor;
+  if (typeof next === 'string') out.nextCursor = next;
+  return out;
+}
+
+// 2026-10-05: The exact forms reads `parseCloseBounds` accepts.
+const CLOSE_INSTANT_RE =
+  /^(\d{4})-(\d{2})-(\d{2})(?:[Tt](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?([Zz]|([+-])(\d{2}):(\d{2})))?$/;
+
+/** 2026-10-05: Read a close instant the way the reads server does: integer epoch milliseconds,
+ *  YYYY-MM-DD as UTC midnight, or RFC 3339 with extra fraction digits truncated to milliseconds.
+ *  Undefined means a value the server would answer 400 for (or a date form it never serves). */
+function closeInstantMs(raw: string): number | undefined {
+  let epoch: number;
+  if (/^-?\d+$/.test(raw)) {
+    epoch = Number(raw);
+    // The server refuses likely epoch seconds or compact dates instead of reading them.
+    if (epoch >= 0 && epoch < 100_000_000_000) return undefined;
+  } else {
+    const parts = CLOSE_INSTANT_RE.exec(raw);
+    if (!parts) return undefined;
+    const year = Number(parts[1]);
+    const month = Number(parts[2]);
+    const day = Number(parts[3]);
+    const hour = Number(parts[4] ?? 0);
+    const minute = Number(parts[5] ?? 0);
+    const second = Number(parts[6] ?? 0);
+    const millisecond = Number((parts[7] ?? '').padEnd(3, '0').slice(0, 3));
+    const offsetHour = Number(parts[10] ?? 0);
+    const offsetMinute = Number(parts[11] ?? 0);
+    const local = new Date(0);
+    local.setUTCFullYear(year, month - 1, day);
+    local.setUTCHours(hour, minute, second, millisecond);
+    if (
+      local.getUTCFullYear() !== year ||
+      local.getUTCMonth() !== month - 1 ||
+      local.getUTCDate() !== day ||
+      local.getUTCHours() !== hour ||
+      local.getUTCMinutes() !== minute ||
+      local.getUTCSeconds() !== second ||
+      offsetHour > 23 ||
+      offsetMinute > 59
+    ) {
+      return undefined;
+    }
+    const offset = (offsetHour * 60 + offsetMinute) * 60_000;
+    epoch = local.getTime() + (parts[9] === '-' ? offset : -offset);
+  }
+  const date = new Date(epoch);
+  if (!Number.isFinite(date.getTime())) return undefined;
+  const year = date.getUTCFullYear();
+  return year >= 1 && year <= 9999 ? date.getTime() : undefined;
+}
+
+/** 2026-10-05: The bound as sent (http.ts: Date as toISOString(), anything else String()). */
+function sentBound(value: string | number | Date): string {
+  return value instanceof Date ? value.toISOString() : String(value);
+}
+
+/** 2026-10-05: The sent bound read the way the reads server reads it. */
+function closeBoundMs(value: string | number | Date | undefined): number | undefined {
+  if (value === undefined || value === null) return undefined;
+  return closeInstantMs(sentBound(value));
+}
+
+/** An older server may ignore the query; only its exact acknowledgement admits the record. */
+function assertNativeDetailProfile(
+  requested: string | undefined,
+  meta: ResponseMeta | undefined,
+): void {
+  if (
+    requested !== undefined &&
+    (requested !== 'polymarket-native-catalog-v1' || meta?.detailProfile !== requested)
+  ) {
+    throw new PredictefyError({
+      status: 0,
+      code: 'DETAIL_PROFILE_IGNORED',
+      retryable: false,
+      message: 'the server did not acknowledge the requested catalog detail profile',
+    });
+  }
+}
+
+function assertNativeIdentityLookup(
+  query: FetchMarketParams,
+  meta: ResponseMeta | undefined,
+  market: UnifiedMarket,
+): void {
+  if (query.nativeLookupKind === undefined && query.nativeLookupValue === undefined) return;
+  const kind = query.nativeLookupKind;
+  const value =
+    typeof query.nativeLookupValue === 'string'
+      ? kind === 'conditionId'
+        ? query.nativeLookupValue.toLowerCase()
+        : query.nativeLookupValue
+      : undefined;
+  const ack = meta?.nativeLookup;
+  if (
+    (kind !== 'tokenId' && kind !== 'conditionId') ||
+    !value ||
+    ack?.kind !== kind ||
+    ack.value !== value ||
+    typeof market?.marketId !== 'string' ||
+    !market.marketId ||
+    ack.marketId !== market.marketId ||
+    market.sourceExchange !== 'polymarket'
+  ) {
+    throw new PredictefyError({
+      status: 0,
+      code: 'NATIVE_IDENTITY_LOOKUP_IGNORED',
+      retryable: false,
+      message: 'the server did not acknowledge the requested native identity lookup',
+    });
+  }
+}
+
+/** 2026-10-06 (review round 9): The params with closeAfter/closeBefore replaced by the exact
+ *  strings http.ts sends (Date as toISOString(), anything else String()), copied before the
+ *  request, so a Date or params object the caller changes in flight cannot move the check. */
+function freezeCloseBounds<T extends Pick<FetchMarketsParams, 'closeAfter' | 'closeBefore'>>(
+  params: T,
+): T {
+  // 2026-10-11 (API close-bound echo, round 5): An explicit null params object spreads to {},
+  // so it sends an empty query and is checked as an unbounded request.
+  const frozen = { ...params };
+  if (frozen.closeAfter !== undefined && frozen.closeAfter !== null) {
+    frozen.closeAfter = sentBound(frozen.closeAfter);
+  }
+  if (frozen.closeBefore !== undefined && frozen.closeBefore !== null) {
+    frozen.closeBefore = sentBound(frozen.closeBefore);
+  }
+  return frozen;
+}
+
+/**
+ * 2026-10-05: Refuse a page from a reads server that ignored closeAfter/closeBefore. An older
+ * reads image drops unknown query parameters and answers 200 with an unfiltered page. Under
+ * bounds a current server serves only markets whose close date is strictly inside the window
+ * (and never one without a close date), and `resolutionDate` is that same close date. So one
+ * served market (or event member) with no resolutionDate, or one outside the exclusive window,
+ * proves the bounds were ignored. A date the client cannot read never refuses a page; a sent
+ * bound the client cannot read always refuses a 200 page.
+ * 2026-10-19 (terminal catalog): undated=include keeps a market with no stored close date, so
+ * the row check skips the missing-date refusal in that mode; dated rows are still checked.
+ */
+function assertCloseBoundsApplied(
+  params: Pick<FetchMarketsParams, 'closeAfter' | 'closeBefore' | 'undated'>,
+  meta: ResponseMeta | undefined,
+  readMarkets: () => readonly UnifiedMarket[],
+): void {
+  // 2026-10-11 (API close-bound echo, round 5): Unsent bounds still require absent echoes.
+  const sent = (value: unknown) => value !== undefined && value !== null;
+  const after = closeBoundMs(params.closeAfter);
+  const before = closeBoundMs(params.closeBefore);
+  // 2026-10-05: A current server answers 400 to a bound the client cannot read (epoch seconds,
+  // a date-time without an offset), so any 200 page under it, even an empty one, came from a
+  // server that did not apply it. Refuse before the row loop.
+  for (const [name, ms] of [
+    ['closeAfter', after],
+    ['closeBefore', before],
+  ] as const) {
+    const value = params[name];
+    if (value !== undefined && value !== null && ms === undefined) {
+      throw new PredictefyError({
+        status: 0,
+        code: 'CLOSE_BOUNDS_IGNORED',
+        message:
+          'the server ignored closeAfter/closeBefore: a current server answers 400 to ' +
+          `${name}=${sentBound(value)}, so a 200 page can only come from a server that did not ` +
+          "apply it (or this client is older than the server's accepted forms; update the " +
+          'client); refusing the page',
+        retryable: false,
+      });
+    }
+  }
+  // 2026-10-10: Require the applied bound even when rows cannot prove filtering.
+  for (const [name, ms] of [
+    ['closeAfter', after],
+    ['closeBefore', before],
+  ] as const) {
+    if (!sent(params[name]) && meta != null && Object.prototype.hasOwnProperty.call(meta, name)) {
+      throw new PredictefyError({
+        status: 0,
+        code: 'CLOSE_BOUNDS_IGNORED',
+        message: `the server returned an unexpected meta.${name} echo for an unsent bound; refusing the page`,
+        retryable: false,
+      });
+    }
+    if (ms !== undefined && meta?.[name] !== new Date(ms).toISOString()) {
+      throw new PredictefyError({
+        status: 0,
+        code: 'CLOSE_BOUNDS_IGNORED',
+        message:
+          `the server returned a missing or mismatched meta.${name} echo for ${name}; ` +
+          'refusing the page',
+        retryable: false,
+      });
+    }
+  }
+  if (!sent(params.closeAfter) && !sent(params.closeBefore)) return;
+  // 2026-10-19 (terminal catalog): undated=include serves undated rows beside dated ones.
+  const keepUndated = params.undated === 'include';
+  // 2026-10-10: Read event members only after their page's echoes are verified.
+  // A malformed (null) row cannot prove a close date either, so it is read as undated.
+  for (const market of readMarkets() as ReadonlyArray<Partial<UnifiedMarket> | null>) {
+    const served: unknown = market?.resolutionDate;
+    const ms = typeof served === 'string' ? closeInstantMs(served) : undefined;
+    const ignored =
+      (served === undefined && !keepUndated) ||
+      (served === null && !keepUndated) ||
+      (ms !== undefined &&
+        ((after !== undefined && ms <= after) || (before !== undefined && ms >= before)));
+    if (ignored) {
+      throw new PredictefyError({
+        status: 0,
+        code: 'CLOSE_BOUNDS_IGNORED',
+        message:
+          `the server ignored closeAfter/closeBefore: market ${String(market?.marketId)} ` +
+          `(resolutionDate ${JSON.stringify(served ?? null)}) is outside the requested ` +
+          'exclusive window; refusing the page',
+        retryable: false,
+      });
+    }
+  }
+}
+
+/** Flatten a paper list envelope: the route carries its cursor and count inside `meta`.
+ *  `nextCursor` is dropped rather than kept as null, so `if (page.nextCursor)` reads the
+ *  same way it does on every other paged verb in this client. */
+function paperPage<T>(env: SuccessEnvelope<T[], PaperListMeta>): PaperPage<T> {
+  const page: PaperPage<T> = { data: env.data };
+  if (env.meta?.nextCursor != null) page.nextCursor = env.meta.nextCursor;
+  if (typeof env.meta?.total === 'number') page.total = env.meta.total;
+  return page;
+}
+
+// WHY (2026-09-23, L12): Sports list metadata is required and carries degraded state.
+function sportsList<T, M>(env: SuccessEnvelope<T[], M>): SportsListOf<T, M> {
+  return Object.assign(env.data, { meta: env.meta! });
+}
+
+// WHY (2026-09-23, L12): Sports pages have no offset/total and end with a null wire cursor.
+function sportsPage<T>(env: SuccessEnvelope<T[], SportsScreenMeta>): SportsPageOf<T> {
+  const out: SportsPageOf<T> = Object.assign(sportsList(env), { page: env.page as SportsPage });
+  if (typeof env.nextCursor === 'string') out.nextCursor = env.nextCursor;
+  return out;
+}
+
+// WHY (2026-09-23, L12): REST expects CSV lists and weight pairs; buildQuery handles Dates.
+function sportsQuery(params: object): Record<string, unknown> {
+  const query: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(params) as [string, unknown][]) {
+    if (['status', 'venues', 'avgVenues'].includes(key) && Array.isArray(value)) {
+      query[key] = value.join(',');
+    } else if (key === 'avgWeights' && value != null) {
+      query[key] = Object.entries(value as Record<string, number>)
+        .map(([venue, weight]) => `${venue}:${weight}`)
+        .join(',');
+    } else {
+      query[key] = value;
+    }
+  }
+  return query;
+}
+
+function execResult<T extends object>(data: T, warnings: string[] | undefined): ExecResult<T> {
+  return warnings === undefined ? data : { ...data, warnings };
+}
+
+function idempotencyKey(): string {
+  const cryptoObj = globalThis.crypto as
+    | { randomUUID?: () => string; getRandomValues?: (array: Uint8Array) => Uint8Array }
+    | undefined;
+  if (cryptoObj?.randomUUID) return cryptoObj.randomUUID();
+  const bytes = new Uint8Array(16);
+  if (cryptoObj?.getRandomValues) cryptoObj.getRandomValues(bytes);
+  else for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  bytes[6] = (bytes[6]! & 0x0f) | 0x40;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(
+    16,
+    20,
+  )}-${hex.slice(20)}`;
+}
+
+/** Guard for the calls whose key is REQUIRED and never minted. A plain-JavaScript caller can
+ *  omit `idempotencyKey` despite the TypeScript type, and fetch stringifies the resulting
+ *  `undefined` into the literal header value "undefined" — a key the server accepts, so every
+ *  later keyless call REPLAYS the first one. Reject before a request is built. */
+function requireIdempotencyKey(key: unknown, method: string): string {
+  const trimmed = typeof key === 'string' ? key.trim() : '';
+  // A client that stringified a missing value sends "undefined"/"null" — never a real key.
+  if (!trimmed || /^(undefined|null)$/i.test(trimmed)) {
+    throw new ValidationError({
+      status: 400,
+      code: 'INVALID_IDEMPOTENCY_KEY',
+      message: `${method}: idempotencyKey is required and must be a non-empty string; reuse the SAME key when you retry`,
+      retryable: false,
+    });
+  }
+  return trimmed;
+}
+
+function signedBody(signed: unknown): Record<string, unknown> {
+  if (signed && typeof signed === 'object' && !Array.isArray(signed)) {
+    return signed as Record<string, unknown>;
+  }
+  return { signedArtifact: signed };
+}
+
+/** The Limitless market slug stored on an execution's unsigned artifact, when present. */
+function limitlessMarketSlug(unsigned: unknown): string | null {
+  const value = (unsigned as { marketSlug?: unknown } | null)?.marketSlug;
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
+/** The bound owner wallet stored beside a Limitless order. One batch intent must be ONE wallet. */
+function limitlessOwner(unsigned: unknown): string | null {
+  const value = (unsigned as { owner?: unknown } | null)?.owner;
+  return typeof value === 'string' && value.trim() ? value.trim().toLowerCase() : null;
+}
+
+const HYPERLIQUID_OUTCOME_ASSET_BASE = 100_000_000;
+/** The venue's cloid width: 0x + exactly 32 hex chars (128 bits). */
+const HYPERLIQUID_CLOID_PATTERN = /^0x[0-9a-fA-F]{32}$/;
+const ORDER_WIRE_DECIMAL = /^(0|[1-9]\d*)(?:\.(\d{1,8}))?$/;
+
+function invalidHyperliquidFundingPlan(message: string): ValidationError {
+  return new ValidationError({
+    status: 400,
+    code: 'INVALID_HYPERLIQUID_FUNDING_STEP',
+    message,
+    retryable: false,
+    exchange: 'hyperliquid',
+  });
+}
+
+function invalidExecutionBuild(message: string, exchange: string): ValidationError {
+  return new ValidationError({
+    status: 400,
+    code: 'INVALID_EXECUTION_BUILD',
+    message,
+    retryable: false,
+    exchange,
+  });
+}
+
+function persistedBuildData(result: ExecBuildOrderResult, venue: string): ExecutionDTO {
+  if (result.dryRun === true) {
+    throw invalidExecutionBuild('A dry-run preview cannot be signed or submitted', venue);
+  }
+  return result;
+}
+
+function assertStructuralSigningVenue(venue: string): void {
+  if (venue !== 'predictfun') return;
+  throw new ValidationError({
+    status: 400,
+    code: 'INVALID_CLOB_UNSIGNED_PAYLOAD',
+    message:
+      'Predict.fun server-built order requires original intent and trusted market mapping before signing',
+    retryable: false,
+    exchange: 'predictfun',
+  });
+}
+
+function hyperliquidRecord(value: unknown, label: string): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw invalidHyperliquidFundingPlan(`Hyperliquid ${label} is invalid`);
+  }
+  return value as Record<string, unknown>;
+}
+
+function requireOnlyKeys(
+  value: Record<string, unknown>,
+  allowed: readonly string[],
+  label: string,
+): void {
+  if (Object.keys(value).some((key) => !allowed.includes(key))) {
+    throw invalidHyperliquidFundingPlan(`Hyperliquid ${label} contains an unsupported field`);
+  }
+}
+
+type ValidatedHyperliquidOrderType =
+  | { limit: { tif: 'Alo' | 'Ioc' | 'Gtc' } }
+  | { trigger: { isMarket: boolean; triggerPx: string; tpsl: 'tp' | 'sl' } };
+
+function validateOrderType(value: unknown): ValidatedHyperliquidOrderType {
+  const orderType = hyperliquidRecord(value, 'order type');
+  requireOnlyKeys(orderType, ['limit', 'trigger'], 'order type');
+  const hasLimit = Object.prototype.hasOwnProperty.call(orderType, 'limit');
+  const hasTrigger = Object.prototype.hasOwnProperty.call(orderType, 'trigger');
+  if (hasLimit === hasTrigger) {
+    throw invalidHyperliquidFundingPlan('Hyperliquid order type must be limit or trigger');
+  }
+  if (hasLimit) {
+    const limit = hyperliquidRecord(orderType.limit, 'limit order type');
+    requireOnlyKeys(limit, ['tif'], 'limit order type');
+    if (limit.tif !== 'Alo' && limit.tif !== 'Ioc' && limit.tif !== 'Gtc') {
+      throw invalidHyperliquidFundingPlan('Hyperliquid limit order tif is invalid');
+    }
+    return { limit: { tif: limit.tif } };
+  }
+  const trigger = hyperliquidRecord(orderType.trigger, 'trigger order type');
+  requireOnlyKeys(trigger, ['isMarket', 'triggerPx', 'tpsl'], 'trigger order type');
+  if (
+    typeof trigger.isMarket !== 'boolean' ||
+    typeof trigger.triggerPx !== 'string' ||
+    !ORDER_WIRE_DECIMAL.test(trigger.triggerPx) ||
+    Number(trigger.triggerPx) <= 0 ||
+    (trigger.tpsl !== 'tp' && trigger.tpsl !== 'sl')
+  ) {
+    throw invalidHyperliquidFundingPlan('Hyperliquid trigger order type is invalid');
+  }
+  return {
+    trigger: {
+      isMarket: trigger.isMarket,
+      triggerPx: trigger.triggerPx,
+      tpsl: trigger.tpsl,
+    },
+  };
+}
+
+function wireDecimal(value: unknown, field: string): { units: bigint; scale: bigint } {
+  if (typeof value !== 'string') {
+    throw invalidHyperliquidFundingPlan(`Hyperliquid order ${field} is invalid`);
+  }
+  const match = ORDER_WIRE_DECIMAL.exec(value);
+  if (!match) throw invalidHyperliquidFundingPlan(`Hyperliquid order ${field} is invalid`);
+  const fraction = match[2] ?? '';
+  const scale = 10n ** BigInt(fraction.length);
+  const units = BigInt(match[1]!) * scale + BigInt(fraction || '0');
+  if (units <= 0n) throw invalidHyperliquidFundingPlan(`Hyperliquid order ${field} is invalid`);
+  return { units, scale };
+}
+
+interface ValidatedHyperliquidOrder {
+  asset: number;
+  reduceOnly: boolean;
+}
+
+function intentNumber(value: unknown, field: string): number {
+  let number: number;
+  try {
+    number = typeof value === 'number' ? value : Number(value);
+  } catch {
+    throw invalidHyperliquidFundingPlan(`Hyperliquid caller ${field} is invalid`);
+  }
+  if (!Number.isFinite(number)) {
+    throw invalidHyperliquidFundingPlan(`Hyperliquid caller ${field} is invalid`);
+  }
+  return number;
+}
+
+function intentWireDecimal(value: unknown, field: string, maximum?: number): string {
+  const number = intentNumber(value, field);
+  if (number <= 0 || (maximum !== undefined && number > maximum)) {
+    throw invalidHyperliquidFundingPlan(`Hyperliquid caller ${field} is invalid`);
+  }
+  const rounded = number.toFixed(8);
+  if (Math.abs(Number(rounded) - number) >= 1e-12) {
+    throw invalidHyperliquidFundingPlan(`Hyperliquid caller ${field} would lose precision`);
+  }
+  const normalized = rounded.replace(/\.?0+$/, '') || '0';
+  if (!ORDER_WIRE_DECIMAL.test(normalized)) {
+    throw invalidHyperliquidFundingPlan(`Hyperliquid caller ${field} is invalid`);
+  }
+  return normalized;
+}
+
+function intentAsset(params: ExecBuildOrderParams): number {
+  if (params.asset !== undefined) {
+    const asset = intentNumber(params.asset, 'asset');
+    if (!Number.isSafeInteger(asset) || asset < 0) {
+      throw invalidHyperliquidFundingPlan('Hyperliquid caller asset is invalid');
+    }
+    return asset;
+  }
+  const outcome = intentNumber(params.outcome, 'outcome');
+  if (!Number.isSafeInteger(outcome) || outcome < 0) {
+    throw invalidHyperliquidFundingPlan('Hyperliquid caller outcome is invalid');
+  }
+  if (params.outcomeSide !== 'YES' && params.outcomeSide !== 'NO') {
+    throw invalidHyperliquidFundingPlan('Hyperliquid caller outcomeSide is invalid');
+  }
+  const asset =
+    HYPERLIQUID_OUTCOME_ASSET_BASE + 10 * outcome + (params.outcomeSide === 'YES' ? 0 : 1);
+  if (!Number.isSafeInteger(asset)) {
+    throw invalidHyperliquidFundingPlan('Hyperliquid caller outcome is invalid');
+  }
+  return asset;
+}
+
+function intentOrderType(params: ExecBuildOrderParams): ValidatedHyperliquidOrderType {
+  if (params.trigger === undefined) {
+    const tif = params.tif ?? 'Gtc';
+    if (tif !== 'Alo' && tif !== 'Ioc' && tif !== 'Gtc') {
+      throw invalidHyperliquidFundingPlan('Hyperliquid caller tif is invalid');
+    }
+    return { limit: { tif } };
+  }
+  if (params.tif !== undefined) {
+    throw invalidHyperliquidFundingPlan('Hyperliquid caller cannot combine tif and trigger');
+  }
+  const trigger = hyperliquidRecord(params.trigger, 'caller trigger');
+  if (
+    (trigger.isMarket !== undefined && typeof trigger.isMarket !== 'boolean') ||
+    (trigger.tpsl !== 'tp' && trigger.tpsl !== 'sl')
+  ) {
+    throw invalidHyperliquidFundingPlan('Hyperliquid caller trigger is invalid');
+  }
+  return {
+    trigger: {
+      isMarket: trigger.isMarket !== false,
+      triggerPx: intentWireDecimal(trigger.triggerPx, 'trigger price', 1),
+      tpsl: trigger.tpsl,
+    },
+  };
+}
+
+function sameOrderType(
+  actual: ValidatedHyperliquidOrderType,
+  expected: ValidatedHyperliquidOrderType,
+): boolean {
+  if ('limit' in actual || 'limit' in expected) {
+    return 'limit' in actual && 'limit' in expected && actual.limit.tif === expected.limit.tif;
+  }
+  return (
+    actual.trigger.isMarket === expected.trigger.isMarket &&
+    actual.trigger.triggerPx === expected.trigger.triggerPx &&
+    actual.trigger.tpsl === expected.trigger.tpsl
+  );
+}
+
+function validatedHyperliquidOrder(
+  unsigned: unknown,
+  params: ExecBuildOrderParams,
+): ValidatedHyperliquidOrder {
+  const payload = hyperliquidRecord(unsigned, 'unsigned order payload');
+  if (payload.venue !== 'hyperliquid') {
+    throw invalidHyperliquidFundingPlan('Hyperliquid unsigned order venue is invalid');
+  }
+  if (
+    typeof params.owner !== 'string' ||
+    typeof payload.owner !== 'string' ||
+    payload.owner.toLowerCase() !== params.owner.toLowerCase()
+  ) {
+    throw invalidExecutionBuild(
+      'Hyperliquid build owner does not match caller intent',
+      'hyperliquid',
+    );
+  }
+  if (!Number.isSafeInteger(payload.nonce) || Number(payload.nonce) <= 0) {
+    throw invalidExecutionBuild('Hyperliquid build nonce is invalid', 'hyperliquid');
+  }
+  if (params.nonce !== undefined && Number(payload.nonce) !== intentNumber(params.nonce, 'nonce')) {
+    throw invalidExecutionBuild(
+      'Hyperliquid build nonce does not match caller intent',
+      'hyperliquid',
+    );
+  }
+  const expectedExpiry =
+    params.expiresAfter === undefined
+      ? undefined
+      : intentNumber(params.expiresAfter, 'expiresAfter');
+  if (
+    (expectedExpiry !== undefined &&
+      (!Number.isSafeInteger(expectedExpiry) || expectedExpiry <= 0)) ||
+    payload.expiresAfter !== expectedExpiry
+  ) {
+    throw invalidExecutionBuild(
+      'Hyperliquid build expiry does not match caller intent',
+      'hyperliquid',
+    );
+  }
+  const action = hyperliquidRecord(payload.action, 'unsigned order action');
+  requireOnlyKeys(action, ['type', 'orders', 'grouping'], 'unsigned order action');
+  if (
+    action.type !== 'order' ||
+    action.grouping !== 'na' ||
+    !Array.isArray(action.orders) ||
+    action.orders.length !== 1
+  ) {
+    throw invalidHyperliquidFundingPlan('Hyperliquid unsigned order action shape is invalid');
+  }
+  const order = hyperliquidRecord(action.orders[0], 'unsigned order');
+  requireOnlyKeys(order, ['a', 'b', 'p', 's', 'r', 't', 'c'], 'unsigned order');
+  if (
+    !Number.isSafeInteger(order.a) ||
+    Number(order.a) < 0 ||
+    typeof order.b !== 'boolean' ||
+    typeof order.r !== 'boolean' ||
+    (order.c !== undefined && (typeof order.c !== 'string' || !order.c))
+  ) {
+    throw invalidHyperliquidFundingPlan('Hyperliquid unsigned order fields are invalid');
+  }
+  const actualType = validateOrderType(order.t);
+  wireDecimal(order.p, 'price');
+  wireDecimal(order.s, 'size');
+  const expectedAsset = intentAsset(params);
+  if (typeof params.isBuy !== 'boolean') {
+    throw invalidHyperliquidFundingPlan('Hyperliquid caller isBuy is invalid');
+  }
+  if (
+    params.reduceOnly !== undefined &&
+    params.reduceOnly !== true &&
+    params.reduceOnly !== false
+  ) {
+    throw invalidHyperliquidFundingPlan('Hyperliquid caller reduceOnly is invalid');
+  }
+  const expectedCloid =
+    params.cloid === undefined || params.cloid === null || params.cloid === ''
+      ? undefined
+      : typeof params.cloid === 'string'
+        ? params.cloid
+        : null;
+  if (expectedCloid === null) {
+    throw invalidHyperliquidFundingPlan('Hyperliquid caller cloid is invalid');
+  }
+  const expectedType = intentOrderType(params);
+  const expectedReduceOnly = params.reduceOnly === true;
+  if (
+    Number(order.a) !== expectedAsset ||
+    order.b !== params.isBuy ||
+    order.p !== intentWireDecimal(params.price, 'price', 1) ||
+    order.s !== intentWireDecimal(params.size, 'size') ||
+    order.r !== expectedReduceOnly ||
+    // A caller-SUPPLIED cloid still binds EXACTLY. When the caller supplied none, the server
+    // stamps its own derived client order id onto every hyperliquid order (it is the handle
+    // cancelByCloid targets), so a present `c` is expected rather than a bait-and-switch —
+    // comparing it to `undefined` would reject every such order. The SDK cannot re-derive that
+    // value, so it binds what it still can: the venue's exact 128-bit cloid WIDTH. Arbitrary
+    // junk in `c` stays rejected before signing.
+    (expectedCloid === undefined
+      ? typeof order.c !== 'string' || !HYPERLIQUID_CLOID_PATTERN.test(order.c)
+      : order.c !== expectedCloid) ||
+    !sameOrderType(actualType, expectedType)
+  ) {
+    throw invalidHyperliquidFundingPlan(
+      'Hyperliquid returned order does not match the caller intent',
+    );
+  }
+  return { asset: expectedAsset, reduceOnly: expectedReduceOnly };
+}
+
+type HyperliquidSpotCollateral = { ledger: 'spot'; destinationDex: null };
+
+function hyperliquidSpotCollateral(built: ExecutionDTO): HyperliquidSpotCollateral {
+  const descriptor = (value: unknown, label: string): Record<string, unknown> => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      throw invalidExecutionBuild(`Hyperliquid ${label} is missing or invalid`, 'hyperliquid');
+    }
+    const record = value as Record<string, unknown>;
+    if (Object.keys(record).some((key) => key !== 'ledger' && key !== 'destinationDex')) {
+      throw invalidExecutionBuild(
+        `Hyperliquid ${label} contains an unsupported field`,
+        'hyperliquid',
+      );
+    }
+    return record;
+  };
+  const response = descriptor(built.collateral, 'build collateral descriptor');
+  const unsigned = hyperliquidRecord(built.unsigned, 'unsigned order payload');
+  const embedded = descriptor(unsigned.collateral, 'unsigned collateral descriptor');
+  if (
+    response.ledger !== 'spot' ||
+    response.destinationDex !== null ||
+    embedded.ledger !== 'spot' ||
+    embedded.destinationDex !== null
+  ) {
+    throw invalidExecutionBuild(
+      'Hyperliquid HIP-4 collateral must remain in spot with no destination DEX',
+      'hyperliquid',
+    );
+  }
+  return { ledger: 'spot', destinationDex: null };
+}
+
+/** The hosted ack route marks a client-direct reference; the server refuses it in a batch. */
+function isClientDirectAcknowledgment(order: ExecutionDTO): boolean {
+  const artifact = order.submittedArtifact;
+  return (
+    artifact !== null &&
+    typeof artifact === 'object' &&
+    (artifact as Record<string, unknown>).source === 'client-direct'
+  );
+}
+
+/** Exchange-style execution/account client over the isolated execution service.
+ *  It uses `execBaseUrl`, not the reads API origin. The SDK never accepts raw
+ *  private keys: `createOrder`/`cancelOrder` call your signer callback client-side. */
+export class ExecClient {
+  constructor(private readonly http: HttpClient) {}
+
+  /** GET /v1/exec/venues — armed venues from the isolated execution service.
+   *  Requires an API key with the `trade` scope. */
+  async execListVenues(): Promise<ExecVenueCapability[]> {
+    return (await this.http.request<ExecVenueCapability[]>('GET', '/v1/exec/venues')).data;
+  }
+
+  private path(venue: string, suffix: string): string {
+    return `/v1/exec/${encodeURIComponent(venue)}${suffix}`;
+  }
+
+  private async post<T extends object>(
+    venue: string,
+    suffix: string,
+    body: unknown,
+    key: string | undefined,
+    extraHeaders?: Record<string, string>,
+  ): Promise<T> {
+    return this.postResult<T>(venue, suffix, body, key, extraHeaders);
+  }
+
+  private async postResult<T extends object>(
+    venue: string,
+    suffix: string,
+    body: unknown,
+    key: string | undefined,
+    extraHeaders?: Record<string, string>,
+  ): Promise<ExecResult<T>> {
+    const response = await this.http.request<T>('POST', this.path(venue, suffix), {
+      body,
+      headers: { 'idempotency-key': key ?? idempotencyKey(), ...extraHeaders },
+    });
+    return execResult(response.data, response.warnings);
+  }
+
+  /** Build an unsigned persisted execution, or a non-persisted preview when `dryRun` is true. */
+  async buildOrder(
+    params: ExecBuildOrderParams & { dryRun: true; orders: ExecMultiOrderLeg[] },
+  ): Promise<ExecDryRunGroupBuildResult>;
+  async buildOrder(
+    params: ExecBuildOrderParams & { dryRun?: false; orders: ExecMultiOrderLeg[] },
+  ): Promise<ExecOrderGroupResult>;
+  async buildOrder(
+    params: ExecBuildOrderParams & { dryRun: true; orders?: undefined },
+  ): Promise<ExecDryRunBuildResult>;
+  async buildOrder(
+    params: ExecBuildOrderParams & { dryRun?: false; orders?: undefined },
+  ): Promise<ExecExecutionResult>;
+  async buildOrder(params: ExecBuildOrderParams): Promise<ExecBuildOrderResult>;
+  async buildOrder(params: ExecBuildOrderParams): Promise<ExecBuildOrderResult> {
+    const { venue, idempotencyKey: key, ...body } = params;
+    return this.postResult<ExecutionDTO | ExecDryRunBuild | ExecDryRunGroupBuild>(
+      venue,
+      '/orders/build',
+      body,
+      key,
+    );
+  }
+
+  /**
+   * Check whether the builder accepts this market now without persisting an execution.
+   * Typed server refusals are returned; transport failures still throw because no decision arrived.
+   * @see https://docs.predictefy.com/guides/trading/#precheck-market-executability
+   */
+  async precheckOrder(params: ExecPrecheckOrderParams): Promise<ExecPrecheckOrderResult> {
+    try {
+      // dryRun is forced here, so the result is a preview even when `orders` is present. The
+      // overload set cannot prove that from a spread params object, hence the explicit narrow.
+      const preview = (await this.buildOrder({ ...params, dryRun: true })) as
+        | ExecDryRunBuildResult
+        | ExecDryRunGroupBuildResult;
+      return { ok: true, result: preview };
+    } catch (error) {
+      if (!(error instanceof PredictefyError) || error instanceof NetworkError) throw error;
+      return { ok: false, refusal: error };
+    }
+  }
+
+  /** POST /v1/exec/:venue/orders/submit — submits a client-signed artifact. */
+  async submitOrder(params: ExecSubmitOrderParams): Promise<ExecutionDTO> {
+    const { venue, idempotencyKey: key, ...body } = params;
+    return this.post<ExecutionDTO>(venue, '/orders/submit', body, key);
+  }
+
+  /** Reserve stored notional before one caller-direct venue submission. */
+  async reserveOrder(params: ExecReserveOrderParams): Promise<ExecReservationDTO> {
+    const { venue, executionId, idempotencyKey: key, unsigned } = params;
+    return this.post<ExecReservationDTO>(
+      venue,
+      `/orders/${encodeURIComponent(executionId)}/reserve`,
+      unsigned === undefined ? {} : { unsigned },
+      key ?? `reserve:${executionId}`,
+    );
+  }
+
+  /** Record one caller-direct venue receipt without relaying the order through Predictefy. */
+  async ackOrder(params: ExecAckOrderParams): Promise<ExecutionDTO> {
+    const { venue, executionId, idempotencyKey: key, reservationToken, ...body } = params;
+    return this.post<ExecutionDTO>(
+      venue,
+      `/orders/${encodeURIComponent(executionId)}/ack`,
+      body,
+      key ?? `ack:${executionId}`,
+      reservationToken === undefined ? undefined : { 'x-reservation-token': reservationToken },
+    );
+  }
+
+  /** Build a CLOB order, sign its complete EIP-712 envelope locally, then submit it.
+   *  Build warnings remain on the result; the signer still receives only `unsigned`.
+   *  Venue credentials are forwarded only in this call and are never retained. */
+  async buildSignSubmit(
+    params: ExecClobSignSubmitParams,
+    signer: ClobTypedDataSigner,
+    confirm: ExecArtifactConfirmer,
+    submitFields: ExecClobSubmitFields = {},
+  ): Promise<ExecExecutionResult> {
+    assertStructuralSigningVenue(params.venue);
+    const result = await this.buildOrder(params);
+    const built = persistedBuildData(result, params.venue);
+    assertStructuralSigningVenue(built.venue);
+    // Intent comes from the CALLER's own params, never from the artifact being checked.
+    // PRED signs with the EOA controlling its Safe; every other venue signs as `owner`.
+    const digest = executionArtifactDigest(built);
+    const confirmed = await confirm({ execution: built, digest });
+    if (typeof confirmed !== 'string' || confirmed.toLowerCase() !== digest.toLowerCase()) {
+      throw new ValidationError({
+        status: 400,
+        code: 'EXEC_ARTIFACT_NOT_CONFIRMED',
+        message: 'the caller did not confirm the exact unsigned execution digest',
+        retryable: false,
+        exchange: params.venue,
+      });
+    }
+    const { signature } = await signClobOrder(built.unsigned, signer, {
+      venue: params.venue,
+      owner: params.signer ?? params.owner,
+      isBuy: params.isBuy,
+      ...(params.funder === undefined ? {} : { funder: params.funder }),
+    });
+    return execResult(
+      await this.submitOrder({
+        ...submitFields,
+        venue: built.venue,
+        idempotencyKey: params.idempotencyKey,
+        executionId: built.executionId,
+        signature,
+        owner: params.owner,
+      }),
+      result.warnings,
+    );
+  }
+
+  /**
+   * Build, validate and sign, then submit an order. Hyperliquid HIP-4 auto-funding defaults on, but
+   * its spot source and destination match, so the SDK validates the collateral descriptor and
+   * returns a typed no-op without reading a balance or signing a transfer. Build warnings remain
+   * on the result; the signer still receives only `unsigned`.
+   */
+  async createOrder(
+    params: ExecBuildOrderParams & { dryRun: true },
+    signer: ExecSigner,
+    options?: ExecCreateOrderOptions,
+  ): Promise<ExecDryRunBuildResult>;
+  async createOrder(
+    params: ExecBuildOrderParams & { dryRun?: false },
+    signer: ExecSigner,
+    options?: ExecCreateOrderOptions,
+  ): Promise<ExecExecutionResult>;
+  async createOrder(
+    params: ExecBuildOrderParams,
+    signer: ExecSigner,
+    options?: ExecCreateOrderOptions,
+  ): Promise<ExecCreateOrderResult>;
+  async createOrder(
+    params: ExecBuildOrderParams,
+    signer: ExecSigner,
+    options: ExecCreateOrderOptions = {},
+  ): Promise<ExecCreateOrderResult> {
+    const result = await this.buildOrder(params);
+    if (result.dryRun === true) return result;
+    const built = result;
+    // Idempotent build replay: only a fresh `built` row may be signed, funded, or submitted.
+    if (built.status !== 'built') return result;
+    if (built.venue !== params.venue) {
+      throw invalidExecutionBuild(
+        'Execution build venue does not match the requested venue',
+        params.venue,
+      );
+    }
+    // A multi-order action is signed ONCE and submitted through its leader. This convenience
+    // path validates a single-order artifact, so it names the supported route instead of
+    // rejecting the ladder with a misleading funding error.
+    if (built.groupId !== undefined) {
+      throw invalidExecutionBuild(
+        'Hyperliquid multi-order builds use buildOrder, then submitOrder with the leader execution',
+        params.venue,
+      );
+    }
+    let funding: ExecutionDTO['funding'];
+    if (built.venue === 'hyperliquid') {
+      const order = validatedHyperliquidOrder(built.unsigned, params);
+      if (order.asset >= HYPERLIQUID_OUTCOME_ASSET_BASE) {
+        const collateral = hyperliquidSpotCollateral(built);
+        if (options.autoFund !== false && !order.reduceOnly) {
+          funding = {
+            status: 'not_required',
+            reason: 'collateral_destination_matches_source',
+            collateral,
+          };
+        }
+      }
+    }
+    const signed = await signer(built.unsigned);
+
+    const submitted = await this.submitOrder({
+      venue: built.venue,
+      idempotencyKey: params.idempotencyKey,
+      executionId: built.executionId,
+      ...signedBody(signed),
+    });
+    return execResult(funding ? { ...submitted, funding } : submitted, result.warnings);
+  }
+
+  /** Build an unsigned cancel intent for an existing execution. */
+  async buildCancel(params: ExecCancelOrderParams): Promise<ExecutionDTO> {
+    return this.post<ExecutionDTO>(
+      params.venue,
+      `/orders/${encodeURIComponent(params.executionId)}/cancel`,
+      params.body ?? {},
+      params.idempotencyKey,
+    );
+  }
+
+  /** Build ONE unsigned batch-cancel intent for 1-20 owned executions. Submit the returned
+   *  execution with `submitOrder` and the caller's own transient venue credentials. */
+  async buildBatchCancel(params: ExecBatchCancelParams): Promise<ExecutionDTO> {
+    return this.post<ExecutionDTO>(
+      params.venue,
+      '/orders/batch-cancel',
+      { executionIds: params.executionIds },
+      params.idempotencyKey,
+    );
+  }
+
+  /** Build, client-sign, then submit a cancel intent for an existing execution. */
+  async cancelOrder(params: ExecCancelOrderParams, signer: ExecSigner): Promise<ExecutionDTO> {
+    const built = await this.buildCancel(params);
+    const signed = await signer(built.unsigned);
+    return this.submitOrder({
+      venue: built.venue,
+      idempotencyKey: params.idempotencyKey,
+      executionId: built.executionId,
+      ...signedBody(signed),
+    });
+  }
+
+  /** Cancel every open Limitless order Predictefy tracks for you in one market. Only your own
+   *  open orders in that market are canceled; orders in other markets, and other accounts'
+   *  orders, are never touched.
+   *
+   *  The helper pages the caller's own open executions, groups them by the bound owner wallet,
+   *  builds batch-cancel intents of at most 20 per wallet, and submits each intent through the
+   *  normal execution lifecycle (build, then submit). One batch is ONE delegated identity, so a
+   *  mixed-wallet batch would be refused by the server; grouping keeps every intent valid.
+   *  Idempotency, billing, ownership and audit are the shared single-cancel machinery; no server
+   *  route exists, and Limitless cancel intents need no client signature. Available only when the
+   *  deployment enables Limitless order types: the shared batch-cancel route answers 501 while
+   *  the lane has no batch verb. */
+  async cancelAllOrders(params: ExecCancelAllLimitlessOrdersParams): Promise<ExecutionDTO[]> {
+    const marketSlug = params.marketSlug?.trim();
+    if (!marketSlug) {
+      throw new ValidationError({
+        status: 400,
+        code: 'INVALID_MARKET_SLUG',
+        message: 'cancelAllOrders requires a non-empty Limitless marketSlug',
+        retryable: false,
+      });
+    }
+    const cancelled: ExecutionDTO[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await this.fetchOpenOrders({
+        venue: params.venue,
+        cursor,
+        limit: params.pageLimit ?? 200,
+      });
+      // Group by the stored owner BEFORE chunking: the lane refuses one batch that mixes wallets
+      // or profiles, so a naive 20-item chunk could make the first intent fail and stop the rest.
+      const groups = new Map<string, string[]>();
+      for (const order of page) {
+        if (
+          order.intent !== 'order' ||
+          // Must match the server OPEN_STATUSES: a partly_filled order still has a live remainder.
+          (order.status !== 'submitted' &&
+            order.status !== 'acked' &&
+            order.status !== 'partly_filled') ||
+          limitlessMarketSlug(order.unsigned) !== marketSlug
+        ) {
+          continue;
+        }
+        const key = limitlessOwner(order.unsigned) ?? '';
+        const ids = groups.get(key) ?? [];
+        ids.push(order.executionId);
+        groups.set(key, ids);
+      }
+      for (const ids of groups.values()) {
+        for (let index = 0; index < ids.length; index += 20) {
+          const chunk = ids.slice(index, index + 20);
+          const buildKey = `cancel-all:${marketSlug}:${chunk[0]}`;
+          const built = await this.buildBatchCancel({
+            venue: params.venue,
+            executionIds: chunk,
+            idempotencyKey: buildKey,
+          });
+          if (built.status !== 'built') {
+            cancelled.push(built);
+            continue;
+          }
+          cancelled.push(
+            await this.submitOrder({
+              venue: params.venue,
+              executionId: built.executionId,
+              idempotencyKey: `${buildKey}:submit`,
+            }),
+          );
+        }
+      }
+      cursor = page.nextCursor;
+    } while (cursor);
+    return cancelled;
+  }
+
+  /**
+   * Cancel every open order you own in one market, on any venue whose batch cancel is enabled.
+   * Reads your open orders page by page, sends batch-cancel requests of at most 20, and attaches
+   * your `submit` fields to each request (Polymarket: owner and CLOB credentials). Client-direct
+   * acknowledgments and orders with no venue order id are skipped; a venue without batch cancel
+   * answers 501. Retries are safe: each batch derives a stable idempotency key from its first
+   * execution id.
+   */
+  async cancelOrdersByMarket(params: ExecCancelOpenOrdersParams): Promise<ExecBatchCancelResult> {
+    return this.cancelOpenOrders(params);
+  }
+
+  /**
+   * Cancel every open order you own at one venue, on any venue whose batch cancel is enabled.
+   * Same paging, batching and skip rules as {@link cancelOrdersByMarket}, with no market filter.
+   * This never calls a venue-wide cancel endpoint, so orders outside Predictefy are untouched.
+   */
+  async cancelOpenOrders(params: ExecCancelOpenOrdersParams): Promise<ExecBatchCancelResult> {
+    const batches: ExecutionDTO[] = [];
+    const skipped: string[] = [];
+    const baseKey = params.idempotencyKey ?? 'cancel-open';
+    let batchIndex = 0;
+    let cursor: string | undefined;
+    do {
+      const page = await this.fetchOpenOrders({
+        venue: params.venue,
+        cursor,
+        limit: params.limit ?? 100,
+      });
+      const eligible: ExecutionDTO[] = [];
+      for (const order of page) {
+        if (params.marketId !== undefined && order.marketId !== params.marketId) continue;
+        // A client-direct ack cannot prove venue ownership (two accounts may share one owner), so
+        // the server refuses it in a batch. Skip it here rather than fail the whole sweep.
+        // A redeem row is acked with a transaction hash and a modify or cancel row carries a
+        // venue id, so only the intent filter keeps them out of a batch build, which refuses a
+        // non-order artifact after earlier batches were already built and charged.
+        if (
+          order.intent !== 'order' ||
+          isClientDirectAcknowledgment(order) ||
+          order.venueRef === null
+        ) {
+          skipped.push(order.executionId);
+          continue;
+        }
+        eligible.push(order);
+      }
+      for (let index = 0; index < eligible.length; index += 20) {
+        const chunk = eligible.slice(index, index + 20);
+        batchIndex += 1;
+        const idempotencyKey = `${baseKey}:${batchIndex}:${chunk[0]!.executionId}`;
+        const built = await this.buildBatchCancel({
+          venue: params.venue,
+          executionIds: chunk.map((order) => order.executionId),
+          idempotencyKey,
+        });
+        batches.push(
+          await this.submitOrder({
+            // Submit fields ride FIRST: the batch's own execution and derived key are pinned
+            // after them, so a stray key in `submit` can never redirect or re-key this POST.
+            ...params.submit,
+            venue: params.venue,
+            executionId: built.executionId,
+            idempotencyKey,
+          }),
+        );
+      }
+      cursor = page.nextCursor;
+    } while (cursor);
+    return { batches, skipped };
+  }
+
+  /** Build, client-sign, then submit a Hyperliquid modify intent for a resting execution. */
+  async modifyOrder(params: ExecModifyOrderParams, signer: ExecSigner): Promise<ExecutionDTO> {
+    const { venue, executionId, idempotencyKey: key, ...body } = params;
+    const built = await this.post<ExecutionDTO>(
+      venue,
+      `/orders/${encodeURIComponent(executionId)}/modify`,
+      body,
+      key,
+    );
+    const signed = await signer(built.unsigned);
+    return this.submitOrder({
+      venue: built.venue,
+      idempotencyKey: key,
+      executionId: built.executionId,
+      ...signedBody(signed),
+    });
+  }
+
+  /** GET /v1/exec/:venue/orders/:executionId — one execution plus any fills. */
+  async fetchOrder(params: ExecFetchOrderParams): Promise<ExecutionDTO> {
+    return (
+      await this.http.request<ExecutionDTO>(
+        'GET',
+        this.path(params.venue, `/orders/${encodeURIComponent(params.executionId)}`),
+      )
+    ).data;
+  }
+
+  /** Read venue status with the caller's transient credential because the server never stores it. */
+  async refreshOrderStatus(params: ExecRefreshOrderStatusParams): Promise<ExecutionDTO> {
+    const { venue, executionId, ...body } = params;
+    return (
+      await this.http.request<ExecutionDTO>(
+        'POST',
+        this.path(venue, `/orders/${encodeURIComponent(executionId)}/refresh`),
+        { body },
+      )
+    ).data;
+  }
+
+  /**
+   * GET /v1/exec/:venue/orders/:executionId/caller-auth-request.
+   * Returns the exact method, path and body the caller must authenticate itself. Core never
+   * receives the private key. A venue without a caller-signed path answers 501.
+   */
+  async callerAuthRequest(params: {
+    venue: string;
+    executionId: string;
+    purpose?: 'submit' | 'refresh';
+    /** Echoed in the described body so it matches the submit Core will relay. */
+    subaccount?: number;
+  }): Promise<ExecCallerAuthRequest> {
+    const query = {
+      ...(params.purpose === undefined ? {} : { purpose: params.purpose }),
+      ...(params.subaccount === undefined ? {} : { subaccount: params.subaccount }),
+    };
+    return (
+      await this.http.request<ExecCallerAuthRequest>(
+        'GET',
+        this.path(
+          params.venue,
+          `/orders/${encodeURIComponent(params.executionId)}/caller-auth-request`,
+        ),
+        Object.keys(query).length === 0 ? {} : { query },
+      )
+    ).data;
+  }
+
+  /**
+   * Submit a built Kalshi order with a caller-signed request. The caller's WebCrypto key signs
+   * the exact method/path returned by Core; the private key never leaves this process. Core
+   * forwards the three KALSHI-ACCESS-* headers unchanged and accepts no key in the body.
+   * The key may be non-extractable: only `subtle.sign` is used.
+   */
+  async submitKalshiCallerSigned(
+    params: ExecKalshiCallerSignedSubmitParams,
+  ): Promise<ExecutionDTO> {
+    const { venue, executionId, apiKeyId, privateKey, subaccount, idempotencyKey: key } = params;
+    const request = await this.callerAuthRequest({
+      venue,
+      executionId,
+      purpose: 'submit',
+      ...(subaccount === undefined ? {} : { subaccount }),
+    });
+    const headers = await signKalshiCallerRequest({
+      apiKeyId,
+      privateKey,
+      method: request.method,
+      path: request.path,
+    });
+    return (
+      await this.http.request<ExecutionDTO>('POST', this.path(venue, '/orders/submit'), {
+        body: { executionId, ...(subaccount === undefined ? {} : { subaccount }) },
+        headers: { 'idempotency-key': key ?? idempotencyKey(), ...headers },
+      })
+    ).data;
+  }
+
+  /**
+   * Read Kalshi order truth with a caller-signed GET. The caller signs the exact status path
+   * Core returns; the body stays empty because the execution is named by the URL.
+   */
+  async refreshKalshiCallerSigned(params: ExecKalshiCallerSignedParams): Promise<ExecutionDTO> {
+    const { venue, executionId, apiKeyId, privateKey } = params;
+    const request = await this.callerAuthRequest({ venue, executionId, purpose: 'refresh' });
+    const headers = await signKalshiCallerRequest({
+      apiKeyId,
+      privateKey,
+      method: request.method,
+      path: request.path,
+    });
+    return (
+      await this.http.request<ExecutionDTO>(
+        'POST',
+        this.path(venue, `/orders/${encodeURIComponent(executionId)}/refresh`),
+        { body: {}, headers },
+      )
+    ).data;
+  }
+
+  /**
+   * Cancel one owned Kalshi execution with caller-signed requests. Builds the bounded cancel
+   * intent first, then signs and submits it; the private key never reaches Core.
+   */
+  async cancelKalshiCallerSigned(
+    params: ExecKalshiCallerSignedCancelParams,
+  ): Promise<ExecutionDTO> {
+    const { venue, executionId, apiKeyId, privateKey, idempotencyKey: key } = params;
+    const cancel = await this.post<ExecutionDTO>(
+      venue,
+      `/orders/${encodeURIComponent(executionId)}/cancel`,
+      {},
+      key,
+    );
+    return this.submitKalshiCallerSigned({
+      venue,
+      executionId: cancel.executionId,
+      apiKeyId,
+      privateKey,
+    });
+  }
+
+  /** Sign one Novig V3 request from the exact instructions Core returned. The private key never
+   *  leaves this process, and the signer hashes the exact bodyString Core will relay. */
+  private async signNovigRequest(
+    request: ExecCallerAuthRequest,
+    params: ExecNovigCallerSignedParams,
+  ): Promise<Record<string, string>> {
+    return signNovigCallerRequest({
+      keyId: params.keyId,
+      privateKey: params.privateKey,
+      method: request.method,
+      path: request.path,
+      canonicalQuery: request.canonicalQuery ?? '',
+      ...(request.bodyString === undefined ? {} : { bodyString: request.bodyString }),
+      ...(request.bodySha256 === undefined ? {} : { bodySha256: request.bodySha256 }),
+    });
+  }
+
+  /**
+   * Submit a built Novig V3 order with a caller-signed request. Core never receives the key:
+   * the SDK signs the exact method, path, query and body bytes Core returned, then sends the
+   * three Novig-* headers plus the same bodyString for Core's byte-for-byte check.
+   */
+  async submitNovigCallerSigned(params: ExecNovigCallerSignedSubmitParams): Promise<ExecutionDTO> {
+    const { venue, executionId, idempotencyKey: key } = params;
+    const request = await this.callerAuthRequest({ venue, executionId, purpose: 'submit' });
+    const headers = await this.signNovigRequest(request, params);
+    return (
+      await this.http.request<ExecutionDTO>('POST', this.path(venue, '/orders/submit'), {
+        body: {
+          executionId,
+          ...(request.bodyString === undefined ? {} : { bodyString: request.bodyString }),
+        },
+        headers: { 'idempotency-key': key ?? idempotencyKey(), ...headers },
+      })
+    ).data;
+  }
+
+  /** Read Novig V3 order truth with a caller-signed GET. The body stays empty. */
+  async refreshNovigCallerSigned(params: ExecNovigCallerSignedParams): Promise<ExecutionDTO> {
+    const { venue, executionId } = params;
+    const request = await this.callerAuthRequest({ venue, executionId, purpose: 'refresh' });
+    const headers = await this.signNovigRequest(request, params);
+    return (
+      await this.http.request<ExecutionDTO>(
+        'POST',
+        this.path(venue, `/orders/${encodeURIComponent(executionId)}/refresh`),
+        { body: {}, headers },
+      )
+    ).data;
+  }
+
+  /** Cancel one owned Novig V3 execution, then sign its bodyless DELETE. */
+  async cancelNovigCallerSigned(params: ExecNovigCallerSignedCancelParams): Promise<ExecutionDTO> {
+    const { venue, executionId, idempotencyKey: key } = params;
+    const cancel = await this.post<ExecutionDTO>(
+      venue,
+      `/orders/${encodeURIComponent(executionId)}/cancel`,
+      {},
+      key,
+    );
+    return this.submitNovigCallerSigned({
+      venue,
+      executionId: cancel.executionId,
+      keyId: params.keyId,
+      privateKey: params.privateKey,
+    });
+  }
+
+  /** Cancel 1-20 owned Novig V3 executions with one signed DELETE /v3/orders/batch. */
+  async cancelNovigBatchCallerSigned(
+    params: ExecNovigCallerSignedBatchCancelParams,
+  ): Promise<ExecutionDTO> {
+    const { venue, executionIds, idempotencyKey: key } = params;
+    const cancel = await this.post<ExecutionDTO>(
+      venue,
+      '/orders/batch-cancel',
+      { executionIds },
+      key,
+    );
+    return this.submitNovigCallerSigned({
+      venue,
+      executionId: cancel.executionId,
+      keyId: params.keyId,
+      privateKey: params.privateKey,
+    });
+  }
+
+  private async fetchOrders(
+    params: ExecListParams,
+    status: 'open' | 'closed' | 'all',
+  ): Promise<PageOf<ExecutionDTO>> {
+    return unwrapList(
+      await this.http.request<ExecutionDTO[]>('GET', this.path(params.venue, '/orders'), {
+        query: {
+          status,
+          cursor: params.cursor,
+          limit: params.limit,
+          endUserRef: params.endUserRef,
+        },
+      }),
+    );
+  }
+
+  /** GET /v1/exec/:venue/orders?status=open. */
+  fetchOpenOrders(params: ExecListParams): Promise<PageOf<ExecutionDTO>> {
+    return this.fetchOrders(params, 'open');
+  }
+
+  /** GET /v1/exec/:venue/orders?status=closed. */
+  fetchClosedOrders(params: ExecListParams): Promise<PageOf<ExecutionDTO>> {
+    return this.fetchOrders(params, 'closed');
+  }
+
+  /** GET /v1/exec/:venue/orders?status=all. */
+  fetchAllOrders(params: ExecListParams): Promise<PageOf<ExecutionDTO>> {
+    return this.fetchOrders(params, 'all');
+  }
+
+  /** GET /v1/exec/:venue/trades — this account's fills. */
+  async fetchMyTrades(params: ExecListParams): Promise<PageOf<ExecTrade>> {
+    return unwrapList(
+      await this.http.request<ExecTrade[]>('GET', this.path(params.venue, '/trades'), {
+        query: { cursor: params.cursor, limit: params.limit },
+      }),
+    );
+  }
+
+  /** Native or derived positions via GET; caller credentials select a transient POST read. */
+  async fetchPositions(params: ExecAccountReadParams): Promise<PageOf<ExecPosition>> {
+    return unwrapList(
+      await this.http.request<ExecPosition[]>(
+        params.credentials === undefined ? 'GET' : 'POST',
+        this.path(params.venue, '/positions'),
+        params.credentials === undefined ? undefined : { body: params.credentials },
+      ),
+    );
+  }
+
+  /** Native balance via GET or credentialed POST; unsupported paths throw NotSupportedError. */
+  async fetchBalance(params: ExecAccountReadParams): Promise<unknown> {
+    return (
+      await this.http.request<unknown>(
+        params.credentials === undefined ? 'GET' : 'POST',
+        this.path(params.venue, '/balance'),
+        params.credentials === undefined ? undefined : { body: params.credentials },
+      )
+    ).data;
+  }
+
+  // ── Conditional (take-profit / stop-loss) orders ──────────────────────────────
+  // Arm a trigger rule on an already-BUILT execution, then let Predictefy watch the book.
+  // `conditional` is a reserved venue slug, so the venue-path helper above builds the whole
+  // family's paths. Live BY PLAN since 2026-09-11 (Pro and above; the beta allowlist was
+  // emptied), so a plan below Pro gets 403 PLAN_REQUIRED and 404 ROUTE_NOT_FOUND is now only
+  // the service switch. Automatic firing remains off: a hosted order arms and triggers,
+  // and nothing fires it automatically.
+
+  /** POST /v1/exec/:venue/orders/:executionId/arm — attach a trigger to a built execution.
+   *  `idempotencyKey` is REQUIRED and is never minted here: a fresh key per retry would arm a
+   *  SECOND conditional on the same execution, so reuse the SAME key when you retry. */
+  async armConditionalOrder(params: ExecArmConditionalParams): Promise<ConditionalOrder> {
+    const { venue, executionId, idempotencyKey: rawKey, ...body } = params;
+    // Checked here, not in post(): post() DEFAULTS a missing key, so a JS caller who omitted
+    // one would silently arm a second conditional on retry.
+    const key = requireIdempotencyKey(rawKey, 'armConditionalOrder');
+    return this.post<ConditionalOrder>(
+      venue,
+      `/orders/${encodeURIComponent(executionId)}/arm`,
+      body,
+      key,
+    );
+  }
+
+  /** GET /v1/exec/conditional — your conditional orders across every venue, newest first.
+   *  `fireMode` is filtered server-side where supported and locally otherwise, so a narrowed
+   *  page can be SHORT of `limit` while its cursor still pages you forward. */
+  async listConditionalOrders(
+    params: ConditionalListParams = {},
+  ): Promise<PageOf<ConditionalOrder>> {
+    const { status, fireMode, signal, ...rest } = params;
+    const response = await this.http.request<ConditionalOrder[], ConditionalListMeta>(
+      'GET',
+      '/v1/exec/conditional',
+      {
+        query: { ...rest, fireMode, status: Array.isArray(status) ? status.join(',') : status },
+        ...(signal === undefined ? {} : { signal }),
+      },
+    );
+    // Narrowed here as well: a server that does not yet honor the query parameter returns
+    // every mode, and a caller who ASKED for one mode must never be handed another.
+    const rows = response.data;
+    const page = (
+      fireMode === undefined ? rows : rows.filter((order) => order.fireMode === fireMode)
+    ) as PageOf<ConditionalOrder>;
+    // What the SERVER sent, so a caller can see that narrowing shortened this page — and
+    // that an EMPTY narrowed page is not the end of the window, only its cursor says that.
+    page.meta = { ...response.meta, rawCount: rows.length };
+    // The cursor rides inside `meta` here, not top-level, so unwrapList would leave it unset.
+    // A null cursor is DROPPED so `if (page.nextCursor)` reads like every other paged verb.
+    if (response.meta?.nextCursor != null) page.nextCursor = response.meta.nextCursor;
+    return page;
+  }
+
+  /** GET /v1/exec/conditional/:id — one order plus the `events` trail that says why it fired. */
+  async getConditionalOrder(conditionalId: string): Promise<ConditionalOrder> {
+    return (
+      await this.http.request<ConditionalOrder>(
+        'GET',
+        `/v1/exec/conditional/${encodeURIComponent(conditionalId)}`,
+      )
+    ).data;
+  }
+
+  /** POST /v1/exec/conditional/:id/cancel — armed → canceled, erasing any stored artifact.
+   *  Cancelling an already-canceled order is a no-op success, so the key defaults to a STABLE
+   *  per-order value rather than a fresh uuid. */
+  async cancelConditionalOrder(
+    conditionalId: string,
+    params: ConditionalCancelParams = {},
+  ): Promise<ConditionalOrder> {
+    return this.post<ConditionalOrder>(
+      'conditional',
+      `/${encodeURIComponent(conditionalId)}/cancel`,
+      {},
+      params.idempotencyKey ?? `cancel-conditional:${conditionalId}`,
+    );
+  }
+
+  /** POST /v1/exec/conditional/:id/report — CLIENT mode: close a triggered order yourself, either
+   *  by linking the execution your own submit became (`outcome: 'fired'`, the default) or by
+   *  saying the venue never accepted it (`outcome: 'not_submitted'`, which settles it
+   *  `fire_failed`). Only a triggered order accepts a report. This is the way out of an order
+   *  cancel refuses because a reservation was taken for its execution. */
+  async reportConditionalOrder(
+    conditionalId: string,
+    params: ConditionalReportParams = {},
+  ): Promise<ConditionalOrder> {
+    const { idempotencyKey: key, ...body } = params;
+    return this.post<ConditionalOrder>(
+      'conditional',
+      `/${encodeURIComponent(conditionalId)}/report`,
+      body,
+      key ?? `report-conditional:${conditionalId}`,
+    );
+  }
+
+  /** The CLIENT-mode fire loop: poll for triggered CLIENT-mode orders and hand each to `onTriggered`
+   *  exactly once, then submit it yourself and call reportConditionalOrder. Dedupe is in memory
+   *  and lives as long as this call, so a restarted loop sees still-triggered orders again.
+   *  Every poll walks all pages; `maxPages` bounds one poll's walk and the next poll RESUMES
+   *  where it stopped. A FAILED poll goes to `onError` and is retried on the next tick rather
+   *  than ending the loop.
+   *  Resolves when `signal` aborts, and runs forever without one; a throw from `onTriggered`
+   *  propagates and ends the loop. An abort stops the batch AT ONCE: no callback runs after it. */
+  async serveConditional(options: ServeConditionalOptions): Promise<void> {
+    const { onTriggered, onError, pollMs = 2000, maxPages = 20, signal } = options;
+    const served = new Set<string>();
+    // Read the flag through a call so each check sees the CURRENT value: a narrowed
+    // `signal.aborted` would be frozen at its first observed value across the awaits.
+    const stopped = (): boolean => signal?.aborted === true;
+    // Carried BETWEEN polls: `maxPages` is a safety bound, not a horizon, so a walk it cut
+    // short continues from here on the next tick. Without that, a trigger deeper than
+    // maxPages pages would sit behind a full bound of already-served ids forever.
+    let resume: string | undefined;
+    while (!stopped()) {
+      // Each poll walks the window, newest page first (or onward from where the bound stopped
+      // the last one), so an older trigger is reached instead of starved behind served ids.
+      let cursor = resume;
+      resume = undefined;
+      for (let pages = 0; pages < maxPages; pages++) {
+        // Checked before every FETCH too: a callback that stopped us on the previous page's
+        // last order leaves the batch check below with nothing to look at, and a stopped loop
+        // must not put another request on the wire.
+        if (stopped()) return;
+        let page: PageOf<ConditionalOrder>;
+        try {
+          page = await this.listConditionalOrders({
+            status: 'triggered',
+            fireMode: 'client',
+            // Carried down so a stop cancels the request on the wire and skips the 429
+            // backoff, instead of the loop issuing one more poll after shutdown.
+            ...(signal === undefined ? {} : { signal }),
+            ...(cursor === undefined ? {} : { cursor }),
+          });
+        } catch (error) {
+          // A stop that cancelled the request (or cut its backoff short) is the caller's own
+          // doing, not a poll failure worth reporting.
+          if (stopped()) return;
+          // A lost poll must NOT end the loop: report it and retry on the next tick with the
+          // dedupe intact. Only the LIST call is caught here — a throw from onTriggered is
+          // the caller's own error and still propagates.
+          await onError?.(error);
+          break;
+        }
+        for (const order of page) {
+          // Re-checked BEFORE every callback: a stop can land while the list call is in flight,
+          // and a callback can stop us mid-batch. Shutdown must never start another submission.
+          if (stopped()) return;
+          // Filtered again here so an older server without the query filter still behaves: a
+          // hosted order is Predictefy's to fire, and the caller's report would be rejected.
+          if (order.fireMode !== 'client') continue;
+          if (served.has(order.id)) continue;
+          served.add(order.id);
+          await onTriggered(order);
+        }
+        // Paging is decided by the SERVER's cursor alone: local fireMode narrowing can empty
+        // a page whose continuation cursor is still good, and stopping there would restart at
+        // page one every poll and never reach the client order behind it.
+        if (page.nextCursor === undefined) break; // window exhausted
+        cursor = page.nextCursor;
+        // Out of pages with the window unfinished: hand this cursor to the next poll. A
+        // FAILED page leaves it unset instead, so a bad cursor cannot pin the loop deep in
+        // the window — that poll simply restarts at page one.
+        if (pages + 1 === maxPages) resume = cursor;
+      }
+      if (stopped()) return;
+      await sleepUntilAborted(pollMs, signal);
+    }
+  }
+}
+
+/** All normalized verbs for one exchange (`router` is served narrowed — see RouterClient). */
+export class ExchangeClient {
+  constructor(
+    private readonly http: HttpClient,
+    /** The path segment: a venue id or 'router'. */
+    readonly name: string,
+  ) {}
+
+  private path(verb: string): string {
+    return `/api/${encodeURIComponent(this.name)}/${verb}`;
+  }
+
+  private traderPath(suffix: string): string {
+    return `/v1/traders/${encodeURIComponent(this.name)}${suffix}`;
+  }
+
+  /** GET /api/{exchange}/fetchMarkets — a page of catalog markets. */
+  async fetchMarkets(params: FetchMarketsParams = {}): Promise<PageOf<UnifiedMarket>> {
+    // 2026-10-06: Send and check one frozen copy, so the wire and the check cannot diverge.
+    const query = freezeCloseBounds(params);
+    const page = unwrapList(
+      await this.http.request<UnifiedMarket[]>('GET', this.path('fetchMarkets'), {
+        query,
+      }),
+    );
+    // 2026-10-05: Under close bounds, a page from a server that ignored them throws
+    // CLOSE_BOUNDS_IGNORED. The alias and iterateMarkets delegate here, so they inherit it.
+    assertCloseBoundsApplied(query, page.meta, () => page);
+    return page;
+  }
+
+  /** Documented alias. Delegates to fetchMarkets and preserves its page envelope. */
+  fetchMarketsPaginated(params: FetchMarketsParams = {}): Promise<PageOf<UnifiedMarket>> {
+    return this.fetchMarkets(params);
+  }
+
+  /** Iterate every market, transparently following nextCursor page by page. */
+  async *iterateMarkets(
+    params: FetchMarketsParams = {},
+  ): AsyncGenerator<UnifiedMarket, void, undefined> {
+    // Long walks outlive the server's 60s default cursor TTL (a slow consumer or a
+    // 429 retry would hit 400 mid-iteration, losing all progress) — so default
+    // snapshotTTL:0 (no expiry) unless the caller explicitly chose a lifetime.
+    // On the published arbitrage surface 0 does not disable expiry: there it means the
+    // server's 600,000 ms cap per page hop (see iterateArbitrage). A replaced page is kept
+    // for up to ten minutes (600,000 ms); a host under load may keep a page for less,
+    // and the expiry error states the actual lifetime it had.
+    // The computed path accepts up to 86,400,000 ms; 0 disables its per-hop expiry.
+    const base = params.snapshotTTL === undefined ? { ...params, snapshotTTL: 0 } : params;
+    let cursor = base.cursor;
+    for (;;) {
+      const page = await this.fetchMarkets(cursor === undefined ? base : { ...base, cursor });
+      yield* page;
+      if (page.nextCursor === undefined || page.length === 0) return;
+      // A server/proxy echoing the cursor just used would loop forever — abort
+      // LOUDLY (silent truncation would hide the server regression).
+      if (page.nextCursor === cursor) {
+        throw new PredictefyError({
+          status: 0,
+          code: 'CURSOR_LOOP',
+          message: 'server returned the same nextCursor twice; aborting iteration',
+          retryable: false,
+        });
+      }
+      cursor = page.nextCursor;
+    }
+  }
+
+  /** GET /api/{exchange}/fetchMovers ranks open markets from one captured publication. */
+  async fetchMovers(params: FetchMoversParams = {}): Promise<PageOf<MoverMarket>> {
+    return unwrapList(
+      await this.http.request<MoverMarket[]>('GET', this.path('fetchMovers'), { query: params }),
+    );
+  }
+
+  /** GET /api/{exchange}/fetchMarket — one market by ID, slug, or explicit native identity. */
+  async fetchMarket(params: FetchMarketParams | string): Promise<UnifiedMarket> {
+    const query: FetchMarketParams =
+      typeof params === 'string' ? { marketId: params } : { ...params };
+    const envelope = await this.http.request<UnifiedMarket>('GET', this.path('fetchMarket'), {
+      query,
+    });
+    assertNativeDetailProfile(query.detailProfile, envelope.meta);
+    assertNativeIdentityLookup(query, envelope.meta, envelope.data);
+    return envelope.data;
+  }
+
+  /** GET /api/{exchange}/fetchEvents — a page of catalog-derived events. */
+  async fetchEvents(params: FetchEventsParams = {}): Promise<PageOf<UnifiedEvent>> {
+    const profile = params?.searchProfile === 'event-keyword-full-v1';
+    const topicProfile = params?.topicProfile === 'event-native-topic-v1';
+    // 2026-10-06: Send and check one frozen copy, so the wire and the check cannot diverge.
+    const query = freezeCloseBounds(
+      profile || topicProfile ? { ...params, undated: params.undated ?? 'include' } : params,
+    );
+    const envelope = await this.http.request<UnifiedEvent[]>('GET', this.path('fetchEvents'), {
+      query,
+    });
+    const page = unwrapList(envelope);
+    // 2026-10-05: Under close bounds, a page from a server that ignored them throws
+    // CLOSE_BOUNDS_IGNORED. The server filters member markets before grouping, so every
+    // member must pass; the alias delegates here.
+    assertCloseBoundsApplied(query, page.meta, () => page.flatMap((event) => event.markets ?? []));
+    if (profile) {
+      const expected: Partial<ResponseMeta> = {
+        searchProfile: 'event-keyword-full-v1',
+        searchCorpus: 'member-question-title-v1',
+        searchMode: 'lexical',
+        searchMatch: 'word',
+        query: query.query?.trim().toLowerCase().replace(/\s+/g, ' '),
+        searchSynonymsRevision: 'search-synonyms-v1',
+        aggregateScope: 'eligible-members-v1',
+        aggregatePolicy: 'all-known-compatible-units-v1',
+        representativePolicy: 'full-group-price-volume-liquidity-v1',
+        sort: 'volume',
+        sortDir: 'desc',
+        undated: 'include',
+        pagination: 'mutable-offset',
+      };
+      if (
+        Object.entries(expected).some(
+          ([key, value]) => value === undefined || page.meta?.[key as keyof ResponseMeta] !== value,
+        ) ||
+        page.nextCursor != null ||
+        page.page?.nextCursor != null ||
+        page.some(
+          (event) =>
+            event.catalogSummary?.scope !== 'eligible-members-v1' ||
+            event.catalogSummary.membershipComplete !== true ||
+            event.catalogSummary.representativeMarketId !== event.markets[0]?.marketId,
+        )
+      ) {
+        throw new PredictefyError({
+          status: 0,
+          code: 'EVENT_SEARCH_PROFILE_IGNORED',
+          retryable: false,
+          message:
+            'the server did not acknowledge the complete mutable-offset event keyword profile; refusing the page',
+        });
+      }
+    }
+    if (topicProfile) {
+      const expected: Partial<ResponseMeta> = {
+        topicProfile: 'event-native-topic-v1',
+        topic: query.topic,
+        topicCorpus: 'member-native-category-tags-v1',
+        topicMatch: 'ascii-case-whitespace-whole-field-v1',
+        aggregateScope: 'eligible-members-v1',
+        aggregatePolicy: 'all-known-compatible-units-v1',
+        representativePolicy: 'full-group-price-volume-liquidity-v1',
+        sort: 'volume',
+        sortDir: 'desc',
+        undated: 'include',
+        pagination: 'mutable-offset',
+      };
+      if (
+        Object.entries(expected).some(
+          ([key, value]) => value === undefined || page.meta?.[key as keyof ResponseMeta] !== value,
+        ) ||
+        envelope.nextCursor !== null ||
+        envelope.page?.nextCursor !== null ||
+        !Number.isSafeInteger(page.page?.total) ||
+        (page.page?.total ?? -1) < 0 ||
+        page.some(
+          (event) =>
+            event.catalogSummary?.scope !== 'eligible-members-v1' ||
+            event.catalogSummary.membershipComplete !== true ||
+            event.catalogSummary.representativeMarketId !== event.markets[0]?.marketId,
+        )
+      ) {
+        throw new PredictefyError({
+          status: 0,
+          code: 'EVENT_TOPIC_PROFILE_IGNORED',
+          retryable: false,
+          message:
+            'the server did not acknowledge the complete mutable-offset native event topic profile; refusing the page',
+        });
+      }
+    }
+    return page;
+  }
+
+  /** Documented alias. Delegates to fetchEvents and preserves its page envelope. */
+  fetchEventsPaginated(params: FetchEventsParams = {}): Promise<PageOf<UnifiedEvent>> {
+    return this.fetchEvents(params);
+  }
+
+  /** GET /api/{exchange}/fetchEvent — one event by eventId (string form) or slug. */
+  async fetchEvent(params: FetchEventParams | string): Promise<UnifiedEvent> {
+    const query = typeof params === 'string' ? { eventId: params } : { ...params };
+    const envelope = await this.http.request<UnifiedEvent>('GET', this.path('fetchEvent'), {
+      query,
+    });
+    assertNativeDetailProfile(query.detailProfile, envelope.meta);
+    return envelope.data;
+  }
+
+  /** GET /api/{exchange}/fetchEventMetadata — venue-native Kalshi metadata.
+   *  Other served venues honestly surface the route's typed NOT_SUPPORTED error. */
+  async fetchEventMetadata(params: FetchEventMetadataParams | string): Promise<EventMetadata> {
+    const query = typeof params === 'string' ? { eventId: params } : params;
+    return (
+      await this.http.request<EventMetadata>('GET', this.path('fetchEventMetadata'), { query })
+    ).data;
+  }
+
+  /** GET /api/{exchange}/fetchSeries — a page of series (empty where venues have none). */
+  async fetchSeries(params: FetchSeriesParams = {}): Promise<PageOf<UnifiedSeries>> {
+    return unwrapList(
+      await this.http.request<UnifiedSeries[]>('GET', this.path('fetchSeries'), { query: params }),
+    );
+  }
+
+  /** GET /api/{exchange}/fetchCategories — Predictefy canonical-taxonomy extension. */
+  async fetchCategories(): Promise<CanonicalCategory[]> {
+    return (await this.http.request<CanonicalCategory[]>('GET', this.path('fetchCategories'))).data;
+  }
+
+  /** GET /api/{exchange}/fetchTags — Predictefy canonical-taxonomy extension. */
+  async fetchTags(params: { category?: string } = {}): Promise<CanonicalTag[]> {
+    return (
+      await this.http.request<CanonicalTag[]>('GET', this.path('fetchTags'), { query: params })
+    ).data;
+  }
+
+  /** GET /api/{exchange}/fetchOHLCV — historical candles for one outcome. */
+  async fetchOHLCV(params: FetchOHLCVParams): Promise<PriceCandleSeries> {
+    const response = await this.http.request<PriceCandle[], HistoryMeta>(
+      'GET',
+      this.path('fetchOHLCV'),
+      { query: params },
+    );
+    // History provenance is load-bearing and has a route-specific bare-string shape.
+    const candles = response.data as PriceCandleSeries;
+    if (response.meta !== undefined) candles.meta = response.meta;
+    return candles;
+  }
+
+  /** POST /api/{exchange}/fetchSparklines — closes for up to 50 outcomes over one trailing
+   *  window, store-only (never a venue call). One series per item, in request order; see
+   *  each item's `status` before drawing it. */
+  async fetchSparklines(
+    items: ReadonlyArray<string | SparklineRequestItem>,
+    options: FetchSparklinesOptions = {},
+  ): Promise<SparklineBatch> {
+    const args: unknown[] = [items];
+    if (options.hours !== undefined || options.resolution !== undefined) args.push(options);
+    const response = await this.http.request<SparklineSeries[], SparklineMeta>(
+      'POST',
+      this.path('fetchSparklines'),
+      { body: { args } },
+    );
+    const batch = response.data as SparklineBatch;
+    if (response.meta !== undefined) batch.meta = response.meta;
+    return batch;
+  }
+
+  /** GET /api/{exchange}/fetchOrderBook — live depth without archive selectors;
+   *  otherwise persisted point-in-time L2 snapshots for capture-enabled venues.
+   *  These snapshots are not a live book. Known capture gaps are recorded in
+   *  docs/history-coverage.md. Range reads are oldest-first and preserve the
+   *  server's coverage/truncation metadata. Every call uses endpoint-weighted
+   *  credits; HTTP failures use the SDK's typed error mapping. */
+  async fetchOrderBook(params: FetchOrderBookRangeParams): Promise<ArchivedOrderBookSeries>;
+  async fetchOrderBook(params: FetchOrderBookSingleParams | string): Promise<OrderBook>;
+  async fetchOrderBook(
+    params: FetchOrderBookParams | string,
+  ): Promise<OrderBook | ArchivedOrderBookSeries>;
+  async fetchOrderBook(
+    params: FetchOrderBookParams | string,
+  ): Promise<OrderBook | ArchivedOrderBookSeries> {
+    const query = typeof params === 'string' ? { outcomeId: params } : params;
+    const response = await this.http.request<OrderBook | OrderBook[], ArchivedOrderBookSeriesMeta>(
+      'GET',
+      this.path('fetchOrderBook'),
+      { query },
+    );
+    if (!Array.isArray(response.data)) return response.data;
+    // Range metadata is load-bearing: without it callers cannot detect a capped window.
+    const books = response.data as ArchivedOrderBookSeries;
+    if (response.meta !== undefined) books.meta = response.meta;
+    return books;
+  }
+
+  /** POST /api/{exchange}/fetchOrderBooks — batch books, keyed by outcome id. */
+  async fetchOrderBooks(outcomeIds: string[]): Promise<Record<string, OrderBook>> {
+    return (
+      await this.http.request<Record<string, OrderBook>>('POST', this.path('fetchOrderBooks'), {
+        body: { args: [outcomeIds] },
+      })
+    ).data;
+  }
+
+  /** GET /api/{exchange}/fetchTrades — recent tape for one outcome, optionally
+   *  narrowed by start/end. Not a deep raw-trade archive. */
+  async fetchTrades(params: FetchTradesParams | string): Promise<TradePage> {
+    const query = typeof params === 'string' ? { outcomeId: params } : params;
+    // 2026-10-29: TradePageMeta types archive coverage as {from,to}|null.
+    return unwrapList(
+      await this.http.request<Trade[]>('GET', this.path('fetchTrades'), { query }),
+    ) as TradePage;
+  }
+
+  /** GET /v1/traders/{venue}/markets/{marketId}/trades — wallet-attributed tape. */
+  async fetchTraderTrades(
+    marketId: string,
+    params: TraderListParams = {},
+  ): Promise<PageOf<TraderTrade>> {
+    return unwrapList(
+      await this.http.request<TraderTrade[]>(
+        'GET',
+        this.traderPath(`/markets/${encodeURIComponent(marketId)}/trades`),
+        { query: params },
+      ),
+    );
+  }
+
+  /** GET /v1/traders/{venue}/markets/{marketId}/holders — top outcome holders. */
+  async fetchHolders(marketId: string, params: HoldersParams = {}): Promise<PageOf<HolderRow>> {
+    return unwrapList(
+      await this.http.request<HolderRow[]>(
+        'GET',
+        this.traderPath(`/markets/${encodeURIComponent(marketId)}/holders`),
+        { query: params },
+      ),
+    );
+  }
+
+  /** GET /v1/traders/{venue}/leaderboard — native or stored score ranking. */
+  async fetchLeaderboard(params: TraderLeaderboardParams = {}): Promise<PageOf<LeaderboardRow>> {
+    return unwrapList(
+      await this.http.request<LeaderboardRow[]>('GET', this.traderPath('/leaderboard'), {
+        query: params,
+      }),
+    );
+  }
+
+  /** GET /v1/traders/{venue}/wallets/{addr} — scored wallet profile. */
+  async fetchWalletProfile(addr: string): Promise<WalletProfile> {
+    return (
+      await this.http.request<WalletProfile>(
+        'GET',
+        this.traderPath(`/wallets/${encodeURIComponent(addr)}`),
+      )
+    ).data;
+  }
+
+  /** GET /v1/traders/{venue}/wallets/{addr}/trades — wallet trade history. */
+  async fetchWalletTrades(
+    addr: string,
+    params: TraderListParams = {},
+  ): Promise<PageOf<TraderTrade>> {
+    return unwrapList(
+      await this.http.request<TraderTrade[]>(
+        'GET',
+        this.traderPath(`/wallets/${encodeURIComponent(addr)}/trades`),
+        { query: params },
+      ),
+    );
+  }
+
+  /** POST /api/{exchange}/getExecutionPrice — VWAP to fill `size` (0 if unfillable).
+   *  Stateless order-book calculator: you pass the book from fetchOrderBook. */
+  async getExecutionPrice(orderBook: OrderBook, side: OrderSide, size: number): Promise<number> {
+    return (
+      await this.http.request<number>('POST', this.path('getExecutionPrice'), {
+        body: { args: [orderBook, side, size] },
+      })
+    ).data;
+  }
+
+  /** POST /api/{exchange}/getExecutionPriceDetailed — VWAP + partial-fill breakdown. */
+  async getExecutionPriceDetailed(
+    orderBook: OrderBook,
+    side: OrderSide,
+    size: number,
+  ): Promise<ExecutionPriceResult> {
+    return (
+      await this.http.request<ExecutionPriceResult>(
+        'POST',
+        this.path('getExecutionPriceDetailed'),
+        {
+          body: { args: [orderBook, side, size] },
+        },
+      )
+    ).data;
+  }
+
+  /** GET /api/{exchange}/has — the venue's exchange-style capability map.
+   *  Each verb is true, false, or 'emulated' (a reconstructed book or disclosed
+   *  chain-scan stream). The server derives it from served behavior. Router 400s. */
+  async has(): Promise<ExchangeHas> {
+    return (await this.http.request<ExchangeHas>('GET', this.path('has'))).data;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Cross-match / router verbs (ROUTER-ONLY — venues 400; served on client.router).
+  // Stored matcher output, no live books; scores are `similarity`, never
+  // "confidence"; price gaps are INDICATIVE, never "arbitrage". Dark behind
+  // the clusters switch (503 MATCHES_UNAVAILABLE until enabled).
+  // ---------------------------------------------------------------------------
+
+  /** GET /api/router/fetchEventMatches — cross-venue EVENT matches (the SAME real-world
+   *  event on ≥2 venues). Omit `eventId` for browse mode; pass the canonical
+   *  "{venue}:{eventId}" for lookup mode. Scores are `similarity`, never "confidence";
+   *  this is discovery/navigation, never an "arbitrage" claim (no prices at event grain). */
+  async fetchEventMatches(params: EventMatchesParams = {}): Promise<PageOf<EventMatchResult>> {
+    return unwrapList(
+      await this.http.request<EventMatchResult[]>('GET', this.path('fetchEventMatches'), {
+        query: params,
+      }),
+    );
+  }
+
+  /** GET /api/router/fetchMarketMatches — cross-venue matches for one anchor market
+   *  (marketId|slug) OR a browse page (no id). */
+  async fetchMarketMatches(params: FetchMarketMatchesParams = {}): Promise<PageOf<MatchResult>> {
+    return unwrapList(
+      await this.http.request<MatchResult[]>('GET', this.path('fetchMarketMatches'), {
+        query: params,
+      }),
+    );
+  }
+
+  /** GET /api/router/fetchMatches — DEPRECATED legacy alias of fetchMarketMatches.
+   *  It delegates identically with the same request/response shape; prefer
+   *  fetchMarketMatches in new code.
+   *  @deprecated use {@link fetchMarketMatches} */
+  async fetchMatches(params: FetchMarketMatchesParams = {}): Promise<PageOf<MatchResult>> {
+    return unwrapList(
+      await this.http.request<MatchResult[]>('GET', this.path('fetchMatches'), {
+        query: params,
+      }),
+    );
+  }
+
+  /** GET /api/router/fetchMatchedMarkets — browse INDICATIVE cross-venue price-difference pairs. */
+  async fetchMatchedMarkets<IncludeUnpriced extends boolean = false>(
+    params: FetchMatchedMarketsParams<IncludeUnpriced> = {},
+  ): Promise<PageOf<MatchedMarketPair<IncludeUnpriced>>> {
+    return unwrapList(
+      await this.http.request<MatchedMarketPair<IncludeUnpriced>[]>(
+        'GET',
+        this.path('fetchMatchedMarkets'),
+        {
+          query: params,
+        },
+      ),
+    );
+  }
+
+  /** GET /api/router/fetchMatchedPrices — deprecated legacy alias of fetchMatchedMarkets. */
+  async fetchMatchedPrices<IncludeUnpriced extends boolean = false>(
+    params: FetchMatchedMarketsParams<IncludeUnpriced> = {},
+  ): Promise<PageOf<MatchedMarketPair<IncludeUnpriced>>> {
+    return unwrapList(
+      await this.http.request<MatchedMarketPair<IncludeUnpriced>[]>(
+        'GET',
+        this.path('fetchMatchedPrices'),
+        {
+          query: params,
+        },
+      ),
+    );
+  }
+
+  /** GET /api/router/compareMarketPrices — one anchor's per-venue INDICATIVE snapshot
+   *  prices. Accepts a marketId string shorthand or a {marketId|slug} object. */
+  async compareMarketPrices(
+    params: CompareMarketPricesParams | string,
+  ): Promise<PageOf<PriceComparison>> {
+    const query = typeof params === 'string' ? { marketId: params } : params;
+    return unwrapList(
+      await this.http.request<PriceComparison[]>('GET', this.path('compareMarketPrices'), {
+        query,
+      }),
+    );
+  }
+
+  /** GET /api/router/fetchHedges — INDICATIVE hedge CANDIDATES (the opposite No side)
+   *  for one anchor. Accepts a marketId string shorthand or a {marketId|slug} object. */
+  async fetchHedges(params: FetchHedgesParams | string): Promise<PageOf<HedgeCandidate>> {
+    const query = typeof params === 'string' ? { marketId: params } : params;
+    return unwrapList(
+      await this.http.request<HedgeCandidate[]>('GET', this.path('fetchHedges'), { query }),
+    );
+  }
+
+  /** GET /api/router/fetchMatchedMarketClusters — full cross-venue market clusters. */
+  async fetchMatchedMarketClusters(market: UnifiedMarket): Promise<PageOf<MatchedMarketCluster>>;
+  async fetchMatchedMarketClusters(
+    params?: FetchMatchedMarketClustersParams,
+  ): Promise<PageOf<MatchedMarketCluster>>;
+  async fetchMatchedMarketClusters(
+    marketOrParams: UnifiedMarket | FetchMatchedMarketClustersParams = {},
+  ): Promise<PageOf<MatchedMarketCluster>> {
+    const direct = 'outcomes' in marketOrParams;
+    const params: FetchMatchedMarketClustersParams = direct
+      ? { market: marketOrParams as UnifiedMarket }
+      : (marketOrParams as FetchMatchedMarketClustersParams);
+    const { market, ...filters } = params;
+    const marketId =
+      filters.marketId ??
+      (market?.sourceExchange ? `${market.sourceExchange}:${market.marketId}` : market?.marketId);
+    const slug = filters.slug ?? (marketId === undefined ? market?.slug : undefined);
+    return unwrapList(
+      await this.http.request<MatchedMarketCluster[]>(
+        'GET',
+        this.path('fetchMatchedMarketClusters'),
+        { query: { ...filters, marketId, slug } },
+      ),
+    );
+  }
+
+  /** GET /api/router/fetchMatchedEventClusters — full cross-venue event clusters. */
+  async fetchMatchedEventClusters(event: UnifiedEvent): Promise<PageOf<MatchedEventCluster>>;
+  async fetchMatchedEventClusters(
+    params?: FetchMatchedEventClustersParams,
+  ): Promise<PageOf<MatchedEventCluster>>;
+  async fetchMatchedEventClusters(
+    eventOrParams: UnifiedEvent | FetchMatchedEventClustersParams = {},
+  ): Promise<PageOf<MatchedEventCluster>> {
+    const direct = 'markets' in eventOrParams && 'id' in eventOrParams;
+    const params: FetchMatchedEventClustersParams = direct
+      ? { event: eventOrParams as UnifiedEvent }
+      : (eventOrParams as FetchMatchedEventClustersParams);
+    const { event, ...filters } = params;
+    const eventId =
+      filters.eventId ??
+      (event?.sourceExchange ? `${event.sourceExchange}:${event.id}` : event?.id);
+    const slug = filters.slug ?? (eventId === undefined ? event?.slug : undefined);
+    return unwrapList(
+      await this.http.request<MatchedEventCluster[]>(
+        'GET',
+        this.path('fetchMatchedEventClusters'),
+        { query: { ...filters, eventId, slug } },
+      ),
+    );
+  }
+
+  /** GET /api/router/fetchArbitrage — assess discrepancy clusters against live books. */
+  async fetchArbitrage(params: FetchArbitrageParams = {}): Promise<PageOf<ArbitrageAssessment>> {
+    const { stake } = params;
+    if (stake !== undefined) {
+      // WHY (2026-09-29, SPORTS-3.1): Round-trip cents so binary floats like 0.29 stay valid.
+      if (
+        !Number.isFinite(stake) ||
+        stake <= 0 ||
+        stake > 1_000_000 ||
+        Math.round(stake * 100) / 100 !== stake
+      ) {
+        throw new ValidationError({
+          status: 400,
+          code: 'VALIDATION_ERROR',
+          message: 'fetchArbitrage: stake must be > 0, <= 1000000 and have at most 2 decimals',
+          retryable: false,
+        });
+      }
+      if (params.limit !== undefined && params.limit > 100) {
+        throw new ValidationError({
+          status: 400,
+          code: 'VALIDATION_ERROR',
+          message: 'fetchArbitrage: limit with stake must be <= 100',
+          retryable: false,
+        });
+      }
+    }
+    return unwrapList(
+      await this.http.request<ArbitrageAssessment[]>('GET', this.path('fetchArbitrage'), {
+        // WHY (2026-09-29, SPORTS-3.1): Fixed cents satisfy the wire grammar; omission stays exact.
+        query: stake === undefined ? params : { ...params, stake: stake.toFixed(2) },
+      }),
+    );
+  }
+
+  /** Iterate arbitrage pages without stopping on filter-empty candidate pages. */
+  async *iterateArbitrage(
+    params: FetchArbitrageParams = {},
+  ): AsyncGenerator<ArbitrageAssessment, void, undefined> {
+    // WHY (2026-10-11): Large pages reduce expiry risk; stake validation caps pages at 100.
+    // snapshotTTL:0 does not mean "never expires" on the published surface: there it means the
+    // server's 600,000 ms cap per page hop. A replaced page is kept for up to ten minutes
+    // (600,000 ms); a host under load may keep a page for less, and the expiry error states
+    // the actual lifetime it had. The computed path accepts up to
+    // 86,400,000 ms and 0 disables its per-hop expiry. A cursor expiry throws ValidationError;
+    // discard the partial walk and restart from page 1.
+    const base = {
+      ...params,
+      limit: params.limit ?? (params.stake === undefined ? 500 : 100),
+      snapshotTTL: params.snapshotTTL ?? 0,
+    };
+    let cursor = base.cursor;
+    for (;;) {
+      const page = await this.fetchArbitrage(cursor === undefined ? base : { ...base, cursor });
+      yield* page;
+      if (page.nextCursor === undefined) return;
+      if (page.nextCursor === cursor) {
+        throw new PredictefyError({
+          status: 0,
+          code: 'CURSOR_LOOP',
+          message: 'server returned the same nextCursor twice; aborting iteration',
+          retryable: false,
+        });
+      }
+      cursor = page.nextCursor;
+    }
+  }
+
+  /** GET /api/router/fetchRelatedMarkets — verified subset/superset outcome-implication
+   *  edges for one anchor. Scores are `similarity` (never confidence); `bestBid`/`bestAsk`
+   *  are null until live quote plumbing backs them.
+   *  Accepts a marketId string shorthand or a {marketId|slug} object. Dark server-side behind
+   *  the related-markets switch (404 until enabled). */
+  async fetchRelatedMarkets(
+    params: FetchRelatedMarketsParams | string,
+  ): Promise<PageOf<RelatedMarket>> {
+    const query = typeof params === 'string' ? { marketId: params } : params;
+    return unwrapList(
+      await this.http.request<RelatedMarket[]>('GET', this.path('fetchRelatedMarkets'), { query }),
+    );
+  }
+
+  /** POST /api/router/filterMarkets — a PURE stateless filter
+   *  of the markets you pass (typically from fetchMarkets), returning the matching subset.
+   *  `criteria` is a string (title substring) or a MarketFilterCriteria object; the
+   *  filter-FUNCTION form is client-only and cannot be sent over HTTP. Dark behind
+   *  the hosted filter switch (404 until enabled). Router only. */
+  async filterMarkets(
+    markets: UnifiedMarket[],
+    criteria: string | MarketFilterCriteria,
+  ): Promise<UnifiedMarket[]> {
+    return (
+      await this.http.request<UnifiedMarket[]>('POST', this.path('filterMarkets'), {
+        body: { args: [markets, criteria] },
+      })
+    ).data;
+  }
+
+  /** POST /api/router/filterEvents — a PURE stateless filter of
+   *  the events you pass, returning the matching subset. `criteria` is a string (title
+   *  substring) or an EventFilterCriteria object. Off behind the hosted filter switch. Router only. */
+  async filterEvents(
+    events: UnifiedEvent[],
+    criteria: string | EventFilterCriteria,
+  ): Promise<UnifiedEvent[]> {
+    return (
+      await this.http.request<UnifiedEvent[]>('POST', this.path('filterEvents'), {
+        body: { args: [events, criteria] },
+      })
+    ).data;
+  }
+}
+
+/** The verbs the server actually serves for `router` (the all-venues union):
+ *  the list verbs, fetchEvent (400 only on a cross-venue ambiguous key), and the
+ *  stateless execution-price calculators. fetchMarket/fetchOHLCV/order-book/trades
+ *  are venue-scoped — the server 400s them for router, so the type omits them
+ *  (autocomplete can't suggest a guaranteed-400 call). Runtime is still the same
+ *  ExchangeClient; this is a compile-time narrowing only. */
+export type RouterClient = Pick<
+  ExchangeClient,
+  | 'name'
+  | 'fetchMarkets'
+  | 'fetchMarketsPaginated'
+  | 'iterateMarkets'
+  | 'fetchMovers'
+  | 'fetchEvents'
+  | 'fetchEventsPaginated'
+  | 'fetchEvent'
+  | 'fetchSeries'
+  | 'fetchCategories'
+  | 'fetchTags'
+  | 'getExecutionPrice'
+  | 'getExecutionPriceDetailed'
+  // Cross-match verbs are inherently CROSS-venue — served only on 'router'.
+  | 'fetchEventMatches'
+  | 'fetchMarketMatches'
+  | 'fetchMatches'
+  | 'fetchMatchedMarkets'
+  | 'fetchMatchedPrices'
+  | 'compareMarketPrices'
+  | 'fetchHedges'
+  | 'fetchMatchedMarketClusters'
+  | 'fetchMatchedEventClusters'
+  | 'fetchArbitrage'
+  | 'iterateArbitrage'
+  | 'fetchRelatedMarkets'
+  // A6 filter verbs — cross-venue pure filters, served on 'router'.
+  | 'filterMarkets'
+  | 'filterEvents'
+>;
+
+/** Credit purchasing (Stripe Checkout). */
+export class BillingClient {
+  constructor(private readonly http: HttpClient) {}
+
+  /** POST /v1/billing/checkout — create a Checkout session for a credit pack.
+   *  Redirect the buyer to the returned `url`; credits land via webhook after payment. */
+  async checkout(params: CheckoutParams): Promise<CheckoutSession> {
+    return (
+      await this.http.request<CheckoutSession>('POST', '/v1/billing/checkout', { body: params })
+    ).data;
+  }
+
+  /** POST /v1/billing/subscribe — create a subscription Checkout session for a plan.
+   *  Redirect the buyer to `url`; the credit grant lands via webhook after payment — one
+   *  month per paid invoice, or twelve months up-front with `interval: 'year'`.
+   *  One open subscription per account (the server 409s a second). */
+  async subscribe(params: SubscribeParams): Promise<CheckoutSession> {
+    return (
+      await this.http.request<CheckoutSession>('POST', '/v1/billing/subscribe', { body: params })
+    ).data;
+  }
+
+  /** POST /v1/billing/claim-checkout — attach a plan bought on predictefy.com before signing
+   *  in to this account, by the Stripe Checkout `sessionId` from the success page. Invoices
+   *  paid before the claim are granted once; repeating the claim returns the same result.
+   *  409 `SUBSCRIPTION_EXISTS` while the account already has a live subscription;
+   *  409 `GUEST_CHECKOUT_PENDING` (retryable) while Stripe is still finishing the checkout;
+   *  404 `GUEST_CHECKOUT_NOT_FOUND` for an unknown session. */
+  async claimCheckout(params: ClaimCheckoutParams): Promise<ClaimCheckoutResult> {
+    return (
+      await this.http.request<ClaimCheckoutResult>('POST', '/v1/billing/claim-checkout', {
+        body: params,
+      })
+    ).data;
+  }
+
+  /** POST /v1/billing/portal — create a short-lived Stripe customer portal session. */
+  async createBillingPortalSession(): Promise<BillingPortalSession> {
+    return (await this.http.request<BillingPortalSession>('POST', '/v1/billing/portal')).data;
+  }
+}
+
+/** Data Feeds REST namespace (client.feeds.*) — Binance/Chainlink REFERENCE prices,
+ *  behind the data-feeds switch. Separate from prediction-market venues; the watch*
+ *  streaming path is Predictefy.watchFeedTicker. */
+export class FeedsClient {
+  constructor(private readonly http: HttpClient) {}
+
+  private path(feed: string, verb: string): string {
+    return `/api/feeds/${encodeURIComponent(feed)}/${verb}`;
+  }
+
+  /** GET /api/feeds — the static feed directory (names + honest capability maps). */
+  async list(): Promise<FeedDirectoryEntry[]> {
+    return (await this.http.request<FeedDirectoryEntry[]>('GET', '/api/feeds')).data;
+  }
+
+  /** GET /api/feeds/:feed/loadMarkets — static reference-market metadata (no upstream call). */
+  async loadMarkets(feed: string): Promise<Record<string, FeedMarket>> {
+    return (
+      await this.http.request<Record<string, FeedMarket>>('GET', this.path(feed, 'loadMarkets'))
+    ).data;
+  }
+
+  /** GET /api/feeds/:feed/fetchTicker?symbol= — one reference ticker. */
+  async fetchTicker(params: FeedTickerParams): Promise<FeedTicker> {
+    const { feed, symbol } = params;
+    return (
+      await this.http.request<FeedTicker>('GET', this.path(feed, 'fetchTicker'), {
+        query: { symbol },
+      })
+    ).data;
+  }
+
+  /** GET /api/feeds/:feed/fetchTickers?symbols= — a symbol→ticker map (csv; omit
+   *  `symbols` for the feed's curated set). */
+  async fetchTickers(params: FeedTickersParams): Promise<Record<string, FeedTicker>> {
+    const { feed, symbols } = params;
+    const query = symbols && symbols.length > 0 ? { symbols: symbols.join(',') } : undefined;
+    return (
+      await this.http.request<Record<string, FeedTicker>>('GET', this.path(feed, 'fetchTickers'), {
+        query,
+      })
+    ).data;
+  }
+
+  /** GET /api/feeds/:feed/fetchOHLCV — OHLCV tuples [openTime,open,high,low,close,volume]. */
+  async fetchOHLCV(params: FeedOHLCVParams): Promise<FeedOHLCV[]> {
+    const { feed, symbol, timeframe, since, limit } = params;
+    return (
+      await this.http.request<FeedOHLCV[]>('GET', this.path(feed, 'fetchOHLCV'), {
+        query: { symbol, timeframe, since, limit },
+      })
+    ).data;
+  }
+
+  /** GET /api/feeds/:feed/fetchOrderBook — permanent capability gap.
+   *  Reference feeds publish prices, not depth, so the served route always surfaces
+   *  a typed 501 NOT_SUPPORTED error. Prediction-market depth uses ExchangeClient. */
+  async feedFetchOrderBook(params: FeedOrderBookParams): Promise<never> {
+    const { feed, symbol } = params;
+    return (
+      await this.http.request<never>('GET', this.path(feed, 'fetchOrderBook'), {
+        query: { symbol },
+      })
+    ).data;
+  }
+
+  /** GET /api/feeds/:feed/fetchOracleRound?feed=<pair> — the latest decoded oracle round.
+   *  `pair` is carried in the backward-compatible ?feed= query param (the path :feed is the FEED id). */
+  async fetchOracleRound(params: FeedOracleRoundParams): Promise<OracleRound> {
+    const { feed, pair } = params;
+    return (
+      await this.http.request<OracleRound>('GET', this.path(feed, 'fetchOracleRound'), {
+        query: { feed: pair },
+      })
+    ).data;
+  }
+
+  /** GET /api/feeds/:feed/fetchOracleHistory?feed=<pair>&limit= — a clamped walk back from
+   *  the latest round (may return FEWER rounds than asked — honest, never padded). */
+  async fetchOracleHistory(params: FeedOracleHistoryParams): Promise<OracleRound[]> {
+    const { feed, pair, limit } = params;
+    return (
+      await this.http.request<OracleRound[]>('GET', this.path(feed, 'fetchOracleHistory'), {
+        query: { feed: pair, limit },
+      })
+    ).data;
+  }
+
+  /** GET /api/feeds/:feed/fetchHistoricalPrices — timestamp-ranged reference prices as
+   *  tickers, shaped server-side from each feed's EXISTING source (Chainlink on-chain
+   *  oracle rounds / Binance candle history) — never a hosted indexer. `feed` selects
+   *  the path segment and is NOT echoed as a query param. */
+  async fetchHistoricalPrices(params: FetchFeedHistoricalPricesParams): Promise<FeedTicker[]> {
+    const { feed, ...query } = params;
+    return (
+      await this.http.request<FeedTicker[]>('GET', this.path(feed, 'fetchHistoricalPrices'), {
+        query,
+      })
+    ).data;
+  }
+}
+
+/** Developer webhook-endpoint management (client.webhooks.*) — account-scoped CRUD
+ *  on the platform /v1 surface. URLs must be public https (SSRF-guarded server-side). */
+export class WebhooksClient {
+  constructor(private readonly http: HttpClient) {}
+
+  /** POST /v1/webhooks — register a target; the signing `secret` is returned ONCE here. */
+  async create(params: CreateWebhookParams): Promise<WebhookEndpointWithSecret> {
+    return (
+      await this.http.request<WebhookEndpointWithSecret>('POST', '/v1/webhooks', { body: params })
+    ).data;
+  }
+
+  /** GET /v1/webhooks — this account's endpoints (secrets are NEVER returned). */
+  async list(): Promise<WebhookEndpoint[]> {
+    return (await this.http.request<WebhookEndpoint[]>('GET', '/v1/webhooks')).data;
+  }
+
+  /** DELETE /v1/webhooks/:id — delete this account's endpoint (cascades its deliveries).
+   *  404s (NotFoundError) when the id is not THIS account's. */
+  async delete(id: string): Promise<void> {
+    await this.http.request<{ deleted: boolean }>(
+      'DELETE',
+      `/v1/webhooks/${encodeURIComponent(id)}`,
+    );
+  }
+
+  /** POST /v1/webhooks/:id/rotate replaces the secret, returning the new secret ONCE.
+   *  404s (NotFoundError) when the id is not this account's. */
+  async rotate(id: string): Promise<WebhookEndpointRotated> {
+    return (
+      await this.http.request<WebhookEndpointRotated>(
+        'POST',
+        `/v1/webhooks/${encodeURIComponent(id)}/rotate`,
+      )
+    ).data;
+  }
+
+  /** GET /v1/webhooks/:id/deliveries — stable account-scoped delivery polling. */
+  async deliveries(
+    id: string,
+    params: WebhookDeliveriesParams = {},
+  ): Promise<WebhookDeliveriesPage> {
+    return (
+      await this.http.request<WebhookDeliveriesPage>(
+        'GET',
+        `/v1/webhooks/${encodeURIComponent(id)}/deliveries`,
+        { query: params },
+      )
+    ).data;
+  }
+}
+
+/** Parse a raw stream frame into an OrderBookUpdate iff it is a snapshot/update
+ *  book frame for the wanted venue (and marketId, when following a single market).
+ *  Returns null for acks, errors, non-JSON, and other subscriptions' frames. */
+function parseBookFrame(
+  event: { data?: unknown } | undefined,
+  venue: string,
+  marketId?: string,
+): OrderBookUpdate | null {
+  const update = parseAnyBookFrame(event);
+  if (!update || update.venue !== venue) return null;
+  if (marketId !== undefined && update.marketId !== marketId) return null;
+  return update;
+}
+
+function parseAnyBookFrame(event: { data?: unknown } | undefined): OrderBookUpdate | null {
+  if (!event || typeof event.data !== 'string') return null;
+  let msg: unknown;
+  try {
+    msg = JSON.parse(event.data);
+  } catch {
+    return null; // ignore non-JSON frames
+  }
+  const m = msg as { type?: string; venue?: string; marketId?: string; data?: OrderBook };
+  if (m.type !== 'snapshot' && m.type !== 'update') return null; // acks/errors are not books
+  if (typeof m.venue !== 'string' || typeof m.marketId !== 'string' || !m.data) return null;
+  return { venue: m.venue, marketId: m.marketId, type: m.type, book: m.data };
+}
+
+/** Parse a raw stream frame into a TradeUpdate iff it is a live 'trade' frame for
+ *  the wanted (venue, marketId). Returns null for acks, errors, non-JSON, and other
+ *  subscriptions' frames on the shared socket. */
+function parseTradeFrame(
+  event: { data?: unknown } | undefined,
+  venue: string,
+  marketId: string,
+): TradeUpdate | null {
+  if (!event || typeof event.data !== 'string') return null;
+  let msg: unknown;
+  try {
+    msg = JSON.parse(event.data);
+  } catch {
+    return null; // ignore non-JSON frames
+  }
+  const m = msg as {
+    type?: string;
+    venue?: string;
+    marketId?: string;
+    data?: StreamTrade;
+    provenance?: unknown;
+    status?: unknown;
+    seenAt?: unknown;
+    blockNumber?: unknown;
+    dropReason?: unknown;
+  };
+  if (m.type !== 'trade') return null; // acks/errors/books are not trades
+  if (m.venue !== venue || m.marketId !== marketId || !m.data) return null;
+  return {
+    venue: m.venue,
+    marketId: m.marketId,
+    ...(m.provenance === 'chain-scan' || m.provenance === 'mempool'
+      ? { provenance: m.provenance }
+      : {}),
+    ...(m.status === 'pending' || m.status === 'confirmed' || m.status === 'dropped'
+      ? { status: m.status }
+      : {}),
+    ...(typeof m.seenAt === 'string' ? { seenAt: m.seenAt } : {}),
+    ...(typeof m.blockNumber === 'number' ? { blockNumber: m.blockNumber } : {}),
+    ...(m.dropReason === 'timeout' || m.dropReason === 'reverted'
+      ? { dropReason: m.dropReason }
+      : {}),
+    trade: m.data,
+  };
+}
+
+/** Parse a raw stream frame into a PriceUpdate iff it is a live 'price' frame for the
+ *  wanted (venue, marketId). Returns null for acks, errors, non-JSON, and other
+ *  subscriptions' frames on the shared socket. */
+function parsePriceFrame(
+  event: { data?: unknown } | undefined,
+  venue: string,
+  marketId: string,
+): PriceUpdate | null {
+  if (!event || typeof event.data !== 'string') return null;
+  let msg: unknown;
+  try {
+    msg = JSON.parse(event.data);
+  } catch {
+    return null; // ignore non-JSON frames
+  }
+  const m = msg as {
+    type?: string;
+    venue?: string;
+    marketId?: string;
+    marketAddress?: string;
+    data?: StreamPriceFrame;
+  };
+  if (m.type !== 'price') return null; // acks/errors/books are not price frames
+  if (m.venue !== venue || m.marketId !== marketId) return null;
+  if (typeof m.marketAddress !== 'string' || !m.data) return null;
+  return { venue: m.venue, marketId: m.marketId, marketAddress: m.marketAddress, frame: m.data };
+}
+
+function streamString(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0;
+}
+
+function streamNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+type ParsedArbitrageFrame =
+  | { version: 'legacy'; frame: StreamArbitrageFrame }
+  | { version: 'v2'; frame: StreamArbitrageV2Frame };
+
+function streamInteger(value: unknown): value is number {
+  return streamNumber(value) && Number.isInteger(value);
+}
+
+function streamArbitrageRows(value: unknown): value is ArbitrageAssessment[] {
+  return (
+    Array.isArray(value) &&
+    value.every(
+      (row) =>
+        typeof row === 'object' &&
+        row !== null &&
+        streamString((row as { clusterId?: unknown }).clusterId),
+    )
+  );
+}
+
+/** Parse legacy and v2 wire frames only after their promised envelope is complete. */
+function parseArbitrageFrame(event: { data?: unknown } | undefined): ParsedArbitrageFrame | null {
+  if (!event || typeof event.data !== 'string') return null;
+  let msg: unknown;
+  try {
+    msg = JSON.parse(event.data);
+  } catch {
+    return null; // ignore non-JSON frames
+  }
+  const m = msg as { type?: string; data?: unknown };
+  if (m.type !== 'arbitrage') return null; // acks/errors/books are not arb frames
+  if (typeof m.data !== 'object' || m.data === null || Array.isArray(m.data)) return null;
+  const frame = m.data as Record<string, unknown>;
+  if (frame.exchange !== 'router') return null;
+  if (!streamString(frame.computedAt) || !streamString(frame.publishedAt)) return null;
+  if (!streamNumber(frame.intervalMs) || !streamNumber(frame.heartbeatMs)) return null;
+  if (!streamNumber(frame.contracts) || !streamInteger(frame.limit) || frame.limit < 0) return null;
+
+  if (frame.kind === 'snapshot' || frame.kind === 'delta') {
+    const part = frame.part;
+    if (!streamInteger(frame.seq) || frame.seq < 0) return null;
+    if (typeof part !== 'object' || part === null || Array.isArray(part)) return null;
+    const { i, n } = part as { i?: unknown; n?: unknown };
+    if (!streamInteger(i) || !streamInteger(n) || i < 1 || n < 1 || i > n) return null;
+    if (frame.kind === 'snapshot') {
+      if (!streamArbitrageRows(frame.rows)) return null;
+      return { version: 'v2', frame: frame as unknown as StreamArbitrageSnapshotFrame };
+    }
+    if (!streamArbitrageRows(frame.upserts)) return null;
+    if (!Array.isArray(frame.removes) || !frame.removes.every(streamString)) return null;
+    return { version: 'v2', frame: frame as unknown as StreamArbitrageDeltaFrame };
+  }
+
+  // A malformed v2 envelope must not slip through the one-release legacy path.
+  if (frame.seq !== undefined || frame.part !== undefined || frame.kind !== undefined) return null;
+  if (!streamArbitrageRows(frame.rows)) return null;
+  return { version: 'legacy', frame: frame as unknown as StreamArbitrageFrame };
+}
+
+function reconstructedArbitrageFrame(
+  source: StreamArbitrageV2Frame,
+  rows: ArbitrageAssessment[],
+): StreamArbitrageFrame {
+  return {
+    exchange: source.exchange,
+    computedAt: source.computedAt,
+    publishedAt: source.publishedAt,
+    intervalMs: source.intervalMs,
+    heartbeatMs: source.heartbeatMs,
+    contracts: source.contracts,
+    limit: source.limit,
+    rows,
+  };
+}
+
+/** Parse a raw stream frame into a server error frame, or null when it is anything
+ *  else. Each watcher owns its own socket, so every error on it belongs to it. */
+function parseStreamErrorFrame(event: { data?: unknown } | undefined): StreamErrorFrame | null {
+  if (!event || typeof event.data !== 'string') return null;
+  let msg: unknown;
+  try {
+    msg = JSON.parse(event.data);
+  } catch {
+    return null;
+  }
+  const m = msg as Partial<StreamErrorFrame>;
+  if (m.type !== 'error' || !streamString(m.code) || typeof m.message !== 'string') return null;
+  return {
+    type: 'error',
+    code: m.code,
+    message: m.message,
+    ...(streamString(m.channel) ? { channel: m.channel } : {}),
+  };
+}
+
+/** Best-effort text for a transport 'error' event: runtimes disagree on its shape
+ *  (Node's ws passes a message string, a browser an opaque Event). */
+function transportErrorMessage(event?: { message?: unknown }): string {
+  const message = event?.message;
+  return typeof message === 'string' && message.length > 0 ? message : 'stream socket error';
+}
+
+/** A live stream socket plus the disposer its watcher's close() must call FIRST. */
+interface StreamHandle {
+  ws: SdkWebSocket;
+  /** True once close() ran — guards late frames on sockets without removeEventListener. */
+  disposed: () => boolean;
+  dispose: () => void;
+}
+
+/** Attach the transport lifecycle listeners EVERY watcher needs. Without them a
+ *  dropped socket is silent: the callback simply stops firing, so a dead stream is
+ *  indistinguishable from a quiet market and the caller waits forever. A deliberate
+ *  close() disposes first, so teardown is never reported as a drop. */
+function attachStreamLifecycle(ws: SdkWebSocket, options: WatchStreamOptions): StreamHandle {
+  let disposed = false;
+  ws.addEventListener('error', (event) => {
+    if (disposed) return;
+    // Not a server frame — a transport failure, given its own code so the caller can tell.
+    options.onError?.({
+      type: 'error',
+      code: 'STREAM_TRANSPORT_ERROR',
+      message: transportErrorMessage(event),
+    });
+  });
+  ws.addEventListener('close', (event) => {
+    if (disposed) return;
+    const detail: { code?: number; reason?: string } = {};
+    if (typeof event?.code === 'number') detail.code = event.code;
+    if (typeof event?.reason === 'string') detail.reason = event.reason;
+    options.onClose?.(detail);
+  });
+  return {
+    ws,
+    disposed: () => disposed,
+    dispose: () => {
+      disposed = true;
+    },
+  };
+}
+
+export class Predictefy {
+  /** Reporting core for normalized SDK observations. Venue emission adapters ship separately. */
+  readonly volumeReporter: SdkVolumeReporter;
+  readonly polymarket: ExchangeClient;
+  readonly kalshi: ExchangeClient;
+  readonly smarkets: ExchangeClient;
+  readonly opinion: ExchangeClient;
+  readonly myriad: ExchangeClient;
+  readonly gemini: ExchangeClient;
+  readonly hyperliquid: ExchangeClient;
+  readonly limitless: ExchangeClient;
+  readonly polymarket_us: ExchangeClient;
+  readonly rain: ExchangeClient;
+  readonly predictfun: ExchangeClient;
+  readonly sxbet: ExchangeClient;
+  /**
+   * Catalog, books and a public trades tape. The hosted execution route shipped
+   * 2026-08-12 and has been production-armed since 2026-08-15: build + submit + cancel.
+   */
+  readonly pascal: ExchangeClient;
+  /** Catalog/books plus a hosted execution route armed 2026-08-15: build + submit (no cancel). */
+  readonly xo: ExchangeClient;
+  /** Catalog/books plus a Base Safe-maker execution route, switched off on 2026-08-13 by venue refusal. */
+  readonly pred: ExchangeClient;
+  /** PredictStreet: keyless catalog/books; hosted execution armed 2026-08-15 (build + submit). */
+  readonly predictstreet: ExchangeClient;
+  /** Novig, the 17th venue (#988, 2026-08-22): catalog reads; hosted path armed same morning. */
+  readonly novig: ExchangeClient;
+  /** The all-venues union — typed to only the verbs the server accepts for router. */
+  readonly router: RouterClient;
+  readonly billing: BillingClient;
+  /** Data Feeds REST namespace (Binance/Chainlink reference prices). */
+  readonly feeds: FeedsClient;
+  /** Developer webhook-endpoint management (account-scoped CRUD). */
+  readonly webhooks: WebhooksClient;
+  /**
+   * Unified Account Intelligence. Public reads use the hosted API; configured
+   * owner-authenticated reads route locally through client.accounts.
+   */
+  readonly account: AccountClient;
+  /** Hosted requirements/bridge reads plus local unsigned finite approval builders. */
+  readonly funding: FundingClient;
+  /**
+   * Local credentialed direct-to-venue readers and traders. Credentials stay in this
+   * process and never transit Predictefy servers. This is the owner-data security boundary.
+   */
+  readonly accounts: VenueAccountsClient;
+
+  private readonly http: HttpClient;
+  /** Kept for the NDJSON replay path, which builds its own request off the same origin. */
+  private readonly baseUrl: string;
+  private readonly execBaseUrl?: string;
+  private readonly retryOn429?: boolean;
+  private readonly fetchFn?: typeof fetch;
+  private readonly sleepFn?: (ms: number) => Promise<void>;
+  private readonly userAgent?: string;
+  private execClient?: ExecClient;
+  private readonly exchanges = new Map<string, ExchangeClient>();
+  /** Kept for the WebSocket path (watchFeedTicker); the REST path uses http. ES private (#)
+   *  rather than a TypeScript `private`: `util.inspect`, `console.log`, `JSON.stringify`,
+   *  `Object.keys` and spread cannot reach it, so a client printed while debugging never
+   *  carries the key into a log, an issue or an agent transcript. */
+  readonly #apiKey?: string;
+  private readonly streamUrl: string;
+  private readonly webSocketCtor?: WebSocketCtor;
+
+  constructor(options: PredictefyOptions = {}) {
+    // Env fallback — guarded so non-Node runtimes (edge/workers) don't crash.
+    const apiKey =
+      options.apiKey ??
+      (typeof process !== 'undefined' ? process.env.PREDICTEFY_API_KEY : undefined);
+    this.#apiKey = apiKey;
+    this.execBaseUrl = options.execBaseUrl;
+    this.retryOn429 = options.retryOn429;
+    this.fetchFn = options.fetch;
+    this.sleepFn = options.sleep;
+    this.userAgent = options.userAgent;
+    this.streamUrl = options.streamUrl ?? DEFAULT_STREAM_URL;
+    this.webSocketCtor = options.webSocket;
+    this.baseUrl = options.baseUrl ?? DEFAULT_BASE_URL;
+    this.volumeReporter = new SdkVolumeReporter({
+      apiKey,
+      baseUrl: this.baseUrl,
+      fetch: options.fetch,
+      userAgent: options.userAgent,
+    });
+    this.http = new HttpClient({
+      baseUrl: this.baseUrl,
+      apiKey,
+      retryOn429: options.retryOn429,
+      fetchFn: options.fetch,
+      sleep: options.sleep,
+      userAgent: options.userAgent,
+    });
+    this.polymarket = this.exchange('polymarket');
+    this.kalshi = this.exchange('kalshi');
+    this.smarkets = this.exchange('smarkets');
+    this.opinion = this.exchange('opinion');
+    this.myriad = this.exchange('myriad');
+    this.gemini = this.exchange('gemini');
+    this.hyperliquid = this.exchange('hyperliquid');
+    this.limitless = this.exchange('limitless');
+    this.polymarket_us = this.exchange('polymarket_us');
+    this.rain = this.exchange('rain');
+    this.predictfun = this.exchange('predictfun');
+    this.sxbet = this.exchange('sxbet');
+    this.pascal = this.exchange('pascal');
+    this.xo = this.exchange('xo');
+    this.pred = this.exchange('pred');
+    this.predictstreet = this.exchange('predictstreet');
+    this.novig = this.exchange('novig');
+    this.router = this.exchange('router');
+    this.billing = new BillingClient(this.http);
+    this.feeds = new FeedsClient(this.http);
+    this.webhooks = new WebhooksClient(this.http);
+    this.funding = new FundingClient(this.http, options.fetch);
+    this.accounts = createVenueAccountsClient({
+      venueCredentials: options.venueCredentials,
+      venueFetch: options.venueFetch,
+      clock: options.venueClock,
+      volumeReporter: this.volumeReporter,
+      volumeAccountAlias: options.volumeAccountAlias,
+      hyperliquidBaseUrl: options.hyperliquidBaseUrl,
+      rainApiUrl: options.rainApiUrl,
+      // Only unsigned build requests cross these seams. Wallet signatures and venue credentials
+      // remain inside the venue-direct account clients and never reach exec.
+      polymarketBuildOrder: async (params) =>
+        persistedBuildData(await this.exec.buildOrder(params), params.venue),
+      polymarketReserveOrder: (params) => this.exec.reserveOrder(params),
+      polymarketAckOrder: (params) => this.exec.ackOrder(params),
+      opinionBuildOrder: async (params) =>
+        persistedBuildData(await this.exec.buildOrder(params), params.venue),
+      opinionReserveOrder: (params) => this.exec.reserveOrder(params),
+      opinionAckOrder: (params) => this.exec.ackOrder(params),
+      predictfunBuildOrder: async (params) =>
+        persistedBuildData(await this.exec.buildOrder(params), params.venue),
+      predictfunReserveOrder: (params) => this.exec.reserveOrder(params),
+      predictfunAckOrder: (params) => this.exec.ackOrder(params),
+      pascalBuildOrder: async (params) => {
+        const { idempotencyKey, symbol, ...body } = params;
+        return persistedBuildData(
+          await this.exec.buildOrder({
+            venue: 'pascal',
+            idempotencyKey,
+            market: symbol,
+            ...body,
+          }),
+          'pascal',
+        );
+      },
+      pascalReserveOrder: (params) => this.exec.reserveOrder(params),
+      pascalBuildCancel: async (params) =>
+        persistedBuildData(
+          await this.exec.buildCancel({
+            venue: 'pascal',
+            executionId: params.executionId,
+            idempotencyKey: params.idempotencyKey,
+            body: { signer: params.signer },
+          }),
+          'pascal',
+        ),
+      pascalAckOrder: (params) => this.exec.ackOrder(params),
+    });
+    this.account = new AccountClient(this.http, this.accounts, {
+      reporter: this.volumeReporter,
+      accountAlias: options.volumeAccountAlias,
+    });
+  }
+
+  /** Exchange-style trading/account API over the isolated execution service.
+   *  Requires `execBaseUrl`; the reads API deliberately does NOT proxy execution. */
+  get exec(): ExecClient {
+    if (!this.execBaseUrl) {
+      throw new PredictefyError({
+        status: 0,
+        code: 'EXEC_BASE_URL_REQUIRED',
+        message: 'execBaseUrl is required for client.exec; the reads API does not proxy execution',
+        retryable: false,
+      });
+    }
+    this.execClient ??= new ExecClient(
+      new HttpClient({
+        baseUrl: this.execBaseUrl,
+        apiKey: this.#apiKey,
+        retryOn429: this.retryOn429,
+        fetchFn: this.fetchFn,
+        sleep: this.sleepFn,
+        userAgent: this.userAgent,
+      }),
+    );
+    return this.execClient;
+  }
+
+  /** Get (and cache) a client for any exchange name — incl. ones newer than this SDK.
+   *  The 'router' LITERAL is narrowed to RouterClient like `client.router` (no typed
+   *  escape hatch); a runtime-variable string always escapes TS narrowing — accepted. */
+  exchange(name: 'router'): RouterClient;
+  exchange(name: ExchangeName): ExchangeClient;
+  exchange(name: ExchangeName): ExchangeClient {
+    let client = this.exchanges.get(name);
+    if (!client) {
+      client = new ExchangeClient(this.http, name);
+      this.exchanges.set(name, client);
+    }
+    return client;
+  }
+
+  /** GET /v1/portfolio — one bounded cross-venue public-address valuation. */
+  async fetchPortfolio(params: FetchPortfolioParams): Promise<PortfolioResponse> {
+    return (
+      await this.http.request<PortfolioResponse>('GET', '/v1/portfolio', {
+        query: {
+          address: params.address,
+          venues: params.venues?.join(','),
+        },
+      })
+    ).data;
+  }
+
+  // ── Paper trading (/v1/paper/*) ───────────────────────────────────────────────
+  // A simulated per-account trading surface: the same order parameters as live
+  // execution, filled by the paper engine against real books, settling no money.
+  // Every route needs the `trade` scope. Live for every account by plan since 2026-09-11
+  // (per-plan cap on open orders; 403 PLAN_REQUIRED only if a plan ever loses access);
+  // 404 ROUTE_NOT_FOUND is reserved for the service switch when paper trading is off.
+
+  /** GET /v1/paper/account — the virtual cash account, created on first touch.
+   *  `reserved` is a HOLD inside `cash`, so free cash is `cash - reserved`. */
+  async paperAccount(): Promise<PaperAccount> {
+    return (await this.http.request<PaperAccount>('GET', '/v1/paper/account')).data;
+  }
+
+  /** POST /v1/paper/account/reset — restart the simulation. Working orders are canceled
+   *  and positions flattened; fills and realized PnL are KEPT as history. */
+  async resetPaperAccount(params: PaperAccountResetParams = {}): Promise<PaperAccount> {
+    return (
+      await this.http.request<PaperAccount>('POST', '/v1/paper/account/reset', { body: params })
+    ).data;
+  }
+
+  /** POST /v1/paper/orders — place a simulated order (201) or replay a stored one (200).
+   *  `idempotencyKey` is REQUIRED and is never minted here: a fresh per-retry key would
+   *  turn a retry into a second order, so reuse the SAME key when you retry. */
+  async placePaperOrder(params: PlacePaperOrderParams): Promise<PaperOrder> {
+    const { idempotencyKey: rawKey, ...body } = params;
+    // Checked before the request so no order is ever placed under a literal "undefined" key.
+    const key = requireIdempotencyKey(rawKey, 'placePaperOrder');
+    return (
+      await this.http.request<PaperOrder>('POST', '/v1/paper/orders', {
+        body,
+        headers: { 'idempotency-key': key },
+      })
+    ).data;
+  }
+
+  /** GET /v1/paper/orders — the calling account's own orders, newest first. */
+  async listPaperOrders(params: PaperOrdersParams = {}): Promise<PaperPage<PaperOrder>> {
+    return paperPage(
+      await this.http.request<PaperOrder[], PaperListMeta>('GET', '/v1/paper/orders', {
+        query: params,
+      }),
+    );
+  }
+
+  /** GET /v1/paper/orders/:id — one owned order together with its `fills`. */
+  async getPaperOrder(orderId: string): Promise<PaperOrder> {
+    return (
+      await this.http.request<PaperOrder>('GET', `/v1/paper/orders/${encodeURIComponent(orderId)}`)
+    ).data;
+  }
+
+  /** POST /v1/paper/orders/:id/cancel — cancel a working order and release its unspent hold. */
+  async cancelPaperOrder(orderId: string): Promise<PaperOrder> {
+    return (
+      await this.http.request<PaperOrder>(
+        'POST',
+        `/v1/paper/orders/${encodeURIComponent(orderId)}/cancel`,
+      )
+    ).data;
+  }
+
+  /** GET /v1/paper/fills — every simulated fill for the account, newest first. */
+  async listPaperFills(params: PaperListParams = {}): Promise<PaperPage<PaperFill>> {
+    return paperPage(
+      await this.http.request<PaperFill[], PaperListMeta>('GET', '/v1/paper/fills', {
+        query: params,
+      }),
+    );
+  }
+
+  /** GET /v1/paper/positions — per-outcome size, cost, and a catalog mark. */
+  async paperPositions(): Promise<PaperPosition[]> {
+    return (await this.http.request<PaperPosition[]>('GET', '/v1/paper/positions')).data;
+  }
+
+  /** GET /v1/paper/portfolio — the account, its positions, and their totals in one call. */
+  async paperPortfolio(): Promise<PaperPortfolio> {
+    return (await this.http.request<PaperPortfolio>('GET', '/v1/paper/portfolio')).data;
+  }
+
+  /** GET /v1/clusters — cross-venue matched clusters (stable clusterId, `similarity`). */
+  async fetchClusters(params: ClustersParams = {}): Promise<PageOf<Cluster>> {
+    return unwrapList(await this.http.request<Cluster[]>('GET', '/v1/clusters', { query: params }));
+  }
+
+  /** GET /v1/clusters/:id — one cluster with its per-venue members. */
+  async fetchCluster(clusterId: string): Promise<ClusterDetail> {
+    return (
+      await this.http.request<ClusterDetail>('GET', `/v1/clusters/${encodeURIComponent(clusterId)}`)
+    ).data;
+  }
+
+  /** GET /v1/discrepancies — indicative price discrepancies (never "arbitrage").
+   *  Pass { live: true } to recompute from live order-book mids (meta.live === true).
+   *  Pass { expand: ['markets'] } to add the market object to every leg at no extra metering weight. */
+  async fetchDiscrepancies(
+    params: DiscrepanciesParams = {},
+  ): Promise<PageOf<IndicativeDiscrepancy>> {
+    const { expand, ...query } = params;
+    return unwrapList(
+      await this.http.request<IndicativeDiscrepancy[]>('GET', '/v1/discrepancies', {
+        query: { ...query, expand: expand?.join(',') },
+      }),
+    );
+  }
+
+  /** GET /v1/discrepancies/:clusterId/qualification — standard-envelope live evidence. */
+  async qualifyDiscrepancy(params: QualifyDiscrepancyParams): Promise<QualificationResponse> {
+    const { clusterId, size, venues } = params;
+    return (
+      await this.http.request<QualificationResponse>(
+        'GET',
+        `/v1/discrepancies/${encodeURIComponent(clusterId)}/qualification`,
+        {
+          query: { size, venues: venues?.join(',') },
+        },
+      )
+    ).data;
+  }
+
+  /** GET /v1/discrepancies/history — the PERSISTED trail behind the live list: what a
+   *  cluster's gap looked like and when, newest first. A row is written only when the
+   *  content changes, so the series is event-spaced rather than evenly sampled.
+   *  OFFSET-paged, not cursor-paged: walk it with `page.hasMore` and a growing `offset`.
+   *  The window defaults to the last 24 hours and a span over 90 days is REJECTED.
+   *  Metered with the `history` weight. */
+  async fetchDiscrepancyHistory(
+    params: DiscrepancyHistoryParams = {},
+  ): Promise<PageOf<DiscrepancyHistoryEntry>> {
+    return unwrapList(
+      await this.http.request<DiscrepancyHistoryEntry[]>('GET', '/v1/discrepancies/history', {
+        query: params,
+      }),
+    );
+  }
+
+  /** GET /v1/sports/facets. Metered with the sports_facets weight.
+   *  On a deployment where the operator has it switched off, every call rejects with NotFoundError
+   *  code ROUTE_NOT_FOUND and is not charged.
+   *  A price comparison, not an arbitrage claim; fair and edge are Predictefy's definitions. */
+  async fetchSportsFacets(params: SportsFacetsParams = {}): Promise<SportsFacetsResult> {
+    const { sport, competition } = params;
+    const env = await this.http.request<SportsFacets, SportsMeta>('GET', '/v1/sports/facets', {
+      query: sportsQuery({ sport, competition }),
+    });
+    return { ...env.data, meta: env.meta! };
+  }
+
+  /** GET /v1/sports/screen. Metered with the sports_screen weight.
+   *  On a deployment where the operator has it switched off (the screen has a second switch),
+   *  every call rejects with NotFoundError code ROUTE_NOT_FOUND and is not charged.
+   *  Keyset cursor paging; nextCursor is absent on the last page. The default window is
+   *  -12 hours / +7 days; a span over 31 days is refused.
+   *  A price comparison, not an arbitrage claim; fair and edge are Predictefy's definitions. */
+  async fetchSportsScreen(
+    params: SportsScreenParams = {},
+  ): Promise<SportsPageOf<SportsFixtureRow>> {
+    return sportsPage(
+      await this.http.request<SportsFixtureRow[], SportsScreenMeta>('GET', '/v1/sports/screen', {
+        query: sportsQuery(params),
+      }),
+    );
+  }
+
+  /** GET /v1/sports/competitions. Metered with the sports weight.
+   *  On a deployment where the operator has it switched off, every call rejects with NotFoundError
+   *  code ROUTE_NOT_FOUND and is not charged.
+   *  A price comparison, not an arbitrage claim; fair and edge are Predictefy's definitions. */
+  async fetchSportsCompetitions(
+    params: SportsCompetitionsParams = {},
+  ): Promise<SportsListOf<SportsCompetition>> {
+    return sportsList(
+      await this.http.request<SportsCompetition[], SportsMeta>('GET', '/v1/sports/competitions', {
+        query: sportsQuery(params),
+      }),
+    );
+  }
+
+  /** GET /v1/sports/teams. Metered with the sports weight.
+   *  On a deployment where the operator has it switched off, every call rejects with NotFoundError
+   *  code ROUTE_NOT_FOUND and is not charged.
+   *  A price comparison, not an arbitrage claim; fair and edge are Predictefy's definitions. */
+  async fetchSportsTeams(params: SportsTeamsParams = {}): Promise<SportsListOf<SportsTeam>> {
+    return sportsList(
+      await this.http.request<SportsTeam[], SportsMeta>('GET', '/v1/sports/teams', {
+        query: sportsQuery(params),
+      }),
+    );
+  }
+
+  /** GET /v1/sports/fixtures. Metered with the sports weight.
+   *  On a deployment where the operator has it switched off, every call rejects with NotFoundError
+   *  code ROUTE_NOT_FOUND and is not charged.
+   *  Keyset cursor paging; nextCursor is absent on the last page. The default window is
+   *  -12 hours / +7 days; a span over 31 days is refused.
+   *  A price comparison, not an arbitrage claim; fair and edge are Predictefy's definitions. */
+  async fetchSportsFixtures(
+    params: SportsFixturesParams = {},
+  ): Promise<SportsPageOf<SportsFixtureListRow>> {
+    return sportsPage(
+      await this.http.request<SportsFixtureListRow[], SportsScreenMeta>(
+        'GET',
+        '/v1/sports/fixtures',
+        {
+          query: sportsQuery(params),
+        },
+      ),
+    );
+  }
+
+  /** GET /v1/sports/fixtures/:fixtureId. Metered with the sports_screen weight.
+   *  On a deployment where the operator has it switched off, every call rejects with NotFoundError
+   *  code ROUTE_NOT_FOUND and is not charged.
+   *  A price comparison, not an arbitrage claim; fair and edge are Predictefy's definitions. */
+  async fetchSportsFixture(fixtureId: string): Promise<SportsFixtureResult> {
+    // WHY (2026-09-23, L12): A blank id would hit an unmatched route and falsely look dark.
+    if (!fixtureId.trim()) {
+      throw new ValidationError({
+        status: 400,
+        code: 'VALIDATION_ERROR',
+        message: 'fetchSportsFixture: fixtureId is required',
+        retryable: false,
+      });
+    }
+    const env = await this.http.request<SportsFixtureDetail, SportsFixtureMeta>(
+      'GET',
+      `/v1/sports/fixtures/${encodeURIComponent(fixtureId)}`,
+    );
+    return { ...env.data, meta: env.meta! };
+  }
+
+  /** GET /v1/sports/fixtures/:fixtureId/compare. Metered with the sports_screen weight.
+   *  On a deployment where the operator has it switched off, every call rejects with NotFoundError
+   *  code ROUTE_NOT_FOUND and is not charged. Returns every line; no line filter is exposed.
+   *  A price comparison, not an arbitrage claim; fair and edge are Predictefy's definitions. */
+  async compareFixturePrices(
+    params: CompareFixturePricesParams,
+  ): Promise<SportsListOf<SportsMarketBlock, SportsFixtureMeta>> {
+    const { fixtureId, marketType, period, lineTeam, venues, avgVenues, avgWeights } = params;
+    // WHY (2026-09-23, L12): A blank id would hit an unmatched route and falsely look dark.
+    if (!fixtureId.trim()) {
+      throw new ValidationError({
+        status: 400,
+        code: 'VALIDATION_ERROR',
+        message: 'compareFixturePrices: fixtureId is required',
+        retryable: false,
+      });
+    }
+    return sportsList(
+      await this.http.request<SportsMarketBlock[], SportsFixtureMeta>(
+        'GET',
+        `/v1/sports/fixtures/${encodeURIComponent(fixtureId)}/compare`,
+        { query: sportsQuery({ marketType, period, lineTeam, venues, avgVenues, avgWeights }) },
+      ),
+    );
+  }
+
+  /** GET /v1/sports/fixtures/:fixtureId/history. Metered at the history weight (sports_history).
+   *  Off by default behind the sports and sports history switches.
+   *  Returns recorded History database prices with recorder metadata attached. */
+  async fetchFixturePriceHistory(
+    params: FetchFixturePriceHistoryParams,
+  ): Promise<FixturePriceHistoryResult> {
+    const { fixtureId, marketType, period, lineTeam, line, venues, from, to, interval } = params;
+    // WHY (2026-09-29, SPORTS-3.1): A blank id would hit an unmatched route and falsely look dark.
+    if (!fixtureId.trim()) {
+      throw new ValidationError({
+        status: 400,
+        code: 'VALIDATION_ERROR',
+        message: 'fetchFixturePriceHistory: fixtureId is required',
+        retryable: false,
+      });
+    }
+    // WHY (2026-09-30, SPORTS-3.1): the server omits degradedReason on a healthy response; the SDK's
+    // sports metas are uniformly nullable, so an omitted reason is normalised to null here.
+    type WireHistoryMeta = Omit<FixturePriceHistoryMeta, 'degradedReason'> & {
+      degradedReason?: FixturePriceHistoryDegradedReason | null;
+    };
+    const env = await this.http.request<FixturePriceHistory, WireHistoryMeta>(
+      'GET',
+      `/v1/sports/fixtures/${encodeURIComponent(fixtureId)}/history`,
+      { query: sportsQuery({ marketType, period, lineTeam, line, venues, from, to, interval }) },
+    );
+    const meta = env.meta!;
+    return { ...env.data, meta: { ...meta, degradedReason: meta.degradedReason ?? null } };
+  }
+
+  /** GET /v1/sports/launches. Metered with the sports weight; the answer is static and cached.
+   *  Off by default behind the sports switch; an unavailable call rejects with NotFoundError code
+   *  ROUTE_NOT_FOUND and is not charged. One row per canonical sport, preview sports included,
+   *  with the launch record for a launched sport and the soccer settlement disclosure on the
+   *  soccer row. launchStatus is launched or preview; see the Launch status section of the
+   *  sports guide. */
+  async fetchSportsLaunches(): Promise<SportsLaunchesData> {
+    const env = await this.http.request<SportsLaunchesData>('GET', '/v1/sports/launches');
+    return env.data;
+  }
+
+  /** One PM scanner feed. The route answers a bare page object, so this skips the envelope unwrap. */
+  private async pmScannerFeed<T>(
+    path: string,
+    params: object,
+    checkItem?: (item: unknown) => boolean,
+  ): Promise<PmScannerPage<T>> {
+    const env = await this.http.request<PmScannerPage<T>>('GET', path, {
+      query: pmScannerQuery(params),
+      bareBody: (body, status) => classifyPmScannerBody(body, status, checkItem),
+    });
+    return env.data;
+  }
+
+  /** GET /v1/pm-scanner/arbitrage: live evaluated basket opportunities across prediction-market
+   *  venues. A row is labeled "arbitrage" only when every executable gate passes. Needs the
+   *  arbitrage plan feature. A 503 (no live snapshot) throws PlatformUnavailableError. */
+  async fetchPmScannerArbitrage(
+    params: PmScannerArbitrageParams = {},
+  ): Promise<PmScannerArbitragePage> {
+    return this.pmScannerFeed('/v1/pm-scanner/arbitrage', params, isPmScannerArbitrageItem);
+  }
+
+  /** GET /v1/pm-scanner/middles: alternate-line middles and guaranteed middles. Needs the
+   *  arbitrage plan feature. */
+  async fetchPmScannerMiddles(
+    params: PmScannerMiddlesParams = {},
+  ): Promise<PmScannerPage<PmScannerMiddleRow>> {
+    return this.pmScannerFeed('/v1/pm-scanner/middles', params);
+  }
+
+  /** GET /v1/pm-scanner/plus-ev: positive expected-value asks against a cross-venue fair price.
+   *  `winProbability` is the consensus win probability on strict markets and the
+   *  martingale-implied expected settlement payout on LFMP markets. Needs the price_gap plan
+   *  feature. */
+  async fetchPmScannerPlusEv(
+    params: PmScannerPlusEvParams = {},
+  ): Promise<PmScannerPage<PmScannerPlusEvRow>> {
+    return this.pmScannerFeed('/v1/pm-scanner/plus-ev', params);
+  }
+
+  /** GET /v1/pm-scanner/low-hold: zero and low hold alternate-line curves. Needs the price_gap
+   *  plan feature. */
+  async fetchPmScannerLowHold(
+    params: PmScannerLowHoldParams = {},
+  ): Promise<PmScannerPage<PmScannerLowHoldRow>> {
+    return this.pmScannerFeed('/v1/pm-scanner/low-hold', params);
+  }
+
+  /** GET /v1/pm-scanner/best-odds: every admitted ask per selection, ranked best price first.
+   *  Open to every plan. */
+  async fetchPmScannerBestOdds(
+    params: PmScannerBestOddsParams = {},
+  ): Promise<PmScannerPage<PmScannerBestOddsRow>> {
+    return this.pmScannerFeed('/v1/pm-scanner/best-odds', params);
+  }
+
+  /** GET /v1/pm-scanner/line-movements: recent main-line and venue price changes. Open to every
+   *  plan. */
+  async fetchPmScannerLineMovements(
+    params: PmScannerLineMovementsParams = {},
+  ): Promise<PmScannerPage<PmScannerLineMovementRow>> {
+    return this.pmScannerFeed('/v1/pm-scanner/line-movements', params);
+  }
+
+  /** GET /v1/traders/smart-money — ranked cross-venue scored-trade feed. */
+  async fetchSmartMoney(params: SmartMoneyParams = {}): Promise<PageOf<SmartMoneyRow>> {
+    return unwrapList(
+      await this.http.request<SmartMoneyRow[]>('GET', '/v1/traders/smart-money', {
+        query: params,
+      }),
+    );
+  }
+
+  /** GET /v1/traders/leaderboard?by=score — merged venue-tagged score ranking. */
+  async fetchTopTraders(params: TopTradersParams = {}): Promise<PageOf<LeaderboardRow>> {
+    return unwrapList(
+      await this.http.request<LeaderboardRow[]>('GET', '/v1/traders/leaderboard', {
+        query: { ...params, by: 'score' },
+      }),
+    );
+  }
+
+  /** GET /v1/history/books/events — the immutable order-book capture tape for one outcome:
+   *  the rows UNDERNEATH a snapshot series. `since` and `until` are both required, and the
+   *  cursor continues the tape strictly after the last returned `(ts, seq)` key, so a page
+   *  never re-reads or skips a row. An empty FIRST page is a `404 MARKET_NOT_FOUND`; an empty
+   *  page behind a cursor is simply the end.
+   *  `gap` rows are the point: capture discontinuities are recorded rather than papered over. */
+  async fetchBookEvents(params: BookEventsParams): Promise<PageOf<BookEvent>> {
+    const response = await this.http.request<BookEvent[], BookEventsMeta>(
+      'GET',
+      '/v1/history/books/events',
+      { query: params },
+    );
+    const page = response.data as PageOf<BookEvent>;
+    if (response.meta !== undefined) page.meta = response.meta;
+    // This route names its cursor `meta.cursor`, so unwrapList would leave `nextCursor`
+    // unset on a page that actually has one. Lifted here so `if (page.nextCursor)` reads
+    // the same way it does on every other paged verb in this client.
+    if (response.meta?.cursor !== undefined) page.nextCursor = response.meta.cursor;
+    return page;
+  }
+
+  /** GET /v1/history/replay — ONE NDJSON page of the tape for a single outcome: top-of-book
+   *  ticks, printed trades, or stored candles. Returns the page's rows, its `next` cursor
+   *  (null on the last page) and the row count the page declared. Pro plan and above;
+   *  a Free or Builder key gets 403 PLAN_REQUIRED. Each page is metered as one history read. */
+  historyReplay<K extends ReplayKind>(
+    params: HistoryReplayParams<K>,
+  ): Promise<HistoryReplayPage<ReplayRowFor<K>>> {
+    return replayPage(this.replayTransport(), params);
+  }
+
+  /** GET /v1/history/replay — every page of the window, following each page's cursor until
+   *  the server says there is no next one. ONE kind per walk (three keysets cannot share a
+   *  cursor); merge kinds client-side. Abandoning the iterator stops the walk. */
+  historyReplayPages<K extends ReplayKind>(
+    params: HistoryReplayParams<K>,
+  ): AsyncGenerator<HistoryReplayPage<ReplayRowFor<K>>, void, undefined> {
+    return replayPageWalk(this.replayTransport(), params);
+  }
+
+  /** The replay path's transport: the same base URL, key, injected fetch and User-Agent as
+   *  `http`. */
+  private replayTransport(): HistoryReplayTransport {
+    return {
+      baseUrl: this.baseUrl,
+      apiKey: this.#apiKey,
+      fetch: this.fetchFn,
+      userAgent: this.userAgent,
+    };
+  }
+
+  /** @deprecated Use `client.router.fetchEventMatches` instead. */
+  fetchEventMatches(params: EventMatchesParams = {}): Promise<PageOf<EventMatchResult>> {
+    return this.router.fetchEventMatches(params);
+  }
+
+  /** POST /v1/mappings — bulk (venue, marketId) → canonical marketPk/clusterId/status
+   *  lookup, for correlating WebSocket frames with catalog identity (Wave B). Unknown
+   *  or sandbox-venue pairs resolve with marketPk/clusterId/status all null. */
+  async fetchMappings(pairs: MappingPair[]): Promise<MappingResult[]> {
+    return (await this.http.request<MappingResult[]>('POST', '/v1/mappings', { body: { pairs } }))
+      .data;
+  }
+
+  /** GET /v1/venues/metrics — latest source-qualified venue size metrics. Send `from` or `to`
+   *  to add one row per venue per UTC day (at most 366 days); a day with no stored value is
+   *  null with `reason: 'no_stored_value'`. */
+  async fetchVenueMetrics(params: FetchVenueMetricsParams = {}): Promise<VenueMetricsResponse> {
+    return (
+      await this.http.request<VenueMetricsResponse>('GET', '/v1/venues/metrics', {
+        query: params,
+      })
+    ).data;
+  }
+
+  /** GET /v1/usage — the CALLING account's credit balance, this period's totals, and one
+   *  page of its credit ledger. The verified key supplies the account, so no tenant can be
+   *  selected; only the LEDGER is paged, and `balance`/`period` describe the whole period on
+   *  every page. Read `effect`, not `delta`, to reconcile spend: an execution billing marker
+   *  stores `delta: 0` because the trade already moved the balance directly.
+   *  Needs the `read` scope and costs 1 credit. */
+  async fetchUsage(params: UsageParams = {}): Promise<UsageSnapshot> {
+    const response = await this.http.request<Omit<UsageSnapshot, 'hasMore' | 'nextCursor'>>(
+      'GET',
+      '/v1/usage',
+      { query: params },
+    );
+    // The route reports the ledger's page beside `data` rather than inside it; lifted onto
+    // the snapshot so a caller walks the ledger without unpacking a second envelope.
+    const snapshot: UsageSnapshot = { ...response.data, hasMore: response.page?.hasMore === true };
+    const next = response.nextCursor ?? response.page?.nextCursor;
+    if (typeof next === 'string') snapshot.nextCursor = next;
+    return snapshot;
+  }
+
+  /** POST /v1/sql — enterprise read-only SQL. Requires an API key with the `sql` scope. */
+  async executeSql(params: ExecuteSqlParams): Promise<SqlResult> {
+    return (await this.http.request<SqlResult>('POST', '/v1/sql', { body: params })).data;
+  }
+
+  /**
+   * Stream a Data Feeds reference ticker with watchTicker semantics over the hosted
+   * WebSocket: Binance spot ('binance', real socket) or Chainlink oracle ('chainlink',
+   * poll-backed — each frame discloses sourceMetadata.transport). Authenticates over
+   * the SAFE first-frame handshake ({op:'auth'}), never a ?apiKey= URL. Returns a
+   * close function that unsubscribes and closes the socket.
+   *
+   *   const close = client.watchFeedTicker(
+   *     { feed: 'binance', symbol: 'BTC/USDT' },
+   *     (ticker) => console.log(ticker.last),
+   *     { onError: (e) => console.error(e.code, e.message), onClose: () => reconnect() },
+   *   );
+   *   // later: close();
+   */
+  watchFeedTicker(
+    params: WatchFeedTickerParams,
+    onTicker?: (ticker: FeedTicker) => void,
+    options: WatchStreamOptions = {},
+  ): () => void {
+    const Ctor =
+      this.webSocketCtor ?? (globalThis as { WebSocket?: WebSocketCtor }).WebSocket ?? undefined;
+    if (!Ctor) {
+      throw new PredictefyError({
+        status: 0,
+        code: 'NO_WEBSOCKET',
+        message:
+          'no WebSocket implementation found — pass options.webSocket (Node <22 / custom runtime)',
+        retryable: false,
+      });
+    }
+    this.requireStreamAuth();
+    const { feed, symbol } = params;
+    const ws = new Ctor(this.streamUrl);
+    // This path builds its own socket, so it attaches the lifecycle listeners itself.
+    const { disposed, dispose } = attachStreamLifecycle(ws, options);
+
+    ws.addEventListener('open', () => {
+      // First-frame auth (header auth is unavailable to a browser WebSocket); the URL
+      // never carries the key (it would leak into proxy/observability logs).
+      if (this.#apiKey) ws.send(JSON.stringify({ op: 'auth', apiKey: this.#apiKey }));
+      ws.send(JSON.stringify({ op: 'subscribeFeedTicker', feed, symbol }));
+    });
+
+    ws.addEventListener('message', (event) => {
+      if (disposed() || !event || typeof event.data !== 'string') return;
+      let msg: unknown;
+      try {
+        msg = JSON.parse(event.data);
+      } catch {
+        return; // ignore non-JSON frames
+      }
+      const m = msg as { type?: string; feed?: string; symbol?: string; data?: FeedTicker };
+      if (m.type === 'feedTicker' && m.feed === feed && m.symbol === symbol && m.data) {
+        onTicker?.(m.data);
+        return;
+      }
+      // A NOT_SUPPORTED/PLAN_UPGRADE_REQUIRED frame leaves the socket open and the
+      // ticker silent — forward it instead of dropping it.
+      const error = parseStreamErrorFrame(event);
+      if (error) options.onError?.(error);
+    });
+
+    return () => {
+      dispose();
+      try {
+        ws.send(JSON.stringify({ op: 'unsubscribeFeedTicker', feed, symbol }));
+      } catch {
+        /* socket already closing */
+      }
+      try {
+        ws.close();
+      } catch {
+        /* already closed */
+      }
+    };
+  }
+
+  /** The hosted stream authenticates on the FIRST frame and closes an unauthenticated
+   *  socket with 4001, so opening one without a key is always a doomed socket the
+   *  caller never hears about. Refuse before constructing it. */
+  private requireStreamAuth(): void {
+    if (this.#apiKey && this.#apiKey.trim().length > 0) return;
+    throw new PredictefyError({
+      status: 0,
+      code: 'STREAM_AUTH_REQUIRED',
+      message:
+        'the hosted stream requires an API key — pass options.apiKey or set PREDICTEFY_API_KEY',
+      retryable: false,
+    });
+  }
+
+  /** Open a socket to the hosted stream origin and, on 'open', send the SAFE
+   *  first-frame auth handshake ({op:'auth'}, never a ?apiKey= URL) followed by
+   *  the given subscribe frame(s). Shared by the order-book streaming helpers.
+   *  Throws NO_WEBSOCKET when no WebSocket implementation is available and
+   *  STREAM_AUTH_REQUIRED when no API key is configured. */
+  private openStream(
+    subscribeFrame: Record<string, unknown> | Array<Record<string, unknown>>,
+    options: WatchStreamOptions = {},
+  ): StreamHandle {
+    const Ctor =
+      this.webSocketCtor ?? (globalThis as { WebSocket?: WebSocketCtor }).WebSocket ?? undefined;
+    if (!Ctor) {
+      throw new PredictefyError({
+        status: 0,
+        code: 'NO_WEBSOCKET',
+        message:
+          'no WebSocket implementation found — pass options.webSocket (Node <22 / custom runtime)',
+        retryable: false,
+      });
+    }
+    this.requireStreamAuth();
+    const ws = new Ctor(this.streamUrl);
+    const handle = attachStreamLifecycle(ws, options);
+    const frames = Array.isArray(subscribeFrame) ? subscribeFrame : [subscribeFrame];
+    ws.addEventListener('open', () => {
+      if (this.#apiKey) ws.send(JSON.stringify({ op: 'auth', apiKey: this.#apiKey }));
+      for (const frame of frames) ws.send(JSON.stringify(frame));
+    });
+    return handle;
+  }
+
+  /**
+   * Stream ONE market's live order book with watchOrderBook semantics over the
+   * hosted WebSocket. Keyless venues stream today (Polymarket, Hyperliquid);
+   * venues needing venue credentials answer a NOT_SUPPORTED frame, which reaches
+   * `options.onError` — without it the callback simply never fires. Every frame is
+   * a FULL book. Returns a close() that unsubscribes and closes the socket.
+   *
+   *   const close = client.watchOrderBook(
+   *     { venue: 'polymarket', marketId: '0xabc…' },
+   *     ({ book }) => console.log(book.bids[0], book.asks[0]),
+   *     { onError: (e) => console.error(e.code, e.message), onClose: () => reconnect() },
+   *   );
+   *   // later: close();
+   */
+  watchOrderBook(
+    params: WatchOrderBookParams,
+    onBook?: (update: OrderBookUpdate) => void,
+    options: WatchStreamOptions = {},
+  ): () => void {
+    const { venue, marketId } = params;
+    const { ws, disposed, dispose } = this.openStream(
+      { op: 'subscribe', channel: 'orderbook', venue, marketId },
+      options,
+    );
+
+    ws.addEventListener('message', (event) => {
+      if (disposed()) return;
+      const update = parseBookFrame(event, venue, marketId);
+      if (update) {
+        onBook?.(update);
+        return;
+      }
+      // A NOT_SUPPORTED denial is otherwise indistinguishable from a quiet market.
+      const error = parseStreamErrorFrame(event);
+      if (error) options.onError?.(error);
+    });
+
+    return () => {
+      dispose();
+      try {
+        ws.send(JSON.stringify({ op: 'unsubscribe', channel: 'orderbook', venue, marketId }));
+      } catch {
+        /* socket already closing */
+      }
+      try {
+        ws.close();
+      } catch {
+        /* already closed */
+      }
+    };
+  }
+
+  /**
+   * Stream MANY order books for one venue over ONE hosted WebSocket. The stream
+   * server accepts at most 50 subscriptions per connection.
+   */
+  watchOrderBooks(
+    params: WatchOrderBooksParams,
+    onBook?: (update: OrderBookUpdate) => void,
+    options: WatchStreamOptions = {},
+  ): () => void {
+    const { venue, marketIds } = params;
+    if (marketIds.length === 0) {
+      throw new PredictefyError({
+        status: 0,
+        code: 'STREAM_EMPTY_SUBSCRIPTION',
+        message: 'watchOrderBooks requires at least one marketId',
+        retryable: false,
+      });
+    }
+    if (marketIds.length > STREAM_MAX_SUBS_PER_CONN) {
+      throw new PredictefyError({
+        status: 0,
+        code: 'STREAM_SUBSCRIPTION_LIMIT_EXCEEDED',
+        message: `watchOrderBooks supports at most STREAM_MAX_SUBS_PER_CONN=${STREAM_MAX_SUBS_PER_CONN} marketIds per connection; got ${marketIds.length}`,
+        retryable: false,
+      });
+    }
+
+    const frames = marketIds.map((marketId) => ({
+      op: 'subscribe',
+      channel: 'orderbook',
+      venue,
+      marketId,
+    }));
+    const { ws, disposed, dispose } = this.openStream(frames, options);
+    const wanted = new Set(marketIds);
+
+    ws.addEventListener('message', (event) => {
+      if (disposed()) return;
+      const update = parseBookFrame(event, venue);
+      if (update) {
+        if (wanted.has(update.marketId)) onBook?.(update);
+        return;
+      }
+      // A NOT_SUPPORTED denial is otherwise indistinguishable from a quiet market.
+      const error = parseStreamErrorFrame(event);
+      if (error) options.onError?.(error);
+    });
+
+    return () => {
+      dispose();
+      for (const marketId of marketIds) {
+        try {
+          ws.send(JSON.stringify({ op: 'unsubscribe', channel: 'orderbook', venue, marketId }));
+        } catch {
+          /* socket already closing */
+        }
+      }
+      try {
+        ws.close();
+      } catch {
+        /* already closed */
+      }
+    };
+  }
+
+  /**
+   * Stream a venue-wide order-book feed with watchAllOrderBooks semantics.
+   * Served today by 'polymarket-mux' and 'hyperliquid' over real
+   * multiplexed/shared venue sockets; no hidden per-market polling is used.
+   * Venues without a venue-wide stream answer NOT_SUPPORTED, which reaches
+   * `options.onError` — without it the callback never fires. Each frame carries its
+   * own marketId. Returns a close() that unsubscribes and closes the socket.
+   *
+   *   const close = client.watchAllOrderBooks(
+   *     { venue: 'polymarket-mux' },
+   *     ({ marketId, book }) => console.log(marketId, book.asks[0]),
+   *   );
+   */
+  watchAllOrderBooks(
+    params: WatchAllOrderBooksParams,
+    onBook?: (update: OrderBookUpdate) => void,
+    options: WatchStreamOptions = {},
+  ): () => void {
+    const venues = (params.venues ?? [params.venue]).filter(
+      (venue): venue is string => typeof venue === 'string' && venue.length > 0,
+    );
+    if (venues.length === 0) {
+      throw new PredictefyError({
+        status: 0,
+        code: 'STREAM_EMPTY_SUBSCRIPTION',
+        message: 'watchAllOrderBooks requires at least one venue',
+        retryable: false,
+      });
+    }
+    if (venues.length > STREAM_MAX_SUBS_PER_CONN) {
+      throw new PredictefyError({
+        status: 0,
+        code: 'STREAM_SUBSCRIPTION_LIMIT_EXCEEDED',
+        message: `watchAllOrderBooks supports at most STREAM_MAX_SUBS_PER_CONN=${STREAM_MAX_SUBS_PER_CONN} venues per connection; got ${venues.length}`,
+        retryable: false,
+      });
+    }
+
+    const frames = venues.map((venue) => ({ op: 'subscribeAll', channel: 'orderbook', venue }));
+    const { ws, disposed, dispose } = this.openStream(frames, options);
+    const wanted = new Set(venues);
+
+    ws.addEventListener('message', (event) => {
+      if (disposed()) return;
+      const update = parseAnyBookFrame(event);
+      if (update) {
+        if (wanted.has(update.venue)) onBook?.(update);
+        return;
+      }
+      // A NOT_SUPPORTED denial is otherwise indistinguishable from a quiet market.
+      const error = parseStreamErrorFrame(event);
+      if (error) options.onError?.(error);
+    });
+
+    return () => {
+      dispose();
+      for (const venue of venues) {
+        try {
+          ws.send(JSON.stringify({ op: 'unsubscribeAll', channel: 'orderbook', venue }));
+        } catch {
+          /* socket already closing */
+        }
+      }
+      try {
+        ws.close();
+      } catch {
+        /* already closed */
+      }
+    };
+  }
+
+  /**
+   * Stream ONE market's live trade tape with watchTrades semantics over the hosted
+   * WebSocket. Rain, XO, and PRED are chain-scan-backed rather than native and
+   * their subscribed ack discloses provenance, cadence, and completeness. Unsupported
+   * venues answer NOT_SUPPORTED, which reaches `options.onError`. Returns a close()
+   * that unsubscribes and closes the socket.
+   *
+   *   const close = client.watchTrades(
+   *     { venue: 'sxbet', marketId: 'M1' },
+   *     ({ trade }) => console.log(trade.type, trade.price, trade.shares),
+   *   );
+   *   // later: close();
+   *
+   * Polymarket Pro+ callers can follow the mempool lifecycle (800 credits per
+   * connection-minute). Pending fills are public-mempool observations, not guaranteed;
+   * Predictefy never acts on them. Confirmation or drop retains the same trade id and
+   * transactionHash. Use 'all' for native frames plus pending and dropped frames.
+   *
+   *   const closePending = client.watchTrades(
+   *     { venue: 'polymarket', marketId: 'tok-1', status: 'pending' },
+   *     ({ trade, status }) => console.log(trade.id, status),
+   *   );
+   *   // later: closePending();
+   */
+  watchTrades(
+    params: WatchTradesParams,
+    onTrade?: (update: TradeUpdate) => void,
+    options: WatchStreamOptions = {},
+  ): () => void {
+    const { venue, marketId } = params;
+    const { ws, disposed, dispose } = this.openStream(
+      {
+        op: 'subscribe',
+        channel: 'trades',
+        venue,
+        marketId,
+        // Older servers reject unknown keys, so only non-default statuses send filters.
+        ...(params.status === 'all' || params.status === 'pending'
+          ? { filters: { status: params.status } }
+          : {}),
+      },
+      options,
+    );
+
+    ws.addEventListener('message', (event) => {
+      if (disposed()) return;
+      const update = parseTradeFrame(event, venue, marketId);
+      if (update) {
+        onTrade?.(update);
+        return;
+      }
+      // A NOT_SUPPORTED denial is otherwise indistinguishable from a quiet tape.
+      const error = parseStreamErrorFrame(event);
+      if (error) options.onError?.(error);
+    });
+
+    return () => {
+      dispose();
+      try {
+        ws.send(JSON.stringify({ op: 'unsubscribe', channel: 'trades', venue, marketId }));
+      } catch {
+        /* socket already closing */
+      }
+      try {
+        ws.close();
+      } catch {
+        /* already closed */
+      }
+    };
+  }
+
+  /**
+   * Stream ONE market's live option PRICES with watchPrices semantics over the hosted
+   * WebSocket. Served by venues that relay option-price frames rather than order
+   * books ('rain' today, keyed by the on-chain market contract address); venues
+   * without one answer a NOT_SUPPORTED frame, which reaches `options.onError` —
+   * without it the callback never fires. Each frame is a full set of the market's
+   * option prices. Returns a close() that unsubscribes and closes the socket.
+   *
+   *   const close = client.watchPrices(
+   *     { venue: 'rain', marketId: 'mkt-123', marketAddress: '0xabc…' },
+   *     ({ frame }) => console.log(frame.prices.map((p) => p.price01)),
+   *   );
+   *   // later: close();
+   */
+  watchPrices(
+    params: WatchPricesParams,
+    onPrice?: (update: PriceUpdate) => void,
+    options: WatchStreamOptions = {},
+  ): () => void {
+    const { venue, marketId, marketAddress } = params;
+    const { ws, disposed, dispose } = this.openStream(
+      { op: 'subscribePrice', venue, marketId, marketAddress },
+      options,
+    );
+
+    ws.addEventListener('message', (event) => {
+      if (disposed()) return;
+      const update = parsePriceFrame(event, venue, marketId);
+      if (update) {
+        onPrice?.(update);
+        return;
+      }
+      // A NOT_SUPPORTED denial is otherwise indistinguishable from a quiet market.
+      const error = parseStreamErrorFrame(event);
+      if (error) options.onError?.(error);
+    });
+
+    return () => {
+      dispose();
+      try {
+        ws.send(JSON.stringify({ op: 'unsubscribePrice', venue, marketId, marketAddress }));
+      } catch {
+        /* socket already closing */
+      }
+      try {
+        ws.close();
+      } catch {
+        /* already closed */
+      }
+    };
+  }
+
+  /**
+   * Stream the CROSS-VENUE executable-arbitrage surface over the hosted WebSocket —
+   * the streaming twin of fetchArbitrage. The SDK reassembles snapshot chunks and
+   * applies deltas by clusterId, so every callback still receives the WHOLE current
+   * surface. Indicative rows retain the evidence behind their label.
+   *
+   * HONEST CADENCE: this is a shared server-side recompute, NOT a tick-by-tick feed.
+   * `frame.intervalMs` is the publish cadence of the stream; rows are repriced once per pricing
+   * pass, which takes tens of seconds to a few minutes. A frame is sent only when the surface
+   * changed, plus a heartbeat at least every `frame.heartbeatMs` — the delivered
+   * bound the server computed, so a healthy publisher is never quieter than that.
+   *
+   * PASS `options.onError` FOR ANY LONG-LIVED WATCHER. Requires a plan entitling the
+   * 'arbitrage' feature, and the entitlement is re-checked while the socket is open,
+   * so a denial or a mid-stream revocation arrives as a PLAN_UPGRADE_REQUIRED error
+   * frame on a socket that stays open. Without the callback that is indistinguishable
+   * from a quiet market. Deployments without the publisher answer NOT_SUPPORTED the
+   * same way. Transport drops and heartbeat silence reconnect automatically; pass
+   * `onResync` to observe replacement subscriptions and sequence gaps. After a sequence gap,
+   * the SDK ignores deltas until it applies a complete snapshot. `onStalenessChange`
+   * independently reports a frozen `publishedAt` without touching the socket.
+   *
+   *   const close = client.watchArbitrage(
+   *     ({ rows, seq, kind }) => {
+   *       for (const row of rows) console.log(seq, kind, row.label, row.netEdge);
+   *     },
+   *     { onError: (e) => console.error(e.code, e.message) },
+   *   );
+   *   // later: close();
+   */
+  watchArbitrage(
+    onUpdate?: (update: ArbitrageUpdate) => void,
+    options: WatchArbitrageOptions = {},
+  ): () => void {
+    const validReconnectNumber = (
+      value: number | undefined,
+      fallback: number,
+      minimum: number,
+    ): number =>
+      value !== undefined && Number.isFinite(value) && value >= minimum ? value : fallback;
+
+    // Defaults favor quick recovery without hammering the hosted stream.
+    const maxRetries = Math.floor(validReconnectNumber(options.reconnect?.maxRetries, 5, 0));
+    const initialBackoffMs = validReconnectNumber(options.reconnect?.initialBackoffMs, 500, 0);
+    const maxBackoffMs = validReconnectNumber(options.reconnect?.maxBackoffMs, 30_000, 0);
+    const heartbeatTimeoutMs = validReconnectNumber(
+      options.reconnect?.heartbeatTimeoutMs,
+      60_000,
+      1,
+    );
+    const staleAfterMs = validReconnectNumber(options.staleness?.staleAfterMs, 90_000, 1);
+
+    type ArbitrageConnection = {
+      handle: StreamHandle;
+      onMessage: (event?: { data?: unknown }) => void;
+    };
+
+    type PendingLogicalArbitrageFrame = {
+      seq: number;
+      kind: StreamArbitrageV2Frame['kind'];
+      n: number;
+      first: StreamArbitrageV2Frame;
+      parts: Map<number, StreamArbitrageV2Frame>;
+    };
+
+    let disposed = false;
+    let terminalReported = false;
+    let reconnectAttempts = 0;
+    let latestPublishedAt: string | undefined;
+    let latestPublishedAtMs: number | undefined;
+    let contentStale = false;
+    let current: ArbitrageConnection | undefined;
+    let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+    let heartbeatTimer: ReturnType<typeof setTimeout> | undefined;
+    let stalenessTimer: ReturnType<typeof setTimeout> | undefined;
+    let rowsByCluster = new Map<string, ArbitrageAssessment>();
+    let lastSeq: number | undefined;
+    let awaitingSnapshot = false;
+    let pendingLogical: PendingLogicalArbitrageFrame | undefined;
+
+    const sameLogicalEnvelope = (
+      left: StreamArbitrageV2Frame,
+      right: StreamArbitrageV2Frame,
+    ): boolean =>
+      left.seq === right.seq &&
+      left.kind === right.kind &&
+      left.computedAt === right.computedAt &&
+      left.publishedAt === right.publishedAt &&
+      left.intervalMs === right.intervalMs &&
+      left.heartbeatMs === right.heartbeatMs &&
+      left.contracts === right.contracts &&
+      left.limit === right.limit &&
+      left.part.n === right.part.n;
+
+    const collectLogicalFrame = (
+      frame: StreamArbitrageV2Frame,
+    ): StreamArbitrageV2Frame[] | undefined => {
+      if (lastSeq !== undefined && frame.seq <= lastSeq) return undefined;
+      if (pendingLogical !== undefined && frame.seq < pendingLogical.seq) return undefined;
+      if (
+        pendingLogical === undefined ||
+        pendingLogical.seq !== frame.seq ||
+        pendingLogical.kind !== frame.kind
+      ) {
+        pendingLogical = {
+          seq: frame.seq,
+          kind: frame.kind,
+          n: frame.part.n,
+          first: frame,
+          parts: new Map(),
+        };
+      } else if (!sameLogicalEnvelope(pendingLogical.first, frame)) {
+        pendingLogical = undefined;
+        return undefined;
+      }
+
+      const existing = pendingLogical.parts.get(frame.part.i);
+      if (existing !== undefined && JSON.stringify(existing) !== JSON.stringify(frame)) {
+        pendingLogical = undefined;
+        return undefined;
+      }
+      pendingLogical.parts.set(frame.part.i, frame);
+      if (pendingLogical.parts.size !== pendingLogical.n) return undefined;
+
+      const parts = Array.from({ length: pendingLogical.n }, (_, index) =>
+        pendingLogical?.parts.get(index + 1),
+      );
+      pendingLogical = undefined;
+      return parts.every((part): part is StreamArbitrageV2Frame => part !== undefined)
+        ? parts
+        : undefined;
+    };
+
+    const emitSurface = (source: StreamArbitrageV2Frame, rows: ArbitrageAssessment[]): void => {
+      onUpdate?.({
+        rows,
+        seq: source.seq,
+        kind: source.kind,
+        frame: reconstructedArbitrageFrame(source, rows),
+      });
+    };
+
+    const applyLogicalFrame = (parts: StreamArbitrageV2Frame[]): void => {
+      const first = parts[0];
+      if (first === undefined) return;
+      if (lastSeq !== undefined && first.seq !== lastSeq + 1 && !awaitingSnapshot) {
+        awaitingSnapshot = true;
+        options.onResync?.({
+          reason: 'sequence-gap',
+          expectedSeq: lastSeq + 1,
+          receivedSeq: first.seq,
+        });
+      }
+
+      if (first.kind === 'snapshot') {
+        const snapshots = parts.filter(
+          (part): part is StreamArbitrageSnapshotFrame => part.kind === 'snapshot',
+        );
+        const rows = snapshots.flatMap((part) => part.rows);
+        const ids = rows.map((row) => row.clusterId);
+        if (snapshots.length !== parts.length || rows.length !== first.limit) return;
+        if (new Set(ids).size !== ids.length) return;
+        rowsByCluster = new Map(rows.map((row) => [row.clusterId, row]));
+        lastSeq = first.seq;
+        awaitingSnapshot = false;
+        emitSurface(first, rows);
+        return;
+      }
+
+      if (awaitingSnapshot || lastSeq === undefined) return;
+      const deltas = parts.filter(
+        (part): part is StreamArbitrageDeltaFrame => part.kind === 'delta',
+      );
+      if (deltas.length !== parts.length) return;
+      const next = new Map(rowsByCluster);
+      for (const clusterId of deltas.flatMap((part) => part.removes)) next.delete(clusterId);
+      for (const row of deltas.flatMap((part) => part.upserts)) next.set(row.clusterId, row);
+      if (next.size !== first.limit) {
+        awaitingSnapshot = true;
+        return;
+      }
+      rowsByCluster = next;
+      lastSeq = first.seq;
+      emitSurface(first, [...rowsByCluster.values()]);
+    };
+
+    const unrefTimer = (timer: ReturnType<typeof setTimeout>): void => {
+      (timer as { unref?: () => void }).unref?.();
+    };
+
+    const clearReconnectTimer = (): void => {
+      if (reconnectTimer === undefined) return;
+      clearTimeout(reconnectTimer);
+      reconnectTimer = undefined;
+    };
+
+    const clearHeartbeatTimer = (): void => {
+      if (heartbeatTimer === undefined) return;
+      clearTimeout(heartbeatTimer);
+      heartbeatTimer = undefined;
+    };
+
+    const clearStalenessTimer = (): void => {
+      if (stalenessTimer === undefined) return;
+      clearTimeout(stalenessTimer);
+      stalenessTimer = undefined;
+    };
+
+    const reportExhaustion = (): void => {
+      if (disposed || terminalReported) return;
+      terminalReported = true;
+      clearReconnectTimer();
+      clearHeartbeatTimer();
+      options.onError?.({
+        type: 'error',
+        code: 'STREAM_RECONNECT_EXHAUSTED',
+        message: `watchArbitrage exhausted ${maxRetries} reconnect attempts`,
+        channel: 'arbitrage',
+      });
+    };
+
+    const retireConnection = (connection: ArbitrageConnection): boolean => {
+      if (current !== connection) return false;
+      clearHeartbeatTimer();
+      connection.handle.dispose();
+      connection.handle.ws.removeEventListener?.('message', connection.onMessage);
+      current = undefined;
+      return true;
+    };
+
+    const scheduleReconnect = (): void => {
+      if (disposed || terminalReported || reconnectTimer !== undefined) return;
+      if (reconnectAttempts >= maxRetries) {
+        reportExhaustion();
+        return;
+      }
+
+      reconnectAttempts += 1;
+      const exponentialCap = initialBackoffMs * 2 ** (reconnectAttempts - 1);
+      const delayMs = Math.random() * Math.min(maxBackoffMs, exponentialCap);
+      const timer = setTimeout(() => {
+        reconnectTimer = undefined;
+        if (disposed || terminalReported) return;
+        try {
+          connect(true);
+        } catch {
+          // A replacement that cannot be constructed consumes this attempt too.
+          scheduleReconnect();
+        }
+      }, delayMs);
+      reconnectTimer = timer;
+      unrefTimer(timer);
+    };
+
+    const disconnect = (connection: ArbitrageConnection, forceClose: boolean): void => {
+      if (disposed || !retireConnection(connection)) return;
+      if (forceClose) {
+        try {
+          connection.handle.ws.close();
+        } catch {
+          /* stale socket already closed */
+        }
+      }
+      scheduleReconnect();
+    };
+
+    const armHeartbeat = (connection: ArbitrageConnection): void => {
+      clearHeartbeatTimer();
+      const timer = setTimeout(() => disconnect(connection, true), heartbeatTimeoutMs);
+      heartbeatTimer = timer;
+      unrefTimer(timer);
+    };
+
+    const armStaleness = (publishedAt: string, publishedAtMs: number): void => {
+      clearStalenessTimer();
+      const delayMs = Math.max(0, publishedAtMs + staleAfterMs - Date.now());
+      const timer = setTimeout(() => {
+        stalenessTimer = undefined;
+        if (
+          disposed ||
+          contentStale ||
+          latestPublishedAt !== publishedAt ||
+          latestPublishedAtMs !== publishedAtMs
+        ) {
+          return;
+        }
+        contentStale = true;
+        options.onStalenessChange?.({
+          status: 'stale',
+          ageMs: Math.max(0, Date.now() - publishedAtMs),
+          publishedAt,
+        });
+      }, delayMs);
+      stalenessTimer = timer;
+      unrefTimer(timer);
+    };
+
+    const observePublishedAt = (publishedAt: string): void => {
+      const publishedAtMs = Date.parse(publishedAt);
+      if (!Number.isFinite(publishedAtMs)) return;
+      if (latestPublishedAtMs !== undefined && publishedAtMs <= latestPublishedAtMs) return;
+
+      const recovered = contentStale;
+      latestPublishedAt = publishedAt;
+      latestPublishedAtMs = publishedAtMs;
+      contentStale = false;
+      armStaleness(publishedAt, publishedAtMs);
+      if (recovered) options.onStalenessChange?.({ status: 'recovered', publishedAt });
+    };
+
+    const connect = (isReconnect: boolean): void => {
+      if (isReconnect) {
+        // 2026-11-17 (AW121 6): A replacement snapshot can reuse or restart the sequence.
+        pendingLogical = undefined;
+        lastSeq = undefined;
+        awaitingSnapshot = true;
+      }
+      const handle = this.openStream(
+        {
+          op: 'subscribeArbitrage',
+          executableOnly: options.executableOnly,
+          venues: options.venues,
+          minEdge: options.minEdge,
+        },
+        options,
+      );
+      const onMessage = (event?: { data?: unknown }): void => {
+        // Every received frame proves transport liveness and restores the retry budget.
+        if (disposed || current !== connection) return;
+        reconnectAttempts = 0;
+        armHeartbeat(connection);
+        const parsed = parseArbitrageFrame(event);
+        if (parsed) {
+          observePublishedAt(parsed.frame.publishedAt);
+          if (parsed.version === 'legacy') {
+            pendingLogical = undefined;
+            lastSeq = undefined;
+            awaitingSnapshot = false;
+            rowsByCluster = new Map(parsed.frame.rows.map((row) => [row.clusterId, row]));
+            onUpdate?.({
+              rows: parsed.frame.rows,
+              seq: null,
+              kind: 'snapshot',
+              frame: parsed.frame,
+            });
+          } else {
+            const parts = collectLogicalFrame(parsed.frame);
+            if (parts) applyLogicalFrame(parts);
+          }
+          return;
+        }
+        const error = parseStreamErrorFrame(event);
+        if (error) options.onError?.(error);
+      };
+      const connection: ArbitrageConnection = { handle, onMessage };
+      current = connection;
+      handle.ws.addEventListener('message', onMessage);
+      handle.ws.addEventListener('close', () => disconnect(connection, false));
+
+      // Start immediately so a socket whose 'open' event never arrives also recovers.
+      armHeartbeat(connection);
+      let opened = false;
+      handle.ws.addEventListener('open', () => {
+        if (opened || disposed || current !== connection) return;
+        opened = true;
+        armHeartbeat(connection);
+        // openStream registered its auth+subscribe listener first, so resync is now safe.
+        if (isReconnect) options.onResync?.({ reason: 'reconnect' });
+      });
+    };
+
+    connect(false);
+
+    return () => {
+      if (disposed) return;
+      disposed = true;
+      clearReconnectTimer();
+      clearHeartbeatTimer();
+      clearStalenessTimer();
+      const connection = current;
+      if (!connection) return;
+      retireConnection(connection);
+      try {
+        connection.handle.ws.send(JSON.stringify({ op: 'unsubscribeArbitrage' }));
+      } catch {
+        /* socket already closing */
+      }
+      try {
+        connection.handle.ws.close();
+      } catch {
+        /* already closed */
+      }
+    };
+  }
+}

@@ -1,0 +1,45 @@
+{
+  "id": "013",
+  "rule": 3,
+  "name": "a buy on a locked book records the ASK side only",
+  "note": "A locked book quotes the same price on both sides. The lot ledger is keyed by book side and then by level price, so this buy — which consumed asks — must leave the bid lot at 0.50 untouched and ABSENT from the ledger. A port keyed by price alone writes one 0.50 entry that the next sell then reads as its own exhausted lot; vector 014 is that sell.",
+  "input": {
+    "venue": "sxbet",
+    "nowMs": 1757000001000,
+    "config": { "participationCap": 1 },
+    "order": { "side": "buy", "price": 0.5, "remaining": 100, "tif": "GTC", "resting": false },
+    "book": {
+      "tsRecv": 1757000000000,
+      "bids": [{ "price": 0.5, "size": 100 }],
+      "asks": [{ "price": 0.5, "size": 100 }]
+    }
+  },
+  "expected": {
+    "fills": [
+      {
+        "price": 0.5,
+        "size": 100,
+        "fee": 0,
+        "feeModel": "verified",
+        "liquidity": "taker",
+        "rule": "marketable_walk",
+        "bookTs": 1757000000000
+      }
+    ],
+    "filledSize": 100,
+    "remaining": 0,
+    "disposition": "filled",
+    "consumed": { "ask": [[0.5, 100]] },
+    "duplicateLevelsDropped": 0,
+    "orderFee": {
+      "perFillFee": 0,
+      "orderMinimum": 0,
+      "fixedFee": 0,
+      "orderLevelDue": true,
+      "total": 0,
+      "feeModel": "verified",
+      "denomination": "cash",
+      "evidence": "verified"
+    }
+  }
+}

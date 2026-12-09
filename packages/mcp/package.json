@@ -1,0 +1,50 @@
+{
+  "name": "@predictefy/mcp",
+  "version": "1.0.0-beta.15",
+  "description": "Guardrailed Model Context Protocol server for Predictefy. Read and intelligence tools by default; trade tools require separate explicit arming.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "predictefy-mcp": "./dist/cli.js"
+  },
+  "engines": {
+    "node": ">=20.19 <21 || >=22.12"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.json",
+    "test": "NODE_OPTIONS=--experimental-vm-modules jest",
+    "prepublishOnly": "npm run build"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.31.0",
+    "@predictefy/sdk": "workspace:*",
+    "zod": "^4.6.6"
+  },
+  "license": "MIT",
+  "homepage": "https://docs.predictefy.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Predictefy/predictefy-sdk.git",
+    "directory": "packages/mcp"
+  },
+  "bugs": {
+    "url": "https://github.com/Predictefy/predictefy-sdk/issues",
+    "email": "support@predictefy.com"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

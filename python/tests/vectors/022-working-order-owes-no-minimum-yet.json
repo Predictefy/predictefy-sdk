@@ -1,0 +1,44 @@
+{
+  "id": "022",
+  "rule": 4,
+  "name": "a working order does not owe the minimum yet",
+  "note": "Opinion's $0.25 minimum is measured over what the ORDER fills, so it cannot be charged while the order is still filling. The default cap takes 25 of the 100 displayed and the order stays open, owing only the 1 percent on those 25 shares — $0.125. orderMinimum still reports $0.25 because that is a fact about the venue; orderLevelDue is what says it is not owed. A port that charges the minimum per evaluation bills $0.25 here and again on the next book.",
+  "input": {
+    "venue": "opinion",
+    "nowMs": 1757000001000,
+    "order": { "side": "buy", "price": 0.6, "remaining": 100, "tif": "GTC", "resting": false },
+    "book": {
+      "tsRecv": 1757000000000,
+      "bids": [],
+      "asks": [{ "price": 0.5, "size": 100 }]
+    }
+  },
+  "expected": {
+    "fills": [
+      {
+        "price": 0.5,
+        "size": 25,
+        "fee": 0.125,
+        "feeModel": "verified",
+        "liquidity": "taker",
+        "rule": "marketable_walk",
+        "bookTs": 1757000000000
+      }
+    ],
+    "filledSize": 25,
+    "remaining": 75,
+    "disposition": "open",
+    "consumed": { "ask": [[0.5, 25]] },
+    "duplicateLevelsDropped": 0,
+    "orderFee": {
+      "perFillFee": 0.125,
+      "orderMinimum": 0.25,
+      "fixedFee": 0,
+      "orderLevelDue": false,
+      "total": 0.125,
+      "feeModel": "verified",
+      "denomination": "cash",
+      "evidence": "estimated"
+    }
+  }
+}

@@ -1,0 +1,35 @@
+{
+  "id": "021",
+  "rule": 5,
+  "name": "a stale book leaves even an IOC open",
+  "note": "Rule 5's skip is the one outcome time in force does NOT govern: a book we could not read was never a chance to fill that the order declined, so an IOC waits for a fresher book instead of cancelling. Vector 009 is this input with a GTC, which a port that cancels stale IOC remainders still passes — this is the case that catches it, and a port that fills a stale book fails both. The book is 30001 ms old against the default 30000 ms budget; no config, because the default budget is part of what this proves.",
+  "input": {
+    "venue": "sxbet",
+    "nowMs": 1757000030001,
+    "order": { "side": "buy", "price": 0.6, "remaining": 100, "tif": "IOC", "resting": false },
+    "book": {
+      "tsRecv": 1757000000000,
+      "bids": [],
+      "asks": [{ "price": 0.5, "size": 100 }]
+    }
+  },
+  "expected": {
+    "fills": [],
+    "filledSize": 0,
+    "remaining": 100,
+    "disposition": "open",
+    "skipReason": "stale_book",
+    "consumed": {},
+    "duplicateLevelsDropped": 0,
+    "orderFee": {
+      "perFillFee": 0,
+      "orderMinimum": 0,
+      "fixedFee": 0,
+      "orderLevelDue": false,
+      "total": 0,
+      "feeModel": "verified",
+      "denomination": "cash",
+      "evidence": "verified"
+    }
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "id": "023",
+  "rule": 4,
+  "name": "a cancel that had fills owes the minimum, on what it filled",
+  "note": "Vector 022's order, one book later: the quote has moved to 0.70, so this IOC fills nothing more and cancels. The order DID fill 25 shares earlier — priorFills carries them and the $0.125 they were charged — so the cancel completes the order and opinion's minimum applies to what it filled: max($0.125, $0.25) = $0.25. The caller has already posted the $0.125, so what it owes now is total minus perFillFee. A port that measures the minimum against this evaluation alone sees no fills and charges nothing; one that ignores the lifecycle charges the minimum twice. Prior-fill evidence is explicitly estimated because those fills used the published ceiling; without that evidence the conservative order label would be unverified.",
+  "input": {
+    "venue": "opinion",
+    "nowMs": 1757000001000,
+    "priorFills": { "size": 25, "fees": 0.125, "evidence": "estimated" },
+    "order": { "side": "buy", "price": 0.6, "remaining": 75, "tif": "IOC", "resting": false },
+    "book": {
+      "tsRecv": 1757000000000,
+      "bids": [],
+      "asks": [{ "price": 0.7, "size": 100 }]
+    }
+  },
+  "expected": {
+    "fills": [],
+    "filledSize": 0,
+    "remaining": 75,
+    "disposition": "canceled",
+    "skipReason": "not_marketable",
+    "consumed": {},
+    "duplicateLevelsDropped": 0,
+    "orderFee": {
+      "perFillFee": 0.125,
+      "orderMinimum": 0.25,
+      "fixedFee": 0,
+      "orderLevelDue": true,
+      "total": 0.25,
+      "feeModel": "verified",
+      "denomination": "cash",
+      "evidence": "estimated"
+    }
+  }
+}

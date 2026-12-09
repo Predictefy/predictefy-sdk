@@ -1,0 +1,45 @@
+{
+  "id": "018",
+  "rule": 4,
+  "name": "a limitless sell is labelled, not charged the buy curve",
+  "note": "Limitless publishes a taker-BUY table valued in outcome tokens; its separate sell curve is modelled nowhere in this codebase. Charging the buy curve on a sell billed $0.60 of fee against $10 of proceeds here, and $3 against $1 in the case that found it. Both the fill and the order are a LABELLED zero instead. The mirror buy of the same 20 shares at $0.50 pays 3 percent in tokens, $0.60 — a port that zeroes both sides fails that half, and a port that prices both fails this one.",
+  "input": {
+    "venue": "limitless",
+    "nowMs": 1757000001000,
+    "config": { "participationCap": 1 },
+    "order": { "side": "sell", "price": 0.4, "remaining": 20, "tif": "GTC", "resting": false },
+    "book": {
+      "tsRecv": 1757000000000,
+      "bids": [{ "price": 0.5, "size": 20 }],
+      "asks": []
+    }
+  },
+  "expected": {
+    "fills": [
+      {
+        "price": 0.5,
+        "size": 20,
+        "fee": 0,
+        "feeModel": "unverified",
+        "liquidity": "taker",
+        "rule": "marketable_walk",
+        "bookTs": 1757000000000
+      }
+    ],
+    "filledSize": 20,
+    "remaining": 0,
+    "disposition": "filled",
+    "consumed": { "bid": [[0.5, 20]] },
+    "duplicateLevelsDropped": 0,
+    "orderFee": {
+      "perFillFee": 0,
+      "orderMinimum": 0,
+      "fixedFee": 0,
+      "orderLevelDue": true,
+      "total": 0,
+      "feeModel": "unverified",
+      "denomination": "cash",
+      "evidence": "unverified"
+    }
+  }
+}

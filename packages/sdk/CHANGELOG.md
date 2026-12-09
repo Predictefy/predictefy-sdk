@@ -1,0 +1,604 @@
+# Changelog
+
+Notable changes to `@predictefy/sdk`. Dates are UTC.
+
+## Unreleased
+
+## 1.0.0-beta.15 (2026-12-08)
+
+### Added
+
+- PM Scanner client methods for all six `/v1/pm-scanner/*` feeds: `fetchPmScannerArbitrage`,
+  `fetchPmScannerMiddles`, `fetchPmScannerPlusEv`, `fetchPmScannerLowHold`,
+  `fetchPmScannerBestOdds` and `fetchPmScannerLineMovements`. The package exports their param,
+  row and page types, and a strict body classifier that treats a malformed page as invalid instead
+  of returning it as data (#5406).
+- Gemini Prediction Markets terms helpers: `fetchTerms`, `fetchTermsStatus` and `acceptTerms`, with
+  strict response parsing (#5462).
+- Gemini Prediction Markets `stop-limit` orders with a `stopPrice` trigger, batch create and batch
+  cancel of 1 to 20 entries, and plain decimal price strings (#5470).
+
+## 1.0.0-beta.14 (2026-12-06)
+
+### Added
+
+- Polymarket accepts `signatureType: 3` (`POLY_1271`, ERC-7739 Deposit Wallet) (#5149).
+- `signSxbetV3Order` is available from the package root for callers signing SX Bet V3 orders.
+
+### Fixed
+
+- The Polymarket direct signer accepts server-built FAK and FOK orders with zero expiration.
+  Post-only orders still require GTC or GTD.
+- `signClobOrder` signs the Kernel typed data for XO smart accounts and returns the required
+  ZeroDev validator envelope. A 16-lane SDK-to-server round-trip CI guard covers both fixes
+  (#5158).
+- `venue-accounts` rejects blank strings in its `finiteNumber` helper instead of reading them as
+  zero (#5161).
+
+## 1.0.0-beta.13 (2026-12-05)
+
+### Added
+
+- Kalshi caller-signed trading. `signKalshiCallerRequest` signs the exact Kalshi request with a
+  WebCrypto key the caller holds, and non-extractable keys work. The client adds
+  `exec.callerAuthRequest`, `exec.submitKalshiCallerSigned`, `exec.refreshKalshiCallerSigned` and
+  `exec.cancelKalshiCallerSigned`. The private key never leaves the caller, and the hosted API
+  forwards the signed headers unchanged.
+- Novig V3 caller-signed trading. `signNovigCallerRequest` signs the documented six-line
+  `NOVIG-V3` string with a browser-held WebCrypto Ed25519 or P-256 key, including the exact
+  `sha256(raw_body)` line and the DER encoding Novig requires for P-256. Non-extractable keys work.
+  It is exported from the package root and from
+  `@predictefy/sdk/venue-accounts/novig-caller-signed`. The client adds
+  `exec.submitNovigCallerSigned`, `exec.refreshNovigCallerSigned`,
+  `exec.cancelNovigCallerSigned` and `exec.cancelNovigBatchCallerSigned`. The private key never
+  leaves the caller, and the submit request carries the same raw `bodyString` the hosted API
+  returned, so the API can refuse any byte drift before the venue call.
+- `ExecCallerAuthRequest` carries optional `canonicalQuery` and `bodySha256` for venues that sign
+  the query line and the raw body (Novig V3).
+- New order options on the hosted build path. Each one works only where the hosted API has
+  enabled it, and `execListVenues()` lists what each venue accepts. Elsewhere the server refuses
+  the new field exactly as before.
+  - Polymarket: `postOnly` for GTC and GTD limit orders, FAK and FOK market orders whose `price` is
+    the worst acceptable price, `amount` to size a market buy in USD, and deposit-wallet
+    `signatureType: 3`.
+  - Limitless: `orderType: 'FAK'` and `postOnly`.
+  - Gemini: `timeInForce`, post-only `makerOrCancel`, and stop-limit orders
+    (`orderType: 'stop-limit'` with `stopPrice`).
+  - Opinion: `accounts.opinion.createOrder` accepts `orderType: 'MARKET'` and `postOnly` on limit
+    orders.
+  - Predict.fun: `strategy: 'MARKET'` with `slippageBps`, `value` to size a buy by spend,
+    `isFillOrKill`, and `isPostOnly` on limit orders.
+  - Hyperliquid scale orders: `orders` carries 2 to 20 legs for one asset, signed once as one
+    action. Responses carry `groupId`, `groupIndex`, `groupNotionalUsd` and `executions`, and a dry
+    run returns `ExecDryRunGroupBuild`.
+- Batch cancels. `exec.buildBatchCancel` builds one cancel for 1 to 20 of your own executions.
+  `exec.cancelOrdersByMarket` and `exec.cancelOpenOrders` page through your open orders and cancel
+  them in batches of at most 20, and a venue without batch cancel answers 501.
+  `exec.cancelAllOrders` cancels every live Limitless order Predictefy tracks for you in one
+  market. These helpers never touch orders placed outside Predictefy.
+- `ExecOrderStatus` adds `partly_filled`: the venue reported a partial fill and the rest of the
+  order is still open.
+- Executions, fills and the order list filter carry `endUserRef`, so a platform account can
+  attribute orders to its own end users. The field appears only where the hosted API has platform
+  accounts enabled.
+- `execListVenues()` rows carry `orderTypes`: the order-type tokens, time-in-force tokens and
+  flag controls (`postOnly`, `reduceOnly`, Gemini's `makerOrCancel`, and Polymarket's
+  `signatureTypes`) that the server accepts on the build path for that venue. It follows the same
+  settings and validation as the build route, so an option that is not enabled is never listed.
+  Predict.fun also reports `clientEchoed` capabilities for SDK echoes, including `MARKET`,
+  `isPostOnly` and `isFillOrKill`. Plain builds report `MARKET`, `isPostOnly` and `isFillOrKill`
+  only while Predict.fun market orders are enabled on the hosted API. The field is additive; every
+  existing row field is unchanged.
+- `execListVenues()` rows carry `readiness`: whether the server can build an order for that venue
+  right now (`buildable`), with a short customer-facing `reason` when a runtime precondition failed.
+  It is derived from the same fail-closed checks the build runs, so a `buildable: false` row means
+  every order build for that venue is refused right now. The reasons are
+  `contract_check_unavailable`, `contracts_changed` and `no_verified_markets`. The field is
+  additive; every existing row field is unchanged.
+- Market rewards. Markets carry an optional `rewards` object (`MarketRewards`, with
+  `RewardProgram`, `RewardAmount`, `RewardPeriod`, `RewardConstraint` and `RewardProgramType`), and
+  market list reads accept `incentives`: `'any'` or a list of program types.
+- Matched pairs for two-team game winners. `selectedOutcomeIdA` and `selectedOutcomeIdB` name the
+  compared team outcomes, and `tieDisclosure` (`TieDisclosure`) says when the venues settle a tie,
+  a draw or a no contest differently. `servingClass` adds `'exact'`.
+- Pair rows carry optional `listed` and `listMark`. `listMark` is `'proven'` when the two markets'
+  rules were checked to match, or `'scored'` when the pair is listed on its match score.
+- Sports pairs carry an optional `disruptionDisclosure` when venues settle a postponement or a
+  cancellation differently. The exported types are `DisruptionDisclosure`,
+  `VenueDisruptionDisclosure`, `DisruptionSettlementClause` and `WinThresholdCancellationClause`,
+  and `code` is `disruption_terms_differ` or `disruption_payout_risk`.
+- Arbitrage rows carry optional `liquidityUsd`: the dollar amount available on every side at each
+  side's best ask, before fees. Each leg carries optional `bestAsk` and `sizeAtPrice`.
+- Markets carry optional `dollarVolume24h` and `dollarVolume24hBasis` (`exact`, `estimated` or
+  `unknown`). Market groups add the `partial` basis, `dollarVolume24hKnownMembers` and
+  `dollarVolume24hTotalMembers`.
+- Market `metadata.nativeOutcomeId` is the venue's own outcome id where the venue states one, such
+  as the Predict.fun token id or the Hyperliquid asset id. It does not authorize execution.
+- Catalog provenance `source` adds `'overlay-stale'`: a Kalshi price from an older live
+  observation that is still newer than the catalog row.
+- `fetchMarket` can return `meta.shortWindow` (`ShortWindowResponseMeta`) when the answer came
+  from a direct venue read: a market not yet in the catalog, or a fresh price for an open market
+  that closes within the hour.
+- Events can carry optional `newestAt` and `newestAtSource`: the stored time that the `newest`
+  sort ranks on, and the fact it came from.
+- `fetchVenueMetrics()` accepts `from`, `to` and `metric` for a daily history: one row per venue per
+  UTC day over at most 366 days, with `reason: 'no_stored_value'` on a day that stored nothing. The
+  response type carries the matching optional `from`, `to` and `series` fields.
+- `SparklineMeta` carries optional `cacheHits`: the number of requested items answered from a
+  short-lived per-item series cache. A cached series can trail the stored series by at most 60
+  seconds.
+- The `SettlementDisclaimer` type is exported, and every pair-shaped response type carries it as an
+  optional `settlementDisclaimer`: matches, matched market pairs, price comparisons, hedge
+  candidates, matched-cluster edges, discrepancies, discrepancy history, qualification and
+  arbitrage rows, including streamed rows. It names the venues whose settlement rules were not
+  compared and states the assumption.
+- `includeUnpricedPairs` on `fetchMatchedMarkets` and `fetchMatchedPrices` opts into pairs with
+  missing prices. The three price fields become `number | null` when enabled; existing calls keep
+  numeric types. When either price is null, the two markets are listed in market ID order, not by
+  price.
+- Volume reporting covers every venue-direct account client. Placed and cancelled orders are
+  reported on all of them, and the account facade reports owner fills. Reporting still never
+  changes a request or result and stays inactive until the service enables intake.
+
+### Changed
+
+- `SportsDisclosureClassKey` lists all eight API enum members. `SportsSoccerDisclosureClassKey`
+  keeps indexing across the six soccer cells, classes and pair marks. American football disclosure
+  and launch row types stay separate, and runtime responses are unchanged.
+- Type break: `accounts.opinion.createOrder` no longer accepts `expiresAt`. Opinion sets order expiry
+  itself (30 days from creation) and its builder exposes no expiry input, so supplying the field now
+  raises a typed `VALIDATION_ERROR` before any hosted build. `OpinionDirectCreateOrderParams` no
+  longer declares the field, and the hosted plain build applies the documented 30-day expiry. Legacy
+  echoed SDK artifacts are unchanged.
+- Deprecated diagnostics that the API no longer fills. Every `reasoning` field is always `null`.
+  `ResolutionEquivalenceCheck.basis` is always `null` and `model` is no longer returned. Movers
+  coverage `reason` is always `null` and `failedChunks` is always `0`, so use `partial` and
+  `omitted`. `includeHeld` on discrepancy reads is ignored.
+- Pair difference text can use fixed public sentences. Hidden results then carry empty
+  deductions.
+- A Polymarket row's `asOf` is the price observation time: the later of the snapshot and the
+  verified catalog observation, never later than now.
+- `filterMarkets` and `filterEvents` prepare the criteria once per call, so large lists filter
+  faster. Results are unchanged except for the date fix below.
+- Opinion and Predict.fun cache up to 1,000 market token mappings each. Set
+  `maxMarketTokenMappings` on either account client to change the limit.
+- Polymarket caches up to 256 CLOB credential sets. Set `credentialCacheMaxEntries` to change
+  the limit.
+- Polymarket US and Myriad limit their order caches to 4,096 and 1,000 orders respectively.
+  Set `maxCachedOrders` to change the limit. Both clients reload evicted orders for cancellation.
+  Myriad also caps its market decimal cache at 1,000 entries, configurable with `maxMarketDecimals`.
+- ProphetX request pacing evicts expired buckets first and then the least recently used idle
+  bucket. `maxBuckets` defaults to 4,096. Queued requests keep their buckets until they finish.
+
+### Fixed
+
+- `createOrder` accepts server-built Polymarket, Opinion and Predict.fun orders when the EIP-712
+  types or message arrive with their object keys in a different order. Field array order and
+  exact values are still enforced.
+- `watchArbitrage` accepts retained snapshots after a reconnect, even when their sequence repeats
+  or drops. After a sequence gap, the SDK ignores deltas until it applies a complete snapshot.
+- `exec.cancelAllOrders` also cancels Limitless orders in `partly_filled` status, which still have
+  an open remainder.
+- Venue-direct account clients surface the venue's own error message, with credentials removed and
+  the length bounded. An HTML error page is no longer used as the message.
+- `filterMarkets` and `filterEvents` no longer match a market or event whose resolution date
+  cannot be parsed (for example `"TBD"`) against a date bound.
+- Polymarket neg-risk funding plans include the pUSD approval for the Neg Risk Adapter as a fourth
+  step, `approve_pusd_to_neg_risk_adapter`.
+- Volume reporting uses the `gemini-titan` venue id for Gemini orders, reports the confirmed order
+  price, and reports the share quantity of an Opinion market sell.
+- Rate-limit retries accept whole seconds or a valid HTTP date in `Retry-After`. Invalid values
+  use the default one-second wait.
+- ProphetX limits each pacing wait to one interval when the clock moves backward.
+- Polymarket, Opinion and Pascal order timestamps outside UTC years 0001 through 9999 become
+  `null`. Polymarket checks calendar dates and requires a timezone on date-time strings. Pascal
+  uses the client timestamp when the venue creation timestamp is blank.
+- Myriad matches cached order hashes regardless of case and returns the same market and outcome
+  IDs for cached and reloaded cancellations. Confirmed cancellations drop the cached order.
+- Rain returns `VENUE_INVALID_RESPONSE` when a successful venue response contains malformed JSON.
+  Rain and SX Bet release unused HTTP error bodies without delaying the error.
+- SX Bet mass cancellation handles large batches of canceled orders without throwing.
+
+### Security
+
+- SDK API requests, history replay, venue-direct HTTP requests and bridge withdrawals reject HTTP
+  redirects. API requests and history replay treat recognized redirect refusals as non-retryable.
+- Myriad verifies that a reloaded order payload matches the requested order hash before
+  canceling it.
+
+## 1.0.0-beta.12 (2026-11-09)
+
+### Added
+
+- Volume reporting: `client.volumeReporter` sends trading observations in the background through a
+  bounded queue, with bounded retries, delivery counters, flush and exit cleanup. It never changes
+  an order request or result, never blocks the caller and never throws. Reporting stays inactive
+  until the service enables intake.
+- Placed-order reporting for venue-direct Polymarket and Kalshi orders: after the venue accepts an
+  order, the SDK reports the venue order id, submitted quantity, limit price or market marker, side
+  and order type. Rejected orders and failed requests report nothing.
+- `fetchSportsLaunches()` reads the static launch answer: one row per sport with `launchStatus`
+  (`launched` or `preview`), the launch record (venues, per-venue `venueJoins`, venue count and
+  available pairs at the launch snapshot) and the soccer settlement disclosure. Sports answers also
+  carry `launchStatus`.
+- `fetchMovers()` ranks open markets as gainers or losers from one captured publication, with a
+  freshness label and per-window coverage. A bounded partial list is served with `partial: true`
+  and its coverage counts instead of a 503.
+- Catalog controls added since beta.11: `volume24hMax`, `liquidityMax`, `searchMatch`, `undated`,
+  an ordered `ids` batch, `updatedAfter` with the `updatedAt` sort, the `totalVolume` event sort
+  and `marketsLimit`. Events carry `venueVolume24h`, `marketCount` and `marketsTruncated`.
+- Event search profiles: the `searchProfile: 'event-keyword-full-v1'` and
+  `topicProfile: 'event-native-topic-v1'` options, plus `topic`, `topicCorpus`, `searchCorpus`,
+  `topicMatch` and the event aggregate markers.
+- `meta.searchFallback` marks a semantic or hybrid search answered with lexical results, with the
+  requested mode, `servedMode` and reason (`timeout` or `index_unavailable`). Cursor pages retain
+  the marker and the original reason.
+- `fetchTrades()` returns `TradePage`: archive pages type `meta.coverage` as `{ from, to } | null`
+  and report `coverageStatus` (`complete`, `none` or `unavailable`).
+- Market and event records carry the venue's `createdAt` and `expectedResolutionDate`. Outcomes
+  carry optional `displayLabel` and `displayShortLabel`; Kalshi records keep `yesSubTitle` and
+  `noSubTitle` in `sourceMetadata`.
+- Polymarket native catalog reads: `detailProfile: 'polymarket-native-catalog-v1'`,
+  `nativeLookup`, `catalogObservation`, token provenance and same-fill trade display metadata.
+- Matched pairs and discrepancy legs carry `priceBasis`; admitted partial-cluster pairs carry
+  `servingClass`. Match results carry `quoteState` and `priceGapFlag`.
+- Cluster views: `status` (open, closed or all), the `volume` sort, `includeRawMatches`, and
+  `volume24hUsd`, `closedAt` and `createdAt` on each market cluster.
+- `billing.claimCheckout({ sessionId })` attaches a plan bought before signing in, with typed
+  refusal codes.
+- The pure filter predicate is exported: `filterMarkets`, `filterEvents`, `parseMarketCriteria`,
+  `parseEventCriteria` and `FilterCriteriaError`.
+- Assessment legs carry `asOf`, `bookSource` and `live`, and each arbitrage row carries
+  `assessedAt`.
+- Close-date bounds are echoed in `meta.closeAfter` and `meta.closeBefore`.
+
+### Changed
+
+- `iterateArbitrage` requests 500-row pages by default (100 with a `stake`) and keeps an explicit
+  `limit`.
+- Configured Opinion and Predict.fun owner snapshots build locally and report hosted-only
+  resources as `not_supported`; configured public-wallet Opinion snapshots use the hosted API.
+- Bounded pages require matching `meta.closeAfter` and `meta.closeBefore` echoes. A missing or
+  mismatched echo raises `CLOSE_BOUNDS_IGNORED`, including on an empty page.
+- `PriceBasis` gains `book_mid` for Opinion midpoint prices.
+- Type break: `matchQuality` is required on matched pairs, comparisons, discrepancy rows and
+  cluster edges. Hand-built objects must add the key.
+
+### Fixed
+
+- `createOrder` accepts server-built Polymarket, Opinion, and Predict.fun orders after PostgreSQL
+  reorders EIP-712 object keys. Field array order and exact values are still enforced.
+- `watchArbitrage` accepts retained snapshots after reconnect even when their sequence repeats or drops.
+- An Opinion public-wallet snapshot no longer throws `VALIDATION_ERROR`; it returns the hosted
+  public balances, positions and fills.
+- Public-address reads of owner-authenticated Polymarket and Limitless resources use the hosted
+  API and answer `ACCOUNTS_UNSUPPORTED` where no local read exists.
+- Polymarket reads use the Data API v2 endpoints after the v1 retirement.
+- Archived trade pages answer without waiting for all-time coverage.
+
+## 1.0.0-beta.11 (2026-10-06)
+
+### Added
+
+- `fetchFixturePriceHistory` returns typed recorded prices, main-line movement, kickoff closing state
+  and metadata; access requires the sports and history switches.
+- `router.fetchArbitrage` and `router.iterateArbitrage` accept USD `stake` with local cents/limit
+  validation and typed allocations; access requires the stake switch.
+- Outcomes gain optional `image`, and `UnifiedSeries.image` documents venue series art.
+- `fetchMarketMatches` and `fetchMatchedMarkets` take `pairVenues` (a string or a list): only pairs
+  whose both legs are on the listed venues, at least two venues, browse only.
+- `page.meta.pairVenues` (typed on `ResponseMeta`) lists the venues the server applied to a matched-pair
+  page; a missing echo means the filter was not applied.
+- `fetchMarkets`, `fetchEvents` and their paginated helpers take `closeAfter` and `closeBefore`:
+  exclusive close-date bounds as epoch milliseconds, `YYYY-MM-DD` or RFC 3339 (a `Date` is sent as ISO).
+  A market or event with no close date drops out when either bound is set; for events, the bounds filter
+  member markets before grouping. A page from a server that ignored the bounds is refused with
+  `PredictefyError` code `CLOSE_BOUNDS_IGNORED` (a returned market, or an event member, with no
+  `resolutionDate` or one outside the window).
+- Markets and events carry `volume24hUsd`, `volume24hUnit`, `volume24hAsOf` and `priceChangeAsOf`:
+  the 24-hour volume in USD where the venue reports dollars (null otherwise), the native unit of
+  `volume24h`, and the time each figure was computed. Derived-venue volume and its USD and as-of fields
+  can lag on the live path until the next full resync.
+
+### Fixed
+
+- GET transport failures retry twice and name the underlying cause; writes, aborts, response timeouts
+  and the history-replay stream are not retried automatically.
+
+### Changed
+
+- Type break: `imageResolved` and `imageSource` are required (null until resolved) on `UnifiedMarket` and
+  `DiscrepancyLegMarket`; hand-built objects (fixtures, mocks, adapters) must add both keys.
+- A `pairVenues` entry the deployment does not serve now answers 400 naming it, instead of an empty or
+  narrowed page; an accepted filter is echoed as `meta.pairVenues`.
+- Hosted data API can gzip with `Accept-Encoding: gzip` when enabled; SDK decoding is automatic.
+  Page responses are otherwise unchanged.
+
+### Docs
+
+- Image source comments clarify resolution lag; expanded discrepancy legs have one optional key,
+  `volume24hSource`, with typed fixtures covering the resolved picture pair.
+
+## 1.0.0-beta.10 — 2026-09-29
+
+Sports is live from 2026-09-29. The `ROUTE_NOT_FOUND` handling stays for deployments with it
+switched off; the sports method docs and README now say so instead of describing a dark launch.
+
+### Added
+
+- Sports reads: `fetchSportsFacets`, `fetchSportsScreen`, `fetchSportsCompetitions`,
+  `fetchSportsTeams`, `fetchSportsFixtures`, `fetchSportsFixture`, and `compareFixturePrices`,
+  with typed wire shapes and attached `meta`. Paged lists keep `page` verbatim and omit
+  `nextCursor` on the last page. Routes launch dark: `NotFoundError` code `ROUTE_NOT_FOUND`
+  passes through without retrying or caching darkness; the call is not charged. This is a
+  price comparison using Predictefy's own fair and edge definitions; no server change.
+- `exec.fetchPositions` and `exec.fetchBalance` accept optional `credentials`: caller-owned venue
+  credentials sent once in a POST body, never stored; omitting them keeps the GET read.
+- `exec.refreshOrderStatus` accepts transient PRED (`owner`, optional `signer`, `accessToken`) and
+  SX Bet (`apiKey`) credentials, and `ExecutionDTO.observation` carries what the refresh observed
+  at the venue, including why a status stayed unchanged.
+- `billing.subscribe({ planId, interval: 'year' })` charges the plan's annual price (12 × monthly)
+  and grants twelve months of credits up-front once the annual invoice is paid; `interval` defaults
+  to `'month'`.
+- Sends a User-Agent of the form `predictefy-<name>/<version>`.
+
+### Docs
+
+- README: of Pascal, XO Market and PRED, Pascal alone now has a hosted account path: public
+  balances, positions, open orders and fills by Solana owner address.
+
+## 1.0.0-beta.9 — 2026-09-18
+
+### Added
+
+- `fetchDiscrepancyHistory(params)` — the persisted trail behind the live discrepancy list
+  (`GET /v1/discrepancies/history`), newest first. OFFSET-paged rather than cursor-paged, so it is
+  walked with `page.hasMore` and a growing `offset`; the window defaults to the last 24 hours,
+  `clusterId` narrows it to one cluster, and a span over 90 days is refused rather than clamped —
+  the refusal arrives as a typed `ValidationError`.
+- `fetchBookEvents(params)` — the order-book capture tape underneath a snapshot series
+  (`GET /v1/history/books/events`), including the `gap` rows that record a capture discontinuity
+  instead of papering over it. `since` and `until` are both required. The route names its cursor
+  `meta.cursor`, which is lifted onto `nextCursor` so the page reads like every other paged verb.
+- `fetchUsage(params)` — the calling account's credit balance, period totals and one page of its
+  credit ledger (`GET /v1/usage`). Only the ledger is paged, so the route's page hints are lifted
+  onto the snapshot as `hasMore` and `nextCursor` rather than wrapping it in a second envelope.
+- `ArbitrageLeg.selection` — the real-world outcome a leg buys (`'home'`, `'away'`, `'over'`,
+  `'under'` today), available only for a sports cluster carrying an outcome-level mapping and absent
+  on every other row. Typed `string`, not a union, because the catalog vocabulary grows by INSERT.
+  It names what the leg buys, never whether it may be traded, and never affects gating; the server
+  side is off by default.
+
+### Docs
+
+- README gains a "Paper trading" section and a "Conditional orders (TP/SL)" section
+  whose examples are copied byte-for-byte from the public guides, plus a Surface list that
+  finally names the whole client: the six conditional verbs, the seven streaming `watch*` helpers,
+  the nine-method paper family, and eight platform reads the list had never mentioned.
+- Source comments no longer describe paper trading or conditional orders as an
+  off-by-default beta: both have been live by plan since 2026-09-11, so `403 PLAN_REQUIRED` is the plan refusal
+  and `404 ROUTE_NOT_FOUND` now means the service switch alone.
+
+## 1.0.0-beta.8 — 2026-09-16
+
+### Added
+
+- `watchTrades({ status })` on Polymarket: `'confirmed'` (default) keeps today's tape, `'pending'`
+  follows public-mempool fills through `pending` → `confirmed` / `dropped`, and `'all'` adds those
+  frames to the native ones; trade frames gain `provenance`, `status`, `seenAt`, `blockNumber`
+  and `dropReason`. Pending fills need the Pro plan or above.
+- `client.webhooks.rotate(id)` rotates an endpoint's signing secret and returns the new secret
+  once, with `rotatedAt`; an unknown id throws `NotFoundError`.
+
+### Fixed
+
+- The server's `retryable` flag is authoritative on 429: an envelope carrying `retryable: false`
+  is surfaced at once (as `RateLimitedError` for the rate-limit codes; code-first mapping still
+  applies) with `retryable: false` — no automatic retry, with or without `retryOn429` — and a
+  missing flag keeps the retry-once default.
+- Every 429 body is read under a bounded, cancellable read (2 s deadline, 256 KiB cap) before the
+  retry decision, so a discarded or stalled rate-limit response is released instead of held open
+  and can no longer hang the caller.
+- `BRIDGE_UPSTREAM` errors keep their computed retryability: an explicit flag wins and, on the
+  bridge branch, a missing flag falls back to `status >= 500`, so a provider 403/422 from
+  `funding.submitPolymarketWithdrawalRequest` reports `retryable: false`.
+
+### Changed
+
+- The API key is redacted from every error field (`message`, `requestId`, `exchange`, and `code`,
+  which is dropped rather than rewritten when it contains the key so the code-first mapping cannot
+  be steered by a secret) on the REST and history-replay transports, non-string diagnostic fields
+  are dropped, and the client holds the key in a private field so `console.log(client)` /
+  `util.inspect(client)` never print it.
+
+## 1.0.0-beta.7 — 2026-09-14
+
+### Added
+
+- Match score on cross-venue pairs: arbitrage rows carry `matchScore`, `matchBand` and
+  `matchDifferences` (kind, detail, points) and the qualification check carries `matchScore`,
+  `matchBand`, `differenceKinds` and `matchDeductions`; the README carries the disclosure
+  sentence (a rules comparison, not a probability of identical
+  settlement). Matches are made automatically and can be wrong; check each venue's rules before you act.
+- History replay: `GET /v1/history/replay` page fetch and a cursor-following page walk, at
+  parity with the Python SDK.
+- Paper trading methods; paper positions are keyed by market identity.
+- Conditional orders (take-profit / stop-loss): arm, list, cancel, report and the client-fire
+  loop.
+
+### Fixed
+
+- A missing or literal `undefined` / `null` `Idempotency-Key` is rejected before a request
+  leaves the client.
+
+## 1.0.0-beta.6 — 2026-09-04
+
+### Changed
+
+- Package metadata: `homepage`, `repository` (with `directory`) and `bugs` are set, so the npm
+  page links back to predictefy.com and the support channels.
+- README: 16 available venues (Smarkets is implemented but dark), the trades example resolves an
+  outcome id before calling `fetchTrades` instead of hardcoding a venue symbol, and the hosted
+  egress is no longer described as Railway.
+
+### Platform notes
+
+- The hosted API now answers `400 VALIDATION_ERROR` instead of `500 INTERNAL` for a Hyperliquid
+  identifier that does not decode, and serves price-change fields for the tick-only
+  venues novig and hyperliquid. No SDK surface change.
+
+## 1.0.0-beta.5 — 2026-09-02
+
+### Added
+
+- `MarketOutcome` adds `priceChange1m`, `priceChange5m`, `priceChange15m`,
+  `priceChange6h`, `priceChange30d`, and per-outcome tape coverage metadata.
+- `MarketFilterCriteria` accepts range filters for all eight price-change windows
+  from 1 minute through 30 days.
+- `client.router.fetchEventMatches` exposes event-level cross-venue match discovery
+  under the router client.
+- `fetchArbitrage` adds cursor and venue filtering, plus an `iterateArbitrage`
+  cursor walker with repeated-cursor protection.
+- `watchArbitrage` understands the v2 stream: it validates and assembles chunked
+  snapshots, applies sequenced deltas by `clusterId`, passes subscription filters,
+  and keeps the legacy frame compatible for this release.
+- Discrepancy clients expose market expansion, live-list caps, and timing metadata
+  for list and qualification responses.
+
+### Changed
+
+- SX Bet: the default API generation is now v3 (V2 retired upstream 2026-08-26); set
+  `SXBET_API_VERSION=v2` only against a V2 sandbox.
+- The default WebSocket endpoint is now the canonical `stream.predictefy.com`
+  origin; the deleted Railway origins are no longer advertised.
+- The README adds the agent-onboarding paths and corrects the package surface to 17
+  product venues, including Novig.
+
+### Fixed
+
+- **Venue-direct orders now reserve notional before submitting to the venue.**
+  `reserveOrder` returns the short-lived token carried as `X-Reservation-Token` on
+  acknowledgment, and Polymarket, Opinion, predict.fun, and Pascal `createOrder`
+  fail closed with `EXEC_RESERVATION_CLIENT_REQUIRED` when the reservation client
+  is unavailable.
+- `watchArbitrage` reconnects after transport loss or heartbeat silence and reports
+  resync and staleness state; match-result types and router query filters now mirror
+  the available contract.
+- `qualifyDiscrepancy` now unwraps the API's standard success envelope instead of
+  treating qualification as a raw-success exception.
+
+## 1.0.0-beta.4 — 2026-08-25
+
+### Added
+
+- Windowed price change on `MarketOutcome`: `priceChange1h` and `priceChange7d` join
+  `priceChange24h`, each an absolute probability delta over its window; a missing
+  field means no reference history exists, never zero.
+- `MarketFilterCriteria` accepts `priceChange1h` and `priceChange7d` range filters,
+  mirroring the existing `priceChange24h` shape.
+
+### Notes
+
+- For the record: the published 1.0.0-beta.3 artifact (built 2026-08-23) already
+  carried the volume provenance surfaces (`volume24hSource` and the aggregate source
+  metadata) from and — the beta.3 notes above were written before those
+  merged.
+
+## 1.0.0-beta.3 — 2026-08-17
+
+### Added
+
+- **Client-signed venue-account submit routes.** Polymarket, Opinion and
+  predict.fun can now be built server-side, signed in your own process, and
+  submitted venue-direct. This is the supported answer for the venues whose hosted
+  relay is geo-blocked at the venue: the order math still comes from Predictefy, but
+  the private key and venue credentials never leave your process. See "Venue-direct
+  credentials stay client-side" in the README.
+- Client-side CLOB signing helpers — build, sign locally, submit.
+- Kalshi client-side batch create/cancel, with spec-exact per-item results.
+- Hyperliquid `cancelByCloid`: a derived client order id on every build, oid-preferred
+  cancel with a cloid fallback.
+- Hyperliquid HIP-4 `autoFund` readiness entry point — on unified accounts it
+  validates that spot collateral is already in place rather than moving funds; the
+  spot→perp transfer model it originally shipped with was corrected by (see Fixed).
+- SX Bet V3 proxy-wallet funding path, client-side and custody-preserving.
+- Glide funding: bridge sessions, caller-signed payment, hash report.
+- `dryRun` builds are the documented execution precheck, with a typed refusal
+  inventory and a `precheckOrder` convenience.
+- Nine missing documented methods; leaderboard params loosened to the spec.
+
+### Changed
+
+- `data.predictefy.com` and `exec.predictefy.com` are the canonical hosts. The Railway
+  origins stay supported.
+- SX Bet V2→V3 migration lands behind one env switch. **V2 retires 2026-08-25
+  10:00 ET**, and `GET /trades?bettor=` has no public V3 successor.
+
+### Fixed
+
+- Gemini `parseOutcomeId` accepts the canonical 4-part
+  `GEMI:{eventTicker}:{instrumentSymbol}:{side}` id that `fetchMarket` returns. The
+  legacy 3-part form still parses, to a byte-identical signed payload. Emission stays
+  3-part because the venue order payload carries no event ticker.
+- Fifteen stale venue-state claims corrected across the typings and README — pascal,
+  xo and pred are no longer described as data-only, and the myriad funding note is
+  corrected in both mirrored copies.
+- Opinion and Polymarket string decimals parse losslessly; float-collapse economics
+  are refused before signing.
+- Polymarket outcome-mode binding goes through the Gamma anchor, with a negRisk
+  domain pin.
+- Myriad direct trading signs requests per the venue contract.
+- Smarkets order sizing is side-aware — a lay can no longer risk far more than the
+  caller asked.
+- Every SX Bet V3 order floors at `orderSizeMinimum`, the venue-side dust rule.
+- HIP-4 collateral is spot USDC total minus hold; funding steps build no transfer and
+  `autoFund` validates instead of moving funds.
+- Execution build results carry their warnings, and dry runs are truthfully typed.
+- Pascal client-direct `createOrder` sent its market as `symbol`, which the execution
+  API's Pascal build route rejects with HTTP 400 on every call. The SDK's public
+  parameter stays `symbol`; only the wire field is now mapped to `market`.
+- An ambiguous Pascal venue write is no longer advertised as safe to retry. Every
+  transport failure was marked `retryable: true`, including failures that can happen
+  after the POST already reached the venue, so a retry could place a second real
+  order. Transport failures and venue 5xx now raise a non-retryable
+  `DirectExecutionOutcomeUnknownError` carrying `executionId` and `clientOrderId`, so
+  you can reconcile open orders and fill history before resending. Definitive refusals
+  (4xx, including 429) keep their own retryability.
+- An incomplete Pascal order response no longer reports an affirmative zero fill.
+  `normalizePascalOrder` keeps `filledSize`/`remainingSize` `null` and the status
+  `unknown` when the venue omits them, instead of manufacturing "zero filled, OPEN".
+- The README's `buildSignSubmit` example was missing the required third `confirm`
+  argument, so the shipped snippet passed venue credentials where the digest confirmer
+  belongs and failed with `TypeError: confirm is not a function`.
+
+### Removed
+
+- SuiBets and Baozi left every live surface.
+
+### Security
+
+- **The Pascal client-direct acknowledgment no longer uploads a venue signature.** It
+  used to send its base58 Ed25519 permit signature to `/ack`, where the service
+  length-checked it and persisted it into `submittedArtifact` without ever verifying
+  it. Nothing read it, and the point of the client-direct path is that
+  venue-authorizing material never leaves the caller — so `signature` is gone from
+  `ExecAckOrderParams`, from the documented request schema, and from what is stored.
+  The route now refuses the field outright. The acknowledgment is a receipt.
+- **Hyperliquid `vaultAddress` is pinned to caller intent.** It is bound into the
+  signed `connectionId`, so it routes value, but nothing checked it against what the
+  caller asked for. `makeHyperliquidSigner` takes an optional `vaultAddress` and now
+  refuses any non-null vault in the unsigned payload that the caller did not declare.
+  Predictefy's own hyperliquid route never emits one, so no current build changes
+  shape.
+- **A Pascal permit dated up to a minute into the future is refused.** The future-side
+  bound reused `PASCAL_MAX_RECV_WINDOW_MS` (60 000 ms) as if it were a clock-skew
+  tolerance. It is now its own exported `PASCAL_MAX_CLOCK_SKEW_MS` (5 000 ms).
+- **`validatePascalServerPermit` and `signPascalServerPermit` require the caller's
+  clock.** `expectedNowMs` was optional, and omitting it skipped every freshness check
+  in silence, so a direct integrator could sign an arbitrarily stale permit. It is now
+  a required parameter, and a blank `client_ts_ms` is refused instead of coercing to
+  `0`.
+
+## 1.0.0-beta.2 — 2026-08-10
+
+First published beta line. See `docs/DEPLOYMENT.md` §6.2.83 for the release record.

@@ -1,0 +1,45 @@
+{
+  "id": "004",
+  "rule": 1,
+  "name": "an IOC keeps its partial fill and cancels the rest",
+  "note": "Time in force governs the REMAINDER, never the part that filled.",
+  "input": {
+    "venue": "sxbet",
+    "nowMs": 1757000001000,
+    "config": { "participationCap": 1 },
+    "order": { "side": "buy", "price": 0.6, "remaining": 100, "tif": "IOC", "resting": false },
+    "book": {
+      "tsRecv": 1757000000000,
+      "bids": [],
+      "asks": [{ "price": 0.5, "size": 30 }]
+    }
+  },
+  "expected": {
+    "fills": [
+      {
+        "price": 0.5,
+        "size": 30,
+        "fee": 0,
+        "feeModel": "verified",
+        "liquidity": "taker",
+        "rule": "marketable_walk",
+        "bookTs": 1757000000000
+      }
+    ],
+    "filledSize": 30,
+    "remaining": 70,
+    "disposition": "canceled",
+    "consumed": { "ask": [[0.5, 30]] },
+    "duplicateLevelsDropped": 0,
+    "orderFee": {
+      "perFillFee": 0,
+      "orderMinimum": 0,
+      "fixedFee": 0,
+      "orderLevelDue": true,
+      "total": 0,
+      "feeModel": "verified",
+      "denomination": "cash",
+      "evidence": "verified"
+    }
+  }
+}

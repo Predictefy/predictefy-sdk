@@ -1,0 +1,35 @@
+{
+  "id": "006",
+  "rule": 2,
+  "name": "a resting order does not fill on a touch",
+  "note": "Best ask equals the buy limit. Filling here would need queue position, which v1 does not model, so PAPER_TOUCH_FILL_PROB is 0. No config: the model's own defaults apply.",
+  "input": {
+    "venue": "sxbet",
+    "nowMs": 1757000001000,
+    "order": { "side": "buy", "price": 0.5, "remaining": 100, "tif": "GTC", "resting": true },
+    "book": {
+      "tsRecv": 1757000000000,
+      "bids": [],
+      "asks": [{ "price": 0.5, "size": 100 }]
+    }
+  },
+  "expected": {
+    "fills": [],
+    "filledSize": 0,
+    "remaining": 100,
+    "disposition": "open",
+    "skipReason": "no_cross",
+    "consumed": {},
+    "duplicateLevelsDropped": 0,
+    "orderFee": {
+      "perFillFee": 0,
+      "orderMinimum": 0,
+      "fixedFee": 0,
+      "orderLevelDue": false,
+      "total": 0,
+      "feeModel": "verified",
+      "denomination": "cash",
+      "evidence": "verified"
+    }
+  }
+}

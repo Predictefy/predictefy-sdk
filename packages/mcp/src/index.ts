@@ -1,0 +1,29 @@
+// @predictefy/mcp — guardrailed MCP server over the hosted Predictefy Unified Data API
+// (launch plan D2). Read/data tools plus a guardrailed trade-tool surface (D7 — ten exec_*
+// tools) that is ON by default since; MCP_ENABLE_TRADE=false is the explicit opt-out
+// (CLAUDE.md hard rules 7/8/9).
+export { createMcpServer, optionsFromEnv, VERSION, type PredictefyMcpOptions } from './server.js';
+export {
+  PRODUCT_VENUES,
+  VENUES,
+  UnknownVenueError,
+  assertVenue,
+  type VenueInfo,
+} from './venues.js';
+export {
+  MAX_LIST_LIMIT,
+  MAX_OHLCV_LIMIT,
+  MAX_OFFSET,
+  MAX_RESPONSE_BYTES,
+  DEFAULT_TIMEOUT_MS,
+} from './guardrails.js';
+export { registerTradeTools, type TradeToolDeps } from './trade-tools.js';
+export { createLocalSigning, type LocalSigning, type LocalSubmitInput } from './local-signer.js';
+export {
+  createHttpExecClient,
+  validateExecBaseUrl,
+  ExecHttpError,
+  type ExecClient,
+  type ExecCallInput,
+  type HttpExecClientOptions,
+} from './exec-client.js';

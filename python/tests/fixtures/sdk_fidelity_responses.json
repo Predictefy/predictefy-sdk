@@ -1,0 +1,487 @@
+{
+  "fetchOHLCV": {
+    "success": true,
+    "data": [
+      {
+        "timestamp": 1751328000000,
+        "open": 0.41,
+        "high": 0.47,
+        "low": 0.4,
+        "close": 0.46,
+        "volume": 1234.5,
+        "source": "derived",
+        "sourceType": "trade-derived",
+        "quality": "partial",
+        "isTrueCandle": true
+      }
+    ],
+    "meta": {
+      "provenance": "merged"
+    }
+  },
+  "fetchOrderBookArchiveRange": {
+    "success": true,
+    "data": [
+      {
+        "bids": [
+          {
+            "price": 0.45,
+            "size": 20
+          }
+        ],
+        "asks": [
+          {
+            "price": 0.48,
+            "size": 10
+          }
+        ],
+        "timestamp": 1751328000000,
+        "datetime": "2025-07-01T00:00:00.000Z",
+        "sourceMetadata": {
+          "archivedSource": "l2_snapshot",
+          "depth": 20,
+          "quality": "full"
+        }
+      }
+    ],
+    "meta": {
+      "count": 1,
+      "truncated": true,
+      "coverage": {
+        "from": "2025-07-01T00:00:00.000Z",
+        "to": "2025-07-01T00:00:00.000Z"
+      },
+      "provenance": {
+        "source": "archive"
+      },
+      "reconstruction": "snapshot-series"
+    }
+  },
+  "listWebhooks": {
+    "success": true,
+    "data": [
+      {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "url": "https://hooks.example.test/predictefy",
+        "events": [
+          "execution.status.changed"
+        ],
+        "active": true,
+        "createdAt": "2026-08-15T01:02:03.000Z"
+      }
+    ]
+  },
+  "exchangeHas": {
+    "success": true,
+    "data": {
+      "fetchMarkets": true,
+      "fetchMarket": true,
+      "fetchMarketsPaginated": true,
+      "fetchCategories": true,
+      "fetchTags": true,
+      "fetchOrderBook": "emulated",
+      "fetchOrderBooks": "emulated",
+      "getExecutionPrice": true,
+      "getExecutionPriceDetailed": true,
+      "fetchTrades": false,
+      "fetchOHLCV": true,
+      "createOrder": false,
+      "cancelOrder": true,
+      "fetchOrder": false,
+      "fetchOpenOrders": false,
+      "fetchClosedOrders": false,
+      "fetchAllOrders": false,
+      "fetchMyTrades": false,
+      "fetchPositions": false,
+      "fetchBalance": false,
+      "buildOrder": true,
+      "submitOrder": true,
+      "watchOrderBook": false,
+      "watchOrderBooks": false,
+      "unwatchOrderBook": false,
+      "watchTrades": "emulated",
+      "traderTrades": false,
+      "holders": false,
+      "leaderboard": false,
+      "walletProfile": false,
+      "smartMoney": false
+    }
+  },
+  "fetchEventMetadata": {
+    "success": true,
+    "data": {
+      "venue": "kalshi",
+      "eventId": "kalshi:KXFED-26MAR",
+      "nativeEventId": "KXFED-26MAR",
+      "provenance": {
+        "source": "venue-rest"
+      },
+      "asOf": "2026-08-16T00:00:00.000Z",
+      "raw": {
+        "event_ticker": "KXFED-26MAR",
+        "settlement_sources": [
+          {
+            "name": "Federal Reserve",
+            "url": "https://www.federalreserve.gov"
+          }
+        ]
+      }
+    }
+  },
+  "execListVenues": {
+    "success": true,
+    "data": [
+      {
+        "venue": "polymarket",
+        "build": true,
+        "submit": true,
+        "cancel": true,
+        "modify": false,
+        "redeem": true,
+        "approveAgent": false,
+        "conditional": {
+          "native": false,
+          "hosted": false,
+          "client": true
+        },
+        "gating": {
+          "armed": true,
+          "artifactBounds": true,
+          "geoRestricted": true
+        }
+      },
+      {
+        "venue": "hyperliquid",
+        "build": true,
+        "submit": true,
+        "cancel": true,
+        "modify": true,
+        "redeem": false,
+        "approveAgent": true,
+        "conditional": {
+          "native": true,
+          "hosted": false,
+          "client": true
+        },
+        "gating": {
+          "armed": true,
+          "artifactBounds": true,
+          "geoRestricted": false
+        }
+      }
+    ]
+  },
+  "execBuildOrder": {
+    "success": true,
+    "data": {
+      "executionId": "00000000-0000-4000-8000-0000000000e1",
+      "venue": "polymarket",
+      "intent": "order",
+      "status": "built",
+      "unsigned": {
+        "buildVersion": 2,
+        "domain": {
+          "name": "Polymarket CTF Exchange",
+          "chainId": 137
+        },
+        "order": {
+          "salt": "1234567890",
+          "maker": "0x1111111111111111111111111111111111111111",
+          "tokenId": "42",
+          "makerAmount": "5200000",
+          "takerAmount": "10000000",
+          "side": 0
+        }
+      },
+      "submittedArtifact": null,
+      "venueRef": null,
+      "notionalUsd": 5.2,
+      "feeEstimate": null,
+      "error": null
+    },
+    "warnings": [
+      "polymarket rejects hosted submit from this relay's egress region; use your own submit path"
+    ]
+  },
+  "execDryRunBuild": {
+    "success": true,
+    "data": {
+      "dryRun": true,
+      "venue": "hyperliquid",
+      "intent": "order",
+      "unsigned": {
+        "asset": "100000070",
+        "isBuy": true,
+        "limitPx": "0.5",
+        "sz": "25",
+        "collateral": {
+          "ledger": "spot",
+          "destinationDex": null
+        }
+      },
+      "notionalUsd": 12.5,
+      "feeEstimate": null,
+      "collateral": {
+        "ledger": "spot",
+        "destinationDex": null
+      }
+    },
+    "warnings": [
+      "spendable spot USDC 4.500000 is below order notional 12.500000; shortfall 8.000000 — see POST /v1/funding/hyperliquid/steps"
+    ]
+  },
+  "execOrderWithFills": {
+    "success": true,
+    "data": {
+      "executionId": "00000000-0000-4000-8000-0000000000e1",
+      "venue": "polymarket",
+      "intent": "order",
+      "status": "acked",
+      "unsigned": {
+        "buildVersion": 2,
+        "order": {
+          "tokenId": "42"
+        }
+      },
+      "submittedArtifact": {
+        "order": {
+          "tokenId": "42"
+        },
+        "signature": "0xsignature"
+      },
+      "venueRef": "0xvenue-order-ref",
+      "notionalUsd": 5.2,
+      "feeEstimate": null,
+      "error": null,
+      "fills": [
+        {
+          "price": "0.52",
+          "size": "10",
+          "side": "BUY"
+        }
+      ]
+    }
+  },
+  "execBuildCancel": {
+    "success": true,
+    "data": {
+      "executionId": "00000000-0000-4000-8000-0000000000c1",
+      "venue": "polymarket",
+      "intent": "cancel",
+      "status": "built",
+      "unsigned": {
+        "buildVersion": 2,
+        "orderHashes": [
+          "0xorder-hash"
+        ]
+      },
+      "submittedArtifact": null,
+      "venueRef": null,
+      "notionalUsd": null,
+      "feeEstimate": null,
+      "error": null
+    }
+  },
+  "execOrderList": {
+    "success": true,
+    "data": [
+      {
+        "executionId": "00000000-0000-4000-8000-0000000000e1",
+        "venue": "polymarket",
+        "intent": "order",
+        "status": "acked",
+        "unsigned": {
+          "buildVersion": 2
+        },
+        "submittedArtifact": null,
+        "venueRef": "0xvenue-order-ref",
+        "notionalUsd": 5.2,
+        "feeEstimate": null,
+        "error": null
+      }
+    ],
+    "nextCursor": "00000000-0000-4000-8000-0000000000e2"
+  },
+  "execTradeList": {
+    "success": true,
+    "data": [
+      {
+        "fillId": "1042",
+        "executionId": "00000000-0000-4000-8000-0000000000e1",
+        "venue": "polymarket",
+        "fill": {
+          "price": "0.52",
+          "size": "10"
+        },
+        "filledAt": "2026-08-16T00:00:01.000Z"
+      }
+    ],
+    "nextCursor": "1042"
+  },
+  "execPositionList": {
+    "success": true,
+    "data": [
+      {
+        "venue": "polymarket",
+        "marketId": "polymarket:will-x-happen",
+        "outcomeId": "42",
+        "netSize": 10
+      }
+    ],
+    "meta": {
+      "derivation": "fills"
+    }
+  },
+  "fundingRequirements": {
+    "success": true,
+    "data": {
+      "fundingClass": "needs_deposit",
+      "bridgeProvider": "lifi",
+      "chainId": 137,
+      "chainKey": "polygon",
+      "collateral": {
+        "symbol": "pUSD",
+        "address": "0x3333333333333333333333333333333333333333",
+        "decimals": 6
+      },
+      "approval": {
+        "spender": "0xE111180000d2663C0091e4f400237545B87B996B",
+        "kind": "erc20_approve",
+        "note": "CLOB V2 ctf exchange"
+      },
+      "depositStep": "Bridge USDC.e to Polygon, then wrap it to pUSD.",
+      "notes": "Predictefy never holds funds or keys; every step is caller-signed."
+    }
+  },
+  "polymarketFundingSteps": {
+    "success": true,
+    "data": {
+      "venue": "polymarket",
+      "amount": "25",
+      "sourceAsset": "usdce",
+      "exchange": "ctf",
+      "steps": [
+        {
+          "index": 1,
+          "id": "approve_usdce_to_onramp",
+          "kind": "erc20_approve",
+          "description": "Approve exactly 25 USDC.e to the pUSD on-ramp.",
+          "unsignedTransaction": {
+            "to": "0x4444444444444444444444444444444444444444",
+            "data": "0x095ea7b3",
+            "value": "0x0",
+            "chainId": 137
+          }
+        },
+        {
+          "index": 2,
+          "id": "wrap_usdce_to_pusd",
+          "kind": "collateral_wrap",
+          "description": "Wrap 25 USDC.e into pUSD for the order maker.",
+          "unsignedTransaction": {
+            "to": "0x4444444444444444444444444444444444444444",
+            "data": "0xea598cb0",
+            "value": "0x0",
+            "chainId": 137
+          }
+        },
+        {
+          "index": 3,
+          "id": "approve_pusd_to_exchange",
+          "kind": "erc20_approve",
+          "description": "Approve exactly 25 pUSD to the ctf exchange.",
+          "unsignedTransaction": {
+            "to": "0x3333333333333333333333333333333333333333",
+            "data": "0x095ea7b3",
+            "value": "0x0",
+            "chainId": 137
+          }
+        }
+      ]
+    }
+  },
+  "hyperliquidFundingSteps": {
+    "success": true,
+    "data": {
+      "venue": "hyperliquid",
+      "owner": "0x1111111111111111111111111111111111111111",
+      "readiness": {
+        "spotUsdcBalance": "4.500000",
+        "targetAmount": "12.500000",
+        "shortfall": "8.000000"
+      },
+      "reason": "insufficient_spot_usdc",
+      "steps": []
+    }
+  },
+  "bridgeQuote": {
+    "success": true,
+    "data": [
+      {
+        "paymentCurrency": "eip155:42161/erc20:0x5555555555555555555555555555555555555555",
+        "paymentAmount": "25.120000",
+        "totalFeeUSD": "0.27"
+      }
+    ],
+    "meta": {
+      "provenance": {
+        "source": "glide"
+      }
+    }
+  },
+  "bridgeSession": {
+    "success": true,
+    "data": {
+      "sessionId": "00000000-0000-4000-8000-0000000000b1",
+      "paymentAction": "signAndSendTransaction",
+      "unsignedTransaction": {
+        "to": "0x6666666666666666666666666666666666666666",
+        "input": "0xa9059cbb",
+        "value": "0",
+        "chainId": 42161
+      },
+      "unsignedTypedData": null,
+      "expiresAt": "2026-08-16T00:10:00.000Z",
+      "expired": false,
+      "paymentStatus": "pending",
+      "paymentTransactionHash": null,
+      "sponsoredTransactionStatus": "pending",
+      "sponsoredTransactionHash": null,
+      "totalFeeUSD": "0.27"
+    },
+    "meta": {
+      "provenance": {
+        "source": "glide"
+      }
+    }
+  },
+  "bridgeSessionPaymentUpdate": {
+    "success": true,
+    "data": {
+      "success": true
+    },
+    "meta": {
+      "provenance": {
+        "source": "glide"
+      }
+    }
+  },
+  "bridgeStatus": {
+    "success": true,
+    "data": {
+      "status": "PARTIAL",
+      "substatus": "REFUNDED",
+      "sending": {
+        "txHash": "0x1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "receiving": {
+        "txHash": "0x2222222222222222222222222222222222222222222222222222222222222222"
+      }
+    },
+    "meta": {
+      "provenance": {
+        "source": "lifi"
+      }
+    }
+  }
+}

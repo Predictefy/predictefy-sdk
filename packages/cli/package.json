@@ -1,0 +1,49 @@
+{
+  "name": "@predictefy/cli",
+  "version": "1.0.0-beta.15",
+  "description": "Official terminal and AI-agent client for the Predictefy unified prediction-market API.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "predictefy": "./dist/bin.js"
+  },
+  "engines": {
+    "node": ">=20.19 <21 || >=22.12"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.json",
+    "test": "NODE_OPTIONS=--experimental-vm-modules jest",
+    "prepublishOnly": "npm run build"
+  },
+  "dependencies": {
+    "@predictefy/sdk": "workspace:*",
+    "commander": "^14.0.3"
+  },
+  "license": "MIT",
+  "homepage": "https://docs.predictefy.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Predictefy/predictefy-sdk.git",
+    "directory": "packages/cli"
+  },
+  "bugs": {
+    "url": "https://github.com/Predictefy/predictefy-sdk/issues",
+    "email": "support@predictefy.com"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

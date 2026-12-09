@@ -1,0 +1,898 @@
+import { constants, createSign, randomUUID } from 'node:crypto';
+import {
+  mapApiError,
+  NetworkError,
+  PredictefyError,
+  redactSecret,
+  ValidationError,
+} from '../errors.js';
+import type {
+  KalshiAmendOrderParams,
+  KalshiBatchCancelResponse,
+  KalshiBatchCancelResult,
+  KalshiBatchCreateResponse,
+  KalshiBatchCreateResult,
+  KalshiBatchItemError,
+  KalshiBatchOptions,
+  KalshiBatchOrderV2,
+  KalshiCancelResult,
+  KalshiCreateOrderParams,
+  KalshiOrderV2,
+  KalshiPortfolioResponse,
+  KalshiQueryParams,
+  KalshiVenueCredentials,
+} from './types.js';
+import {
+  reportObservedFills,
+  reportOrderState,
+  reportPlacedOrder,
+  sdkVolumeAmount,
+} from '../volume-observations.js';
+import type { SdkVolumeObservedFill } from '../volume-observations.js';
+import type { SdkVolumeReporter } from '../volume-reporter.js';
+import { lowerStringField, recordArray, stringField } from '../account/normalize-shared.js';
+import { buildQuery, fetchVenueJson, resolveFetch } from './shared.js';
+
+const DEFAULT_KALSHI_BASE_URL = 'https://external-api.kalshi.com';
+const KALSHI_API_PREFIX = '/trade-api/v2';
+
+/**
+ * Documented V2 write-bucket cost per batch item — billed per item, so a batch of N costs
+ * N times this. Kalshi publishes no fixed maximum batch size; both batched operation
+ * descriptions in its openapi.yaml say "The maximum batch size scales with your tier's
+ * write budget", and the whole batch is rejected when it does not fit the bucket at once.
+ * So no invented cap ships here: a caller that knows its own write bucket capacity gets
+ * that bound checked locally via `KalshiBatchOptions`.
+ */
+const KALSHI_BATCH_CREATE_TOKENS_PER_ORDER = 10;
+const KALSHI_BATCH_CANCEL_TOKENS_PER_ORDER = 2;
+
+/**
+ * OUR request-shape sanity bound — NOT a venue rule. Kalshi documents no batch cap at all,
+ * so this ceiling claims nothing on the venue's behalf: it only refuses absurd payloads
+ * before they are built and signed. A real venue limit, if one exists undocumented, surfaces
+ * as the venue's own error in the venue's own words.
+ */
+const KALSHI_MAX_BATCH_ITEMS = 1000;
+
+interface KalshiOrderV2Response {
+  order_id: string;
+  client_order_id?: string;
+  fill_count?: string | null;
+  remaining_count?: string | null;
+  average_fill_price?: string | null;
+  average_fee_paid?: string | null;
+  ts_ms: number;
+}
+
+interface KalshiCancelV2Response {
+  order_id: string;
+  client_order_id?: string;
+  reduced_by: string;
+}
+
+/**
+ * A per-item rejection carried inline on a batch entry. This member IS in Kalshi's spec —
+ * `BatchCreateOrdersV2Response` and `BatchCancelOrdersV2Response` both declare
+ * `error: allOf ErrorResponse, nullable` — but it is never illustrated in the rendered
+ * reference examples, which collapse child attributes. So the shape is documented while the
+ * per-item semantics stay unverified pending a live round-trip: this path maps whatever the
+ * venue sends per item rather than misreading a failed item as a success.
+ */
+interface KalshiErrorEntry {
+  code?: unknown;
+  message?: unknown;
+  details?: unknown;
+}
+
+/**
+ * One entry of a batch response. Every field is optional: the venue omits `ts_ms` when the
+ * item errored, and answers the failure through the inline `error` member.
+ */
+interface KalshiBatchOrderEntry {
+  order_id?: string;
+  client_order_id?: string | null;
+  fill_count?: string | null;
+  remaining_count?: string | null;
+  average_fill_price?: string | null;
+  average_fee_paid?: string | null;
+  ts_ms?: number | null;
+  error?: KalshiErrorEntry | null;
+}
+
+/** A batch cancel entry. `reduced_by` is zero when the cancel errored — and also on a
+ *  legitimate zero-remaining cancel, so only `error` decides the outcome. */
+interface KalshiBatchCancelEntry extends KalshiBatchOrderEntry {
+  reduced_by?: string | null;
+}
+
+interface KalshiBatchResponse<T> {
+  orders?: T[];
+}
+
+function validation(message: string): ValidationError {
+  return new ValidationError({
+    status: 400,
+    code: 'VALIDATION_ERROR',
+    message,
+    retryable: false,
+    exchange: 'kalshi',
+  });
+}
+
+function positiveFinite(value: number, label: string): void {
+  if (!Number.isFinite(value) || value <= 0) {
+    throw validation(`Kalshi ${label} must be a positive finite number`);
+  }
+}
+
+function fixedCount(value: number, label: string): string {
+  positiveFinite(value, label);
+  const result = value.toFixed(2);
+  if (Number(result) <= 0) throw validation(`Kalshi ${label} must be at least 0.01`);
+  return result;
+}
+
+function fixedPrice(value: number): string {
+  positiveFinite(value, 'price');
+  const [whole, decimals = ''] = value.toFixed(6).split('.');
+  const fixedDecimals = decimals.replace(/0+$/, '').padEnd(4, '0');
+  return `${whole}.${fixedDecimals}`;
+}
+
+function bookSide(side: 'buy' | 'sell'): 'bid' | 'ask' {
+  return side === 'buy' ? 'bid' : 'ask';
+}
+
+/**
+ * Parse a venue fixed-point string. Blank, whitespace-only, unparseable, or negative values
+ * are absent rather than zero — every field parsed here is a count, price, or fee, so a
+ * negative is nonsense the caller must not read as a real quantity.
+ */
+function optionalFixed(value: string | null | undefined): number | undefined {
+  if (value == null) return undefined;
+  const trimmed = value.trim();
+  if (trimmed === '') return undefined;
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
+/** Shared field mapping for single and batch orders; `tsMs` is carried only when present. */
+function mapOrderFields(raw: KalshiBatchOrderEntry, clientOrderId?: string): KalshiBatchOrderV2 {
+  const fillCount = optionalFixed(raw.fill_count);
+  const remainingCount = optionalFixed(raw.remaining_count);
+  const averageFillPrice = optionalFixed(raw.average_fill_price);
+  const averageFeePaid = optionalFixed(raw.average_fee_paid);
+  return {
+    orderId: raw.order_id ?? '',
+    ...(raw.client_order_id || clientOrderId
+      ? { clientOrderId: raw.client_order_id ?? clientOrderId }
+      : {}),
+    ...(fillCount !== undefined ? { fillCount } : {}),
+    ...(remainingCount !== undefined ? { remainingCount } : {}),
+    ...(averageFillPrice !== undefined ? { averageFillPrice } : {}),
+    ...(averageFeePaid !== undefined ? { averageFeePaid } : {}),
+    ...(raw.ts_ms != null ? { tsMs: raw.ts_ms } : {}),
+  };
+}
+
+function mapOrder(raw: KalshiOrderV2Response, clientOrderId?: string): KalshiOrderV2 {
+  return { ...mapOrderFields(raw, clientOrderId), orderId: raw.order_id, tsMs: raw.ts_ms };
+}
+
+/** Read the post-amend state from the venue counts; a missing count stays unknown. */
+function amendedOrderState(
+  raw: KalshiOrderV2Response,
+): 'open' | 'partially_filled' | 'filled' | 'unknown' {
+  const filled = optionalFixed(raw.fill_count);
+  const remaining = optionalFixed(raw.remaining_count);
+  if (remaining === undefined) return 'unknown';
+  if (remaining > 0) return filled !== undefined && filled > 0 ? 'partially_filled' : 'open';
+  return filled !== undefined && filled > 0 ? 'filled' : 'unknown';
+}
+
+/** Keep a venue decimal string as written; a JSON number is stringified only as a fallback. */
+function decimalText(value: unknown): string | null {
+  if (typeof value === 'string' && value.trim() !== '') return value.trim();
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  return null;
+}
+
+/** Kalshi's legacy integer money fields are cents; convert them without a float round-trip. */
+function centsText(value: unknown): string | null {
+  if (typeof value !== 'number' || !Number.isInteger(value)) return null;
+  const sign = value < 0 ? '-' : '';
+  const absolute = Math.abs(value);
+  return `${sign}${Math.trunc(absolute / 100)}.${String(absolute % 100).padStart(2, '0')}`;
+}
+
+/** Map one documented portfolio fill into the shared fill shape; an unknown fee stays empty. */
+function kalshiFillObservation(fill: Record<string, unknown>): SdkVolumeObservedFill | null {
+  const fillId = stringField(fill, 'fill_id');
+  const ticker = stringField(fill, 'market_ticker') ?? stringField(fill, 'ticker');
+  if (!fillId || !ticker) return null;
+  const outcome = lowerStringField(fill, 'side');
+  const selected = outcome === 'yes' || outcome === 'no' ? outcome : null;
+  const action = lowerStringField(fill, 'action');
+  return {
+    fillId,
+    orderId: stringField(fill, 'order_id'),
+    instrumentId: ticker,
+    outcomeId: selected,
+    quantity: sdkVolumeAmount(decimalText(fill.count_fp), 'contract'),
+    price: selected
+      ? sdkVolumeAmount(
+          decimalText(fill[`${selected}_price_dollars`]) ?? centsText(fill[`${selected}_price`]),
+          'USD/contract',
+          'USD',
+        )
+      : null,
+    consideration: null,
+    // 2026-11-09: fee_cost's monetary unit is not pinned in the evidenced API
+    // description, so the fee stays unknown rather than being reported as zero.
+    fees: [],
+    metricFamily: 'cash',
+    stake: null,
+    liability: null,
+    side: action === 'buy' || action === 'sell' ? action : 'unknown',
+    role: 'unknown',
+    filledAt: stringField(fill, 'created_time'),
+  };
+}
+
+/** Report the user's own portfolio fills. Kalshi's fee unit is not pinned, so fees stay unknown. */
+function reportPortfolioFills(
+  reporter: SdkVolumeReporter | undefined,
+  accountAlias: string | undefined,
+  raw: KalshiPortfolioResponse,
+): void {
+  if (!reporter || !accountAlias) return;
+  const fills = recordArray(raw, 'fills').flatMap((fill): SdkVolumeObservedFill[] => {
+    const observation = kalshiFillObservation(fill);
+    return observation ? [observation] : [];
+  });
+  reportObservedFills(reporter, {
+    venueId: 'kalshi',
+    accountAlias,
+    protocolVersion: 'v2',
+    fills,
+  });
+}
+
+function assertDistinct(values: string[], message: string): void {
+  if (new Set(values).size !== values.length) throw validation(message);
+}
+
+/** Refuse an absurd payload at OUR labeled ceiling. The venue publishes no cap to cite. */
+function assertBatchShape(count: number, verb: string): void {
+  if (count > KALSHI_MAX_BATCH_ITEMS) {
+    throw validation(
+      `Kalshi ${verb} refuses ${count} items above Predictefy's own ${KALSHI_MAX_BATCH_ITEMS}-item request-shape bound — Kalshi documents no batch cap, so this ceiling is ours, not a venue rule`,
+    );
+  }
+}
+
+/** Bound a batch locally only when the caller supplied its own documented write capacity. */
+function assertBatchFits(count: number, tokensPerItem: number, opts?: KalshiBatchOptions): void {
+  const capacity = opts?.writeBucketCapacity;
+  if (capacity === undefined) return;
+  if (!Number.isInteger(capacity) || capacity <= 0) {
+    throw validation('Kalshi writeBucketCapacity must be a positive integer token count');
+  }
+  const cost = count * tokensPerItem;
+  if (cost > capacity) {
+    throw validation(
+      `Kalshi batch of ${count} costs ${cost} write tokens, above the supplied writeBucketCapacity ${capacity} — the venue rejects the entire batch when it does not fit at once`,
+    );
+  }
+}
+
+/** Map a venue-authored per-item rejection. An error member present at all means rejected. */
+function mapItemError(
+  raw: KalshiErrorEntry | null | undefined,
+  redact: (text: string) => string,
+): KalshiBatchItemError | undefined {
+  if (!raw) return undefined;
+  const code = typeof raw.code === 'string' && raw.code ? raw.code : 'VENUE_BATCH_ITEM_ERROR';
+  const message =
+    typeof raw.message === 'string' && raw.message
+      ? raw.message
+      : 'Kalshi rejected this batch item without a message';
+  return {
+    code,
+    message: redact(message),
+    ...(typeof raw.details === 'string' && raw.details ? { details: redact(raw.details) } : {}),
+  };
+}
+
+/** How a venue entry was tied to a request item — the venue's own label, or mere position. */
+interface CorrelatedEntry<T> {
+  entry: T;
+  correlation: 'echoed' | 'positional';
+}
+
+/**
+ * Line venue entries up with the request items. The venue's own echoed key wins; an entry
+ * the venue left unlabeled can only be tied to its position, and that weaker basis is
+ * reported rather than hidden. Entries carrying a key we never sent are handed back
+ * untouched rather than guessed onto a request item.
+ */
+function correlateEntries<T>(
+  entries: T[],
+  keys: string[],
+  keyOf: (entry: T) => string | undefined,
+): { matched: Array<CorrelatedEntry<T> | undefined>; unmatched: unknown[] } {
+  const matched: Array<CorrelatedEntry<T> | undefined> = keys.map(() => undefined);
+  const byKey = new Map(keys.map((key, index) => [key, index] as const));
+  const unlabeled: Array<{ position: number; entry: T }> = [];
+  const unmatched: unknown[] = [];
+  entries.forEach((entry, position) => {
+    const key = keyOf(entry);
+    if (!key) {
+      unlabeled.push({ position, entry });
+      return;
+    }
+    const index = byKey.get(key);
+    if (index !== undefined && matched[index] === undefined) {
+      matched[index] = { entry, correlation: 'echoed' };
+    } else unmatched.push(entry);
+  });
+  for (const { position, entry } of unlabeled) {
+    if (position < matched.length && matched[position] === undefined) {
+      matched[position] = { entry, correlation: 'positional' };
+    } else unmatched.push(entry);
+  }
+  return { matched, unmatched };
+}
+
+/**
+ * Redact the caller's own credentials out of every string in a venue-authored value —
+ * object KEYS included, since a venue that echoes input can put it on either side.
+ */
+function redactDeep(value: unknown, redact: (text: string) => string): unknown {
+  if (typeof value === 'string') return redact(value);
+  if (Array.isArray(value)) return value.map((item) => redactDeep(item, redact));
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [redact(key), redactDeep(item, redact)]),
+    );
+  }
+  return value;
+}
+
+/** Venue payloads are untrusted: anything but a real array of entries yields no outcomes. */
+function batchEntries<T>(raw: KalshiBatchResponse<T> | undefined | null): T[] {
+  return Array.isArray(raw?.orders) ? raw.orders : [];
+}
+
+function normalizePem(pem: string): string {
+  return pem.includes('\\n') && !pem.includes('\n') ? pem.replace(/\\n/g, '\n') : pem;
+}
+
+/**
+ * Build Kalshi auth headers with the user's RSA key in-process. Credentials
+ * never transit Predictefy servers; the headers are for direct Kalshi requests.
+ */
+export function buildKalshiRequestHeaders(args: {
+  credentials: KalshiVenueCredentials;
+  method: string;
+  path: string;
+  clock?: () => number;
+}): Record<string, string> {
+  const timestamp = (args.clock ?? Date.now)().toString();
+  const method = args.method.toUpperCase();
+  const pathWithoutQuery = args.path.split('?')[0] ?? args.path;
+  const signer = createSign('sha256');
+  signer.update(timestamp + method + pathWithoutQuery);
+  signer.end();
+  const signature = signer.sign(
+    {
+      key: normalizePem(args.credentials.privateKeyPem),
+      padding: constants.RSA_PKCS1_PSS_PADDING,
+      saltLength: constants.RSA_PSS_SALTLEN_DIGEST,
+    },
+    'base64',
+  );
+  return {
+    'KALSHI-ACCESS-KEY': args.credentials.apiKeyId,
+    'KALSHI-ACCESS-TIMESTAMP': timestamp,
+    'KALSHI-ACCESS-SIGNATURE': signature,
+  };
+}
+
+/**
+ * Kalshi user-key account reader and trader. Credentials never transit Predictefy
+ * servers: the user's RSA key signs direct Kalshi requests inside this process.
+ */
+export class KalshiAccountClient {
+  private readonly fetchImpl: typeof fetch;
+  private readonly baseUrl: string;
+  private readonly credentials?: KalshiVenueCredentials;
+  private readonly clock?: () => number;
+  private readonly volumeReporter?: SdkVolumeReporter;
+  private readonly volumeAccountAlias?: string;
+
+  constructor(
+    opts: {
+      credentials?: KalshiVenueCredentials;
+      fetchImpl?: typeof fetch;
+      baseUrl?: string;
+      clock?: () => number;
+      volumeReporter?: SdkVolumeReporter;
+      volumeAccountAlias?: string;
+    } = {},
+  ) {
+    this.fetchImpl = resolveFetch(opts.fetchImpl);
+    this.baseUrl = (opts.baseUrl ?? DEFAULT_KALSHI_BASE_URL).replace(/\/+$/, '');
+    this.credentials = opts.credentials;
+    this.clock = opts.clock;
+    this.volumeReporter = opts.volumeReporter;
+    this.volumeAccountAlias = opts.volumeAccountAlias;
+  }
+
+  /** Whether this SDK instance can use the local owner-authenticated path. */
+  isConfigured(): boolean {
+    return Boolean(this.credentials?.apiKeyId && this.credentials.privateKeyPem);
+  }
+
+  /**
+   * Fetch Kalshi portfolio balance with the user's key, signed locally. Credentials
+   * never transit Predictefy servers.
+   */
+  fetchBalance(params: KalshiQueryParams = {}): Promise<KalshiPortfolioResponse> {
+    return this.get('/portfolio/balance', params);
+  }
+
+  /**
+   * Fetch Kalshi portfolio orders, defaulting to open orders. The user's key signs
+   * locally and never transits Predictefy servers.
+   */
+  fetchOpenOrders(params: KalshiQueryParams = {}): Promise<KalshiPortfolioResponse> {
+    return this.get('/portfolio/orders', { status: 'open', ...params });
+  }
+
+  /**
+   * Fetch Kalshi fills with the user's key, signed locally. Credentials never
+   * transit Predictefy servers.
+   */
+  async fetchFills(params: KalshiQueryParams = {}): Promise<KalshiPortfolioResponse> {
+    const raw = await this.get('/portfolio/fills', params);
+    // 2026-11-09: report the user's own fills the moment the venue returns them.
+    reportPortfolioFills(this.volumeReporter, this.volumeAccountAlias, raw);
+    return raw;
+  }
+
+  /**
+   * Fetch Kalshi positions with the user's key, signed locally. Credentials never
+   * transit Predictefy servers.
+   */
+  fetchPositions(params: KalshiQueryParams = {}): Promise<KalshiPortfolioResponse> {
+    return this.get('/portfolio/positions', params);
+  }
+
+  /** Place a V2 order directly at Kalshi with the user's key signed in-process. */
+  async createOrder(params: KalshiCreateOrderParams): Promise<KalshiOrderV2> {
+    const { body, clientOrderId } = this.prepareCreateOrder(params);
+    const raw = await this.write<KalshiOrderV2Response>('/portfolio/events/orders', 'POST', body);
+    const order = mapOrder(raw, clientOrderId);
+    // 2026-11-08: one placed observation after the venue accepts; never changes this result.
+    reportPlacedOrder(this.volumeReporter, {
+      venueId: 'kalshi',
+      accountAlias: this.volumeAccountAlias ?? '',
+      instrumentId: params.marketId,
+      outcomeId: params.outcomeId,
+      orderId: order.orderId,
+      quantity: sdkVolumeAmount(params.amount, 'contract'),
+      // A market order's required price cap is not a limit price.
+      limitPrice:
+        params.type === 'limit' ? sdkVolumeAmount(params.price, 'USD/contract', 'USD') : null,
+      side: params.side,
+      orderType: params.type,
+      protocolVersion: 'v2',
+    });
+    return order;
+  }
+
+  /**
+   * Validate and shape one V2 create-order body. Shared by the single and batch paths so a
+   * batch item is byte-identical to what the single path would have sent.
+   */
+  private prepareCreateOrder(params: KalshiCreateOrderParams): {
+    body: Record<string, unknown>;
+    clientOrderId: string;
+  } {
+    this.validateOrderSurface(params.marketId, params.outcomeId, params.side);
+    if (params.type !== 'limit' && params.type !== 'market') {
+      throw validation('Kalshi order type must be "limit" or "market"');
+    }
+    if (params.type === 'market' && params.expiresAt !== undefined) {
+      throw validation('Kalshi expiresAt cannot be combined with a market order');
+    }
+    if (
+      params.expiresAt !== undefined &&
+      (!Number.isInteger(params.expiresAt) || params.expiresAt <= 0)
+    ) {
+      throw validation('Kalshi expiresAt must be a positive Unix timestamp in seconds');
+    }
+    if (
+      params.subaccount !== undefined &&
+      (!Number.isInteger(params.subaccount) || params.subaccount < 0)
+    ) {
+      throw validation('Kalshi subaccount must be a non-negative integer');
+    }
+    if (
+      params.selfTradePreventionType !== undefined &&
+      params.selfTradePreventionType !== 'taker_at_cross' &&
+      params.selfTradePreventionType !== 'maker'
+    ) {
+      throw validation('Kalshi selfTradePreventionType must be "taker_at_cross" or "maker"');
+    }
+
+    const clientOrderId = params.clientOrderId ?? randomUUID();
+    const body = {
+      ticker: params.marketId,
+      client_order_id: clientOrderId,
+      side: bookSide(params.side),
+      count: fixedCount(params.amount, 'amount'),
+      price: fixedPrice(params.price),
+      time_in_force: params.type === 'market' ? 'immediate_or_cancel' : 'good_till_canceled',
+      self_trade_prevention_type: params.selfTradePreventionType ?? 'taker_at_cross',
+      ...(params.expiresAt !== undefined ? { expiration_time: params.expiresAt } : {}),
+      ...(params.postOnly !== undefined ? { post_only: params.postOnly } : {}),
+      ...(params.cancelOrderOnPause !== undefined
+        ? { cancel_order_on_pause: params.cancelOrderOnPause }
+        : {}),
+      ...(params.reduceOnly !== undefined ? { reduce_only: params.reduceOnly } : {}),
+      ...(params.subaccount !== undefined ? { subaccount: params.subaccount } : {}),
+    };
+    return { body, clientOrderId };
+  }
+
+  /** Cancel a V2 order directly at Kalshi. */
+  async cancelOrder(orderId: string): Promise<KalshiCancelResult> {
+    if (!orderId) throw validation('Kalshi orderId is required');
+    const raw = await this.write<KalshiCancelV2Response>(
+      `/portfolio/events/orders/${encodeURIComponent(orderId)}`,
+      'DELETE',
+    );
+    const reducedBy = optionalFixed(raw.reduced_by);
+    // 2026-11-09: report the observed state after the venue confirms the cancel.
+    reportOrderState(this.volumeReporter, {
+      venueId: 'kalshi',
+      accountAlias: this.volumeAccountAlias ?? '',
+      orderId: raw.order_id || orderId,
+      orderState: 'cancelled',
+      instrumentId: null,
+      outcomeId: null,
+      protocolVersion: 'v2',
+    });
+    return {
+      orderId: raw.order_id,
+      ...(raw.client_order_id ? { clientOrderId: raw.client_order_id } : {}),
+      // Shares the batch path's parse: an unreadable count is absent, never a silent zero
+      // that would read as "cancelled nothing".
+      ...(reducedBy !== undefined ? { reducedBy } : {}),
+    };
+  }
+
+  /**
+   * Place an order batch in ONE signed request. Outcomes come back per REQUEST item, so a
+   * batch where only some items were accepted stays partial — it is never collapsed into an
+   * all-or-nothing answer. Whole-batch venue rejections (a 429 when the batch does not fit
+   * the write bucket at once, or a subaccount mismatch) still throw: nothing was placed.
+   */
+  async batchCreateOrders(
+    orders: KalshiCreateOrderParams[],
+    opts: KalshiBatchOptions = {},
+  ): Promise<KalshiBatchCreateResponse> {
+    // Guard untyped callers before a non-array reaches the venue as an unshaped body.
+    if (!Array.isArray(orders) || orders.length === 0) {
+      throw validation('Kalshi batchCreateOrders requires at least one order');
+    }
+    assertBatchShape(orders.length, 'batchCreateOrders');
+    assertBatchFits(orders.length, KALSHI_BATCH_CREATE_TOKENS_PER_ORDER, opts);
+    // Every item is validated and shaped before the venue call, so one bad item — the
+    // withheld NO side included — can never half-submit a batch.
+    const prepared = orders.map((order) => {
+      if (!order || typeof order !== 'object') {
+        throw validation('Kalshi batch orders must each be an order object');
+      }
+      return this.prepareCreateOrder(order);
+    });
+    const clientOrderIds = prepared.map((item) => item.clientOrderId);
+    assertDistinct(
+      clientOrderIds,
+      'Kalshi batch orders need distinct clientOrderId values so per-item results stay attributable',
+    );
+
+    const raw = await this.write<KalshiBatchResponse<KalshiBatchOrderEntry>>(
+      '/portfolio/events/orders/batched',
+      'POST',
+      { orders: prepared.map((item) => item.body) },
+    );
+    const redact = this.redactor();
+    const { matched, unmatched } = correlateEntries(
+      batchEntries(raw),
+      clientOrderIds,
+      (entry) => entry.client_order_id ?? undefined,
+    );
+    const results = clientOrderIds.map((clientOrderId, index): KalshiBatchCreateResult => {
+      const found = matched[index];
+      if (!found) return { index, clientOrderId, status: 'unknown' };
+      const { entry, correlation } = found;
+      const error = mapItemError(entry.error, redact);
+      // An id AND an error is the venue contradicting itself. Reporting 'rejected' would
+      // drop a live order id and invite a double-place on retry, so keep both and say so.
+      if (error && entry.order_id) {
+        return {
+          index,
+          clientOrderId,
+          orderId: entry.order_id,
+          correlation,
+          status: 'unknown',
+          error,
+        };
+      }
+      if (error) return { index, clientOrderId, correlation, status: 'rejected', error };
+      // No id and no error is no outcome; claiming a placement here would invent one.
+      if (!entry.order_id) return { index, clientOrderId, correlation, status: 'unknown' };
+      return {
+        index,
+        clientOrderId,
+        orderId: entry.order_id,
+        correlation,
+        status: 'placed',
+        // No client id is stamped in: `order` carries what the VENUE said, and the id we
+        // sent is already on the result above.
+        order: mapOrderFields(entry),
+      };
+    });
+    // 2026-12-02: report every accepted batch item exactly like the single path would.
+    results.forEach((result, index) => {
+      const params = orders[index]!;
+      if (result.status !== 'placed' || !result.orderId) return;
+      reportPlacedOrder(this.volumeReporter, {
+        venueId: 'kalshi',
+        accountAlias: this.volumeAccountAlias ?? '',
+        instrumentId: params.marketId,
+        outcomeId: params.outcomeId,
+        orderId: result.orderId,
+        quantity: sdkVolumeAmount(params.amount, 'contract'),
+        limitPrice:
+          params.type === 'limit' ? sdkVolumeAmount(params.price, 'USD/contract', 'USD') : null,
+        side: params.side,
+        orderType: params.type,
+        protocolVersion: 'v2',
+      });
+    });
+    return { results, unmatched: unmatched.map((entry) => redactDeep(entry, redact)) };
+  }
+
+  /**
+   * Cancel an order batch in ONE signed request. The signature covers timestamp+method+path
+   * only, so this DELETE carries its required JSON body with no change to the signer.
+   */
+  async batchCancelOrders(
+    orderIds: string[],
+    opts: KalshiBatchOptions = {},
+  ): Promise<KalshiBatchCancelResponse> {
+    // Guard untyped callers before a non-array reaches the venue as an unshaped body.
+    if (!Array.isArray(orderIds) || orderIds.length === 0) {
+      throw validation('Kalshi batchCancelOrders requires at least one orderId');
+    }
+    assertBatchShape(orderIds.length, 'batchCancelOrders');
+    assertBatchFits(orderIds.length, KALSHI_BATCH_CANCEL_TOKENS_PER_ORDER, opts);
+    for (const orderId of orderIds) {
+      if (typeof orderId !== 'string' || !orderId) throw validation('Kalshi orderId is required');
+    }
+    assertDistinct(
+      orderIds,
+      'Kalshi batch cancels need distinct orderIds so per-item results stay attributable',
+    );
+
+    const raw = await this.write<KalshiBatchResponse<KalshiBatchCancelEntry>>(
+      '/portfolio/events/orders/batched',
+      'DELETE',
+      // Subaccount is omitted deliberately, and the spec makes omission the correct choice:
+      // a subaccount-restricted API key "must omit this field or pass their locked
+      // subaccount". `exchange_index` is likewise omitted and defaults to 0.
+      { orders: orderIds.map((orderId) => ({ order_id: orderId })) },
+    );
+    const redact = this.redactor();
+    const { matched, unmatched } = correlateEntries(
+      batchEntries(raw),
+      orderIds,
+      (entry) => entry.order_id,
+    );
+    const results = orderIds.map((orderId, index): KalshiBatchCancelResult => {
+      const found = matched[index];
+      if (!found) return { index, orderId, status: 'unknown' };
+      const { entry, correlation } = found;
+      const clientOrderId = entry.client_order_id ?? undefined;
+      const reducedBy = optionalFixed(entry.reduced_by);
+      const tsMs = entry.ts_ms ?? undefined;
+      const common = {
+        index,
+        orderId,
+        correlation,
+        ...(clientOrderId ? { clientOrderId } : {}),
+        ...(reducedBy !== undefined ? { reducedBy } : {}),
+        ...(tsMs !== undefined ? { tsMs } : {}),
+      };
+      const error = mapItemError(entry.error, redact);
+      // An error alongside contracts actually reduced is the venue contradicting itself;
+      // calling that a clean rejection would hide a cancellation that really happened.
+      if (error && reducedBy !== undefined && reducedBy > 0) {
+        return { ...common, status: 'unknown', error };
+      }
+      // Otherwise only `error` decides: a real cancel legitimately reduces by zero when
+      // nothing was left resting, so a zero count is not evidence of failure.
+      if (error) return { ...common, status: 'rejected', error };
+      if (reducedBy === undefined) return { ...common, status: 'unknown' };
+      return { ...common, status: 'canceled' };
+    });
+    // 2026-12-02: report each confirmed cancel like the single path does.
+    for (const result of results) {
+      if (result.status !== 'canceled') continue;
+      reportOrderState(this.volumeReporter, {
+        venueId: 'kalshi',
+        accountAlias: this.volumeAccountAlias ?? '',
+        orderId: result.orderId,
+        orderState: 'cancelled',
+        instrumentId: null,
+        outcomeId: null,
+        protocolVersion: 'v2',
+      });
+    }
+    return { results, unmatched: unmatched.map((entry) => redactDeep(entry, redact)) };
+  }
+
+  /**
+   * Amend a V2 order directly at Kalshi. Count is total max fillable quantity:
+   * already filled count plus the desired resting remaining count.
+   */
+  async amendOrder(orderId: string, params: KalshiAmendOrderParams): Promise<KalshiOrderV2> {
+    if (!orderId) throw validation('Kalshi orderId is required');
+    this.validateOrderSurface(params.marketId, params.outcomeId, params.side);
+    const body = {
+      ticker: params.marketId,
+      side: bookSide(params.side),
+      price: fixedPrice(params.price),
+      count: fixedCount(params.count, 'amend count'),
+      ...(params.clientOrderId ? { client_order_id: params.clientOrderId } : {}),
+      ...(params.updatedClientOrderId
+        ? { updated_client_order_id: params.updatedClientOrderId }
+        : {}),
+    };
+    const raw = await this.write<KalshiOrderV2Response>(
+      `/portfolio/events/orders/${encodeURIComponent(orderId)}/amend`,
+      'POST',
+      body,
+    );
+    const order = mapOrder(raw, params.updatedClientOrderId ?? params.clientOrderId);
+    // 2026-11-09: report the observed state after the venue accepts the amendment.
+    reportOrderState(this.volumeReporter, {
+      venueId: 'kalshi',
+      accountAlias: this.volumeAccountAlias ?? '',
+      orderId: order.orderId || orderId,
+      orderState: amendedOrderState(raw),
+      instrumentId: params.marketId,
+      outcomeId: params.outcomeId,
+      protocolVersion: 'v2',
+    });
+    return order;
+  }
+
+  private async get(
+    operationPath: string,
+    params: KalshiQueryParams,
+  ): Promise<KalshiPortfolioResponse> {
+    const credentials = this.requireCredentials();
+    const path = `${KALSHI_API_PREFIX}${operationPath}`;
+    const qs = buildQuery(params);
+    const headers = buildKalshiRequestHeaders({
+      credentials,
+      method: 'GET',
+      path,
+      clock: this.clock,
+    });
+    return fetchVenueJson<KalshiPortfolioResponse>(
+      this.fetchImpl,
+      `${this.baseUrl}${path}${qs ? `?${qs}` : ''}`,
+      {
+        method: 'GET',
+        headers: { accept: 'application/json', ...headers },
+        // Never forward signed Kalshi auth headers across an origin redirect.
+        redirect: 'error',
+      },
+    );
+  }
+
+  private validateOrderSurface(marketId: string, outcomeId: string, side: string): void {
+    if (!marketId) throw validation('Kalshi marketId is required');
+    if (outcomeId !== 'yes') {
+      throw validation(
+        'Kalshi V2 outcomeId must be "yes" because the endpoint quotes the YES book',
+      );
+    }
+    if (side !== 'buy' && side !== 'sell') {
+      throw validation('Kalshi order side must be "buy" or "sell"');
+    }
+  }
+
+  private async write<T>(
+    operationPath: string,
+    method: 'POST' | 'DELETE',
+    body?: Record<string, unknown>,
+  ): Promise<T> {
+    const credentials = this.requireCredentials();
+    const path = `${KALSHI_API_PREFIX}${operationPath}`;
+    const headers = buildKalshiRequestHeaders({
+      credentials,
+      method,
+      path,
+      clock: this.clock,
+    });
+    let response: Response;
+    try {
+      response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+        method,
+        headers: {
+          accept: 'application/json',
+          ...(body ? { 'content-type': 'application/json' } : {}),
+          ...headers,
+        },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+        // Never replay a signed Kalshi write to another origin.
+        redirect: 'error',
+      });
+    } catch {
+      throw new NetworkError({
+        status: 0,
+        code: 'VENUE_NETWORK_ERROR',
+        message: 'Kalshi venue request failed',
+        retryable: true,
+        exchange: 'kalshi',
+      });
+    }
+
+    let responseBody: unknown;
+    try {
+      responseBody = await response.json();
+    } catch {
+      responseBody = undefined;
+    }
+    if (response.ok) return responseBody as T;
+
+    const root = responseBody as
+      | { code?: unknown; message?: unknown; error?: { code?: unknown; message?: unknown } }
+      | undefined;
+    const detail = root?.error ?? root;
+    const message =
+      typeof detail?.message === 'string'
+        ? detail.message
+        : `Kalshi venue request failed with HTTP ${response.status}`;
+    throw mapApiError(response.status, {
+      code: typeof detail?.code === 'string' ? detail.code : 'VENUE_HTTP_ERROR',
+      message: redactSecret(redactSecret(message, credentials.apiKeyId), credentials.privateKeyPem),
+      exchange: 'kalshi',
+    });
+  }
+
+  /** Strip the caller's own credentials out of venue-authored text, as the HTTP path does. */
+  private redactor(): (text: string) => string {
+    const credentials = this.requireCredentials();
+    return (text) =>
+      redactSecret(redactSecret(text, credentials.apiKeyId), credentials.privateKeyPem);
+  }
+
+  private requireCredentials(): KalshiVenueCredentials {
+    if (this.credentials?.apiKeyId && this.credentials.privateKeyPem) return this.credentials;
+    throw new PredictefyError({
+      status: 0,
+      code: 'VENUE_CREDENTIALS_REQUIRED',
+      message: 'kalshi apiKeyId and privateKeyPem are required for this account read',
+      retryable: false,
+    });
+  }
+}

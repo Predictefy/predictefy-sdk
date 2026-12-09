@@ -1,0 +1,45 @@
+{
+  "id": "027",
+  "rule": 4,
+  "name": "a Limitless order keeps the bracket evidence of its actual fill",
+  "note": "The 0.60 limit is a published Limitless table point, but the 100 shares fill at 0.54, between published points. The actual fill uses the dearer lower bracket: 3 outcome tokens valued at 1 dollar each, with estimated evidence. The order must retain that evidence instead of promoting it to verified by probing its limit price. Order evidence is the weakest of all current and prior fills; only an order that never filled may use limit-price evidence.",
+  "input": {
+    "venue": "limitless",
+    "nowMs": 1757000001000,
+    "config": { "participationCap": 1 },
+    "order": { "side": "buy", "price": 0.6, "remaining": 100, "tif": "GTC", "resting": false },
+    "book": {
+      "tsRecv": 1757000000000,
+      "bids": [],
+      "asks": [{ "price": 0.54, "size": 100 }]
+    }
+  },
+  "expected": {
+    "fills": [
+      {
+        "price": 0.54,
+        "size": 100,
+        "fee": 3,
+        "feeModel": "verified",
+        "liquidity": "taker",
+        "rule": "marketable_walk",
+        "bookTs": 1757000000000
+      }
+    ],
+    "filledSize": 100,
+    "remaining": 0,
+    "disposition": "filled",
+    "consumed": { "ask": [[0.54, 100]] },
+    "duplicateLevelsDropped": 0,
+    "orderFee": {
+      "perFillFee": 3,
+      "orderMinimum": 0,
+      "fixedFee": 0,
+      "orderLevelDue": true,
+      "total": 3,
+      "feeModel": "verified",
+      "denomination": "outcome_token",
+      "evidence": "estimated"
+    }
+  }
+}

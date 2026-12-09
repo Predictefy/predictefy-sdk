@@ -1,0 +1,47 @@
+{
+  "path": "/v2/leaderboard?limit=3",
+  "status": 200,
+  "body": {
+    "data": [
+      {
+        "rank": 1,
+        "user_id": "0xWALLET11",
+        "pnl": 242225.27217398488,
+        "volume": 1997209.8893809996,
+        "user_name": "REDACTED_37",
+        "profile_image": "",
+        "x_username": "",
+        "verified": false
+      },
+      {
+        "rank": 2,
+        "user_id": "0xWALLET12",
+        "pnl": 189245.98306447,
+        "volume": 1556594.25508,
+        "user_name": "REDACTED_39",
+        "profile_image": "",
+        "x_username": "",
+        "verified": false
+      },
+      {
+        "rank": 3,
+        "user_id": "0xWALLET13",
+        "pnl": 155624.70264343257,
+        "volume": 437924.714409,
+        "user_name": "REDACTED_41",
+        "profile_image": "",
+        "x_username": "",
+        "verified": false
+      }
+    ],
+    "pagination": {
+      "limit": 3,
+      "offset": 0,
+      "has_more": true,
+      "next_cursor": "CURSOR_4"
+    }
+  },
+  "headers": {
+    "content-type": "application/json"
+  }
+}

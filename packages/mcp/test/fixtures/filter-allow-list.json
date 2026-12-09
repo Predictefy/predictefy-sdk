@@ -1,0 +1,171 @@
+{
+  "search_markets": {
+    "routes": ["/api/{exchange}/fetchMarkets"],
+    "forwarded": [
+      "searchMatch",
+      "sortDir",
+      "excludeCategories",
+      "excludeTags",
+      "venues",
+      "marketId",
+      "slug",
+      "eventId",
+      "rewardsOnly",
+      "volume24hMin",
+      "volume24hMax",
+      "liquidityMin",
+      "liquidityMax",
+      "priceMin",
+      "priceMax",
+      "priceChange24hMin"
+    ],
+    "refused": [],
+    "ignored": {
+      "cursor": "paging: opaque continuation key; this tool pages by limit and offset",
+      "page": "paging: legacy offset alias; this tool pages by limit and offset",
+      "snapshotTTL": "paging: cursor lifetime control the SDK sets per call",
+      "outcomeId": "identity: the route documents this catalog alias as ignored on market list verbs"
+    },
+    "renamed": {
+      "q": "query"
+    }
+  },
+  "screen_markets": {
+    "routes": ["/api/{exchange}/fetchMarkets"],
+    "forwarded": [
+      "searchMatch",
+      "sortDir",
+      "excludeCategories",
+      "excludeTags",
+      "venues",
+      "marketId",
+      "slug",
+      "eventId",
+      "rewardsOnly",
+      "volume24hMin",
+      "volume24hMax",
+      "liquidityMin",
+      "liquidityMax",
+      "priceMin",
+      "priceMax",
+      "priceChange24hMin"
+    ],
+    "refused": [],
+    "ignored": {
+      "cursor": "paging: opaque continuation key; this tool pages by limit and offset",
+      "page": "paging: legacy offset alias; this tool pages by limit and offset",
+      "snapshotTTL": "paging: cursor lifetime control the SDK sets per call",
+      "outcomeId": "identity: the route documents this catalog alias as ignored on market list verbs"
+    },
+    "renamed": {
+      "q": "query"
+    }
+  },
+  "get_catalog_metadata": {
+    "routes": ["/api/{exchange}/fetchMarkets", "/api/{exchange}/fetchSeries"],
+    "forwarded": [
+      "tags",
+      "categories",
+      "excludeCategories",
+      "excludeTags",
+      "searchIn",
+      "searchMode",
+      "searchMatch",
+      "sort",
+      "sortDir",
+      "rewardsOnly",
+      "volume24hMin",
+      "volume24hMax",
+      "liquidityMin",
+      "liquidityMax",
+      "priceMin",
+      "priceMax",
+      "priceChange24hMin",
+      "q",
+      "series",
+      "venues",
+      "marketId",
+      "slug",
+      "eventAggregates"
+    ],
+    "refused": [],
+    "ignored": {
+      "page": "paging: legacy offset alias; this tool pages by limit and offset",
+      "snapshotTTL": "paging: cursor lifetime control the SDK sets per call",
+      "outcomeId": "identity: the route documents this catalog alias as ignored on market list verbs"
+    },
+    "renamed": {}
+  },
+  "get_events": {
+    "routes": ["/api/{exchange}/fetchEvents"],
+    "forwarded": [
+      "sort",
+      "sortDir",
+      "marketsLimit",
+      "series",
+      "excludeCategories",
+      "excludeTags",
+      "venues",
+      "q",
+      "undated",
+      "volume24hMin",
+      "volume24hMax",
+      "eventAggregates"
+    ],
+    "refused": ["searchProfile", "topicProfile", "topic", "searchMatch", "searchMode"],
+    "ignored": {
+      "page": "paging: legacy offset alias; this tool pages by limit and offset",
+      "snapshotTTL": "paging: cursor lifetime control the SDK sets per call"
+    },
+    "renamed": {}
+  },
+  "get_trades": {
+    "routes": ["/api/{exchange}/fetchTrades"],
+    "forwarded": ["start", "end"],
+    "refused": [],
+    "ignored": {},
+    "renamed": {}
+  },
+  "get_orderbook": {
+    "routes": ["/api/{exchange}/fetchOrderBook"],
+    "forwarded": ["side", "at", "since", "until"],
+    "refused": [],
+    "ignored": {},
+    "renamed": {}
+  },
+  "get_market": {
+    "routes": ["/api/{exchange}/fetchMarket"],
+    "forwarded": ["detailProfile", "nativeLookupKind", "nativeLookupValue"],
+    "refused": [],
+    "ignored": {
+      "outcomeId": "identity: deprecated lookup alias; get_market takes marketId or slug"
+    },
+    "renamed": {}
+  },
+  "get_event": {
+    "routes": ["/api/{exchange}/fetchEvent"],
+    "forwarded": ["detailProfile"],
+    "refused": [],
+    "ignored": {},
+    "renamed": {}
+  },
+  "get_discrepancies": {
+    "routes": ["/v1/discrepancies"],
+    "forwarded": [],
+    "refused": ["tags"],
+    "ignored": {
+      "includeHeld": "Deprecated. Accepted and ignored.",
+      "page": "paging: legacy offset alias; this tool pages by limit and offset"
+    },
+    "renamed": {
+      "expand": "expand_markets"
+    }
+  },
+  "get_smart_money": {
+    "routes": ["/v1/traders/smart-money"],
+    "forwarded": [],
+    "refused": ["tags"],
+    "ignored": {},
+    "renamed": {}
+  }
+}

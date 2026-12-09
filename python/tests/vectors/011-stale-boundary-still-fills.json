@@ -1,0 +1,44 @@
+{
+  "id": "011",
+  "rule": 5,
+  "name": "a book exactly at the staleness budget is still fresh and fills",
+  "note": "The staleness bound is STRICT: the model skips only when `nowMs - book.tsRecv > stalenessMs`. Here the age is exactly 30000 ms against the default 30000 ms budget, so the book still fills. This is vector 009's input to the millisecond, one millisecond younger — 009 skips at 30001, this one fills at 30000 — so a port that writes `>=` passes 009 and fails here. No config either: the 25 filled shares are the default participation cap (0.25) applied to the 100 displayed, and the budget being tested is the default too.",
+  "input": {
+    "venue": "sxbet",
+    "nowMs": 1757000030000,
+    "order": { "side": "buy", "price": 0.6, "remaining": 100, "tif": "GTC", "resting": false },
+    "book": {
+      "tsRecv": 1757000000000,
+      "bids": [],
+      "asks": [{ "price": 0.5, "size": 100 }]
+    }
+  },
+  "expected": {
+    "fills": [
+      {
+        "price": 0.5,
+        "size": 25,
+        "fee": 0,
+        "feeModel": "verified",
+        "liquidity": "taker",
+        "rule": "marketable_walk",
+        "bookTs": 1757000000000
+      }
+    ],
+    "filledSize": 25,
+    "remaining": 75,
+    "disposition": "open",
+    "consumed": { "ask": [[0.5, 25]] },
+    "duplicateLevelsDropped": 0,
+    "orderFee": {
+      "perFillFee": 0,
+      "orderMinimum": 0,
+      "fixedFee": 0,
+      "orderLevelDue": false,
+      "total": 0,
+      "feeModel": "verified",
+      "denomination": "cash",
+      "evidence": "verified"
+    }
+  }
+}

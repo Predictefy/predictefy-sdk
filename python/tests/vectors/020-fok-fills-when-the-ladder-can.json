@@ -1,0 +1,45 @@
+{
+  "id": "020",
+  "rule": 1,
+  "name": "a FOK the ladder can satisfy in full fills",
+  "note": "The other half of vector 005, and the half the set was missing: 005 pins that a FOK short of depth rejects, so a port that REJECTS EVERY FOK passed the whole suite. Here the displayed 100 covers the order exactly, so the FOK must fill — all or nothing means all when the book has it. The fill is a single take at the touch, and it consumes the whole lot.",
+  "input": {
+    "venue": "sxbet",
+    "nowMs": 1757000001000,
+    "config": { "participationCap": 1 },
+    "order": { "side": "buy", "price": 0.6, "remaining": 100, "tif": "FOK", "resting": false },
+    "book": {
+      "tsRecv": 1757000000000,
+      "bids": [],
+      "asks": [{ "price": 0.5, "size": 100 }]
+    }
+  },
+  "expected": {
+    "fills": [
+      {
+        "price": 0.5,
+        "size": 100,
+        "fee": 0,
+        "feeModel": "verified",
+        "liquidity": "taker",
+        "rule": "marketable_walk",
+        "bookTs": 1757000000000
+      }
+    ],
+    "filledSize": 100,
+    "remaining": 0,
+    "disposition": "filled",
+    "consumed": { "ask": [[0.5, 100]] },
+    "duplicateLevelsDropped": 0,
+    "orderFee": {
+      "perFillFee": 0,
+      "orderMinimum": 0,
+      "fixedFee": 0,
+      "orderLevelDue": true,
+      "total": 0,
+      "feeModel": "verified",
+      "denomination": "cash",
+      "evidence": "verified"
+    }
+  }
+}

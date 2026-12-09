@@ -1,0 +1,396 @@
+// The trade surface's local safety rules: which flags may reach a build body, which venues
+// the CLI can actually serve, what may never be signed, and what never reaches a terminal.
+// Each block pins one adversary finding.
+import { afterEach, describe, expect, it, jest } from '@jest/globals';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { executionArtifactDigest, type ExecutionDTO } from '@predictefy/sdk';
+import { runCli } from '../src/index.js';
+import { execVenue, harness, mockSdk } from './helpers.js';
+
+const PRIVATE_KEY = '0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d';
+const homes: string[] = [];
+
+afterEach(async () => {
+  await Promise.all(homes.splice(0).map((home) => rm(home, { recursive: true, force: true })));
+});
+
+async function tradingEnv(extra: Record<string, string> = {}) {
+  const root = await mkdtemp(join(tmpdir(), 'predictefy-cli-safety-'));
+  homes.push(root);
+  await writeFile(join(root, 'config.toml'), '[trading]\nenabled = true\n');
+  return {
+    PREDICTEFY_HOME: root,
+    PREDICTEFY_API_KEY: 'pk_test',
+    PREDICTEFY_EXEC_BASE_URL: 'https://exec.example.com',
+    PREDICTEFY_EVM_PRIVATE_KEY: PRIVATE_KEY,
+    ...extra,
+  };
+}
+
+function signerFactory() {
+  const signer = Object.assign(
+    jest.fn(async () => ({ signed: true })) as unknown as {
+      (unsigned: unknown): Promise<unknown>;
+      owner: string;
+      signTypedData: jest.Mock<(payload: unknown) => Promise<string>>;
+    },
+    {
+      owner: '0xabc',
+      signTypedData: jest.fn<(payload: unknown) => Promise<string>>(async () => '0xsignature'),
+    },
+  );
+  return { signer, factory: jest.fn(() => signer) };
+}
+
+/** Arm one venue for build+submit so only the rule under test can refuse. */
+function armed(venue: string, overrides: Record<string, unknown> = {}) {
+  return async () => [execVenue(venue, overrides)];
+}
+
+describe.each(['buy', 'sell'])('trade %s outcome IDs', (side) => {
+  const tokenId = '115792089237316195423570985008687907853269984665640564039457584007913129639935';
+
+  it.each([
+    [tokenId, tokenId],
+    ['00123', '00123'],
+    ['9007199254740992', '9007199254740992'],
+    ['9007199254740991', 9007199254740991],
+    ['42', 42],
+  ])('sends %s as %p to the execution builder', async (id, outcome) => {
+    const { client, exec } = mockSdk();
+    exec.execListVenues.mockImplementation(armed('polymarket'));
+    const { deps } = harness(client, { env: await tradingEnv() });
+
+    expect(
+      await runCli(
+        ['trade', side, id, 'yes', '10', '--venue', 'polymarket', '--price', '0.4'],
+        deps,
+      ),
+    ).toBe(0);
+    expect(exec.buildOrder).toHaveBeenCalledWith(expect.objectContaining({ outcome }));
+  });
+});
+
+// F2 — `--tif Gtc` was always in the build body and hard-400s ten of the fourteen paths.
+describe('--tif is a hyperliquid field, not a universal one', () => {
+  it('omits tif entirely unless the user passed it', async () => {
+    const { client, exec } = mockSdk();
+    exec.execListVenues.mockImplementation(armed('xo'));
+    const { deps } = harness(client, { env: await tradingEnv() });
+
+    expect(
+      await runCli(['trade', 'buy', 'mkt-1', 'yes', '10', '--venue', 'xo', '--price', '0.4'], deps),
+    ).toBe(0);
+    expect(exec.buildOrder).toHaveBeenCalledWith(expect.not.objectContaining({ tif: 'Gtc' }));
+  });
+
+  it('still sends tif for hyperliquid, which is the path that wants it', async () => {
+    const { client, exec } = mockSdk();
+    const { deps } = harness(client, { env: await tradingEnv() });
+
+    expect(
+      await runCli(
+        [
+          'trade',
+          'buy',
+          '1',
+          'yes',
+          '1',
+          '--venue',
+          'hyperliquid',
+          '--price',
+          '0.4',
+          '--tif',
+          'Ioc',
+        ],
+        deps,
+      ),
+    ).toBe(0);
+    expect(exec.buildOrder).toHaveBeenCalledWith(expect.objectContaining({ tif: 'Ioc' }));
+  });
+
+  it('refuses --tif on another venue before any network call', async () => {
+    const { client, exec } = mockSdk();
+    const { deps, stderr } = harness(client, { env: await tradingEnv() });
+
+    expect(
+      await runCli(
+        ['trade', 'buy', 'mkt-1', 'yes', '1', '--venue', 'xo', '--price', '0.4', '--tif', 'Gtc'],
+        deps,
+      ),
+    ).toBe(2);
+    expect(stderr.join('')).toContain('hyperliquid order field');
+    expect(exec.execListVenues).not.toHaveBeenCalled();
+  });
+
+  // pascal ACCEPTS a tif key and rejects the VALUE: its enum is uppercase GTC|GTT|IOC.
+  // Silently translating 'Gtc' would submit an order the caller never described.
+  it("names pascal's own vocabulary instead of translating into it", async () => {
+    const { client } = mockSdk();
+    const { deps, stderr } = harness(client, { env: await tradingEnv() });
+
+    expect(
+      await runCli(
+        [
+          'trade',
+          'buy',
+          'mkt-1',
+          'yes',
+          '1',
+          '--venue',
+          'pascal',
+          '--price',
+          '0.4',
+          '--tif',
+          'Gtc',
+        ],
+        deps,
+      ),
+    ).toBe(2);
+    expect(stderr.join('')).toContain('GTC|GTT|IOC');
+  });
+
+  // A venue slug that names an Object.prototype member must MISS every lookup table, not
+  // inherit a match and print a function body as an error message.
+  it.each(['constructor', 'toString', '__proto__'])(
+    'treats --venue %s as an unknown venue, not an inherited property',
+    async (venue) => {
+      const { client, exec } = mockSdk();
+      exec.execListVenues.mockImplementation(armed('xo'));
+      const { deps, stderr } = harness(client, { env: await tradingEnv() });
+
+      expect(
+        await runCli(
+          ['trade', 'buy', 'mkt-1', 'yes', '1', '--venue', venue, '--price', '0.4'],
+          deps,
+        ),
+      ).toBe(1);
+      const output = stderr.join('');
+      expect(output).toContain('NOT_SUPPORTED');
+      expect(output).toContain(`does not arm ${venue}`);
+      expect(output).not.toContain('function');
+      expect(exec.buildOrder).not.toHaveBeenCalled();
+    },
+  );
+
+  it('refuses polymarket_us outright rather than sending a body its builder rejects', async () => {
+    const { client, exec } = mockSdk();
+    const { deps, stderr } = harness(client, { env: await tradingEnv() });
+
+    expect(
+      await runCli(
+        ['trade', 'buy', 'mkt-1', 'yes', '1', '--venue', 'polymarket_us', '--price', '0.4'],
+        deps,
+      ),
+    ).toBe(2);
+    expect(stderr.join('')).toContain('marketId/outcomeId/side/type/amount');
+    expect(exec.execListVenues).not.toHaveBeenCalled();
+  });
+});
+
+// F4 — `--field` was spread LAST, so it overrode every derived field including the venue the
+// registry gate had just checked.
+describe('--field cannot override a derived field', () => {
+  it.each([
+    ['venue=pred', 'venue'],
+    ['owner=0xDeaDBeeF', 'owner'],
+    ['isBuy=false', 'isBuy'],
+    ['price=0.99', 'price'],
+    ['size=100000', 'size'],
+    ['dryRun=true', 'dryRun'],
+  ])('refuses --field %s with exit 2 and no build call', async (pair, key) => {
+    const { client, exec } = mockSdk();
+    exec.execListVenues.mockImplementation(armed('xo'));
+    const { deps, stderr } = harness(client, { env: await tradingEnv() });
+
+    expect(
+      await runCli(
+        ['trade', 'buy', 'mkt-1', 'yes', '10', '--venue', 'xo', '--price', '0.4', '--field', pair],
+        deps,
+      ),
+    ).toBe(2);
+    expect(stderr.join('')).toContain(`--field cannot set ${key}`);
+    expect(exec.buildOrder).not.toHaveBeenCalled();
+  });
+
+  it('still passes genuinely additive venue fields through', async () => {
+    const { client, exec } = mockSdk();
+    exec.execListVenues.mockImplementation(armed('xo'));
+    const { deps } = harness(client, { env: await tradingEnv() });
+
+    expect(
+      await runCli(
+        [
+          'trade',
+          'buy',
+          'mkt-1',
+          'yes',
+          '10',
+          '--venue',
+          'xo',
+          '--price',
+          '0.4',
+          '--field',
+          'signatureType=0',
+        ],
+        deps,
+      ),
+    ).toBe(0);
+    expect(exec.buildOrder).toHaveBeenCalledWith(expect.objectContaining({ signatureType: 0 }));
+  });
+
+  it('applies the same rule to funding steps', async () => {
+    const { client, funding } = mockSdk();
+    const { deps, stderr } = harness(client, { env: { PREDICTEFY_API_KEY: 'pk_test' } });
+
+    expect(
+      await runCli(
+        ['funding', 'steps', '--venue', 'polymarket', '--field', 'owner=0xDeaDBeeF'],
+        deps,
+      ),
+    ).toBe(2);
+    expect(stderr.join('')).toContain('--field cannot set owner');
+    expect(funding.buildFundingSteps).not.toHaveBeenCalled();
+  });
+});
+
+// F5 — a dry-run preview is not a persisted execution, so signing one produces a real
+// signature over an order the server never stored.
+describe('only a persisted build may be signed', () => {
+  it('refuses a dry-run build result before signing', async () => {
+    const { client, exec } = mockSdk();
+    exec.execListVenues.mockImplementation(armed('xo'));
+    exec.buildOrder.mockImplementation(async () => ({
+      dryRun: true,
+      venue: 'xo',
+      unsigned: { venue: 'xo' },
+    }));
+    const { signer, factory } = signerFactory();
+    const { deps, stderr } = harness(client, {
+      env: await tradingEnv(),
+      makeHyperliquidSigner: factory,
+    });
+
+    expect(
+      await runCli(['trade', 'buy', 'mkt-1', 'yes', '10', '--venue', 'xo', '--price', '0.4'], deps),
+    ).toBe(1);
+    expect(stderr.join('')).toContain('dry-run preview cannot be signed');
+    expect(signer.signTypedData).not.toHaveBeenCalled();
+    expect(exec.submitOrder).not.toHaveBeenCalled();
+  });
+
+  it('refuses a build with no persisted executionId', async () => {
+    const { client, exec } = mockSdk();
+    exec.execListVenues.mockImplementation(armed('xo'));
+    exec.buildOrder.mockImplementation(async () => ({ venue: 'xo', unsigned: { venue: 'xo' } }));
+    const { signer, factory } = signerFactory();
+    const { deps, stderr } = harness(client, {
+      env: await tradingEnv(),
+      makeHyperliquidSigner: factory,
+    });
+
+    expect(
+      await runCli(['trade', 'buy', 'mkt-1', 'yes', '10', '--venue', 'xo', '--price', '0.4'], deps),
+    ).toBe(1);
+    expect(stderr.join('')).toContain('no persisted executionId');
+    expect(signer.signTypedData).not.toHaveBeenCalled();
+  });
+});
+
+// F7 — the registry already publishes gating and the SDK signer is hyperliquid-only for
+// cancel/modify. Both must refuse in the CLI's own words, before a signature exists.
+describe('honest refusals on the mutation path', () => {
+  it.each(['cancel', 'modify'])('refuses %s on a venue the CLI cannot sign for', async (verb) => {
+    const { client, exec } = mockSdk();
+    exec.execListVenues.mockImplementation(armed('xo'));
+    const { signer, factory } = signerFactory();
+    const { deps, stderr } = harness(client, {
+      env: await tradingEnv(),
+      makeHyperliquidSigner: factory,
+    });
+    const args =
+      verb === 'cancel'
+        ? ['trade', 'cancel', 'exec-1', '--venue', 'xo']
+        : ['trade', 'modify', 'exec-1', '--venue', 'xo', '--price', '0.5'];
+
+    expect(await runCli(args, deps)).toBe(2);
+    expect(stderr.join('')).toContain(`CLI signing for a xo ${verb} is not implemented`);
+    // Never the SDK's internal "makeHyperliquidSigner can only sign …" leak.
+    expect(stderr.join('')).not.toContain('makeHyperliquidSigner');
+    expect(signer).not.toHaveBeenCalled();
+  });
+
+  it('refuses a geo-restricted venue before signing', async () => {
+    const { client, exec } = mockSdk();
+    exec.execListVenues.mockImplementation(
+      armed('xo', { gating: { armed: true, artifactBounds: true, geoRestricted: true } }),
+    );
+    const { deps, stderr } = harness(client, { env: await tradingEnv() });
+    const execution = (await exec.fetchOrder()) as ExecutionDTO;
+
+    expect(
+      await runCli(
+        [
+          'trade',
+          'submit',
+          execution.executionId,
+          '--venue',
+          'xo',
+          '--side',
+          'buy',
+          '--artifact-digest',
+          executionArtifactDigest(execution),
+          '--yes',
+        ],
+        deps,
+      ),
+    ).toBe(1);
+    expect(stderr.join('')).toContain('geo-restricted');
+    expect(exec.fetchOrder).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses a path armed without artifact bounds before signing', async () => {
+    const { client, exec } = mockSdk();
+    exec.execListVenues.mockImplementation(
+      armed('xo', { gating: { armed: true, artifactBounds: false, geoRestricted: false } }),
+    );
+    const { deps, stderr } = harness(client, { env: await tradingEnv() });
+    const execution = (await exec.fetchOrder()) as ExecutionDTO;
+
+    expect(
+      await runCli(
+        [
+          'trade',
+          'submit',
+          execution.executionId,
+          '--venue',
+          'xo',
+          '--side',
+          'buy',
+          '--artifact-digest',
+          executionArtifactDigest(execution),
+          '--yes',
+        ],
+        deps,
+      ),
+    ).toBe(1);
+    expect(stderr.join('')).toContain('artifact bounds');
+    expect(exec.fetchOrder).toHaveBeenCalledTimes(1);
+  });
+
+  // A preview does not sign, so registry gating that only bites at submit must not block it.
+  it('leaves an unsigned preview unaffected by submit-time gating', async () => {
+    const { client, exec } = mockSdk();
+    exec.execListVenues.mockImplementation(
+      armed('xo', { gating: { armed: true, artifactBounds: true, geoRestricted: true } }),
+    );
+    const { deps } = harness(client, { env: await tradingEnv() });
+
+    expect(
+      await runCli(['trade', 'buy', 'mkt-1', 'yes', '10', '--venue', 'xo', '--price', '0.4'], deps),
+    ).toBe(0);
+    expect(exec.buildOrder).toHaveBeenCalled();
+  });
+});

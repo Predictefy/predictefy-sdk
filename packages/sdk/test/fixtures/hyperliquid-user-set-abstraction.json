@@ -1,0 +1,49 @@
+{
+  "params": {
+    "hyperliquidChain": "Mainnet",
+    "signatureChainId": "0xa4b1",
+    "user": "0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
+    "abstraction": "unifiedAccount",
+    "nonce": 1777000001234
+  },
+  "expected": {
+    "typedData": {
+      "domain": {
+        "name": "HyperliquidSignTransaction",
+        "version": "1",
+        "chainId": 42161,
+        "verifyingContract": "0x0000000000000000000000000000000000000000"
+      },
+      "types": {
+        "HyperliquidTransaction:UserSetAbstraction": [
+          { "name": "hyperliquidChain", "type": "string" },
+          { "name": "user", "type": "address" },
+          { "name": "abstraction", "type": "string" },
+          { "name": "nonce", "type": "uint64" }
+        ],
+        "EIP712Domain": [
+          { "name": "name", "type": "string" },
+          { "name": "version", "type": "string" },
+          { "name": "chainId", "type": "uint256" },
+          { "name": "verifyingContract", "type": "address" }
+        ]
+      },
+      "primaryType": "HyperliquidTransaction:UserSetAbstraction",
+      "message": {
+        "hyperliquidChain": "Mainnet",
+        "user": "0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
+        "abstraction": "unifiedAccount",
+        "nonce": 1777000001234
+      }
+    },
+    "action": {
+      "type": "userSetAbstraction",
+      "hyperliquidChain": "Mainnet",
+      "signatureChainId": "0xa4b1",
+      "user": "0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
+      "abstraction": "unifiedAccount",
+      "nonce": 1777000001234
+    },
+    "nonce": 1777000001234
+  }
+}

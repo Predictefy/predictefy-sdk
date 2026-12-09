@@ -1,0 +1,229 @@
+# Changelog
+
+Notable changes to `@predictefy/cli`. Dates are UTC.
+
+## Unreleased
+
+## 1.0.0-beta.15 (2026-12-08)
+
+Requires `@predictefy/sdk` 1.0.0-beta.15.
+
+### Added
+
+- `predictefy pm-scanner` subcommands for the six read-only `/v1/pm-scanner/*` feeds (#5412).
+
+## 1.0.0-beta.14 (2026-12-06)
+
+Requires `@predictefy/sdk` 1.0.0-beta.14.
+
+### Fixed
+
+- CLI numeric and field argument parsers reject malformed input, and the TOML parser stops at
+  table boundaries (#5171).
+- Picks up the Polymarket FAK and FOK order and XO signing fixes from `@predictefy/sdk`
+  1.0.0-beta.14 (#5158).
+
+## 1.0.0-beta.13 (2026-12-05)
+
+Requires `@predictefy/sdk` 1.0.0-beta.13.
+
+### Added
+
+- `predictefy arbitrage --cursor <token>` continues paging with the `nextCursor` from a `--json`
+  answer. Pass the same filters as the first page.
+
+### Changed
+
+- `predictefy arbitrage` always reads through the router. `--venue <slug>` keeps the assessments
+  that have a leg on that venue.
+- Market list commands accept every live API `--sort` value: `volume`, `totalVolume`, `liquidity`,
+  `newest`, `closeDate`, `rewardsDailyRate`, `updatedAt`, `priceChange24h`, `priceChange7d`,
+  `priceChange30d`, `price` and `lifetimeVolume`.
+- `events --sort` accepts `totalVolume`.
+
+### Fixed
+
+- `trade buy` and `trade sell` keep numeric IDs longer than 15 digits and IDs with leading zeros
+  exactly as entered.
+- `watch` removes interrupt and abort listeners when a stream ends or setup fails.
+- Status checks and local webhook forwards honor cancellation. `webhooks listen` releases
+  unused forward response bodies and keeps polling after a forward fails.
+- `--json` handles HTTP responses with no body. Table output handles large result sets.
+
+### Security
+
+- `config show` redacts duplicate and unquoted `api_key` entries.
+  `config init` creates new configuration directories with owner-only permissions.
+- Status checks and `webhooks listen --forward` reject HTTP redirects.
+
+## 1.0.0-beta.12 (2026-11-09)
+
+Requires `@predictefy/sdk` 1.0.0-beta.12.
+
+### Added
+
+- `predictefy sports launches` reads the static launch answer. Human output is one line per sport
+  (`launched` or `preview`, venue count, launch date), the venue list under each launched sport,
+  and available pairs with the launch snapshot date. `--json` prints the raw envelope. A
+  `Joined later:` line lists venues whose join date differs from the launch date.
+- Market list commands accept `--undated <mode>`, `--ids <ids>` (up to 80, and the response keeps
+  the requested order) and `--updated-after <time>`, plus `--sort updatedAt`.
+- `predictefy clusters markets` accepts `--status open|closed|all`, and cluster commands accept
+  `--sort volume` where the market cluster route supports it.
+
+### Changed
+
+- A bounded page from a server that does not echo the applied close bounds exits 1, with the
+  `CLOSE_BOUNDS_IGNORED` error envelope in `--json` mode.
+- `clusters events` and the canonical cluster list refuse `--sort volume`, which only the market
+  cluster route supports.
+- `--venue` is refused on commands that cannot apply it instead of being silently ignored.
+- `prophetx` joins the dark-venue list, so the venue summary and validation omit it until it is
+  available.
+
+### Fixed
+
+- `discrepancies qualify` refuses parent listing filters and `--venue`, so a filter cannot be
+  silently dropped.
+
+## 1.0.0-beta.11 (2026-10-06)
+
+Requires `@predictefy/sdk` 1.0.0-beta.11.
+
+### Added
+
+- `predictefy sports history <fixtureId>` reads recorded prices with filters, movement and recorder
+  warnings; JSON preserves the envelope, and disabled routes name the history switch.
+- `predictefy arbitrage --stake <usd>` requests a USD allocation; invalid amounts and limits above
+  100 with stake fail locally before an SDK call.
+- `predictefy matches markets`, `matches list`, `matches browse` and `matches prices` take
+  `--pair-venues <list>`: both legs must be on the listed venues, at least two venues, browse only.
+- `--close-after` and `--close-before` on `markets list`, `markets page`, `markets search`,
+  `markets screen`, `screen`, `events` and `events page`; a page from a server that ignored the bounds exits
+  1, with the `CLOSE_BOUNDS_IGNORED` error envelope in `--json` mode.
+
+### Changed
+
+- In `--json` mode a failure prints the server's body only when it came from a non-2xx response and parses
+  as JSON; any other failure, including one after a 2xx response or behind a non-JSON error page, prints
+  the CLI error envelope (`{ success: false, error: { code, message, retryable } }`). In beta.10 a failure
+  after a 2xx capture printed that success envelope with exit 1, and a non-JSON error body was printed raw.
+- `events get`, `events metadata` and `events filter` exit 2 when `--limit`, `--offset`, `--status`,
+  `--sort`, `--close-after` or `--close-before` is present, and `clusters get` exits 2 when `--limit`,
+  `--offset`, `--sort`, `--category` or `--has-discrepancy` is present. In beta.10 the page and sort flags
+  reached the parent command and the lookup succeeded; the close flags did not exist and were refused as
+  unknown options. `events series` forwards limit, offset, status and sort and
+  refuses the close flags; `events page` and `clusters list|markets|events` apply filters held by their
+  parent command; `venues metrics` uses the global `--venue`.
+- Hosted data API can gzip with `Accept-Encoding: gzip` when enabled; SDK decoding is automatic.
+  Page responses are otherwise unchanged.
+
+## 1.0.0-beta.10 — 2026-09-29
+
+Requires `@predictefy/sdk` 1.0.0-beta.10.
+
+Sports is live from 2026-09-29. The `ROUTE_NOT_FOUND` handling stays for deployments with it
+switched off; the human error hint, skill manifest and README now say so instead of describing a
+dark launch.
+
+### Added
+
+- `predictefy sports facets|competitions|teams|fixtures|fixture|screen|compare` wraps the seven
+  sports SDK reads. Human output includes price comparisons, Predictefy's fair/edge footnote,
+  gross-price labels for unknown fees, degraded warnings, and next-page cursors. Invalid
+  options fail before an SDK call. Dark `ROUTE_NOT_FOUND` errors explain the launch switches
+  and that the call was not charged; `--json` keeps the raw envelope. Requires the SDK release
+  that adds the sports verbs; no server change.
+- Sends a User-Agent of the form `predictefy-<name>/<version>`.
+
+## 1.0.0-beta.9 — 2026-09-18
+
+Requires `@predictefy/sdk` 1.0.0-beta.9. No CLI source changes; the version follows the SDK line
+so the packed manifest pins `@predictefy/sdk` at exactly `1.0.0-beta.9` rather than a stale one.
+
+## 1.0.0-beta.8 — 2026-09-16
+
+Requires `@predictefy/sdk` 1.0.0-beta.8.
+
+### Added
+
+- `predictefy watch trades <marketId> --status confirmed|pending|all` follows Polymarket
+  public-mempool fills (Pro plan or above).
+- `predictefy webhooks rotate <id>` rotates an endpoint's signing secret (human and `--json`
+  output like the other webhook commands); the read-only skill manifest lists it among the
+  forbidden mutations.
+
+### Changed
+
+- Errors surfaced through the SDK honour the server's `retryable` flag on rate limits and never
+  carry the API key in any field.
+
+## 1.0.0-beta.7 — 2026-09-14
+
+Requires `@predictefy/sdk` 1.0.0-beta.7. No CLI source changes; the version follows the SDK
+line, so cross-venue rows printed by the CLI carry the match score fields.
+
+## 1.0.0-beta.6 — 2026-09-04
+
+Requires `@predictefy/sdk` 1.0.0-beta.6.
+
+### Fixed
+
+- `predictefy venues` no longer exits 1 with a single error line when a venue is dark: the
+  command walks only available venues, uses `Promise.allSettled`, renders a `status` column
+  (`served` / `dark` / `unavailable`), and exits 0 whenever at least one venue answered.
+
+### Changed
+
+- Package metadata: `homepage`, `repository` (with `directory`) and `bugs`.
+- README documents `predictefy markets screen` and the top-level `predictefy screen` alias, and
+  says 16 available venues.
+
+## 1.0.0-beta.5 — 2026-09-02
+
+Requires `@predictefy/sdk` 1.0.0-beta.5.
+
+### Added
+
+- `screen` and `markets screen` provide the cross-venue market-screening command
+  surface.
+
+### Changed
+
+- Human-readable market output includes all eight price-change windows and each
+  outcome's tape coverage mechanism.
+
+### Fixed
+
+- The README replaces its stale beta.2 install literal with a version placeholder
+  and adds the current agent-onboarding paths and surface counts.
+
+## 1.0.0-beta.4 — 2026-08-25
+
+Requires `@predictefy/sdk` 1.0.0-beta.4, so market output picks up the windowed
+`priceChange1h`/`priceChange7d` fields described in that package's changelog.
+
+## 1.0.0-beta.3 — 2026-08-17
+
+Requires `@predictefy/sdk` 1.0.0-beta.3, so this release picks up the client-signed
+venue-account submit routes and the venue-state corrections listed in that package's
+changelog.
+
+### Changed
+
+- `data.predictefy.com` and `exec.predictefy.com` are the canonical hosts. The Railway
+  origins stay supported.
+
+### Fixed
+
+- The phase-1 venue list no longer calls pascal, xo, pred and predictstreet
+  data-only. Their trading verbs follow the shared server registry: pascal has
+  build, submit and cancel; xo, pred and predictstreet have build and submit.
+
+### Removed
+
+- SuiBets and Baozi left every live surface.
+
+## 1.0.0-beta.2 — 2026-08-10
+
+First published beta line. See `docs/DEPLOYMENT.md` §6.2.83 for the release record.

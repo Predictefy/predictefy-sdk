@@ -1,0 +1,3366 @@
+{
+  "v": 1,
+  "generatedFrom": "@predictefy/arbitrage fees.ts",
+  "rows": [
+    {
+      "venue": "kalshi",
+      "price": 0.01,
+      "shares": 1,
+      "fee": 0.01,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "kalshi",
+      "price": 0.01,
+      "shares": 10,
+      "fee": 0.009999999999999995,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "kalshi",
+      "price": 0.01,
+      "shares": 100,
+      "fee": 0.07000000000000006,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "kalshi",
+      "price": 0.01,
+      "shares": 1000,
+      "fee": 0.6999999999999993,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "kalshi",
+      "price": 0.05,
+      "shares": 1,
+      "fee": 0.009999999999999995,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "kalshi",
+      "price": 0.05,
+      "shares": 10,
+      "fee": 0.040000000000000036,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "kalshi",
+      "price": 0.05,
+      "shares": 100,
+      "fee": 0.33999999999999986,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "kalshi",
+      "price": 0.05,
+      "shares": 1000,
+      "fee": 3.3299999999999983,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "kalshi",
+      "price": 0.25,
+      "shares": 1,
+      "fee": 0.020000000000000018,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "kalshi",
+      "price": 0.25,
+      "shares": 10,
+      "fee": 0.14000000000000012,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "kalshi",
+      "price": 0.25,
+      "shares": 100,
+      "fee": 1.3200000000000003,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "kalshi",
+      "price": 0.25,
+      "shares": 1000,
+      "fee": 13.129999999999995,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "kalshi",
+      "price": 0.45,
+      "shares": 1,
+      "fee": 0.019999999999999962,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "kalshi",
+      "price": 0.45,
+      "shares": 10,
+      "fee": 0.17999999999999972,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "kalshi",
+      "price": 0.45,
+      "shares": 100,
+      "fee": 1.740000000000002,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "kalshi",
+      "price": 0.45,
+      "shares": 1000,
+      "fee": 17.329999999999984,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "kalshi",
+      "price": 0.5,
+      "shares": 1,
+      "fee": 0.020000000000000018,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "kalshi",
+      "price": 0.5,
+      "shares": 10,
+      "fee": 0.17999999999999972,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "kalshi",
+      "price": 0.5,
+      "shares": 100,
+      "fee": 1.75,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "kalshi",
+      "price": 0.5,
+      "shares": 1000,
+      "fee": 17.5,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "kalshi",
+      "price": 0.75,
+      "shares": 1,
+      "fee": 0.020000000000000018,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "kalshi",
+      "price": 0.75,
+      "shares": 10,
+      "fee": 0.13999999999999968,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "kalshi",
+      "price": 0.75,
+      "shares": 100,
+      "fee": 1.3199999999999932,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "kalshi",
+      "price": 0.75,
+      "shares": 1000,
+      "fee": 13.129999999999995,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "kalshi",
+      "price": 0.95,
+      "shares": 1,
+      "fee": 0.010000000000000009,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "kalshi",
+      "price": 0.95,
+      "shares": 10,
+      "fee": 0.03999999999999915,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "kalshi",
+      "price": 0.95,
+      "shares": 100,
+      "fee": 0.3400000000000034,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "kalshi",
+      "price": 0.95,
+      "shares": 1000,
+      "fee": 3.330000000000041,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "kalshi",
+      "price": 0.99,
+      "shares": 1,
+      "fee": 0.010000000000000009,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "kalshi",
+      "price": 0.99,
+      "shares": 10,
+      "fee": 0.009999999999999787,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "kalshi",
+      "price": 0.99,
+      "shares": 100,
+      "fee": 0.06999999999999318,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "kalshi",
+      "price": 0.99,
+      "shares": 1000,
+      "fee": 0.7000000000000455,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "polymarket",
+      "price": 0.01,
+      "shares": 1,
+      "fee": 0.0007,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "polymarket",
+      "price": 0.01,
+      "shares": 10,
+      "fee": 0.00693,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "polymarket",
+      "price": 0.01,
+      "shares": 100,
+      "fee": 0.0693,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "polymarket",
+      "price": 0.01,
+      "shares": 1000,
+      "fee": 0.693,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "polymarket",
+      "price": 0.05,
+      "shares": 1,
+      "fee": 0.00333,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "polymarket",
+      "price": 0.05,
+      "shares": 10,
+      "fee": 0.03325,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "polymarket",
+      "price": 0.05,
+      "shares": 100,
+      "fee": 0.3325,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "polymarket",
+      "price": 0.05,
+      "shares": 1000,
+      "fee": 3.325,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "polymarket",
+      "price": 0.25,
+      "shares": 1,
+      "fee": 0.01313,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "polymarket",
+      "price": 0.25,
+      "shares": 10,
+      "fee": 0.13125,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "polymarket",
+      "price": 0.25,
+      "shares": 100,
+      "fee": 1.3125,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "polymarket",
+      "price": 0.25,
+      "shares": 1000,
+      "fee": 13.125,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "polymarket",
+      "price": 0.45,
+      "shares": 1,
+      "fee": 0.01733,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "polymarket",
+      "price": 0.45,
+      "shares": 10,
+      "fee": 0.17325,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "polymarket",
+      "price": 0.45,
+      "shares": 100,
+      "fee": 1.7325,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "polymarket",
+      "price": 0.45,
+      "shares": 1000,
+      "fee": 17.325,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "polymarket",
+      "price": 0.5,
+      "shares": 1,
+      "fee": 0.0175,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "polymarket",
+      "price": 0.5,
+      "shares": 10,
+      "fee": 0.175,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "polymarket",
+      "price": 0.5,
+      "shares": 100,
+      "fee": 1.75,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "polymarket",
+      "price": 0.5,
+      "shares": 1000,
+      "fee": 17.5,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "polymarket",
+      "price": 0.75,
+      "shares": 1,
+      "fee": 0.01313,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "polymarket",
+      "price": 0.75,
+      "shares": 10,
+      "fee": 0.13125,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "polymarket",
+      "price": 0.75,
+      "shares": 100,
+      "fee": 1.3125,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "polymarket",
+      "price": 0.75,
+      "shares": 1000,
+      "fee": 13.125,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "polymarket",
+      "price": 0.95,
+      "shares": 1,
+      "fee": 0.00333,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "polymarket",
+      "price": 0.95,
+      "shares": 10,
+      "fee": 0.03325,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "polymarket",
+      "price": 0.95,
+      "shares": 100,
+      "fee": 0.3325,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "polymarket",
+      "price": 0.95,
+      "shares": 1000,
+      "fee": 3.325,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "polymarket",
+      "price": 0.99,
+      "shares": 1,
+      "fee": 0.0007,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "polymarket",
+      "price": 0.99,
+      "shares": 10,
+      "fee": 0.00693,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "polymarket",
+      "price": 0.99,
+      "shares": 100,
+      "fee": 0.0693,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "polymarket",
+      "price": 0.99,
+      "shares": 1000,
+      "fee": 0.693,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "gemini",
+      "price": 0.01,
+      "shares": 1,
+      "fee": 0.01,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "gemini",
+      "price": 0.01,
+      "shares": 10,
+      "fee": 0.01,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "gemini",
+      "price": 0.01,
+      "shares": 100,
+      "fee": 0.07,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "gemini",
+      "price": 0.01,
+      "shares": 1000,
+      "fee": 0.7,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "gemini",
+      "price": 0.05,
+      "shares": 1,
+      "fee": 0.01,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "gemini",
+      "price": 0.05,
+      "shares": 10,
+      "fee": 0.04,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "gemini",
+      "price": 0.05,
+      "shares": 100,
+      "fee": 0.34,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "gemini",
+      "price": 0.05,
+      "shares": 1000,
+      "fee": 3.33,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "gemini",
+      "price": 0.25,
+      "shares": 1,
+      "fee": 0.02,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "gemini",
+      "price": 0.25,
+      "shares": 10,
+      "fee": 0.14,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "gemini",
+      "price": 0.25,
+      "shares": 100,
+      "fee": 1.32,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "gemini",
+      "price": 0.25,
+      "shares": 1000,
+      "fee": 13.13,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "gemini",
+      "price": 0.45,
+      "shares": 1,
+      "fee": 0.02,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "gemini",
+      "price": 0.45,
+      "shares": 10,
+      "fee": 0.18,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "gemini",
+      "price": 0.45,
+      "shares": 100,
+      "fee": 1.74,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "gemini",
+      "price": 0.45,
+      "shares": 1000,
+      "fee": 17.33,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "gemini",
+      "price": 0.5,
+      "shares": 1,
+      "fee": 0.02,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "gemini",
+      "price": 0.5,
+      "shares": 10,
+      "fee": 0.18,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "gemini",
+      "price": 0.5,
+      "shares": 100,
+      "fee": 1.75,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "gemini",
+      "price": 0.5,
+      "shares": 1000,
+      "fee": 17.5,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "gemini",
+      "price": 0.75,
+      "shares": 1,
+      "fee": 0.02,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "gemini",
+      "price": 0.75,
+      "shares": 10,
+      "fee": 0.14,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "gemini",
+      "price": 0.75,
+      "shares": 100,
+      "fee": 1.32,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "gemini",
+      "price": 0.75,
+      "shares": 1000,
+      "fee": 13.13,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "gemini",
+      "price": 0.95,
+      "shares": 1,
+      "fee": 0.01,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "gemini",
+      "price": 0.95,
+      "shares": 10,
+      "fee": 0.04,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "gemini",
+      "price": 0.95,
+      "shares": 100,
+      "fee": 0.34,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "gemini",
+      "price": 0.95,
+      "shares": 1000,
+      "fee": 3.33,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "gemini",
+      "price": 0.99,
+      "shares": 1,
+      "fee": 0.01,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "gemini",
+      "price": 0.99,
+      "shares": 10,
+      "fee": 0.01,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "gemini",
+      "price": 0.99,
+      "shares": 100,
+      "fee": 0.07,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "gemini",
+      "price": 0.99,
+      "shares": 1000,
+      "fee": 0.7,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "pascal",
+      "price": 0.01,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "pascal",
+      "price": 0.01,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "pascal",
+      "price": 0.01,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "pascal",
+      "price": 0.01,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "pascal",
+      "price": 0.05,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "pascal",
+      "price": 0.05,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "pascal",
+      "price": 0.05,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "pascal",
+      "price": 0.05,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "pascal",
+      "price": 0.25,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "pascal",
+      "price": 0.25,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "pascal",
+      "price": 0.25,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "pascal",
+      "price": 0.25,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "pascal",
+      "price": 0.45,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "pascal",
+      "price": 0.45,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "pascal",
+      "price": 0.45,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "pascal",
+      "price": 0.45,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "pascal",
+      "price": 0.5,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "pascal",
+      "price": 0.5,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "pascal",
+      "price": 0.5,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "pascal",
+      "price": 0.5,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "pascal",
+      "price": 0.75,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "pascal",
+      "price": 0.75,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "pascal",
+      "price": 0.75,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "pascal",
+      "price": 0.75,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "pascal",
+      "price": 0.95,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "pascal",
+      "price": 0.95,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "pascal",
+      "price": 0.95,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "pascal",
+      "price": 0.95,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "pascal",
+      "price": 0.99,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "pascal",
+      "price": 0.99,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "pascal",
+      "price": 0.99,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "pascal",
+      "price": 0.99,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "predictstreet",
+      "price": 0.01,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "predictstreet",
+      "price": 0.01,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "predictstreet",
+      "price": 0.01,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "predictstreet",
+      "price": 0.01,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "predictstreet",
+      "price": 0.05,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "predictstreet",
+      "price": 0.05,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "predictstreet",
+      "price": 0.05,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "predictstreet",
+      "price": 0.05,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "predictstreet",
+      "price": 0.25,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "predictstreet",
+      "price": 0.25,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "predictstreet",
+      "price": 0.25,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "predictstreet",
+      "price": 0.25,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "predictstreet",
+      "price": 0.45,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "predictstreet",
+      "price": 0.45,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "predictstreet",
+      "price": 0.45,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "predictstreet",
+      "price": 0.45,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "predictstreet",
+      "price": 0.5,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "predictstreet",
+      "price": 0.5,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "predictstreet",
+      "price": 0.5,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "predictstreet",
+      "price": 0.5,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "predictstreet",
+      "price": 0.75,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "predictstreet",
+      "price": 0.75,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "predictstreet",
+      "price": 0.75,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "predictstreet",
+      "price": 0.75,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "predictstreet",
+      "price": 0.95,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "predictstreet",
+      "price": 0.95,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "predictstreet",
+      "price": 0.95,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "predictstreet",
+      "price": 0.95,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "predictstreet",
+      "price": 0.99,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "predictstreet",
+      "price": 0.99,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "predictstreet",
+      "price": 0.99,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "predictstreet",
+      "price": 0.99,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "novig",
+      "price": 0.01,
+      "shares": 1,
+      "fee": 0.0006,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "novig",
+      "price": 0.01,
+      "shares": 10,
+      "fee": 0.00594,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "novig",
+      "price": 0.01,
+      "shares": 100,
+      "fee": 0.0594,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "novig",
+      "price": 0.01,
+      "shares": 1000,
+      "fee": 0.594,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "novig",
+      "price": 0.05,
+      "shares": 1,
+      "fee": 0.00285,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "novig",
+      "price": 0.05,
+      "shares": 10,
+      "fee": 0.0285,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "novig",
+      "price": 0.05,
+      "shares": 100,
+      "fee": 0.285,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "novig",
+      "price": 0.05,
+      "shares": 1000,
+      "fee": 2.85,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "novig",
+      "price": 0.25,
+      "shares": 1,
+      "fee": 0.01125,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "novig",
+      "price": 0.25,
+      "shares": 10,
+      "fee": 0.1125,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "novig",
+      "price": 0.25,
+      "shares": 100,
+      "fee": 1.125,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "novig",
+      "price": 0.25,
+      "shares": 1000,
+      "fee": 11.25,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "novig",
+      "price": 0.45,
+      "shares": 1,
+      "fee": 0.01485,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "novig",
+      "price": 0.45,
+      "shares": 10,
+      "fee": 0.1485,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "novig",
+      "price": 0.45,
+      "shares": 100,
+      "fee": 1.485,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "novig",
+      "price": 0.45,
+      "shares": 1000,
+      "fee": 14.85,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "novig",
+      "price": 0.5,
+      "shares": 1,
+      "fee": 0.015,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "novig",
+      "price": 0.5,
+      "shares": 10,
+      "fee": 0.15,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "novig",
+      "price": 0.5,
+      "shares": 100,
+      "fee": 1.5,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "novig",
+      "price": 0.5,
+      "shares": 1000,
+      "fee": 15,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "novig",
+      "price": 0.75,
+      "shares": 1,
+      "fee": 0.01125,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "novig",
+      "price": 0.75,
+      "shares": 10,
+      "fee": 0.1125,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "novig",
+      "price": 0.75,
+      "shares": 100,
+      "fee": 1.125,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "novig",
+      "price": 0.75,
+      "shares": 1000,
+      "fee": 11.25,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "novig",
+      "price": 0.95,
+      "shares": 1,
+      "fee": 0.00285,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "novig",
+      "price": 0.95,
+      "shares": 10,
+      "fee": 0.0285,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "novig",
+      "price": 0.95,
+      "shares": 100,
+      "fee": 0.285,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "novig",
+      "price": 0.95,
+      "shares": 1000,
+      "fee": 2.85,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "novig",
+      "price": 0.99,
+      "shares": 1,
+      "fee": 0.0006,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "novig",
+      "price": 0.99,
+      "shares": 10,
+      "fee": 0.00594,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "novig",
+      "price": 0.99,
+      "shares": 100,
+      "fee": 0.0594,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "novig",
+      "price": 0.99,
+      "shares": 1000,
+      "fee": 0.594,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "predictfun",
+      "price": 0.01,
+      "shares": 1,
+      "fee": 0.0002,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "predictfun",
+      "price": 0.01,
+      "shares": 10,
+      "fee": 0.002,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "predictfun",
+      "price": 0.01,
+      "shares": 100,
+      "fee": 0.02,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "predictfun",
+      "price": 0.01,
+      "shares": 1000,
+      "fee": 0.2,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "predictfun",
+      "price": 0.05,
+      "shares": 1,
+      "fee": 0.001,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "predictfun",
+      "price": 0.05,
+      "shares": 10,
+      "fee": 0.01,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "predictfun",
+      "price": 0.05,
+      "shares": 100,
+      "fee": 0.1,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "predictfun",
+      "price": 0.05,
+      "shares": 1000,
+      "fee": 1,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "predictfun",
+      "price": 0.25,
+      "shares": 1,
+      "fee": 0.005,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "predictfun",
+      "price": 0.25,
+      "shares": 10,
+      "fee": 0.05,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "predictfun",
+      "price": 0.25,
+      "shares": 100,
+      "fee": 0.5,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "predictfun",
+      "price": 0.25,
+      "shares": 1000,
+      "fee": 5,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "predictfun",
+      "price": 0.45,
+      "shares": 1,
+      "fee": 0.009000000000000001,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "predictfun",
+      "price": 0.45,
+      "shares": 10,
+      "fee": 0.09000000000000001,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "predictfun",
+      "price": 0.45,
+      "shares": 100,
+      "fee": 0.9000000000000001,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "predictfun",
+      "price": 0.45,
+      "shares": 1000,
+      "fee": 9.000000000000002,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "predictfun",
+      "price": 0.5,
+      "shares": 1,
+      "fee": 0.01,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "predictfun",
+      "price": 0.5,
+      "shares": 10,
+      "fee": 0.1,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "predictfun",
+      "price": 0.5,
+      "shares": 100,
+      "fee": 1,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "predictfun",
+      "price": 0.5,
+      "shares": 1000,
+      "fee": 10,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "predictfun",
+      "price": 0.75,
+      "shares": 1,
+      "fee": 0.005,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "predictfun",
+      "price": 0.75,
+      "shares": 10,
+      "fee": 0.05,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "predictfun",
+      "price": 0.75,
+      "shares": 100,
+      "fee": 0.5,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "predictfun",
+      "price": 0.75,
+      "shares": 1000,
+      "fee": 5,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "predictfun",
+      "price": 0.95,
+      "shares": 1,
+      "fee": 0.0010000000000000009,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "predictfun",
+      "price": 0.95,
+      "shares": 10,
+      "fee": 0.010000000000000009,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "predictfun",
+      "price": 0.95,
+      "shares": 100,
+      "fee": 0.10000000000000009,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "predictfun",
+      "price": 0.95,
+      "shares": 1000,
+      "fee": 1.0000000000000009,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "predictfun",
+      "price": 0.99,
+      "shares": 1,
+      "fee": 0.00020000000000000017,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "predictfun",
+      "price": 0.99,
+      "shares": 10,
+      "fee": 0.0020000000000000018,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "predictfun",
+      "price": 0.99,
+      "shares": 100,
+      "fee": 0.020000000000000018,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "predictfun",
+      "price": 0.99,
+      "shares": 1000,
+      "fee": 0.20000000000000018,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "pred",
+      "price": 0.01,
+      "shares": 1,
+      "fee": 0.02475,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "pred",
+      "price": 0.01,
+      "shares": 10,
+      "fee": 0.2475,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "pred",
+      "price": 0.01,
+      "shares": 100,
+      "fee": 2.475,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "pred",
+      "price": 0.01,
+      "shares": 1000,
+      "fee": 24.75,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "pred",
+      "price": 0.05,
+      "shares": 1,
+      "fee": 0.02375,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "pred",
+      "price": 0.05,
+      "shares": 10,
+      "fee": 0.2375,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "pred",
+      "price": 0.05,
+      "shares": 100,
+      "fee": 2.375,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "pred",
+      "price": 0.05,
+      "shares": 1000,
+      "fee": 23.75,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "pred",
+      "price": 0.25,
+      "shares": 1,
+      "fee": 0.018750000000000003,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "pred",
+      "price": 0.25,
+      "shares": 10,
+      "fee": 0.18750000000000003,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "pred",
+      "price": 0.25,
+      "shares": 100,
+      "fee": 1.8750000000000002,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "pred",
+      "price": 0.25,
+      "shares": 1000,
+      "fee": 18.750000000000004,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "pred",
+      "price": 0.45,
+      "shares": 1,
+      "fee": 0.013750000000000002,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "pred",
+      "price": 0.45,
+      "shares": 10,
+      "fee": 0.1375,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "pred",
+      "price": 0.45,
+      "shares": 100,
+      "fee": 1.3750000000000002,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "pred",
+      "price": 0.45,
+      "shares": 1000,
+      "fee": 13.750000000000002,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "pred",
+      "price": 0.5,
+      "shares": 1,
+      "fee": 0.0125,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "pred",
+      "price": 0.5,
+      "shares": 10,
+      "fee": 0.125,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "pred",
+      "price": 0.5,
+      "shares": 100,
+      "fee": 1.25,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "pred",
+      "price": 0.5,
+      "shares": 1000,
+      "fee": 12.5,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "pred",
+      "price": 0.75,
+      "shares": 1,
+      "fee": 0.00625,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "pred",
+      "price": 0.75,
+      "shares": 10,
+      "fee": 0.0625,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "pred",
+      "price": 0.75,
+      "shares": 100,
+      "fee": 0.625,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "pred",
+      "price": 0.75,
+      "shares": 1000,
+      "fee": 6.25,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "pred",
+      "price": 0.95,
+      "shares": 1,
+      "fee": 0.0012500000000000011,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "pred",
+      "price": 0.95,
+      "shares": 10,
+      "fee": 0.012500000000000011,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "pred",
+      "price": 0.95,
+      "shares": 100,
+      "fee": 0.1250000000000001,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "pred",
+      "price": 0.95,
+      "shares": 1000,
+      "fee": 1.250000000000001,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "pred",
+      "price": 0.99,
+      "shares": 1,
+      "fee": 0.0002500000000000002,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "pred",
+      "price": 0.99,
+      "shares": 10,
+      "fee": 0.0025000000000000022,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "pred",
+      "price": 0.99,
+      "shares": 100,
+      "fee": 0.025000000000000022,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "pred",
+      "price": 0.99,
+      "shares": 1000,
+      "fee": 0.2500000000000002,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "sxbet",
+      "price": 0.01,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "sxbet",
+      "price": 0.01,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "sxbet",
+      "price": 0.01,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "sxbet",
+      "price": 0.01,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "sxbet",
+      "price": 0.05,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "sxbet",
+      "price": 0.05,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "sxbet",
+      "price": 0.05,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "sxbet",
+      "price": 0.05,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "sxbet",
+      "price": 0.25,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "sxbet",
+      "price": 0.25,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "sxbet",
+      "price": 0.25,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "sxbet",
+      "price": 0.25,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "sxbet",
+      "price": 0.45,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "sxbet",
+      "price": 0.45,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "sxbet",
+      "price": 0.45,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "sxbet",
+      "price": 0.45,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "sxbet",
+      "price": 0.5,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "sxbet",
+      "price": 0.5,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "sxbet",
+      "price": 0.5,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "sxbet",
+      "price": 0.5,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "sxbet",
+      "price": 0.75,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "sxbet",
+      "price": 0.75,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "sxbet",
+      "price": 0.75,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "sxbet",
+      "price": 0.75,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "sxbet",
+      "price": 0.95,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "sxbet",
+      "price": 0.95,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "sxbet",
+      "price": 0.95,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "sxbet",
+      "price": 0.95,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "sxbet",
+      "price": 0.99,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "sxbet",
+      "price": 0.99,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "sxbet",
+      "price": 0.99,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "sxbet",
+      "price": 0.99,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "xo",
+      "price": 0.01,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "xo",
+      "price": 0.01,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "xo",
+      "price": 0.01,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "xo",
+      "price": 0.01,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "xo",
+      "price": 0.05,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "xo",
+      "price": 0.05,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "xo",
+      "price": 0.05,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "xo",
+      "price": 0.05,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "xo",
+      "price": 0.25,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "xo",
+      "price": 0.25,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "xo",
+      "price": 0.25,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "xo",
+      "price": 0.25,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "xo",
+      "price": 0.45,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "xo",
+      "price": 0.45,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "xo",
+      "price": 0.45,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "xo",
+      "price": 0.45,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "xo",
+      "price": 0.5,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "xo",
+      "price": 0.5,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "xo",
+      "price": 0.5,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "xo",
+      "price": 0.5,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "xo",
+      "price": 0.75,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "xo",
+      "price": 0.75,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "xo",
+      "price": 0.75,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "xo",
+      "price": 0.75,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "xo",
+      "price": 0.95,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "xo",
+      "price": 0.95,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "xo",
+      "price": 0.95,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "xo",
+      "price": 0.95,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "xo",
+      "price": 0.99,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "xo",
+      "price": 0.99,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "xo",
+      "price": 0.99,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "xo",
+      "price": 0.99,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "rain",
+      "price": 0.01,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "rain",
+      "price": 0.01,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "rain",
+      "price": 0.01,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "rain",
+      "price": 0.01,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "rain",
+      "price": 0.05,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "rain",
+      "price": 0.05,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "rain",
+      "price": 0.05,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "rain",
+      "price": 0.05,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "rain",
+      "price": 0.25,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "rain",
+      "price": 0.25,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "rain",
+      "price": 0.25,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "rain",
+      "price": 0.25,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "rain",
+      "price": 0.45,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "rain",
+      "price": 0.45,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "rain",
+      "price": 0.45,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "rain",
+      "price": 0.45,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "rain",
+      "price": 0.5,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "rain",
+      "price": 0.5,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "rain",
+      "price": 0.5,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "rain",
+      "price": 0.5,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "rain",
+      "price": 0.75,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "rain",
+      "price": 0.75,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "rain",
+      "price": 0.75,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "rain",
+      "price": 0.75,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "rain",
+      "price": 0.95,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "rain",
+      "price": 0.95,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "rain",
+      "price": 0.95,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "rain",
+      "price": 0.95,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "rain",
+      "price": 0.99,
+      "shares": 1,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "rain",
+      "price": 0.99,
+      "shares": 10,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "rain",
+      "price": 0.99,
+      "shares": 100,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "rain",
+      "price": 0.99,
+      "shares": 1000,
+      "fee": 0,
+      "feeModel": "unverified"
+    },
+    {
+      "venue": "limitless",
+      "price": 0.01,
+      "shares": 1,
+      "fee": 0.03,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "limitless",
+      "price": 0.01,
+      "shares": 10,
+      "fee": 0.3,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "limitless",
+      "price": 0.01,
+      "shares": 100,
+      "fee": 3,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "limitless",
+      "price": 0.01,
+      "shares": 1000,
+      "fee": 30,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "limitless",
+      "price": 0.05,
+      "shares": 1,
+      "fee": 0.03,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "limitless",
+      "price": 0.05,
+      "shares": 10,
+      "fee": 0.3,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "limitless",
+      "price": 0.05,
+      "shares": 100,
+      "fee": 3,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "limitless",
+      "price": 0.05,
+      "shares": 1000,
+      "fee": 30,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "limitless",
+      "price": 0.25,
+      "shares": 1,
+      "fee": 0.03,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "limitless",
+      "price": 0.25,
+      "shares": 10,
+      "fee": 0.3,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "limitless",
+      "price": 0.25,
+      "shares": 100,
+      "fee": 3,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "limitless",
+      "price": 0.25,
+      "shares": 1000,
+      "fee": 30,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "limitless",
+      "price": 0.45,
+      "shares": 1,
+      "fee": 0.03,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "limitless",
+      "price": 0.45,
+      "shares": 10,
+      "fee": 0.3,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "limitless",
+      "price": 0.45,
+      "shares": 100,
+      "fee": 3,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "limitless",
+      "price": 0.45,
+      "shares": 1000,
+      "fee": 30,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "limitless",
+      "price": 0.5,
+      "shares": 1,
+      "fee": 0.03,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "limitless",
+      "price": 0.5,
+      "shares": 10,
+      "fee": 0.3,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "limitless",
+      "price": 0.5,
+      "shares": 100,
+      "fee": 3,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "limitless",
+      "price": 0.5,
+      "shares": 1000,
+      "fee": 30,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "limitless",
+      "price": 0.75,
+      "shares": 1,
+      "fee": 0.0126,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "limitless",
+      "price": 0.75,
+      "shares": 10,
+      "fee": 0.126,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "limitless",
+      "price": 0.75,
+      "shares": 100,
+      "fee": 1.26,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "limitless",
+      "price": 0.75,
+      "shares": 1000,
+      "fee": 12.6,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "limitless",
+      "price": 0.95,
+      "shares": 1,
+      "fee": 0.0053,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "limitless",
+      "price": 0.95,
+      "shares": 10,
+      "fee": 0.053,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "limitless",
+      "price": 0.95,
+      "shares": 100,
+      "fee": 0.53,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "limitless",
+      "price": 0.95,
+      "shares": 1000,
+      "fee": 5.3,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "limitless",
+      "price": 0.99,
+      "shares": 1,
+      "fee": 0.0042,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "limitless",
+      "price": 0.99,
+      "shares": 10,
+      "fee": 0.041999999999999996,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "limitless",
+      "price": 0.99,
+      "shares": 100,
+      "fee": 0.42,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "limitless",
+      "price": 0.99,
+      "shares": 1000,
+      "fee": 4.2,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "opinion",
+      "price": 0.01,
+      "shares": 1,
+      "fee": 0.0001,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "opinion",
+      "price": 0.01,
+      "shares": 10,
+      "fee": 0.001,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "opinion",
+      "price": 0.01,
+      "shares": 100,
+      "fee": 0.01,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "opinion",
+      "price": 0.01,
+      "shares": 1000,
+      "fee": 0.1,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "opinion",
+      "price": 0.05,
+      "shares": 1,
+      "fee": 0.0005,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "opinion",
+      "price": 0.05,
+      "shares": 10,
+      "fee": 0.005000000000000001,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "opinion",
+      "price": 0.05,
+      "shares": 100,
+      "fee": 0.05,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "opinion",
+      "price": 0.05,
+      "shares": 1000,
+      "fee": 0.5,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "opinion",
+      "price": 0.25,
+      "shares": 1,
+      "fee": 0.0025,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "opinion",
+      "price": 0.25,
+      "shares": 10,
+      "fee": 0.025,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "opinion",
+      "price": 0.25,
+      "shares": 100,
+      "fee": 0.25,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "opinion",
+      "price": 0.25,
+      "shares": 1000,
+      "fee": 2.5,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "opinion",
+      "price": 0.45,
+      "shares": 1,
+      "fee": 0.0045000000000000005,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "opinion",
+      "price": 0.45,
+      "shares": 10,
+      "fee": 0.045000000000000005,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "opinion",
+      "price": 0.45,
+      "shares": 100,
+      "fee": 0.45,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "opinion",
+      "price": 0.45,
+      "shares": 1000,
+      "fee": 4.5,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "opinion",
+      "price": 0.5,
+      "shares": 1,
+      "fee": 0.005,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "opinion",
+      "price": 0.5,
+      "shares": 10,
+      "fee": 0.05,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "opinion",
+      "price": 0.5,
+      "shares": 100,
+      "fee": 0.5,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "opinion",
+      "price": 0.5,
+      "shares": 1000,
+      "fee": 5,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "opinion",
+      "price": 0.75,
+      "shares": 1,
+      "fee": 0.0075,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "opinion",
+      "price": 0.75,
+      "shares": 10,
+      "fee": 0.07500000000000001,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "opinion",
+      "price": 0.75,
+      "shares": 100,
+      "fee": 0.75,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "opinion",
+      "price": 0.75,
+      "shares": 1000,
+      "fee": 7.5,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "opinion",
+      "price": 0.95,
+      "shares": 1,
+      "fee": 0.0095,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "opinion",
+      "price": 0.95,
+      "shares": 10,
+      "fee": 0.095,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "opinion",
+      "price": 0.95,
+      "shares": 100,
+      "fee": 0.95,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "opinion",
+      "price": 0.95,
+      "shares": 1000,
+      "fee": 9.5,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "opinion",
+      "price": 0.99,
+      "shares": 1,
+      "fee": 0.0099,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "opinion",
+      "price": 0.99,
+      "shares": 10,
+      "fee": 0.099,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "opinion",
+      "price": 0.99,
+      "shares": 100,
+      "fee": 0.99,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "opinion",
+      "price": 0.99,
+      "shares": 1000,
+      "fee": 9.9,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "myriad",
+      "price": 0.01,
+      "shares": 1,
+      "fee": 0.0002,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "myriad",
+      "price": 0.01,
+      "shares": 10,
+      "fee": 0.002,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "myriad",
+      "price": 0.01,
+      "shares": 100,
+      "fee": 0.02,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "myriad",
+      "price": 0.01,
+      "shares": 1000,
+      "fee": 0.2,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "myriad",
+      "price": 0.05,
+      "shares": 1,
+      "fee": 0.001,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "myriad",
+      "price": 0.05,
+      "shares": 10,
+      "fee": 0.010000000000000002,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "myriad",
+      "price": 0.05,
+      "shares": 100,
+      "fee": 0.1,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "myriad",
+      "price": 0.05,
+      "shares": 1000,
+      "fee": 1,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "myriad",
+      "price": 0.25,
+      "shares": 1,
+      "fee": 0.005,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "myriad",
+      "price": 0.25,
+      "shares": 10,
+      "fee": 0.05,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "myriad",
+      "price": 0.25,
+      "shares": 100,
+      "fee": 0.5,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "myriad",
+      "price": 0.25,
+      "shares": 1000,
+      "fee": 5,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "myriad",
+      "price": 0.45,
+      "shares": 1,
+      "fee": 0.009000000000000001,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "myriad",
+      "price": 0.45,
+      "shares": 10,
+      "fee": 0.09000000000000001,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "myriad",
+      "price": 0.45,
+      "shares": 100,
+      "fee": 0.9,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "myriad",
+      "price": 0.45,
+      "shares": 1000,
+      "fee": 9,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "myriad",
+      "price": 0.5,
+      "shares": 1,
+      "fee": 0.01,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "myriad",
+      "price": 0.5,
+      "shares": 10,
+      "fee": 0.1,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "myriad",
+      "price": 0.5,
+      "shares": 100,
+      "fee": 1,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "myriad",
+      "price": 0.5,
+      "shares": 1000,
+      "fee": 10,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "myriad",
+      "price": 0.75,
+      "shares": 1,
+      "fee": 0.015,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "myriad",
+      "price": 0.75,
+      "shares": 10,
+      "fee": 0.15000000000000002,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "myriad",
+      "price": 0.75,
+      "shares": 100,
+      "fee": 1.5,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "myriad",
+      "price": 0.75,
+      "shares": 1000,
+      "fee": 15,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "myriad",
+      "price": 0.95,
+      "shares": 1,
+      "fee": 0.019,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "myriad",
+      "price": 0.95,
+      "shares": 10,
+      "fee": 0.19,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "myriad",
+      "price": 0.95,
+      "shares": 100,
+      "fee": 1.9,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "myriad",
+      "price": 0.95,
+      "shares": 1000,
+      "fee": 19,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "myriad",
+      "price": 0.99,
+      "shares": 1,
+      "fee": 0.0198,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "myriad",
+      "price": 0.99,
+      "shares": 10,
+      "fee": 0.198,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "myriad",
+      "price": 0.99,
+      "shares": 100,
+      "fee": 1.98,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "myriad",
+      "price": 0.99,
+      "shares": 1000,
+      "fee": 19.8,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "hyperliquid",
+      "price": 0.01,
+      "shares": 1,
+      "fee": 0.0007,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "hyperliquid",
+      "price": 0.01,
+      "shares": 10,
+      "fee": 0.007,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "hyperliquid",
+      "price": 0.01,
+      "shares": 100,
+      "fee": 0.06999999999999999,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "hyperliquid",
+      "price": 0.01,
+      "shares": 1000,
+      "fee": 0.7,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "hyperliquid",
+      "price": 0.05,
+      "shares": 1,
+      "fee": 0.0007,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "hyperliquid",
+      "price": 0.05,
+      "shares": 10,
+      "fee": 0.007,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "hyperliquid",
+      "price": 0.05,
+      "shares": 100,
+      "fee": 0.06999999999999999,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "hyperliquid",
+      "price": 0.05,
+      "shares": 1000,
+      "fee": 0.7,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "hyperliquid",
+      "price": 0.25,
+      "shares": 1,
+      "fee": 0.0007,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "hyperliquid",
+      "price": 0.25,
+      "shares": 10,
+      "fee": 0.007,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "hyperliquid",
+      "price": 0.25,
+      "shares": 100,
+      "fee": 0.06999999999999999,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "hyperliquid",
+      "price": 0.25,
+      "shares": 1000,
+      "fee": 0.7,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "hyperliquid",
+      "price": 0.45,
+      "shares": 1,
+      "fee": 0.0007,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "hyperliquid",
+      "price": 0.45,
+      "shares": 10,
+      "fee": 0.007,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "hyperliquid",
+      "price": 0.45,
+      "shares": 100,
+      "fee": 0.06999999999999999,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "hyperliquid",
+      "price": 0.45,
+      "shares": 1000,
+      "fee": 0.7,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "hyperliquid",
+      "price": 0.5,
+      "shares": 1,
+      "fee": 0.0007,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "hyperliquid",
+      "price": 0.5,
+      "shares": 10,
+      "fee": 0.007,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "hyperliquid",
+      "price": 0.5,
+      "shares": 100,
+      "fee": 0.06999999999999999,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "hyperliquid",
+      "price": 0.5,
+      "shares": 1000,
+      "fee": 0.7,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "hyperliquid",
+      "price": 0.75,
+      "shares": 1,
+      "fee": 0.0007,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "hyperliquid",
+      "price": 0.75,
+      "shares": 10,
+      "fee": 0.007,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "hyperliquid",
+      "price": 0.75,
+      "shares": 100,
+      "fee": 0.06999999999999999,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "hyperliquid",
+      "price": 0.75,
+      "shares": 1000,
+      "fee": 0.7,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "hyperliquid",
+      "price": 0.95,
+      "shares": 1,
+      "fee": 0.0007,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "hyperliquid",
+      "price": 0.95,
+      "shares": 10,
+      "fee": 0.007,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "hyperliquid",
+      "price": 0.95,
+      "shares": 100,
+      "fee": 0.06999999999999999,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "hyperliquid",
+      "price": 0.95,
+      "shares": 1000,
+      "fee": 0.7,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "hyperliquid",
+      "price": 0.99,
+      "shares": 1,
+      "fee": 0.0007,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "hyperliquid",
+      "price": 0.99,
+      "shares": 10,
+      "fee": 0.007,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "hyperliquid",
+      "price": 0.99,
+      "shares": 100,
+      "fee": 0.06999999999999999,
+      "feeModel": "verified"
+    },
+    {
+      "venue": "hyperliquid",
+      "price": 0.99,
+      "shares": 1000,
+      "fee": 0.7,
+      "feeModel": "verified"
+    }
+  ]
+}

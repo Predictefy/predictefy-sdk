@@ -1,0 +1,105 @@
+{
+  "path": "/v2/holders?condition=0x64a9df860b300856abcd90b865e4dfcec3cb51fda37d4cdcbb7343700b6c2bd2&limit=3",
+  "status": 200,
+  "body": {
+    "data": [
+      {
+        "token_id": "66010974148974934173595150386012360800757702325871663005687257877318216550334",
+        "holders": [
+          {
+            "proxy_wallet": "0xWALLET1",
+            "bio": "",
+            "token_id": "66010974148974934173595150386012360800757702325871663005687257877318216550334",
+            "pseudonym": "REDACTED_3",
+            "amount": 4862.243104,
+            "display_username_public": true,
+            "outcome_index": 0,
+            "name": "REDACTED_2",
+            "profile_image": "",
+            "profile_image_optimized": "",
+            "verified": false
+          },
+          {
+            "proxy_wallet": "0xWALLET4",
+            "bio": "",
+            "token_id": "66010974148974934173595150386012360800757702325871663005687257877318216550334",
+            "pseudonym": "",
+            "amount": 2218.091727,
+            "display_username_public": false,
+            "outcome_index": 0,
+            "name": "",
+            "profile_image": "",
+            "profile_image_optimized": "",
+            "verified": false
+          },
+          {
+            "proxy_wallet": "0xWALLET7",
+            "bio": "",
+            "token_id": "66010974148974934173595150386012360800757702325871663005687257877318216550334",
+            "pseudonym": "REDACTED_24",
+            "amount": 862.259525,
+            "display_username_public": true,
+            "outcome_index": 0,
+            "name": "REDACTED_25",
+            "profile_image": "",
+            "profile_image_optimized": "",
+            "verified": false
+          }
+        ]
+      },
+      {
+        "token_id": "42981755785452177705860948628268015267045367923824523381715764935156699458400",
+        "holders": [
+          {
+            "proxy_wallet": "0xWALLET8",
+            "bio": "",
+            "token_id": "42981755785452177705860948628268015267045367923824523381715764935156699458400",
+            "pseudonym": "REDACTED_27",
+            "amount": 1140.210668,
+            "display_username_public": true,
+            "outcome_index": 1,
+            "name": "REDACTED_28",
+            "profile_image": "REDACTED_29",
+            "profile_image_optimized": "",
+            "verified": false
+          },
+          {
+            "proxy_wallet": "0xWALLET9",
+            "bio": "",
+            "token_id": "42981755785452177705860948628268015267045367923824523381715764935156699458400",
+            "pseudonym": "REDACTED_31",
+            "amount": 800.0,
+            "display_username_public": true,
+            "outcome_index": 1,
+            "name": "REDACTED_32",
+            "profile_image": "",
+            "profile_image_optimized": "",
+            "verified": false
+          },
+          {
+            "proxy_wallet": "0xWALLET10",
+            "bio": "",
+            "token_id": "42981755785452177705860948628268015267045367923824523381715764935156699458400",
+            "pseudonym": "REDACTED_34",
+            "amount": 700.0,
+            "display_username_public": true,
+            "outcome_index": 1,
+            "name": "REDACTED_35",
+            "profile_image": "",
+            "profile_image_optimized": "",
+            "verified": false
+          }
+        ]
+      }
+    ],
+    "pagination": {
+      "limit": 3,
+      "offset": 0,
+      "has_more": true,
+      "next_cursor": "CURSOR_3"
+    }
+  },
+  "headers": {
+    "content-type": "application/json"
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "name": "predictefy-sdk-monorepo",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.8.0",
+  "engines": {
+    "node": ">=20.19 <21 || >=22.12"
+  },
+  "scripts": {
+    "build": "pnpm -r build",
+    "test": "pnpm -r test",
+    "typecheck": "pnpm -r --parallel exec tsc --noEmit"
+  },
+  "devDependencies": {
+    "@predictefy/sdk": "workspace:*",
+    "@jest/globals": "^29.7.0",
+    "@swc/core": "1.16.18",
+    "@swc/jest": "0.2.38",
+    "@types/jest": "^29.5.14",
+    "@types/node": "^22.20.0",
+    "@types/ws": "^8.18.1",
+    "jest": "^29.7.0",
+    "typescript": "^5.9.3"
+  }
+}

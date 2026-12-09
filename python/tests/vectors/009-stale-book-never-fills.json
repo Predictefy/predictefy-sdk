@@ -1,0 +1,35 @@
+{
+  "id": "009",
+  "rule": 5,
+  "name": "a stale book never fills, and the order stays open",
+  "note": "The book is 30001 ms old against the default 30000 ms budget. A book we could not read is not a chance to fill that the order declined, so time in force does not apply here — even an IOC would stay open. No config: the default budget is what this vector proves.",
+  "input": {
+    "venue": "sxbet",
+    "nowMs": 1757000030001,
+    "order": { "side": "buy", "price": 0.6, "remaining": 100, "tif": "GTC", "resting": false },
+    "book": {
+      "tsRecv": 1757000000000,
+      "bids": [],
+      "asks": [{ "price": 0.5, "size": 100 }]
+    }
+  },
+  "expected": {
+    "fills": [],
+    "filledSize": 0,
+    "remaining": 100,
+    "disposition": "open",
+    "skipReason": "stale_book",
+    "consumed": {},
+    "duplicateLevelsDropped": 0,
+    "orderFee": {
+      "perFillFee": 0,
+      "orderMinimum": 0,
+      "fixedFee": 0,
+      "orderLevelDue": false,
+      "total": 0,
+      "feeModel": "verified",
+      "denomination": "cash",
+      "evidence": "verified"
+    }
+  }
+}

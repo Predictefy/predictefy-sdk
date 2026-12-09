@@ -1,0 +1,22 @@
+{
+  "apiKey": "synthetic-myriad-key",
+  "apiSecret": "synthetic-myriad-secret-for-tests",
+  "vectors": [
+    {
+      "timestampSeconds": 1770000123,
+      "method": "POST",
+      "pathWithQuery": "/orders?network_id=56&mode=strict",
+      "rawBody": "{\"order\":{\"marketId\":\"42\",\"side\":0},\"network_id\":56}",
+      "canonical": "1770000123.POST./orders?network_id=56&mode=strict.{\"order\":{\"marketId\":\"42\",\"side\":0},\"network_id\":56}",
+      "signature": "7bdf72d8983c46788b68dedc22a5aca7e17a7b4ca8bb48a41a627611e39d9d26"
+    },
+    {
+      "timestampSeconds": 1770000153,
+      "method": "GET",
+      "pathWithQuery": "/orders?status=open&limit=25",
+      "rawBody": "",
+      "canonical": "1770000153.GET./orders?status=open&limit=25.",
+      "signature": "813620561cb57040bcf835da399fb349a0831a4efaaaef07203f33aeb75b39c4"
+    }
+  ]
+}

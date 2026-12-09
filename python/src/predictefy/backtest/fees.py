@@ -1,0 +1,581 @@
+"""Fill Model v1 rule 4 — the per-venue TAKER fee charged on one simulated fill.
+
+A PORT, not a fork. The verified models live in `packages/arbitrage/src/fees.ts` and stay
+the single source of truth; this file mirrors them line for line, and the fee grid in
+`packages/fill-model/vectors/fees/fees-v1.json` (480 rows, replayed by both suites) is
+what stops the two from drifting. If a venue's schedule moves, it moves THERE first, with
+a new source pinned, and both ports follow.
+
+HONESTY INVARIANT (arbitrage hard rule 2): a fee model exists only when verified against
+the venue's official documentation, with the source and effective date pinned. Zero is a
+CLAIM, never a default. `sxbet`'s zero is a published free schedule (`verified`), while
+`rain`'s zero is an admission that no model exists (`unverified`). The label carries the
+claim; collapsing the two is the single worst way to port this rule.
+
+Not every published charge is per fill. A venue can also publish a MINIMUM fee per order
+or a flat per-transaction charge, and summing per-fill fees drops both (Codex #1371 F1):
+`per_order_fee` carries them and `fee_for_order` combines them,
+`max(per_fill_fee, order_minimum) + fixed_fee`, once per order.
+
+Verified sources (re-verify before adding venues or on venue fee announcements):
+  kalshi     — https://kalshi.com/docs/kalshi-fee-schedule.pdf (eff. 2026-06-29):
+               trade fee = 0.07 x C x P x (1-P) on general markets (designated markets'
+               maker 0.0175 / index 0.035 overrides NOT modeled);
+               PLUS https://docs.kalshi.com/getting_started/fee_rounding (read 2026-07-05):
+               per fill, net = ceilToCent(cost + ceil4(rawFee)) - cost for NON-direct
+               members (the default class). The doc's own example: 100 @ $0.45 => $1.74.
+  polymarket — https://docs.polymarket.com/trading/fees (read 2026-07-05):
+               (re-read live 2026-10-14: the sports rate is 0.05, not 0.03)
+               "fee = C x feeRate x p x (1 - p)", TAKERS ONLY, per-category rate;
+               fees rounded to 5 decimals — we CEIL to 5dp so nearest-rounding can never
+               charge more than we model.
+  gemini     — https://www.gemini.com/fees/predictions (eff. 2026-03-18; re-read
+               2026-08-16): "Taker Fee = Taker Rate x C x P x (1 - P)", taker rate 0.07;
+               "Fee Precision": rounded UP to the next cent — we CEIL to the cent.
+  pascal     — https://docs.pascal.trade/#fees (read 2026-08-22): fees are configured per
+               market and MarketSpec publishes taker_fee_rate. The model drops (1-P) and
+               CEILS to 5dp, a conservative bound from the venue-published rate.
+  predictstreet — https://docs.adipredictstreet.com/concepts/trading/fees (read
+               2026-08-30): PS_QUADRATIC_V1 is fee = k x P x (1-P) x outcomeTokens,
+               feeRateBps = k x 10,000, signed rate capped at 1000 bps.
+  novig:       https://docs.novig.com/api/concepts/fees (eff. 2026-12-01,
+               https://docs.novig.com/api-reference/changelog): straight TAKER
+               fee = rate x P x (1 - P) x Contracts. Makers pay zero. Game lines
+               use 0.03 pre-game and 0.06 live (OPEN_INGAME at match time).
+               Leg pricing cannot know match-time liveness, so it always
+               uses the worst-case 0.06 and ceils to 5dp (the ledger precision).
+  predictfun — https://docs.predict.fun/the-basics/predict-fees-and-limits (read
+               2026-07-05): EXACT "Raw Fee = 2% x min(Price, 1 - Price) x Shares", takers
+               only; the optional 10% invite discount is ignored (worst case).
+  pred:        https://pred-1.gitbook.io/pred-docs/trading/fees-launching-soon
+               (read 2026-10-18): live base rate 2.5% (250 bps), takers only.
+               Buys pay outcome shares worth $1 when the leg wins, so the dollar
+               cost is 0.025 x (1-P) x C, matching the arbitrage source.
+               The raw bound stays conservative because the venue rounds down to 6dp.
+  sxbet      — https://docs.sx.bet/user-guides/trading/fees (read 2026-08-07): 0%
+               maker/taker on single bets, betting gas covered.
+  xo         — XO partner API docs (re-read 2026-08-18): taker fee is
+               C x (base_fee/10,000) x P x (1-P); the exchange's on-chain getMaxFeeRate()
+               returns 800 bps and this static path applies that cap — but ONLY for a
+               caller that attests a real CLOB book, which a simulated fill cannot.
+  limitless  — https://docs.limitless.exchange/user-guide/fees (read 2026-07-05): EXACT
+               published CLOB taker-BUY table (3.00% up to $0.50 declining to 0.40% at
+               $0.999); between points the LOWER-price (higher-fee) bracket applies. The
+               fee is paid in OUTCOME TOKENS, each worth $1 at resolution when the leg
+               wins, so the modeled dollar cost is pct x C x $1.
+  myriad     — https://docs.myriad.markets/trading/order-book (read 2026-07-05): EXACT
+               published CLOB tent "feeRate(p) = peak x min(p,1-p)/0.5", peak 1.5%, takers
+               only — but only with a CLOB attestation; an unknown book kind takes the 2%
+               AMM CEILING. The flat $0.0085 app fee is per ORDER (perOrderFee), not here.
+  opinion    — https://docs.opinion.trade/trade-on-opinion.trade/fees (read 2026-07-05):
+               effective rate = topic_rate x p x (1-p) x discounts, published ceiling 1%;
+               we charge the 1%-of-trade-value CEILING. The $0.25 per-order minimum is
+               perOrderFee, not per fill.
+  polymarket_us — https://docs.polymarket.us/fees (effective 2026-07-01): the CFTC DCM's
+               own schedule, "Fee = Theta x C x p x (1-p)", taker Theta = 0.06, rounded to
+               the nearest CENT half-to-even (banker's).
+  hyperliquid— https://hyperliquid.gitbook.io/hyperliquid-docs/trading/fees (re-read
+               2026-07-06): HIP-4 OUTCOME tokens charge fees ONLY on close/settle, with
+               max fee-paying volume 1 x sz, so the ceiling is 0.0007 x contracts,
+               price-independent.
+  smarkets   — https://help.smarkets.com/hc/en-gb/articles/115003370169: commission =
+               net winnings x 2% at SETTLEMENT on the winning side only (no per-trade fee).
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Literal, Optional
+
+#: How the fee on a fill was proven — mirrors `paper.fills.fee_model`.
+FeeModel = Literal["verified", "per_market", "unverified"]
+#: What the fee is actually paid IN. PRED and limitless taker-BUY fees are taken in
+#: OUTCOME TOKENS, each worth $1 at resolution when the leg wins, so the dollar number
+#: this adapter reports is a win-branch valuation and not a cash commission. A caller
+#: settling cash has to know the difference; everything else charges cash.
+FeeDenomination = Literal["cash", "outcome_token"]
+#: How good the evidence for the number is — one step finer than `FeeModel`. Deliberately
+#: NOT called a basis: the arbitrage layer's `TakerFeeResult.basis` is a free-text rate
+#: descriptor ('clob-tent', 'general-nondirect') and this is a three-value claim derived
+#: FROM it. Two different things, two names.
+#:   'verified'   the venue's EXACT published formula, applied as published;
+#:   'estimated'  a published CEILING or worst-case bound, charged because the fill path
+#:                cannot supply the evidence the exact model needs (an unpublished
+#:                per-topic rate, a book-kind attestation, a market's category, match-time
+#:                liveness) — defensible, and not the venue's own arithmetic;
+#:   'unverified' no model at all; the fee is 0 and claims nothing.
+#: It REFINES `FeeModel` rather than replacing it: 'unverified' means the same thing in
+#: both, and 'verified'/'estimated' both write fee_model = 'verified' on the fill row.
+FeeEvidence = Literal["verified", "estimated", "unverified"]
+
+#: Which of the arbitrage layer's own rate descriptors are the venue's EXACT published
+#: arithmetic, applied as published. Everything else — a ceiling, a worst case, a bracket,
+#: and any descriptor nobody here has read — is a bound, and says so.
+#:
+#: Listing the exact ones rather than the bounds is the whole point: the first version
+#: listed the bounds and called everything else exact, so a NEW venue descriptor was
+#: published as the venue's own arithmetic by default (Codex round 3). Exactness is a
+#: claim, and a claim has to be earned.
+EXACT_RATE_BASES = frozenset(
+    {
+        "general-nondirect",  # kalshi: published formula and published rounding
+        "taker",  # gemini and polymarket_us: published rate, published rounding
+        "exact",  # predictfun: the venue's own published expression
+        "taker-shares-base-rate",  # 2026-10-18: pred's published base-rate buy fee
+        "single-bet-free",  # sxbet: a published zero
+        "clob-tent",  # myriad WITH a CLOB attestation: the published tent
+    }
+)
+#: The arbitrage descriptors for fees taken in outcome tokens. Naming them keeps the
+#: denomination a fact read off the pinned sources, not a guess about the venue.
+TOKEN_DENOMINATED_BASES = frozenset(
+    {"buy-table-tokens", "taker-shares-base-rate"}
+)
+
+
+def fee_evidence_for(rate_basis: str, price: float) -> FeeEvidence:
+    """How well evidenced a fee is, from the arbitrage layer's own rate descriptor and the
+    price it was charged at.
+
+    `price` matters only for a bracketed table: limitless publishes a flat rate at or below
+    $0.50 and a rate at each point above it, and BETWEEN two points the model charges the
+    dearer neighbouring bracket — defensible, and not the venue's number. The published
+    points come straight from `LIMITLESS_BUY_TABLE` above, so this port needs no twin of
+    it (the TypeScript fill model does, because the arbitrage package does not export it).
+    """
+    if rate_basis == "buy-table-tokens":
+        flat_max = LIMITLESS_BUY_TABLE[0][0]
+        published = price <= flat_max or any(price == point for point, _ in LIMITLESS_BUY_TABLE)
+        return "verified" if published else "estimated"
+    return "verified" if rate_basis in EXACT_RATE_BASES else "estimated"
+#: Order side. Defined HERE rather than in `fill_model` because that module imports this
+#: one, and a Literal alias is a runtime value: the reverse direction would be a real
+#: import cycle. `fill_model` re-exports it, so `Side` keeps its old import path.
+Side = Literal["buy", "sell"]
+
+#: Polymarket per-category taker rates (official docs table, read 2026-07-05).
+#: 2026-10-14 (Polymarket sports fee): re-read live at https://docs.polymarket.com/trading/fees;
+#: sports is 0.05 (100 shares at 0.50 pay 1.25 USDC), matching the TypeScript twin in
+#: packages/arbitrage/src/fees.ts. Every other category was already right.
+POLYMARKET_CATEGORY_RATES: dict[str, float] = {
+    "crypto": 0.07,
+    "sports": 0.05,
+    "finance": 0.04,
+    "politics": 0.04,
+    "economics": 0.05,
+    "culture": 0.05,
+    "weather": 0.05,
+    "other": 0.05,
+    "general": 0.05,
+    "mentions": 0.04,
+    "tech": 0.04,
+    "geopolitics": 0,
+}
+#: Unknown category => the HIGHEST general rate: fee uncertainty must OVERSTATE cost.
+POLYMARKET_CONSERVATIVE_RATE = 0.07
+
+KALSHI_GENERAL_RATE = 0.07
+#: Deliberate twin of execution's XO_MAX_FEE_RATE_BPS (on-chain getMaxFeeRate(), read
+#: 2026-08-18 at block 9466183). If one copy moves, move all three.
+XO_MAX_FEE_RATE_BPS = 800
+
+#: limitless CLOB taker-BUY fee %, from the venue's published per-price table.
+LIMITLESS_BUY_TABLE: tuple[tuple[float, float], ...] = (
+    (0.5, 0.03),  # flat 3.00% for everything at or below $0.50
+    (0.55, 0.0252),
+    (0.6, 0.0213),
+    (0.65, 0.018),
+    (0.7, 0.0151),
+    (0.75, 0.0126),
+    (0.8, 0.0105),
+    (0.85, 0.0085),
+    (0.9, 0.0068),
+    (0.95, 0.0053),
+    (0.99, 0.0042),
+    (0.999, 0.004),
+)
+
+#: Venues charging a commission at SETTLEMENT rather than per trade. They have a verified
+#: model even though `taker_fee` returns None, which `has_verified_fees` must respect.
+SETTLEMENT_COMMISSION_VENUES = frozenset({"smarkets"})
+
+
+@dataclass(frozen=True, slots=True)
+class FillFee:
+    """The fee on one fill, plus everything it claims about itself."""
+
+    #: Fee for this fill, in dollars — see `denomination` for what that means.
+    fee: float
+    #: Provenance label written to the fill row.
+    fee_model: FeeModel
+    #: What the fee is paid in.
+    denomination: FeeDenomination = "cash"
+    #: How well the number is evidenced.
+    evidence: FeeEvidence = "unverified"
+
+
+@dataclass(frozen=True, slots=True)
+class OrderFee:
+    """An ORDER's fee: its fills' fees, plus the charges a venue applies once to the whole
+    order. The order-level parts are measured over what the order actually FILLED and fall
+    due once, when the order ends — at completion, or at a cancel that had at least one
+    fill. An order that never filled owes nothing."""
+
+    #: Every fill of this ORDER so far, summed — including the ones charged against
+    #: earlier books (`apply_fill_model`'s `prior_fills`).
+    per_fill_fee: float
+    #: The venue's published minimum fee per order, 0 when it publishes none.
+    order_minimum: float
+    #: The venue's flat per-transaction charge, 0 when it publishes none.
+    fixed_fee: float
+    #: Whether the two components above are owed YET. False while the order is still
+    #: working: it has not finished filling, so the quantity the minimum is measured
+    #: against is not final. False too when it ended without ever filling — those charges
+    #: price a trade, not an attempt.
+    order_level_due: bool
+    #: The order's whole fee to date: max(per_fill_fee, order_minimum) + fixed_fee once
+    #: due, otherwise just per_fill_fee. A caller that has already posted each fill's fee
+    #: as it happened owes exactly `total - per_fill_fee` at the end.
+    total: float
+    #: Provenance of the whole charge — the label its fills carry.
+    fee_model: FeeModel
+    #: What the charge is paid in; every fill of one order shares it.
+    denomination: FeeDenomination = "cash"
+    #: How well the charge is evidenced; every fill of one order shares it.
+    evidence: FeeEvidence = "unverified"
+
+
+@dataclass(frozen=True, slots=True)
+class PerOrderFee:
+    """Charges that apply ONCE per order rather than per fill."""
+
+    fixed: float = 0.0
+    min_fee: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class FeeProvenance:
+    """Everything a fee claims about itself, with the number left out."""
+
+    fee_model: FeeModel
+    denomination: FeeDenomination
+    evidence: FeeEvidence
+
+
+@dataclass(frozen=True, slots=True)
+class TakerFeeResult:
+    """A venue's verified taker fee for one leg. Returned only when a model EXISTS."""
+
+    fee: float
+    #: Always True when a result is returned — None means NO verified model.
+    verified: bool
+    #: Which rate applied ('general-nondirect', 'unknown-category-conservative', ...).
+    basis: str
+
+
+def _js_round(x: float) -> int:
+    """JavaScript's ``Math.round``: ties go to the LARGER value, not to even.
+
+    Python's built-in ``round`` is banker's rounding, which would silently disagree with
+    the TypeScript source on every exact half — the one place a fee port drifts quietly.
+    """
+    floor = math.floor(x)
+    return floor + 1 if x - floor >= 0.5 else floor
+
+
+def _ceil_to_centicent(x: float) -> float:
+    return math.ceil(x * 10_000 - 1e-9) / 10_000
+
+
+def _ceil_to_cent(x: float) -> float:
+    return math.ceil(x * 100 - 1e-9) / 100
+
+
+def _ceil_to_5dp(x: float) -> float:
+    """Ceil to Polymarket's published 5-decimal fee precision (0 stays exactly 0)."""
+    r = math.ceil(x * 100_000 - 1e-9) / 100_000
+    return 0.0 if r == 0 else r
+
+
+def _bankers_round_cent(x: float) -> float:
+    """Half-to-even to the cent — polymarket_us's published rule.
+
+    Tie detection happens on the venue's DECIMAL grid: the raw float is first snapped to
+    integer MILLICENTS (killing <=1e-9-scale IEEE noise like 1.125*100 = 112.4999...98),
+    and a tie is exactly a ...5-millicent value. A raw epsilon window would misread
+    near-half values as ties and round genuine above-half fees DOWN (understatement).
+    """
+    millicents = _js_round(x * 1000)
+    cents = millicents // 10
+    rem = millicents - cents * 10
+    if rem == 5:
+        return (cents if cents % 2 == 0 else cents + 1) / 100
+    return _js_round(millicents / 10) / 100
+
+
+def _limitless_buy_pct(p: float) -> float:
+    """Between published points the LOWER-price bracket applies: the curve declines with
+    price, so bracketing can only OVERSTATE — never interpolate down."""
+    pct = LIMITLESS_BUY_TABLE[0][1]  # <= 0.50 -> 3.00%
+    for breakpoint_price, table_pct in LIMITLESS_BUY_TABLE:
+        # STRICT >=: a price a float-hair below a breakpoint must stay in the dearer
+        # lower-price bracket (an epsilon here understated).
+        if p >= breakpoint_price:
+            pct = table_pct
+        else:
+            break
+    return pct
+
+
+def _kalshi_net_fee(raw_fee: float, position_cost: float) -> float:
+    """Kalshi NON-direct-member net fee per fill (fee_rounding doc): the trade fee is
+    ceiled to $0.0001, then the balance change is floored to the member's $0.01
+    precision — so net = ceilToCent(cost + tradeFee) - cost. Direct members' $0.0001
+    target charges less; modeling the default class never understates."""
+    trade_fee = _ceil_to_centicent(raw_fee)
+    return _ceil_to_cent(position_cost + trade_fee) - position_cost
+
+
+def taker_fee(
+    venue: str,
+    price: float,
+    contracts: float,
+    *,
+    category: Optional[str] = None,
+    per_market_rate: Optional[float] = None,
+    book_kind: Optional[Literal["clob", "amm"]] = None,
+) -> Optional[TakerFeeResult]:
+    """The taker fee for one leg on `venue`, or None when the venue has NO verified model.
+
+    Args:
+        price: contract price in [0, 1] dollars.
+        contracts: number of contracts on the leg (> 0).
+        category: venue market category when known (polymarket rates vary by category).
+        per_market_rate: venue-published market rate for models that vary by market.
+        book_kind: 'clob' attests a REAL order book (myriad, xo need this evidence).
+    """
+    if not 0 <= price <= 1:
+        raise ValueError(f"taker_fee: price must be in [0, 1] dollars, got {price}")
+    if not math.isfinite(contracts) or contracts <= 0:
+        raise ValueError(f"taker_fee: contracts must be a finite number > 0, got {contracts}")
+
+    p, c = price, contracts
+    slug = venue.strip().lower()
+
+    # kalshi-demo (sandbox) deliberately absent: it is paper data excluded from the
+    # product surface, and the pinned schedule is the PRODUCTION exchange's.
+    if slug == "kalshi":
+        position_cost = c * p
+        fee = _kalshi_net_fee(KALSHI_GENERAL_RATE * c * p * (1 - p), position_cost)
+        return TakerFeeResult(fee, True, "general-nondirect")
+    if slug == "polymarket":
+        normalized = (category or "").strip().lower()
+        rate = (
+            POLYMARKET_CATEGORY_RATES.get(normalized, POLYMARKET_CONSERVATIVE_RATE)
+            if normalized
+            else POLYMARKET_CONSERVATIVE_RATE
+        )
+        basis = (
+            normalized
+            if normalized and normalized in POLYMARKET_CATEGORY_RATES
+            else "unknown-category-conservative"
+        )
+        return TakerFeeResult(_ceil_to_5dp(rate * c * p * (1 - p)), True, basis)
+    if slug == "gemini":
+        # Same functional form and taker rate as kalshi, but the plain cent ceil (not
+        # kalshi's centicent-then-balance model). A per-level ceil can only OVERSTATE.
+        return TakerFeeResult(_ceil_to_cent(0.07 * c * p * (1 - p)), True, "taker")
+    if slug == "pascal":
+        rate = per_market_rate
+        if rate is None or not math.isfinite(rate) or rate < 0 or rate > 0.5:
+            return None
+        return TakerFeeResult(_ceil_to_5dp(rate * p * c), True, "venue_per_market_rate")
+    if slug == "predictstreet":
+        rate = per_market_rate
+        if rate is None or not math.isfinite(rate) or rate < 0 or rate > 0.1:
+            return None
+        return TakerFeeResult(_ceil_to_5dp(rate * c * p * (1 - p)), True, "venue_per_market_rate")
+    if slug == "novig":
+        # Use the live rate because this estimate cannot guarantee match-time liveness.
+        return TakerFeeResult(
+            _ceil_to_5dp(0.06 * c * p * (1 - p)), True, "straight-in-game-worst-case"
+        )
+    if slug == "predictfun":
+        # EXACT published formula (no-discount worst case): 2% x min(P, 1-P) x C.
+        return TakerFeeResult(0.02 * min(p, 1 - p) * c, True, "exact")
+    if slug == "pred":
+        # 2026-10-18: mirror the arbitrage base-rate buy fee, valued in outcome shares.
+        # Ignore per_market_rate, including zero, to keep the same conservative bound.
+        return TakerFeeResult(0.025 * (1 - p) * c, True, "taker-shares-base-rate")
+    if slug == "sxbet":
+        # Real CLOB rows are single bets under the published zero + sponsored-gas schedule.
+        return TakerFeeResult(0.0, True, "single-bet-free")
+    if slug == "xo":
+        # The static path cannot read the category rate, so the on-chain cap is the only
+        # bound that cannot understate. Unknown/AMM books stay unverified.
+        if book_kind == "clob":
+            return TakerFeeResult(
+                c * (XO_MAX_FEE_RATE_BPS / 10_000) * p * (1 - p), True, "conviction-curve-capped"
+            )
+        return None
+    if slug == "limitless":
+        # The fee is paid in OUTCOME TOKENS (~ pct x contracts), each worth $1 at
+        # resolution when this leg WINS — so the honest worst-case dollar cost is
+        # pct x C x $1, never pct x notional (a cash model understates the win branch).
+        return TakerFeeResult(_limitless_buy_pct(p) * c, True, "buy-table-tokens")
+    if slug == "myriad":
+        # CLOB tent (EXACT, published) only with a real-book attestation; AMM markets
+        # charge 0-2% on buys, so an unknown book kind takes the 2% AMM CEILING.
+        if book_kind == "clob":
+            return TakerFeeResult(0.015 * (min(p, 1 - p) / 0.5) * c * p, True, "clob-tent")
+        return TakerFeeResult(0.02 * c * p, True, "amm-ceiling")
+    if slug == "opinion":
+        # Published effective-rate CEILING (1% of trade value; topic_rate is per-market
+        # and unpublished). The $0.25 per-order minimum is perOrderFee, not per fill.
+        return TakerFeeResult(0.01 * c * p, True, "ceiling")
+    if slug == "polymarket_us":
+        # EXACT CFTC DCM schedule: Theta(taker) = 0.06, banker's cent rounding.
+        return TakerFeeResult(_bankers_round_cent(0.06 * c * p * (1 - p)), True, "taker")
+    if slug == "hyperliquid":
+        # HIP-4 outcome EXIT ceiling: worse base taker (spot 0.070%) x the $1/contract
+        # max fee-paying volume. Opening pays ZERO, so the model is price-independent.
+        return TakerFeeResult(0.0007 * c, True, "outcome-exit-ceiling")
+    return None  # no verified model — the leg is NOT executable-claimable
+
+
+def has_verified_fees(venue: str) -> bool:
+    """True exactly when `venue` has a verified executable-CLOB or settlement model."""
+    return (
+        taker_fee(venue, 0.5, 1, book_kind="clob") is not None
+        or venue.strip().lower() in SETTLEMENT_COMMISSION_VENUES
+    )
+
+
+def fee_model_kind(venue: str) -> FeeModel:
+    """How a leg proves its fee model, without changing `has_verified_fees` semantics."""
+    slug = venue.strip().lower()
+    if slug in ("pascal", "predictstreet"):
+        return "per_market"
+    return "verified" if has_verified_fees(venue) else "unverified"
+
+
+def per_order_fee(venue: str) -> Optional[PerOrderFee]:
+    """Charges that apply ONCE per order — never per book level. None = neither applies.
+
+    A caller that sums per-level fees must finish with
+    ``max(sum, min_fee) + fixed`` (`fee_for_order` below does exactly that).
+    """
+    slug = venue.strip().lower()
+    if slug == "myriad":
+        return PerOrderFee(fixed=0.0085)  # flat per-transaction app fee (official docs)
+    if slug == "opinion":
+        return PerOrderFee(min_fee=0.25)  # "$0.25 min fee" per order (official docs)
+    # predictstreet's PS_QUADRATIC_V1 is per fill; it has no separate per-order charge.
+    return None
+
+
+def fee_for_fill(venue: str, price: float, shares: float, side: Side = "buy") -> FillFee:
+    """The fee charged for `shares` contracts filled at `price` on `venue` (rule 4).
+
+    Zero is only ever returned as a CLAIM: either a venue whose published schedule really
+    is free (`sxbet`, 'verified'), or a venue with no proven model on this path
+    ('unverified'). The two are distinguished by the label, never collapsed.
+
+    Maker fills use the same function in v1 (no maker rebates modelled); the fill row
+    records which side supplied liquidity.
+
+    `side` defaults to 'buy', the answer this function gave before the argument existed.
+    PRED and limitless use buy-only fee models.
+    """
+    # limitless publishes a taker-BUY table only, valued in outcome tokens; its separate
+    # sell curve is deliberately modelled nowhere in this codebase. Charging the buy curve
+    # on a sell billed $3 against $1 of proceeds (Codex #1371 F2), so a sell is LABELLED
+    # unverified rather than guessed.
+    # 2026-10-18: PRED's buy-share model does not prove a sell-side charge either.
+    normalized = venue.strip().lower()
+    if normalized in ("limitless", "pred") and side == "sell":
+        return UNPROVEN_FEE
+
+    kind = fee_model_kind(venue)
+    if kind == "unverified":
+        return UNPROVEN_FEE
+
+    # A simulated fill carries no market category, venue-published rate, or book-kind
+    # attestation, so venues whose model needs that evidence (pascal, predictstreet, xo,
+    # myriad's CLOB tent) get no result here. An unproven fee is LABELLED, not guessed.
+    result = taker_fee(venue, price, shares)
+    if result is None:
+        return UNPROVEN_FEE
+    return FillFee(
+        result.fee,
+        kind,
+        "outcome_token" if result.basis in TOKEN_DENOMINATED_BASES else "cash",
+        fee_evidence_for(result.basis, price),
+    )
+
+
+#: A fee nothing proves: zero dollars, claiming nothing, in the denomination a caller
+#: would settle in if there were anything to settle.
+UNPROVEN_FEE = FillFee(0.0, "unverified", "cash", "unverified")
+
+
+def fill_fee_model(venue: str, price: float, side: Side = "buy") -> FeeProvenance:
+    """The provenance label a fill on `venue` would carry, without a fill to price.
+
+    Every venue model is linear in shares, and the cases that yield no verified result — a
+    missing per-market rate, a missing book-kind attestation, a buy-only curve on a sell —
+    depend on the venue and side alone. So a one-share probe answers for any size, which
+    is what lets an evaluation that filled NOTHING still report how a fee here would have
+    been proven.
+    """
+    charged = fee_for_fill(venue, price, 1, side)
+    return FeeProvenance(charged.fee_model, charged.denomination, charged.evidence)
+
+
+def order_fee_from(
+    venue: str, per_fill_fee: float, provenance: "FeeProvenance", order_level_due: bool
+) -> OrderFee:
+    """Combine an order's per-FILL fee total with the venue's per-ORDER components.
+
+    Split out because the two callers arrive with different evidence: the fill model sums
+    the fees of the fills it just produced, while `fee_for_order` prices an order nobody
+    has sent yet. Neither may reimplement the combination rule.
+    """
+    components = per_order_fee(venue)
+    order_minimum = components.min_fee if components else 0.0
+    fixed_fee = components.fixed if components else 0.0
+    return OrderFee(
+        per_fill_fee=per_fill_fee,
+        order_minimum=order_minimum,
+        fixed_fee=fixed_fee,
+        order_level_due=order_level_due,
+        # The minimum is a FLOOR on the whole ORDER's per-fill fee (never per level, never
+        # per evaluation), and the flat charge is added once on top — the arbitrage
+        # layer's own rule. Neither is owed before the order ends.
+        total=(max(per_fill_fee, order_minimum) + fixed_fee) if order_level_due else per_fill_fee,
+        # The order-level components are cash charges. No venue today publishes both one of
+        # those AND a token-denominated per-fill fee; one that did would need `total` split
+        # by denomination rather than summed, and the fee tests fail the day that changes.
+        fee_model=provenance.fee_model,
+        denomination=provenance.denomination,
+        evidence=provenance.evidence,
+    )
+
+
+def fee_for_order(venue: str, price: float, shares: float, side: Side = "buy") -> OrderFee:
+    """The whole fee a COMPLETED order owes when it filled `shares` at one `price` on
+    `venue`: the per-fill charge, floored by the venue's published minimum, plus its flat
+    per-transaction charge.
+
+    This prices a finished order, so the order-level parts are always due. An order still
+    filling across several books is `apply_fill_model`'s job: it reports the same split in
+    `FillModelResult.order_fee` and withholds those parts until the order ends.
+    """
+    charged = fee_for_fill(venue, price, shares, side)
+    return order_fee_from(
+        venue,
+        charged.fee,
+        FeeProvenance(charged.fee_model, charged.denomination, charged.evidence),
+        True,
+    )

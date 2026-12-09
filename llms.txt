@@ -1,0 +1,471 @@
+# Predictefy
+
+> Unified prediction-market intelligence and execution infrastructure. One normalized REST API,
+> TypeScript/Python SDKs, and an MCP server across 16 prediction-market venues: integrate once,
+> then change the venue parameter to reach a different venue.
+
+This file is self-contained and written to be pasted into an AI agent. Everything needed to make a
+first successful call is below, in order. The full documentation corpus is at
+https://docs.predictefy.com/llms-full.txt and the human docs at https://docs.predictefy.com.
+
+Read the "Rules for agents" section at the end before you report results to a user. Predictefy's
+API is deliberately capability-honest: it answers "not supported" rather than returning invented
+data, and your summaries must preserve that distinction.
+
+## Start here
+
+All four integration paths are live today: REST (`https://data.predictefy.com`), TypeScript SDK
+(`npm install @predictefy/sdk`), Python SDK (`pip install predictefy`), CLI
+(`npm install -g @predictefy/cli`), and the MCP server (`npx -y @predictefy/mcp`).
+Public SDK source, OpenAPI specification, and runnable examples live at
+https://github.com/Predictefy/predictefy-sdk.
+
+### 1. Get an API key
+
+Keys are created at https://portal.predictefy.com/keys. Sign-up is free and needs no invite: every
+new account starts on the Free plan with 25,000 credits, topped up to 25,000 at the start of each
+UTC month (unused allowance does not carry over). The top-up is applied within a minute of
+00:00 UTC. Trading and cross-venue matching (with each matched pair's stored price difference)
+ship on every plan, Free included; bulk endpoints start at Builder, and arbitrage, price-gap
+(`/v1/discrepancies`) queries and history replay start at Pro. Every plan meters all usage in
+credits. The raw `pk_live_…` value is shown once; only its hash and display prefix are stored.
+
+Send the key only in the `Authorization` header. Never put it in a URL or query string.
+
+### 2. Base URL and auth
+
+```
+Base URL: https://data.predictefy.com
+Header:   Authorization: Bearer pk_live_YOUR_KEY
+```
+
+Your developer dashboard also shows this origin. Every route requires the key; anonymous requests
+answer `401 UNAUTHORIZED`. Only the health endpoints and the docs are open.
+
+### 3. First call
+
+```sh
+curl -s "https://data.predictefy.com/api/polymarket/fetchMarkets?limit=3&sort=volume" \
+  -H "Authorization: Bearer pk_live_YOUR_KEY"
+```
+
+Swap `polymarket` for any served venue id, or use `router` to search every served venue at once:
+
+```sh
+curl -s "https://data.predictefy.com/api/router/fetchMarkets?query=election&status=active" \
+  -H "Authorization: Bearer pk_live_YOUR_KEY"
+```
+
+### 4. Response envelope
+
+Success is always `{ success, data, meta, page }`:
+
+```json
+{
+  "success": true,
+  "data": [
+    {
+      "marketId": "…",
+      "title": "…",
+      "outcomes": [{ "outcomeId": "…", "label": "Yes", "price": 0.62 }],
+      "volume24h": 123456.78,
+      "liquidity": 98765.43,
+      "url": "https://…",
+      "asOf": "2026-07-03T09:15:00.000Z",
+      "provenance": { "source": "venue-rest" },
+      "capabilities": { "read": true, "trade": false, "depth": true, "history": false }
+    }
+  ],
+  "meta": { "asOf": "…", "provenance": { "source": "venue-rest" } },
+  "page": { "limit": 3, "offset": 0, "total": 1519, "hasMore": true, "nextCursor": "…" }
+}
+```
+
+Three honest-data fields ride on every record and you should surface them, not hide them:
+
+- `asOf`: when the stored price was observed. Never present it as "now".
+- `provenance.source` — where it came from (`venue-rest`, `predictefy-live`, `fixture`).
+- `capabilities` — what this venue actually supports (`read` / `trade` / `depth` / `history`).
+  `capabilities.trade` is `false` on every reads record by design; it describes the unused
+  legacy unified `trade` verb, not whether execution exists. Execution is a separate
+  service documented below.
+
+## Verb family
+
+Every read route is `/api/{exchange}/{verb}`. The verb names are exchange-style.
+
+| Verb | Notes |
+| --- | --- |
+| `fetchMarkets`, `fetchMarket` | Catalog listing and single market. |
+| `fetchEvents`, `fetchEvent`, `fetchSeries` | Event- and series-shaped groupings. |
+| `fetchOrderBook`, `fetchOrderBooks` | Live book. Check the `synthetic` flag on the response. |
+| `fetchTrades` | Recent public tape snapshot, not a time-ranged query. |
+| `fetchOHLCV` | Historical candles. Venue-scoped; `router` is not supported. |
+| `getExecutionPrice`, `getExecutionPriceDetailed` | Stateless VWAP calculator over a book you pass in. It does not place, route, or prepare orders. |
+| `has` | Capability introspection — see below. |
+
+`router` is a pseudo-exchange that unions the list verbs, `fetchEvent`, and the stateless
+execution-price calculators across all served venues.
+
+The complete endpoint contract is at https://docs.predictefy.com/api/ — generated directly from the
+OpenAPI 3.1 spec, so it cannot drift from the API. The raw spec file is not published as a
+standalone download today; use the reference pages or the full corpus below.
+
+## Capability introspection
+
+```sh
+curl -s "https://data.predictefy.com/api/kalshi/has" \
+  -H "Authorization: Bearer pk_live_YOUR_KEY"
+```
+
+Call `has` before assuming a venue supports a verb. An unsupported venue/verb combination answers
+an honest `NOT_SUPPORTED` rather than empty or synthesized data — treat that as information, not
+as an error to retry or work around.
+
+## Pagination
+
+List verbs accept `limit` (max 100), `offset`, `page`, and cursors. Follow `nextCursor` for each page.
+
+Market cursors capture membership and order at cursor creation.
+SQL pages serve fresh row contents in that order.
+Deleted rows consume their captured positions.
+Inserts, sort changes, and status updates cannot change the walk.
+SQL market walks capture at most 5,000 row IDs.
+Semantic and hybrid walks cover at most 5,000 results.
+Lexical SQL walks report the full matching total when counted; `total` is `null` if counting times out.
+Hot-catalog walks retain their snapshot and its capture time.
+Market cursors have a fixed TTL (time to live) from page one, subject to view retention limits.
+SQL views are kept for a limited time by the server.
+Restart from page one if the saved results are no longer available or the cursor returns the documented expiry error.
+Timestamp-only market cursors minted before frozen views expire.
+
+```sh
+# Page 2 — pass the previous response's nextCursor
+curl -s "https://data.predictefy.com/api/kalshi/fetchMarkets?limit=100&cursor=CURSOR_FROM_PAGE_1" \
+  -H "Authorization: Bearer pk_live_YOUR_KEY"
+```
+
+- Each cursor expires 60 seconds after issuance by default. Set the per-hop `snapshotTTL` in
+  milliseconds on page 1. The computed arbitrage path honors up to 86,400,000 ms, and `0` disables
+  hop expiry. On the published path, `0` requests the configured hop cap (600,000 ms by default).
+  The server holds the published version on a best-effort basis for up to 90 seconds from page 1
+  by default. Memory, held-version count and retention TTL can end access earlier.
+- On retryable `503 ARBITRAGE_UNAVAILABLE`, retry the same request with the same cursor. On
+  `400 VALIDATION_ERROR` with `Cursor has expired:`, discard partial results and restart from page 1.
+  The final page omits `nextCursor`.
+- **Drive your loop with `hasMore` / `nextCursor`, never with `total`.** `page.total` can be
+  `null`: a count that overruns its budget is abandoned so your data page is still served.
+  `null` means "not counted", never "zero matches", and `meta.totalUnavailable` says so.
+
+## Errors
+
+Every error, 4xx or 5xx, uses one shape. `code`, `message`, and `retryable` are always present.
+
+```json
+{ "success": false, "error": { "code": "INSUFFICIENT_CREDITS", "message": "…", "retryable": false } }
+```
+
+| HTTP | code | Meaning | Retry? |
+| --- | --- | --- | --- |
+| 400 | `VALIDATION_ERROR` | Bad or missing parameters. | no |
+| 400 | `NOT_SUPPORTED` | Accepted-but-unsupported capability (honest gap). | no |
+| 401 | `UNAUTHORIZED` | Missing, unknown, or revoked API key. | no |
+| 402 | `INSUFFICIENT_CREDITS` | Balance below the endpoint weight. | after balance update |
+| 403 | `PLAN_REQUIRED` | Account does not include this route or history window. | after access update |
+| 404 | `EXCHANGE_NOT_AVAILABLE`, `MARKET_NOT_FOUND`, `EVENT_NOT_FOUND`, `OUTCOME_NOT_FOUND` | Unknown venue or record. | no |
+| 409 | `API_KEY_LIMIT` | Active API-key cap reached. | after revoking a key |
+| 429 | `RATE_LIMITED` | Request-rate window exceeded. | yes, back off |
+| 501 | `NOT_SUPPORTED` | Venue has no public feed for this verb. | no |
+| 503 | `CATALOG_UNAVAILABLE`, `PLATFORM_UNAVAILABLE`, `HISTORY_UNAVAILABLE`, `BILLING_UNAVAILABLE` | Temporary outage, fail-closed. | yes, backoff |
+
+## Venues
+
+16 served venue ids, usable as the `{exchange}` path segment:
+
+`polymarket` · `kalshi` · `opinion` · `hyperliquid` · `limitless` · `polymarket_us` ·
+`sxbet` · `myriad` · `gemini` · `rain` · `predictfun` · `pascal` · `xo` ·
+`pred` · `predictstreet` · `novig` — plus `router`.
+
+- **Real CLOB depth:** polymarket, kalshi, opinion, hyperliquid, limitless (CLOB markets only),
+  polymarket_us (~30s CDN cache), sxbet, myriad (Order Book markets only), gemini, predictfun,
+  pascal, xo, pred, predictstreet, novig.
+- **Synthetic books:** rain serves a one-level on-chain spot-implied book (`synthetic: true`),
+  indicative rather than executable. Myriad AMM markets also return a synthetic top-of-book, while
+  its Order Book markets return native CLOB depth.
+- **Public trades tape:** polymarket, kalshi, hyperliquid, limitless, sxbet, myriad, gemini,
+  predictfun, pascal, predictstreet. Every other served venue answers `501 NOT_SUPPORTED` rather
+  than synthesizing trades.
+- **Hosted execution:** check `GET /v1/exec/venues` for the live armed list. `pred` is not served;
+  `sxbet` remains client-side only. Pascal and PredictStreet both have proven history coverage.
+  Venue-side access limits and compliance gates still apply.
+- **sxbet caveat:** it has a real CLOB, but hosted `fetchOrderBook` can currently return an empty
+  book. Its tape, OHLCV, and capture capabilities are independent of that.
+- An **empty real book** is a valid "no liquidity right now" state. Check the levels, not just flags.
+
+Full matrix: https://docs.predictefy.com/reference/venues/
+
+## Historical data
+
+`GET /api/{exchange}/fetchOHLCV?outcomeId=…&resolution=1h&limit=500`
+
+- `resolution`: `1s`/`5s`/`10s`/`30s` are trade-derived on a small venue set; `1m`/`1h`/`1d` are
+  stored; `5m`/`15m`/`30m`/`4h`/`6h` are query-time rollups (`sourceType: rollup`).
+- `limit` caps at 5,000 candles per call. Page longer ranges with `start`/`end`.
+- Proven stored-history coverage exists for 16 venues: polymarket, kalshi, hyperliquid, opinion,
+  limitless, predictfun, myriad, rain, gemini, predictstreet, pascal, novig, xo, pred, sxbet, and
+  polymarket_us. Five of them, xo, pred, novig, sxbet, and polymarket_us, return candles that
+  Predictefy derives from the prices and trades it records, not true venue candles. On those
+  candles `isTrueCandle` is `false`, and `source` and `sourceType` say how each candle was built.
+  Call `fetchOHLCV` with a venue rather than `router`.
+
+Every candle carries `source`, `sourceType`, `quality` (`ok`/`partial`/`suspect`/`mixed`) and
+`isTrueCandle`, so you can tell a true venue candle from a derived one. `volume` is `null` where
+the source does not provide it. Capture and backfill are availability-dependent and no
+uninterrupted-capture or freshness guarantee is made. Empty data means the range predates capture,
+holds no trades, or crosses a gap — request the exact range you need rather than assuming depth.
+
+## Cross-venue
+
+- `GET /v1/clusters`, `GET /v1/clusters/:id` — equivalent markets matched across venues. Members
+  carry a `similarity` score: raw embedding similarity, deliberately **not** a calibrated
+  probability that the markets are equivalent. Cluster ids are stable.
+- `GET /v1/discrepancies` — mid-price gaps between cluster members. Add `?live=true` to recompute
+  from live order-book mids; `meta.live` tells you which you got.
+- `GET /api/router/fetchArbitrage?contracts=100` — router-only. It grades a bounded contract size
+  against live asks. A row earns the executable label only when every gate passes: live
+  non-synthetic asks on both legs, open market status, full depth at the requested size, a VERIFIED
+  per-venue fee model, the resolution-equivalence gate, and positive net edge after venue taker
+  fees and settlement costs (network costs are not included today).
+  Everything else stays labeled an **indicative price discrepancy** with machine-readable reasons
+  such as `synthetic_book`, `insufficient_depth`, `unverified_fees`, or `market_not_open`.
+  Add `executableOnly=true` for passing rows only.
+
+A price gap is only tradeable if executable asks, depth, fees and gas, open status, and resolution
+equivalence all hold live at execution time. The discrepancy endpoints do not apply those gates.
+They tell you where to look, not what to trade.
+
+## Streaming
+
+WebSocket at `/v1/stream` on the streaming origin shown in your dashboard. Auth with the same
+`pk_live_…` key: an `Authorization: Bearer` header, or a first-frame `{ "op": "auth", "apiKey": … }`
+within 10 seconds for browser clients. Keys in the URL are deliberately unsupported.
+
+```jsonc
+{ "op": "subscribe", "channel": "orderbook", "venue": "polymarket", "marketId": "<venue-native id>" }
+{ "op": "subscribe", "channel": "trades",    "venue": "<venue>",    "marketId": "<venue-native id>" }
+{ "op": "subscribeFeedTicker", "feed": "binance", "symbol": "BTC/USDT" }
+```
+
+- `marketId` is the **venue-native** book id, not always the unified `marketId`. For polymarket it
+  is the CLOB asset id, which the API returns as the outcome's `outcomeId` — the same value you
+  pass to `fetchOrderBook`. A wrong id acks `subscribed` and then delivers zero frames, which looks
+  identical to a quiet market.
+- `snapshot` and `update` both carry the **full book**, never deltas.
+- Protocol problems (`BAD_MESSAGE`, `NOT_SUPPORTED`, `NOT_SUBSCRIBED`, `SUBSCRIPTION_LIMIT`) are
+  non-fatal and leave the socket open. Close codes: `4001` unauthorized, `4002` insufficient
+  credits, `4003` platform unavailable, `4004` connection limit, `4008` rate limited.
+- Chainlink feed streaming is poll-backed, not a push stream, and every frame discloses
+  `sourceMetadata.transport = "poll"`.
+- A Polymarket `trades` subscription takes an optional `filters.status`: `confirmed` (the
+  default, unchanged), `pending`, or `all`. `pending`/`all` stream **pending fills** — Polymarket
+  settlements seen in the Polygon public mempool about 1.7 s (p90 2.5 s) before they mine,
+  lifecycle `pending` → `confirmed` | `dropped`, with top-level `status`, `seenAt`,
+  `provenance: "mempool"` and then `blockNumber` or `dropReason` (`timeout` | `reverted`).
+  `filters` is accepted on channel `trades` + venue `polymarket` only; anything else is
+  `BAD_MESSAGE`, and changing status means unsubscribe then subscribe again.
+- A pending fill is a public-mempool observation, not a trade: about 1 in 100 never confirm,
+  reverted transactions are reported as dropped, and Predictefy never acts on one. It needs the
+  Pro plan or higher; a lower plan gets a non-fatal `PLAN_UPGRADE_REQUIRED`. Pending frames pause
+  while the mempool watcher is unavailable, with no error frame.
+- A connection-minute holding a `pending`/`all` subscription costs 800 credits instead of 2, and
+  the first one is charged when the subscription is accepted — `INSUFFICIENT_CREDITS` then
+  refuses the subscription without closing the socket.
+
+## Execution
+
+Execution is a **separate, isolated, non-custodial service** — not the reads API, which never
+proxies it. The execution origin is an explicit opt-in (`PREDICTEFY_EXEC_BASE_URL` in the SDK, or
+copy it from the dashboard) and has no implicit default.
+
+The service builds an unsigned, venue-shaped artifact; **your** signer signs it in your own
+process; the service revalidates owner binding, artifact bounds, and spend caps, then relays it.
+Predictefy holds no user signing keys and **there is no generic server-side signing route** — do
+not look for one.
+
+- Routes: `POST /v1/exec/:venue/orders/build`, `.../orders/submit`,
+  `.../orders/:executionId/cancel`, `.../orders/:executionId/modify`,
+  `.../orders/:executionId/refresh`, `GET /v1/exec/:venue/orders`, `.../trades`, `.../positions`.
+- Every build, submit, cancel, and modify POST requires an `Idempotency-Key` header; a missing one
+  is `400 IDEMPOTENCY_KEY_REQUIRED`. Replaying a key returns the stored execution with
+  `Idempotency-Replay: true`. `refresh` is the read-only exception.
+- **`GET /v1/exec/venues` is the authoritative live list.** Do not infer execution support from
+  data coverage. A venue listed without `build` genuinely cannot build.
+- Build is not metered; credits are charged on submit, cancel, and modify.
+- Spend caps default to **100 USD per order** and **1,000 USD per API key per rolling 24 hours**.
+  A violation is rejected; the service never silently reduces an order.
+- Order body shape is venue-specific by design — the venues do not agree on one order struct and
+  Predictefy does not invent one. No venue accepts a price in cents.
+- New keys default to `read`; opt into `trade` per key in the console. Existing keys keep their scopes; a key without `trade` gets `403 SCOPE_MISSING` on trade-scoped routes.
+- Hosted `fetchBalance` intentionally returns `501 NOT_SUPPORTED`.
+- SX Bet has no hosted execution. Its client-side SDK integration keeps keys in your process and
+  requires a registered sx.bet account plus one-time betting enablement.
+
+Validate every unsigned artifact before signing. For cross-venue rows, read the label and
+`executable` field for the execution status.
+
+## Accounts
+
+`GET /v1/accounts/{venue}/capabilities`, then `/{accountId}`, `/balances`, `/positions`,
+`/open-orders`, `/fills`. Each resource has its own envelope reporting `available`,
+`owner_auth_required`, `not_supported`, or `temporarily_unavailable` — one upstream failure never
+makes another resource look successful. Call `capabilities` before requesting a dedicated list.
+
+With venue credentials configured, a dedicated list request for an owner-authenticated resource
+that has an SDK-local owner account read on a served venue (the accounts guide's Local owner resources
+table lists them; Kalshi RSA, Polymarket CLOB L2 and the Opinion caller key are examples) runs
+locally through the SDK and the credentials never transit the hosted API. Without them, a dedicated list request (`/balances`,
+`/positions`, `/open-orders`, `/fills`) for an owner-authenticated resource with a public address on
+a served venue reaches the hosted API and returns `400 ACCOUNTS_UNSUPPORTED`. For Polymarket and
+Limitless, the reserved `owner` account id stays local on those list reads and returns the venue's credential
+error, or `NOT_SUPPORTED` where no local read exists; on Kalshi, Gemini, Opinion and Predict.fun, an
+unconfigured `owner` list read of an owner-authenticated resource also reaches the hosted API and
+returns `400 ACCOUNTS_UNSUPPORTED`, with the `venueCredentials` hint where a local read exists. A
+dedicated list request for an SX Bet, Polymarket US or PredictStreet owner-authenticated resource
+has no SDK account client and always answers `400 ACCOUNTS_UNSUPPORTED` from the hosted API, without a hint,
+configured or not. The hosted `/{accountId}` snapshot never errors on an owner resource: it returns
+per-resource envelopes, `owner_auth_required` for an owner resource the hosted API does not serve,
+even when the client is configured. On a configured Opinion or Predict.fun client, a public wallet
+address goes to the hosted API, which returns Opinion balances and both venues' positions and fills;
+open orders report `owner_auth_required`. With accountId `owner`, the SDK builds the local snapshot
+(open orders, with `not_supported` for balances, positions and fills). Any other id is rejected with
+`VALIDATION_ERROR`. On the other configured venues the SDK builds the snapshot locally and needs
+accountId `owner`, and the Polymarket and Limitless `owner` account snapshot stays local whether the
+client is configured or not.
+
+## Funding
+
+Execution assumes the venue is already funded. Predictefy holds no funds and no keys: every funding
+route returns provider-native data or an unsigned artifact, and the caller signs.
+
+- `GET /v1/funding/{venue}/requirements` — what that venue needs before it can trade.
+- `POST /v1/funding/{venue}/steps` — unsigned transactions (Polymarket wrap/approve; Hyperliquid
+  reports readiness only and returns no transfer step).
+- `GET /v1/bridge/quote` — a routed quote. The destination is **either** `toVenue` **or** an
+  explicit `toChain` + `toToken` pair, never both. The explicit form is not restricted to Predictefy
+  venues: any LI.FI-supported chain and token works, including a chain's native gas token via the
+  all-zero address `0x0000000000000000000000000000000000000000`. Cross-VM destinations such as
+  Solana additionally require `toAddress` — without it LI.FI defaults the recipient to the EVM
+  `fromAddress` and rejects the quote.
+- `POST /v1/bridge/session` — the Glide-backed venues, Hyperliquid and SX Bet.
+
+Gas is a two-chain problem: the approval and order that follow a bridge need native gas on both the
+source and destination chains. Quote native gas to the destination chain first, then bridge the
+collateral.
+
+**There is no withdrawal and no bridge-out route.** Each venue is a custody island: funds leave only
+by that venue's own rails, and no balance moves between venues through Predictefy. This is the
+no-escrow posture rather than a gap, and unified funding is roadmap — never tell a user Predictefy
+can withdraw or transfer their funds. Hyperliquid's withdrawal reaches **Arbitrum only**, because
+its `withdraw3` action is the venue's Arbitrum bridge; the SDK's `buildWithdrawRequest` is
+build-only and the caller posts it to the venue. Any other chain is two legs — withdraw to Arbitrum,
+then bridge onward with `GET /v1/bridge/quote`.
+
+## Credits
+
+Metered per action: 1 credit for metadata/search/price snapshot, 2 for trades or candles, 5 for an
+order-book snapshot, history query, cross-match lookup, or order submit/cancel, 10 for a
+cross-venue comparison, price-gap query, or smart-money analytics, and 15 for an arbitrage query.
+Bulk requests cost base × `ceil(items/100)`.
+Streaming costs 2 credits per connection-minute, prepaid; a minute holding a Polymarket
+pending-fills subscription costs 800 instead of the 2.
+
+Use `GET /v1/usage` for the authenticated account's balance, current-period usage by weight
+class, and cursor-paged credit ledger. Metered REST responses include `X-Credits-Charged` and,
+when already available without another database read, `X-Credits-Remaining`.
+
+Free plan: 25,000 credits/month, 60 requests/minute, 1 API key, 2 WebSocket streams. Paid plans
+are Builder $48.88/month and Pro $149/month, and Enterprise from $2,500. Builder and Pro can also be
+billed annually at 20% less than twelve monthly payments (Builder $469.25/year, Pro
+$1,430.40/year): an annual subscriber receives twelve months of credits up-front when the annual
+invoice is paid. `POST /v1/billing/subscribe` takes `interval: "month" | "year"` (default `month`).
+Included credits: Builder 250,000 a month (3,000,000 a year on annual billing) and Pro 2,000,000 a
+month (24,000,000 a year). Enterprise is 5,000,000+ credits a month, custom price, contact us.
+Plan ladder: cross-venue matching, with each matched pair's stored price difference, on every
+plan; bulk requests from Builder; the arbitrage feed (REST and stream), the `/v1/discrepancies`
+price-gap feed and history replay from Pro, as are conditional orders and pending fills; history
+window 7 days on Free, 12 months on Builder, unlimited from Pro; commercial use on Enterprise
+only.
+Upgrades immediately grant the difference above the highest allotment already funded for the
+current period (on annual billing: the monthly difference times the whole months remaining in the
+prepaid year); if that period is not funded yet, the paid invoice grants the full new allotment
+once. Proration invoices grant nothing. Downgrades apply at renewal with no clawback when
+scheduled in the billing portal to take effect at the end of the billing period.
+
+The `/v1/sql` analytical surface is separate and requires a dedicated `sql` scope that no
+self-serve plan grants. It is available on request.
+
+## SDKs and MCP
+
+**Published on beta version lines:**
+
+| Package | Version source | Release line |
+| --- | --- | --- |
+| `@predictefy/sdk` | [npm](https://www.npmjs.com/package/@predictefy/sdk) | `1.0.0-beta` line |
+| `@predictefy/mcp` | [npm](https://www.npmjs.com/package/@predictefy/mcp) | `1.0.0-beta` line |
+| `@predictefy/cli` | [npm](https://www.npmjs.com/package/@predictefy/cli) | `1.0.0-beta` line |
+| `predictefy` | [PyPI](https://pypi.org/project/predictefy/) | Beta |
+
+Because these are beta lines the versions move; pin an exact one rather than tracking `latest`.
+
+The TypeScript client is ESM with bundled types on Node `>=20.19 <21 || >=22.12` (`npm install @predictefy/sdk`), exposes the same verb family per venue (`client.polymarket.fetchMarkets(…)`,
+`client.router.fetchMarkets(…)`, `client.exchange('hyperliquid').fetchTrades(…)`), throws typed
+errors (`UnauthorizedError`, `InsufficientCreditsError`, `NotSupportedError`,
+`RateLimitedError`, `PlatformUnavailableError`), and keeps execution behind an explicit
+`execBaseUrl`. The Python client is synchronous, Python 3.10+, one runtime dependency (`httpx`) (`pip install predictefy`),
+with snake_case method names (`client.polymarket.fetch_markets(…)`). The MCP server (`npx -y @predictefy/mcp`) exposes 56 tools by default: 47 read/intelligence/platform tools plus 9 paper tools for simulated orders. The 10 execution/collateral tools are off by default; set `MCP_ENABLE_TRADE=true` or `1` to enable them (66 tools in total). Unset or `MCP_ENABLE_TRADE=false` disables those tools. No tool both builds and submits an order.
+
+The REST API needs none of these packages — the HTTP endpoints work with only an API key.
+
+## Rules for agents
+
+Predictefy's contract is capability-honest. Preserve that when you summarize:
+
+1. **`NOT_SUPPORTED` is an answer, not a failure.** It means the venue genuinely lacks that
+   capability. Do not retry it, route around it, or substitute another venue's data silently.
+2. **Never present a reconstructed book as real depth.** Check `synthetic` on every order-book
+   response and `capabilities.depth` on every market.
+3. **Never call a cross-venue price gap arbitrage.** The honest label is "indicative price
+   discrepancy" unless the row passed every gate listed above.
+4. **Always carry `asOf` through.** Data is snapshotted, not live-by-default.
+5. **Do not claim history depth.** Coverage is availability-dependent and per-venue; a `quality`
+   of `partial` means known capture damage and must be reported as such.
+6. **Never put an API key in a URL**, a log line, or a code sample you show the user.
+7. **Execution is client-signed.** If a user asks you to sign or submit on their behalf from a
+   server, the answer is that no such route exists by design.
+8. `similarity` is not confidence. Scores rank past trading activity.
+
+## Docs
+
+- [Quickstart](https://docs.predictefy.com/quickstart/): API key, first request, pagination, errors.
+- [API reference](https://docs.predictefy.com/api/): the complete endpoint contract, generated from the OpenAPI spec.
+- [TypeScript SDK](https://docs.predictefy.com/guides/sdk/): typed client surface and error classes.
+- [Python SDK](https://docs.predictefy.com/guides/python-sdk/): synchronous client and CLI.
+- [MCP server](https://docs.predictefy.com/guides/mcp/): the 56 default tools (47 read/intelligence/platform plus 9 paper tools), 10 execution/collateral tools (66 tools in total), and their guardrails.
+- [Trading & execution](https://docs.predictefy.com/guides/trading/): signing flow, per-venue status, spend caps.
+- [Accounts & funding](https://docs.predictefy.com/guides/accounts/): account reads, credential boundary, bridge helpers.
+- [Historical data](https://docs.predictefy.com/guides/history/): OHLCV parameters, candle provenance, coverage depth.
+- [Cross-venue data](https://docs.predictefy.com/guides/cross-venue/): clusters, discrepancies, executable gates.
+- [Sports odds screen](https://docs.predictefy.com/guides/sports/): cross-venue price comparison, live since 2026-09-29, cell definitions and freshness.
+- [Sports matching](https://docs.predictefy.com/guides/sports-matching/): how a pair is proven, evidence labels, coverage (venues link), settlement notes, freshness, quickstarts.
+- [Streaming](https://docs.predictefy.com/guides/streaming/): WebSocket protocol, auth handshake, close codes.
+- [TradingView charts](https://docs.predictefy.com/guides/tradingview-charts/): datafeed adapter for TradingView.
+- [Venue coverage](https://docs.predictefy.com/reference/venues/): the per-venue capability matrix.
+- [Trader Intelligence](https://docs.predictefy.com/reference/trader-intelligence/): wallet-attributed tapes, leaderboards, smart money.
+- [Pricing, credits & billing](https://docs.predictefy.com/guides/credits/): plans, action costs, overage.
+
+## Optional
+
+- [Full documentation corpus](https://docs.predictefy.com/llms-full.txt): every page above, concatenated, plus a table of every API operation.
+- [Developer dashboard](https://portal.predictefy.com/keys): create keys, view usage and the credit ledger.
+
+For Polymarket, `asOf` is the later of the price snapshot time and a valid catalog observation time, never later than now. Other venues retain their snapshot time.

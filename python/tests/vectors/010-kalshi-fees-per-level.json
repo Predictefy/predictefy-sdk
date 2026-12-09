@@ -1,0 +1,62 @@
+{
+  "id": "010",
+  "rule": 4,
+  "name": "kalshi charges its verified fee on each walked level separately",
+  "note": "The only vector on a venue that actually charges. Fees are per FILL at that fill's own price and size, never on the order in aggregate: 0.07 x C x P x (1-P), then the non-direct member's balance rounding. 50 at 0.50 costs $0.88; 50 at 0.55 costs $0.87. Fee comparisons carry a 1e-9 tolerance (see README.md) — binary floating point cannot represent either cent value exactly.",
+  "input": {
+    "venue": "kalshi",
+    "nowMs": 1757000001000,
+    "config": { "participationCap": 1 },
+    "order": { "side": "buy", "price": 0.55, "remaining": 100, "tif": "GTC", "resting": false },
+    "book": {
+      "tsRecv": 1757000000000,
+      "bids": [],
+      "asks": [
+        { "price": 0.5, "size": 50 },
+        { "price": 0.55, "size": 50 }
+      ]
+    }
+  },
+  "expected": {
+    "fills": [
+      {
+        "price": 0.5,
+        "size": 50,
+        "fee": 0.88,
+        "feeModel": "verified",
+        "liquidity": "taker",
+        "rule": "marketable_walk",
+        "bookTs": 1757000000000
+      },
+      {
+        "price": 0.55,
+        "size": 50,
+        "fee": 0.87,
+        "feeModel": "verified",
+        "liquidity": "taker",
+        "rule": "marketable_walk",
+        "bookTs": 1757000000000
+      }
+    ],
+    "filledSize": 100,
+    "remaining": 0,
+    "disposition": "filled",
+    "consumed": {
+      "ask": [
+        [0.5, 50],
+        [0.55, 50]
+      ]
+    },
+    "duplicateLevelsDropped": 0,
+    "orderFee": {
+      "perFillFee": 1.75,
+      "orderMinimum": 0,
+      "fixedFee": 0,
+      "orderLevelDue": true,
+      "total": 1.75,
+      "feeModel": "verified",
+      "denomination": "cash",
+      "evidence": "verified"
+    }
+  }
+}

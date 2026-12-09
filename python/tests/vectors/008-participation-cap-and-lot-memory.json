@@ -1,0 +1,62 @@
+{
+  "id": "008",
+  "rule": 3,
+  "name": "both bounds of the participation rule apply at once",
+  "note": "No config, so the default 25 percent cap applies. At 0.50 the lot is the binding constraint (90 of 100 already gone leaves 10, though the cap would allow 25); at 0.55 the cap binds (25 percent of 40 is 10, though the whole lot is free). One displayed lot cannot fill two paper orders.",
+  "input": {
+    "venue": "sxbet",
+    "nowMs": 1757000001000,
+    "consumed": { "ask": [[0.5, 90]] },
+    "order": { "side": "buy", "price": 0.6, "remaining": 100, "tif": "GTC", "resting": false },
+    "book": {
+      "tsRecv": 1757000000000,
+      "bids": [],
+      "asks": [
+        { "price": 0.5, "size": 100 },
+        { "price": 0.55, "size": 40 }
+      ]
+    }
+  },
+  "expected": {
+    "fills": [
+      {
+        "price": 0.5,
+        "size": 10,
+        "fee": 0,
+        "feeModel": "verified",
+        "liquidity": "taker",
+        "rule": "marketable_walk",
+        "bookTs": 1757000000000
+      },
+      {
+        "price": 0.55,
+        "size": 10,
+        "fee": 0,
+        "feeModel": "verified",
+        "liquidity": "taker",
+        "rule": "marketable_walk",
+        "bookTs": 1757000000000
+      }
+    ],
+    "filledSize": 20,
+    "remaining": 80,
+    "disposition": "open",
+    "consumed": {
+      "ask": [
+        [0.5, 100],
+        [0.55, 10]
+      ]
+    },
+    "duplicateLevelsDropped": 0,
+    "orderFee": {
+      "perFillFee": 0,
+      "orderMinimum": 0,
+      "fixedFee": 0,
+      "orderLevelDue": false,
+      "total": 0,
+      "feeModel": "verified",
+      "denomination": "cash",
+      "evidence": "verified"
+    }
+  }
+}

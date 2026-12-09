@@ -1,0 +1,45 @@
+{
+  "id": "019",
+  "rule": 4,
+  "name": "the mirror limitless BUY is priced from the published table",
+  "note": "Vector 018's other half. The same 20 shares at $0.50 on the buy side pay the published 3.00 percent bracket, in outcome tokens each worth $1 at resolution: 0.03 x 20 = $0.60, verified. Together the pair pins that the side decides, not the venue: zeroing every limitless fill fails here, pricing every one fails 018.",
+  "input": {
+    "venue": "limitless",
+    "nowMs": 1757000001000,
+    "config": { "participationCap": 1 },
+    "order": { "side": "buy", "price": 0.6, "remaining": 20, "tif": "GTC", "resting": false },
+    "book": {
+      "tsRecv": 1757000000000,
+      "bids": [],
+      "asks": [{ "price": 0.5, "size": 20 }]
+    }
+  },
+  "expected": {
+    "fills": [
+      {
+        "price": 0.5,
+        "size": 20,
+        "fee": 0.6,
+        "feeModel": "verified",
+        "liquidity": "taker",
+        "rule": "marketable_walk",
+        "bookTs": 1757000000000
+      }
+    ],
+    "filledSize": 20,
+    "remaining": 0,
+    "disposition": "filled",
+    "consumed": { "ask": [[0.5, 20]] },
+    "duplicateLevelsDropped": 0,
+    "orderFee": {
+      "perFillFee": 0.6,
+      "orderMinimum": 0,
+      "fixedFee": 0,
+      "orderLevelDue": true,
+      "total": 0.6,
+      "feeModel": "verified",
+      "denomination": "outcome_token",
+      "evidence": "verified"
+    }
+  }
+}

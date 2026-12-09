@@ -1,0 +1,61 @@
+export function skillManifest(readOnly: boolean): string {
+  // WHY (2026-09-23, L12): Agents can discover sports while its API routes launch dark.
+  const readOnlyNote = readOnly
+    ? '\n## Read-only mode\n\nThis installation is marked read-only. Do not run `webhooks create`, `webhooks delete`, `webhooks rotate`, temporary `webhooks listen`, `trade submit`, or `trade cancel`. Listening is read-only only when `--endpoint <id>` names an existing endpoint.\n'
+    : '';
+  return `---
+name: predictefy-cli
+description: Query Predictefy prediction-market data and intelligence safely from a terminal.
+---
+
+# Predictefy CLI
+
+Use one command surface for every venue. Change \`--venue <slug>\`; never invent venue-specific command namespaces.
+
+## Safe start
+
+1. Run \`predictefy doctor\`.
+2. Search with \`predictefy markets search "<query>" --venue router --json\`.
+3. Inspect one result with \`predictefy markets get <id> --venue <slug> --json\`.
+
+Set \`PREDICTEFY_API_KEY\` or use \`predictefy config init\`. Never put secrets in command arguments.
+
+## JSON contract
+
+For a one-request API command, \`--json\` writes the API response bytes unchanged. Success is \`{success:true,data:...}\`; API failure is \`{success:false,error:...}\` on stdout with exit 1. Do not wrap or rename fields. \`status\` is the API's documented raw-JSON exception. \`webhooks listen --json\` is the streaming exception: one delivery object per newline. Composite and local commands do not accept \`--json\` because they have no single API envelope.
+
+## Trading safety
+
+ALWAYS run \`trade buy\` or \`trade sell\` to create a persisted unsigned preview. Show its complete artifact and digest to the user. Submit only with the exact command the preview prints: \`trade submit <executionId> --side buy|sell --artifact-digest <digest> --yes\`. Never rebuild between review and signing. Signing keys and venue API credentials belong only in environment variables; never put them in arguments, config, logs, or chat. Venue credentials use \`PREDICTEFY_VENUE_CRED_<VENUE>_<FIELD>\`.
+
+Which venues can trade is decided at runtime by the server venue registry, not by this skill: run \`predictefy exec venues\` to see the armed venues. Never claim a venue is tradeable from memory.
+
+\`--field\` is for ADDITIVE venue fields only. It cannot set \`venue\`, \`owner\`, \`isBuy\`, \`side\`, \`price\`, \`size\`, \`outcome\`, \`outcomeSide\`, \`dryRun\`, or \`idempotencyKey\`, which come from the command's own arguments and flags; attempting it is a usage error. \`--tif\` applies to \`hyperliquid\` only. \`trade buy\`/\`trade sell\` do not serve \`polymarket_us\`, and \`trade cancel\`/\`trade modify\` sign for \`hyperliquid\` only — use the REST API or SDK for those. Report a refusal to the user verbatim; never work around it.
+
+## Commands
+
+- \`status\`, \`whoami\`, \`doctor\`
+- \`venues\`, \`venues metrics\`
+- \`markets search <query>\`, \`markets get <id>\`, \`markets list\`, \`markets page\`, \`markets categories\`, \`markets tags\`, \`markets has\`, \`markets orderbooks <ids...>\`, \`markets execution-price <outcomeId>\`, \`markets filter <criteria>\`
+- \`events\`, \`events get <id>\`, \`events page\`, \`events metadata <eventId>\`, \`events series\`, \`events filter <criteria>\`
+- \`orderbook <marketId>\`, \`trades <marketId>\`, \`candles <marketId> --timeframe <resolution>\`
+- \`clusters\`, \`clusters list\`, \`clusters get <id>\`, \`clusters markets\`, \`clusters events\`
+- \`discrepancies\`, \`discrepancies qualify <clusterId> --size <n>\`, \`arbitrage --venue router\`
+- \`matches list\`, \`matches browse\`, \`matches markets\`, \`matches prices\`, \`matches compare\`, \`matches hedges\`, \`matches related\`, \`matches events\`
+- \`sports launches|facets|competitions|teams [query]|fixtures|fixture <fixtureId>|screen|compare <fixtureId>|history <fixtureId>\`: a cross-venue price comparison, live since 2026-09-29 (\`history\` is off behind its own switch) (\`ROUTE_NOT_FOUND\` where a deployment has it switched off); \`sports screen\` has a second switch; edge and fair are Predictefy's own definitions. \`sports launches\` reads the launch record per sport; \`launchStatus\` is a label, not a filter: preview sports are served too.
+- \`pm-scanner arbitrage|middles|plus-ev|low-hold|best-odds|line-movements\`: live scanner feeds, read-only; in the opportunity feeds (\`arbitrage\`, \`middles\`, \`low-hold\`, \`plus-ev\`) call a row arbitrage only when its \`label\` is \`arbitrage\`, and treat every other row as an indicative price discrepancy; \`best-odds\` and \`line-movements\` are quote and price-change feeds, not discrepancy claims; arbitrage and middles need the arbitrage plan feature, plus-ev and low-hold need price_gap
+- \`traders leaderboard\`, \`traders wallet <address>\`, \`traders smart-money\`, \`traders market-trades <marketId>\`, \`traders holders <marketId>\`, \`traders wallet-trades <address>\`
+- \`portfolio <address>\`
+- \`accounts capabilities|snapshot|balances|positions|open-orders|fills\` — each needs an explicit \`--venue\`
+- \`funding requirements|steps|transfer-plan\`, \`bridge quote|status\`, \`bridge session create|get|payment\`
+- \`feeds list|markets|ticker|tickers|candles|orderbook|oracle-round|oracle-history|history\`
+- \`billing checkout|subscribe|portal\` — these print a Stripe URL; the CLI never takes payment details
+- \`sql "<query>"\` (needs an API key with the \`sql\` scope), \`mappings <venue:marketId...>\`
+- \`webhooks create\`, \`webhooks list\`, \`webhooks delete\`, \`webhooks rotate\`, \`webhooks listen\`
+- \`trade buy\`, \`trade sell\`, \`trade submit\`, \`trade cancel\`, \`trade modify\`, \`trade status\`
+- \`exec venues|orders|trades|positions|balance\`
+- \`watch orderbook|trades|price|feed-ticker|arbitrage\` — streams until Ctrl-C; \`--raw\` emits NDJSON
+
+Treat discrepancies as indicative. Call output arbitrage only when the API returns executable assessments that passed its live depth, fees, open-market, and resolution-equivalence gates.
+${readOnlyNote}`;
+}

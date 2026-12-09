@@ -1,0 +1,13 @@
+{
+  "path": "/v2/value?user=0xWALLET1",
+  "status": 200,
+  "body": {
+    "data": {
+      "proxy_wallet": "0xWALLET1",
+      "value": 571.6051
+    }
+  },
+  "headers": {
+    "content-type": "application/json"
+  }
+}

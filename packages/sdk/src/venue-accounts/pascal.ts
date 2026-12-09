@@ -1,0 +1,1037 @@
+import {
+  DirectExecutionOutcomeUnknownError,
+  NetworkError,
+  PredictefyError,
+  ValidationError,
+} from '../errors.js';
+import type { AccountOpenOrderRow } from '../account/types.js';
+import type {
+  ExecAckOrderParams,
+  ExecReservationDTO,
+  ExecReserveOrderParams,
+  ExecutionDTO,
+} from '../types.js';
+import type { PascalVenueCredentials } from './types.js';
+import { resolveFetch, finiteNumber } from './shared.js';
+import { VenueVolumeSink, type VenueVolumeOptions } from './volume-sink.js';
+import { sdkVolumeAmount } from '../volume-observations.js';
+
+export const PASCAL_DATA_API_URL = 'https://data.pascal.trade';
+export const PASCAL_TRADE_API_URL = 'https://trade.pascal.trade';
+
+export const PASCAL_SERVER_BUILD_VERSION = 1;
+export const PASCAL_PERMIT_VERSION = 1;
+export const PASCAL_PRODUCTION_DEPLOYMENT_ID = 3;
+export const PASCAL_PLACE_COMMAND = 1;
+export const PASCAL_CANCEL_COMMAND = 2;
+export const PASCAL_HEADER_LENGTH = 80;
+export const PASCAL_PLACE_PERMIT_LENGTH = 232;
+export const PASCAL_CANCEL_PERMIT_LENGTH = 96;
+export const PASCAL_MAX_RECV_WINDOW_MS = 60_000;
+export const PASCAL_DEFAULT_RECV_WINDOW_MS = 5_000;
+/** Clock-skew tolerance around the server permit's bounded hosted-validity deadline. */
+export const PASCAL_MAX_CLOCK_SKEW_MS = 5_000;
+export const PASCAL_OFFCHAIN_FIELDS_DIGEST_HEX =
+  'dcaf53738f1d5f06164660498a75888e7f0c78ed5f1bc17be1dd1cb3ccf53ce3';
+
+const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+const BASE58_MAP: Record<string, number> = {};
+for (let i = 0; i < BASE58_ALPHABET.length; i++) {
+  BASE58_MAP[BASE58_ALPHABET[i]!] = i;
+}
+
+function decodeBase58(str: string): Uint8Array {
+  if (!str) return new Uint8Array(0);
+  const bytes = [0];
+  for (let i = 0; i < str.length; i++) {
+    const c = str[i]!;
+    const val = BASE58_MAP[c];
+    if (val === undefined) throw new Error('invalid base58 character');
+    let carry = val;
+    for (let j = 0; j < bytes.length; j++) {
+      carry += bytes[j]! * 58;
+      bytes[j] = carry & 0xff;
+      carry >>= 8;
+    }
+    while (carry > 0) {
+      bytes.push(carry & 0xff);
+      carry >>= 8;
+    }
+  }
+  for (let i = 0; i < str.length && str[i] === '1'; i++) {
+    bytes.push(0);
+  }
+  return new Uint8Array(bytes.reverse());
+}
+
+export type PascalPermitSigner = (permit: Uint8Array) => Promise<string> | string;
+
+export interface PascalDirectCreateOrderParams {
+  idempotencyKey?: string;
+  /** Pascal-native immutable market symbol, bound client-side before signing. */
+  symbol: string;
+  side: 'YES' | 'NO';
+  isBuy: boolean;
+  price: number;
+  size: number;
+  owner?: string;
+  signer?: string;
+  tif?: 'GTC' | 'GTT' | 'IOC';
+  postOnly?: boolean;
+  expiresAt?: number | bigint;
+}
+
+export interface PascalDirectCancelParams {
+  idempotencyKey?: string;
+  /** Original persisted order execution whose client order id the server will cancel. */
+  executionId: string;
+  /** Client order id shown by the original direct create result. */
+  clientOrderId: string | number | bigint;
+  owner?: string;
+  signer?: string;
+}
+
+export interface PascalDirectOrderSubmission {
+  executionId?: string;
+  orderId?: string;
+  clientOrderId?: string;
+  status: string;
+  fills: unknown[];
+  raw: unknown;
+  acknowledged: boolean;
+  acknowledgmentError?: string;
+}
+
+export interface PascalDirectCancelResult {
+  executionId?: string;
+  orderId?: string;
+  status: string;
+  raw: unknown;
+  acknowledged: boolean;
+  acknowledgmentError?: string;
+}
+
+export interface PascalBuildOrder {
+  venue: 'pascal';
+  buildVersion: number;
+  permitVersion: number;
+  deploymentId: number;
+  commandType: number;
+  permit: string;
+  message: string;
+  envelope: {
+    client_ts_ms: string;
+    recv_window_ms: string;
+    owner: string;
+    signer: string;
+    signature: string | null;
+  };
+  request: Record<string, unknown>;
+}
+
+function invalidServerOrder(message: string): ValidationError {
+  return new ValidationError({
+    status: 400,
+    code: 'INVALID_SERVER_ORDER',
+    message: `Server Pascal permit validation failed: ${message}`,
+    retryable: false,
+  });
+}
+
+/**
+ * Once a signed permit has left for Pascal, a failure we cannot attribute is NOT safe to retry:
+ * a transport throw can die after the bytes were sent, and a 5xx means Pascal took the request and
+ * then failed somewhere inside it — either way a real order may already rest at the venue, so a
+ * replay mints a second one. Definitive refusals (4xx, including 429) never reached matching and
+ * keep their own retryability. Returns the reconciliation handles instead of a retry invitation.
+ */
+function outcomeUnknown(
+  error: unknown,
+  executionId: string,
+  clientOrderId: string,
+  action: 'order' | 'cancel',
+): DirectExecutionOutcomeUnknownError | null {
+  const ambiguous =
+    error instanceof NetworkError || (error instanceof PredictefyError && error.status >= 500);
+  if (!ambiguous) return null;
+  const cause = error instanceof Error ? error.message : String(error);
+  return new DirectExecutionOutcomeUnknownError({
+    status: 0,
+    code: 'DIRECT_EXECUTION_OUTCOME_UNKNOWN',
+    message:
+      `Pascal did not confirm the outcome of this ${action} (${cause}). It may already have ` +
+      `reached the venue, so this call must not be retried blindly — reconcile open orders and ` +
+      `fill history for client order id ${clientOrderId} first.`,
+    retryable: false,
+    exchange: 'pascal',
+    executionId,
+    clientOrderId,
+  });
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function stringValue(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
+const UINT64_MAX = (1n << 64n) - 1n;
+
+function exactKeys(
+  value: Record<string, unknown>,
+  allowed: readonly string[],
+  label: string,
+): void {
+  const actual = Object.keys(value).sort();
+  const expected = [...allowed].sort();
+  if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+    throw invalidServerOrder(`${label} has unexpected or missing fields`);
+  }
+}
+
+function strictBase64(value: string): Buffer {
+  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) {
+    throw invalidServerOrder('permit must be canonical base64');
+  }
+  const bytes = Buffer.from(value, 'base64');
+  if (bytes.toString('base64') !== value)
+    throw invalidServerOrder('permit must be canonical base64');
+  return bytes;
+}
+
+function publicKeyBytes(value: string, field: string): Uint8Array {
+  let bytes: Uint8Array;
+  try {
+    bytes = decodeBase58(value);
+  } catch {
+    throw invalidServerOrder(`${field} must be a base58 public key`);
+  }
+  if (bytes.length !== 32) throw invalidServerOrder(`${field} must decode to 32 bytes`);
+  return bytes;
+}
+
+async function verifyEd25519(
+  message: Uint8Array,
+  signature: Uint8Array,
+  signerBase58: string,
+): Promise<void> {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) throw invalidServerOrder('Ed25519 verification is unavailable in this runtime');
+  try {
+    const key = await subtle.importKey(
+      'raw',
+      new Uint8Array(publicKeyBytes(signerBase58, 'signer')),
+      { name: 'Ed25519' },
+      false,
+      ['verify'],
+    );
+    const valid = await subtle.verify(
+      { name: 'Ed25519' },
+      key,
+      new Uint8Array(signature),
+      new Uint8Array(message),
+    );
+    if (!valid) throw new Error('signature mismatch');
+  } catch {
+    throw invalidServerOrder('signature does not match the declared signer');
+  }
+}
+
+function u64(value: unknown, field: string): bigint {
+  // BigInt('') and BigInt('  ') are both 0n, so a blank envelope field would otherwise pass as a
+  // legitimate zero timestamp and skip every freshness bound below.
+  if (typeof value === 'string' && !value.trim()) {
+    throw invalidServerOrder(`${field} must be an unsigned 64-bit integer`);
+  }
+  try {
+    const parsed = BigInt(value as string | number | bigint);
+    if (parsed < 0n || parsed > UINT64_MAX) throw new Error('out of range');
+    return parsed;
+  } catch {
+    throw invalidServerOrder(`${field} must be an unsigned 64-bit integer`);
+  }
+}
+
+function micros(value: unknown, field: string): bigint {
+  const text = typeof value === 'number' || typeof value === 'string' ? String(value) : '';
+  const match = /^(\d+)(?:\.(\d{1,6}))?$/.exec(text);
+  if (!match) throw invalidServerOrder(`${field} must be a decimal with at most 6 places`);
+  return BigInt(match[1]!) * 1_000_000n + BigInt((match[2] ?? '').padEnd(6, '0'));
+}
+
+function booleanValue(value: unknown, field: string): boolean {
+  if (typeof value !== 'boolean') throw invalidServerOrder(`${field} must be boolean`);
+  return value;
+}
+
+function writeHeader(
+  permit: Buffer,
+  command: typeof PASCAL_PLACE_COMMAND | typeof PASCAL_CANCEL_COMMAND,
+  envelope: PascalBuildOrder['envelope'],
+  expectedOwner: string,
+  expectedSigner: string,
+  expectedNowMs: number,
+): void {
+  const recvWindow = Number(u64(envelope.recv_window_ms, 'envelope.recv_window_ms'));
+  const clientTs = u64(envelope.client_ts_ms, 'envelope.client_ts_ms');
+  if (recvWindow !== PASCAL_DEFAULT_RECV_WINDOW_MS) {
+    throw invalidServerOrder(`recv_window_ms must be ${PASCAL_DEFAULT_RECV_WINDOW_MS}`);
+  }
+  // The caller's clock is mandatory: an omitted one silently skipped every freshness bound below.
+  if (!Number.isSafeInteger(expectedNowMs) || expectedNowMs <= 0) {
+    throw invalidServerOrder('client clock is invalid');
+  }
+  const now = BigInt(expectedNowMs);
+  const validUntil = clientTs + BigInt(recvWindow);
+  if (validUntil < now) throw invalidServerOrder('permit is expired');
+  // Hosted builds intentionally date client_ts_ms forward. Bound the resulting deadline to
+  // Pascal's documented one-minute maximum, plus only the existing caller/server clock skew.
+  if (validUntil > now + BigInt(PASCAL_MAX_RECV_WINDOW_MS + PASCAL_MAX_CLOCK_SKEW_MS)) {
+    throw invalidServerOrder('permit timestamp is too far in the future');
+  }
+  if (envelope.owner !== expectedOwner) throw invalidServerOrder('owner does not match intent');
+  if (envelope.signer !== expectedSigner) throw invalidServerOrder('signer does not match intent');
+  if (envelope.signature !== null)
+    throw invalidServerOrder('unsigned envelope already has signature');
+  permit[0] = PASCAL_PERMIT_VERSION;
+  permit[1] = command;
+  permit[2] = PASCAL_PRODUCTION_DEPLOYMENT_ID;
+  permit.writeUInt32LE(recvWindow, 4);
+  permit.writeBigUInt64LE(clientTs, 8);
+  Buffer.from(publicKeyBytes(expectedOwner, 'owner')).copy(permit, 16);
+  Buffer.from(publicKeyBytes(expectedSigner, 'signer')).copy(permit, 48);
+}
+
+function assertAuth(
+  request: Record<string, unknown>,
+  envelope: PascalBuildOrder['envelope'],
+): void {
+  const auth = asRecord(request.auth);
+  if (!auth) throw invalidServerOrder('request.auth is required');
+  exactKeys(
+    auth,
+    ['client_ts_ms', 'recv_window_ms', 'owner', 'signer', 'signature'],
+    'request.auth',
+  );
+  if (
+    String(auth.client_ts_ms) !== envelope.client_ts_ms ||
+    String(auth.recv_window_ms) !== envelope.recv_window_ms ||
+    auth.owner !== envelope.owner ||
+    auth.signer !== envelope.signer ||
+    auth.signature !== null
+  ) {
+    throw invalidServerOrder('request.auth does not match the signed envelope');
+  }
+}
+
+function encodeExpectedPlace(
+  request: Record<string, unknown>,
+  envelope: PascalBuildOrder['envelope'],
+  expected: PascalDirectCreateOrderParams,
+  expectedOwner: string,
+  expectedNowMs: number,
+): Buffer {
+  const expectedSigner = stringValue(expected.signer);
+  if (!expectedSigner) throw invalidServerOrder('expected signer is required');
+  const hasExpiry = request.expires_ts_ms !== undefined;
+  exactKeys(
+    request,
+    [
+      'client_order_id',
+      'symbol',
+      'side',
+      'price',
+      'size',
+      'tif',
+      'post_only',
+      'reduce_only',
+      'allow_missing_replace',
+      'replace_with_open_size',
+      ...(hasExpiry ? ['expires_ts_ms'] : []),
+      'auth',
+    ],
+    'place request',
+  );
+  assertAuth(request, envelope);
+  if (request.symbol !== expected.symbol) throw invalidServerOrder('symbol does not match intent');
+  const requestedPrice = micros(expected.price, 'expected price');
+  if (requestedPrice <= 0n || requestedPrice >= 1_000_000n) {
+    throw invalidServerOrder('expected price must be in (0, 1)');
+  }
+  const nativePrice = expected.side === 'YES' ? requestedPrice : 1_000_000n - requestedPrice;
+  const nativeSide = (expected.side === 'YES') === expected.isBuy ? 'BID' : 'ASK';
+  if (request.side !== nativeSide) throw invalidServerOrder('side does not match intent');
+  if (micros(request.price, 'request.price') !== nativePrice) {
+    throw invalidServerOrder('price does not match intent');
+  }
+  const size = u64(expected.size, 'expected size');
+  if (u64(request.size, 'request.size') !== size)
+    throw invalidServerOrder('size does not match intent');
+  const expiresAt = expected.expiresAt === undefined ? 0n : u64(expected.expiresAt, 'expiresAt');
+  const tif = expected.tif ?? (expiresAt === 0n ? 'GTC' : 'GTT');
+  if (request.tif !== tif) throw invalidServerOrder('tif does not match intent');
+  if (u64(request.expires_ts_ms ?? 0, 'request.expires_ts_ms') !== expiresAt) {
+    throw invalidServerOrder('expiration does not match intent');
+  }
+  const postOnly = expected.postOnly ?? false;
+  if (
+    booleanValue(request.post_only, 'post_only') !== postOnly ||
+    booleanValue(request.reduce_only, 'reduce_only') ||
+    booleanValue(request.allow_missing_replace, 'allow_missing_replace') ||
+    booleanValue(request.replace_with_open_size, 'replace_with_open_size')
+  ) {
+    throw invalidServerOrder('order flags do not match intent');
+  }
+
+  const permit = Buffer.alloc(PASCAL_PLACE_PERMIT_LENGTH);
+  writeHeader(permit, PASCAL_PLACE_COMMAND, envelope, expectedOwner, expectedSigner, expectedNowMs);
+  // The trailing numbers below are byte OFFSETS into the PASCAL_PLACE_PERMIT_LENGTH-byte permit,
+  // NOT field or permit lengths. The PASCAL_HEADER_LENGTH-byte header occupies everything before
+  // them. An external reader once quoted offset 112 as the permit's size, so say which it is.
+  permit.writeBigUInt64LE(size, 80);
+  permit.writeBigUInt64LE(nativePrice, 88);
+  permit.writeBigUInt64LE(u64(request.client_order_id, 'client_order_id'), 96);
+  permit.writeBigUInt64LE(UINT64_MAX, 104);
+  permit.writeBigUInt64LE(expiresAt, 112);
+  const symbol = Buffer.from(expected.symbol, 'utf8');
+  if (symbol.length === 0 || symbol.length > 32 || symbol.includes(0)) {
+    throw invalidServerOrder('symbol must be 1..32 non-NUL UTF-8 bytes');
+  }
+  symbol.copy(permit, 152);
+  Buffer.from(PASCAL_OFFCHAIN_FIELDS_DIGEST_HEX, 'hex').copy(permit, 188);
+  permit[221] = nativeSide === 'BID' ? 0 : 1;
+  permit[222] = 0;
+  permit[223] = tif === 'GTC' ? 0 : tif === 'GTT' ? 1 : 2;
+  permit[224] = postOnly ? 1 : 0;
+  return permit;
+}
+
+function encodeExpectedCancel(
+  request: Record<string, unknown>,
+  envelope: PascalBuildOrder['envelope'],
+  expected: PascalDirectCancelParams,
+  expectedOwner: string,
+  expectedNowMs: number,
+): Buffer {
+  exactKeys(request, ['client_order_id', 'auth'], 'cancel request');
+  assertAuth(request, envelope);
+  const expectedSigner = stringValue(expected.signer);
+  if (!expectedSigner) throw invalidServerOrder('expected signer is required');
+  const clientOrderId = u64(expected.clientOrderId, 'expected clientOrderId');
+  if (u64(request.client_order_id, 'request.client_order_id') !== clientOrderId) {
+    throw invalidServerOrder('cancel id does not match intent');
+  }
+  const permit = Buffer.alloc(PASCAL_CANCEL_PERMIT_LENGTH);
+  writeHeader(
+    permit,
+    PASCAL_CANCEL_COMMAND,
+    envelope,
+    expectedOwner,
+    expectedSigner,
+    expectedNowMs,
+  );
+  permit[80] = 0;
+  permit.writeBigUInt64LE(clientOrderId, 88);
+  return permit;
+}
+
+export function validatePascalServerPermit(
+  unsigned: unknown,
+  expectedOwner: string,
+  expectedParams: PascalDirectCreateOrderParams | PascalDirectCancelParams,
+  /** Caller's own clock. Required — freshness cannot be checked without it. */
+  expectedNowMs: number,
+): PascalBuildOrder {
+  const payload = asRecord(unsigned);
+  if (!payload) throw invalidServerOrder('must be an object');
+  exactKeys(
+    payload,
+    [
+      'venue',
+      'buildVersion',
+      'permitVersion',
+      'deploymentId',
+      'commandType',
+      'permit',
+      'message',
+      'envelope',
+      'request',
+    ],
+    'artifact',
+  );
+  if (payload.venue !== 'pascal') throw invalidServerOrder('venue must be pascal');
+  if (payload.buildVersion !== PASCAL_SERVER_BUILD_VERSION) {
+    throw invalidServerOrder(`must use buildVersion ${PASCAL_SERVER_BUILD_VERSION}`);
+  }
+  if (payload.permitVersion !== PASCAL_PERMIT_VERSION) {
+    throw invalidServerOrder(`must use permitVersion ${PASCAL_PERMIT_VERSION}`);
+  }
+  if (payload.deploymentId !== PASCAL_PRODUCTION_DEPLOYMENT_ID) {
+    throw invalidServerOrder(`must use deploymentId ${PASCAL_PRODUCTION_DEPLOYMENT_ID}`);
+  }
+  if (typeof payload.permit !== 'string' || !payload.permit) {
+    throw invalidServerOrder('permit base64 string is required');
+  }
+  const permit = strictBase64(payload.permit);
+  const envelope = asRecord(payload.envelope);
+  if (!envelope) throw invalidServerOrder('envelope object is required');
+  const owner = stringValue(envelope.owner);
+  const signer = stringValue(envelope.signer);
+  if (!owner) throw invalidServerOrder('envelope.owner is required');
+  if (!signer) throw invalidServerOrder('envelope.signer is required');
+
+  if (owner !== expectedOwner) {
+    throw invalidServerOrder('owner does not match original order intent');
+  }
+
+  const request = asRecord(payload.request);
+  if (!request) throw invalidServerOrder('request object is required');
+
+  const artifact: PascalBuildOrder = {
+    venue: 'pascal',
+    buildVersion: payload.buildVersion as number,
+    permitVersion: payload.permitVersion as number,
+    deploymentId: payload.deploymentId as number,
+    commandType: payload.commandType as number,
+    permit: payload.permit as string,
+    message: String(payload.message ?? ''),
+    envelope: {
+      client_ts_ms: String(envelope.client_ts_ms ?? ''),
+      recv_window_ms: String(envelope.recv_window_ms ?? ''),
+      owner,
+      signer,
+      signature: (envelope.signature as string | null) ?? null,
+    },
+    request,
+  };
+  const isCancel = 'executionId' in expectedParams;
+  const expectedPermit = isCancel
+    ? encodeExpectedCancel(request, artifact.envelope, expectedParams, expectedOwner, expectedNowMs)
+    : encodeExpectedPlace(request, artifact.envelope, expectedParams, expectedOwner, expectedNowMs);
+  const expectedCommand = isCancel ? PASCAL_CANCEL_COMMAND : PASCAL_PLACE_COMMAND;
+  if (payload.commandType !== expectedCommand || permit[1] !== expectedCommand) {
+    throw invalidServerOrder('command type does not match intent');
+  }
+  if (permit.length !== expectedPermit.length || !permit.equals(expectedPermit)) {
+    throw invalidServerOrder('permit bytes do not match the caller intent and request');
+  }
+  if (payload.message !== permit.toString('hex')) {
+    throw invalidServerOrder('message hex does not match permit bytes');
+  }
+  return artifact;
+}
+
+export async function signPascalServerPermit(
+  unsigned: unknown,
+  signer: PascalPermitSigner,
+  expectedOwner: string,
+  expectedParams: PascalDirectCreateOrderParams | PascalDirectCancelParams,
+  /** Caller's own clock. Required — freshness cannot be checked without it. */
+  expectedNowMs: number,
+): Promise<{ signature: string; permit: Uint8Array; artifact: PascalBuildOrder }> {
+  const validated = validatePascalServerPermit(
+    unsigned,
+    expectedOwner,
+    expectedParams,
+    expectedNowMs,
+  );
+  const permitBytes = strictBase64(validated.permit);
+  const signature = await signer(permitBytes);
+  if (typeof signature !== 'string' || !signature.trim()) {
+    throw invalidServerOrder('signer returned an empty signature');
+  }
+  let decodedSig: Uint8Array;
+  try {
+    decodedSig = decodeBase58(signature.trim());
+  } catch {
+    throw invalidServerOrder('signer returned an invalid base58 signature');
+  }
+  if (decodedSig.length !== 64) {
+    throw invalidServerOrder(
+      `signer returned signature with length ${decodedSig.length} bytes, expected 64 bytes`,
+    );
+  }
+  await verifyEd25519(permitBytes, decodedSig, validated.envelope.signer);
+  return { signature: signature.trim(), permit: permitBytes, artifact: validated };
+}
+
+const MIN_UTC_MS = -62_135_596_800_000; // 0001-01-01T00:00:00.000Z
+const MAX_UTC_MS = 253_402_300_799_999; // 9999-12-31T23:59:59.999Z
+
+// Formats epoch millis only when the UTC year has four digits, so a hostile or garbled venue
+// timestamp yields null instead of a RangeError or a +010000-/0000- style string.
+function isoFromMillis(ms: number | null): string | null {
+  return ms !== null && Number.isFinite(ms) && ms >= MIN_UTC_MS && ms <= MAX_UTC_MS
+    ? new Date(ms).toISOString()
+    : null;
+}
+
+// True when a decimal or scientific string is mathematically past the endpoint that float64 rounded
+// it onto (for example "253402300799999.001" parses to exactly 253402300799999). Fractional
+// digits are checked as text so no precision is lost; hex and other non-decimal forms are exact.
+function decimalStringPastEndpoint(text: string, endpoint: number): boolean {
+  const match = /^[+-]?(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/i.exec(text);
+  if (!match) return false;
+  const [, intDigits = '', fracDigits = '', exponent = '0'] = match;
+  const point = intDigits.length + Number(exponent);
+  // A value below one cannot sit on an endpoint, so only a positive decimal point needs checking.
+  if (point <= 0) return false;
+  const digits = intDigits + fracDigits;
+  const whole = BigInt(digits.slice(0, point).padEnd(point, '0') || '0');
+  const limit = BigInt(Math.abs(endpoint));
+  return whole > limit || (whole === limit && /[1-9]/.test(digits.slice(point)));
+}
+
+// Milliseconds from a venue timestamp field. A string whose exact value overshoots an inclusive
+// endpoint but rounds onto it in float64 is moved one ms outside, so the bounds check rejects it.
+function pascalMillis(value: unknown): number | null {
+  if (typeof value === 'string' && value.trim() === '') return null;
+  const ms = finiteNumber(value);
+  if (
+    typeof value === 'string' &&
+    (ms === MAX_UTC_MS || ms === MIN_UTC_MS) &&
+    decimalStringPastEndpoint(value.trim(), ms)
+  ) {
+    return ms === MAX_UTC_MS ? ms + 1 : ms - 1;
+  }
+  return ms;
+}
+
+export function normalizePascalOrder(
+  data: unknown,
+  accountId = 'owner',
+): AccountOpenOrderRow | null {
+  const row = asRecord(data);
+  if (!row) return null;
+  const orderId = stringValue(row.id) ?? stringValue(row.order_id);
+  if (!orderId) return null;
+  const symbol = stringValue(row.symbol) ?? '';
+  const sideRaw = stringValue(row.side);
+  const side: 'buy' | 'sell' | null = sideRaw === 'BID' ? 'buy' : sideRaw === 'ASK' ? 'sell' : null;
+  const price = finiteNumber(row.price);
+  const originalSize = finiteNumber(row.size) ?? finiteNumber(row.initial_size);
+  // An absent fill count means the venue told us nothing, not that nothing filled. Defaulting it
+  // to 0 manufactured an affirmative "zero filled, still OPEN" from an incomplete response.
+  const filledSize = finiteNumber(row.filled_size);
+  const remainingSize =
+    finiteNumber(row.size_remaining) ??
+    (originalSize !== null && filledSize !== null ? Math.max(0, originalSize - filledSize) : null);
+  const status =
+    stringValue(row.status) ??
+    (remainingSize === null ? 'unknown' : remainingSize === 0 ? 'FILLED' : 'OPEN');
+  const createdAtMs = pascalMillis(row.created_at) ?? pascalMillis(row.client_ts_ms);
+  const createdAt = isoFromMillis(createdAtMs);
+
+  return {
+    venue: 'pascal',
+    accountId,
+    orderId,
+    marketId: symbol,
+    canonicalMarketId: symbol ? `pascal:${symbol}` : null,
+    outcomeId: symbol || null,
+    side,
+    orderType: 'limit',
+    limitPrice: price,
+    originalSize,
+    filledSize,
+    remainingSize,
+    status,
+    createdAt,
+    updatedAt: null,
+    raw: row,
+  };
+}
+
+export class PascalAccountClient {
+  private readonly fetchImpl: typeof fetch;
+  private readonly volume: VenueVolumeSink;
+  private readonly credentials?: PascalVenueCredentials;
+  private readonly dataApiUrl: string;
+  private readonly tradeApiUrl: string;
+  private readonly clock: () => number;
+  private readonly buildOrder?: (params: PascalDirectCreateOrderParams) => Promise<ExecutionDTO>;
+  private readonly buildCancel?: (params: PascalDirectCancelParams) => Promise<ExecutionDTO>;
+  private readonly reserveOrder?: (params: ExecReserveOrderParams) => Promise<ExecReservationDTO>;
+  private readonly ackOrder?: (params: ExecAckOrderParams) => Promise<ExecutionDTO>;
+
+  constructor(
+    opts: {
+      credentials?: PascalVenueCredentials;
+      fetchImpl?: typeof fetch;
+      dataApiUrl?: string;
+      tradeApiUrl?: string;
+      clock?: () => number;
+      buildOrder?: (params: PascalDirectCreateOrderParams) => Promise<ExecutionDTO>;
+      buildCancel?: (params: PascalDirectCancelParams) => Promise<ExecutionDTO>;
+      reserveOrder?: (params: ExecReserveOrderParams) => Promise<ExecReservationDTO>;
+      ackOrder?: (params: ExecAckOrderParams) => Promise<ExecutionDTO>;
+      volumeReporter?: VenueVolumeOptions['volumeReporter'];
+      volumeAccountAlias?: VenueVolumeOptions['volumeAccountAlias'];
+    } = {},
+  ) {
+    this.fetchImpl = resolveFetch(opts.fetchImpl);
+    this.volume = new VenueVolumeSink('pascal', opts);
+    this.credentials = opts.credentials;
+    this.dataApiUrl = (opts.dataApiUrl ?? PASCAL_DATA_API_URL).replace(/\/+$/, '');
+    this.tradeApiUrl = (opts.tradeApiUrl ?? PASCAL_TRADE_API_URL).replace(/\/+$/, '');
+    this.clock = opts.clock ?? Date.now;
+    this.buildOrder = opts.buildOrder;
+    this.buildCancel = opts.buildCancel;
+    this.reserveOrder = opts.reserveOrder;
+    this.ackOrder = opts.ackOrder;
+  }
+
+  isConfigured(): boolean {
+    return Boolean(this.credentials?.owner);
+  }
+
+  private async fetchJson<T>(
+    method: 'GET' | 'POST',
+    url: string,
+    body?: unknown,
+    headers: Record<string, string> = {},
+  ): Promise<T> {
+    let res: Response;
+    try {
+      res = await this.fetchImpl(url, {
+        method,
+        headers: {
+          accept: 'application/json',
+          ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+          ...headers,
+        },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        // Never forward Pascal auth headers or signed bodies across an origin redirect.
+        redirect: 'error',
+      });
+    } catch (err) {
+      const cause = err instanceof Error ? err.message : String(err);
+      throw new NetworkError({
+        status: 0,
+        code: 'VENUE_NETWORK_ERROR',
+        message: `Pascal request failed: ${cause}`,
+        retryable: true,
+      });
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = await res.json();
+    } catch {
+      parsed = undefined;
+    }
+
+    if (res.ok) return parsed as T;
+
+    const detail = parsed as { message?: unknown; error?: unknown } | undefined;
+    const msg =
+      typeof detail?.message === 'string'
+        ? detail.message
+        : typeof detail?.error === 'string'
+          ? detail.error
+          : `Pascal HTTP error ${res.status}`;
+
+    throw new PredictefyError({
+      status: res.status,
+      code: res.status === 403 ? 'VENUE_GEO_BLOCKED' : 'VENUE_HTTP_ERROR',
+      message: msg,
+      retryable: res.status === 429 || res.status >= 500,
+      exchange: 'pascal',
+    });
+  }
+
+  async createOrder(
+    params: PascalDirectCreateOrderParams,
+    signer: PascalPermitSigner,
+  ): Promise<PascalDirectOrderSubmission> {
+    if (!this.buildOrder || !this.ackOrder) {
+      throw new PredictefyError({
+        status: 0,
+        code: 'EXEC_BASE_URL_REQUIRED',
+        message:
+          'Pascal venue-direct createOrder requires a configured Predictefy execution build client',
+        retryable: false,
+        exchange: 'pascal',
+      });
+    }
+    const reserveOrder = this.reserveOrder;
+    if (!reserveOrder) {
+      throw new PredictefyError({
+        status: 0,
+        code: 'EXEC_RESERVATION_CLIENT_REQUIRED',
+        message:
+          'Pascal venue-direct createOrder requires a configured Predictefy execution reservation client',
+        retryable: false,
+        exchange: 'pascal',
+      });
+    }
+
+    const owner = params.owner ?? this.credentials?.owner;
+    const signerAddress = params.signer ?? this.credentials?.signer;
+    if (!owner || !signerAddress) {
+      throw invalidServerOrder('owner and registered signer are required');
+    }
+    const buildReq: PascalDirectCreateOrderParams = {
+      ...params,
+      owner,
+      signer: signerAddress,
+    };
+
+    const built = await this.buildOrder(buildReq);
+    if (built.venue !== 'pascal' || built.intent !== 'order') {
+      throw invalidServerOrder('build response has the wrong venue or intent');
+    }
+
+    const { signature, artifact: unsigned } = await signPascalServerPermit(
+      built.unsigned,
+      signer,
+      owner,
+      buildReq,
+      this.clock(),
+    );
+    const requestPayload = {
+      ...unsigned.request,
+      auth: {
+        ...unsigned.envelope,
+        signature,
+      },
+    };
+
+    // Pinned before the write so an ambiguous failure can still name the order to reconcile.
+    const sentClientOrderId = String(unsigned.request.client_order_id ?? '');
+    // Reserve after signing so the 120 s token is not spent on the signer.
+    const reservation = await reserveOrder({
+      venue: 'pascal',
+      executionId: built.executionId,
+    });
+    let raw: unknown;
+    try {
+      raw = await this.fetchJson<unknown>('POST', `${this.tradeApiUrl}/api/v1/orders`, [
+        requestPayload,
+      ]);
+    } catch (err) {
+      throw outcomeUnknown(err, built.executionId, sentClientOrderId, 'order') ?? err;
+    }
+
+    const items = Array.isArray(raw) ? raw : [raw];
+    const firstItem = asRecord(items[0]);
+    if (!firstItem || firstItem.status !== 'success') {
+      const err =
+        (firstItem?.error as { message?: string } | undefined)?.message ??
+        'Pascal order placement rejected';
+      throw new PredictefyError({
+        status: 0,
+        code: 'VENUE_ORDER_REJECTED',
+        message: err,
+        retryable: false,
+        exchange: 'pascal',
+      });
+    }
+
+    const data = asRecord(firstItem.data);
+    const order = asRecord(data?.order);
+    const orderId = stringValue(order?.id);
+    const clientOrderId =
+      stringValue(order?.client_order_id) ??
+      stringValue((requestPayload as Record<string, unknown>).client_order_id);
+    const status = stringValue(order?.status) ?? 'OPEN';
+    const fills = Array.isArray(data?.fills) ? data.fills : [];
+
+    // 2026-12-02: one placed observation as soon as the venue accepts, before the hosted ack,
+    // so an ack failure never hides it; never changes this result.
+    if (orderId) {
+      this.volume.placed({
+        instrumentId: params.symbol,
+        outcomeId: params.side,
+        orderId,
+        quantity: sdkVolumeAmount(params.size, 'contract'),
+        limitPrice: sdkVolumeAmount(params.price, 'USD/contract', 'USD'),
+        side: params.isBuy ? 'buy' : 'sell',
+        orderType: 'limit',
+        ...(params.tif ? { timeInForce: params.tif } : {}),
+      });
+    }
+    // The ack is a receipt, not an authorization: the venue signature stays client-side.
+    const acknowledgement = await this.acknowledge({
+      venue: 'pascal',
+      executionId: built.executionId,
+      venueRef: orderId ?? '',
+      owner,
+      reservationToken: reservation.reservationToken,
+    });
+    return {
+      executionId: built.executionId,
+      orderId: orderId ?? undefined,
+      clientOrderId: clientOrderId ?? undefined,
+      status: status.toLowerCase(),
+      fills,
+      raw,
+      ...acknowledgement,
+    };
+  }
+
+  async cancelOrder(
+    params: PascalDirectCancelParams,
+    signer: PascalPermitSigner,
+  ): Promise<PascalDirectCancelResult> {
+    if (!this.buildCancel || !this.ackOrder) {
+      throw new PredictefyError({
+        status: 0,
+        code: 'EXEC_BASE_URL_REQUIRED',
+        message:
+          'Pascal venue-direct cancelOrder requires a configured Predictefy execution build client',
+        retryable: false,
+        exchange: 'pascal',
+      });
+    }
+
+    const owner = params.owner ?? this.credentials?.owner;
+    const signerAddress = params.signer ?? this.credentials?.signer;
+    if (!owner || !signerAddress) {
+      throw invalidServerOrder('owner and registered signer are required');
+    }
+    const cancelParams: PascalDirectCancelParams = {
+      ...params,
+      owner,
+      signer: signerAddress,
+    };
+    const built = await this.buildCancel(cancelParams);
+    if (built.venue !== 'pascal' || built.intent !== 'cancel') {
+      throw invalidServerOrder('cancel build response has the wrong venue or intent');
+    }
+
+    const { signature, artifact: unsigned } = await signPascalServerPermit(
+      built.unsigned,
+      signer,
+      owner,
+      cancelParams,
+      this.clock(),
+    );
+    const requestPayload = {
+      ...unsigned.request,
+      auth: {
+        ...unsigned.envelope,
+        signature,
+      },
+    };
+
+    let raw: unknown;
+    try {
+      raw = await this.fetchJson<unknown>('POST', `${this.tradeApiUrl}/api/v1/cancels`, [
+        requestPayload,
+      ]);
+    } catch (err) {
+      throw (
+        outcomeUnknown(err, built.executionId, String(cancelParams.clientOrderId), 'cancel') ?? err
+      );
+    }
+
+    const items = Array.isArray(raw) ? raw : [raw];
+    const firstItem = asRecord(items[0]);
+    if (!firstItem || firstItem.status !== 'success') {
+      const err =
+        (firstItem?.error as { message?: string } | undefined)?.message ?? 'Pascal cancel rejected';
+      throw new PredictefyError({
+        status: 0,
+        code: 'VENUE_CANCEL_REJECTED',
+        message: err,
+        retryable: false,
+        exchange: 'pascal',
+      });
+    }
+
+    const data = asRecord(firstItem.data);
+    const orderId =
+      stringValue(data?.order_id) ?? stringValue(data?.id) ?? String(params.clientOrderId);
+
+    const acknowledgement = await this.acknowledge({
+      venue: 'pascal',
+      executionId: built.executionId,
+      venueRef: orderId,
+      owner,
+    });
+
+    // 2026-12-02: report the observed state after the venue confirms the cancel.
+    this.volume.state({
+      orderId,
+      orderState: 'cancelled',
+      instrumentId: null,
+      outcomeId: null,
+    });
+    return {
+      executionId: built.executionId,
+      orderId,
+      status: 'canceled',
+      raw,
+      ...acknowledgement,
+    };
+  }
+
+  private async acknowledge(
+    params: ExecAckOrderParams,
+  ): Promise<{ acknowledged: boolean; acknowledgmentError?: string }> {
+    if (!params.venueRef) {
+      return {
+        acknowledged: false,
+        acknowledgmentError: 'venue response did not include an order id',
+      };
+    }
+    const ackOrder = this.ackOrder;
+    if (!ackOrder) {
+      return { acknowledged: false, acknowledgmentError: 'acknowledgment client is unavailable' };
+    }
+    try {
+      await ackOrder(params);
+      return { acknowledged: true };
+    } catch (error) {
+      return {
+        acknowledged: false,
+        acknowledgmentError: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  async fetchOpenOrders(owner: string, symbol: string): Promise<AccountOpenOrderRow[]> {
+    const raw = await this.fetchJson<{ status?: string; data?: { orders?: unknown[] } }>(
+      'GET',
+      `${this.dataApiUrl}/api/v1/accounts/${encodeURIComponent(owner)}?symbol=${encodeURIComponent(symbol)}`,
+    );
+
+    const orders = Array.isArray(raw?.data?.orders) ? raw.data.orders : [];
+    return orders
+      .map((o) => normalizePascalOrder(o, owner))
+      .filter((o): o is AccountOpenOrderRow => o !== null);
+  }
+
+  async fetchAccountFills(owner: string, symbol: string, limit = 100): Promise<unknown[]> {
+    const raw = await this.fetchJson<{ status?: string; data?: { items?: unknown[] } }>(
+      'GET',
+      `${this.dataApiUrl}/api/v1/accounts/${encodeURIComponent(owner)}/fills?symbols=${encodeURIComponent(symbol)}&limit=${limit}`,
+    );
+    return Array.isArray(raw?.data?.items) ? raw.data.items : [];
+  }
+
+  async fetchMarket(symbol: string): Promise<Record<string, unknown>> {
+    const raw = await this.fetchJson<{ status?: string; data?: unknown[] }>(
+      'POST',
+      `${this.dataApiUrl}/api/v1/markets/search`,
+      { symbols: [symbol], events: [], games: [] },
+    );
+    const list = Array.isArray(raw?.data) ? raw.data : [];
+    const match = list.map(asRecord).find((m) => m?.symbol === symbol);
+    if (!match) {
+      throw new PredictefyError({
+        status: 404,
+        code: 'MARKET_NOT_FOUND',
+        message: `Pascal market ${symbol} not found`,
+        retryable: false,
+        exchange: 'pascal',
+      });
+    }
+    return match;
+  }
+}

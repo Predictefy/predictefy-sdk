@@ -1,0 +1,19 @@
+# Python virtualenvs (never commit — created per-worktree for tests)
+.venv/
+venv/
+env/
+
+# Byte-compiled / build artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.eggs/
+
+# Test / tooling caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/

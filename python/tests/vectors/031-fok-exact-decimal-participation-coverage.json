@@ -1,0 +1,53 @@
+{
+  "id": "031",
+  "rule": 1,
+  "name": "an exactly covered FOK fills all 249 micro-shares at quarter participation",
+  "note": "Pass-2 F3. The displayed 0.000996 shares times the 0.25 participation cap is exactly 0.000249 shares in decimal arithmetic, covering this FOK in full. Binary multiplication by the cap and then 1000000 produces 248.99999999999997, and flooring that loses a whole available micro-share and wrongly rejects the order. Capacity must retain the exactly covered 249 micro-shares without rounding genuinely fractional liquidity up, as vector 026 requires.",
+  "input": {
+    "venue": "sxbet",
+    "nowMs": 1757000001000,
+    "config": { "participationCap": 0.25 },
+    "order": {
+      "side": "buy",
+      "price": 0.6,
+      "remaining": 0.000249,
+      "tif": "FOK",
+      "resting": false
+    },
+    "book": {
+      "tsRecv": 1757000000000,
+      "bids": [],
+      "asks": [{ "price": 0.5, "size": 0.000996 }]
+    }
+  },
+  "expected": {
+    "fills": [
+      {
+        "price": 0.5,
+        "size": 0.000249,
+        "fee": 0,
+        "feeModel": "verified",
+        "liquidity": "taker",
+        "rule": "marketable_walk",
+        "bookTs": 1757000000000
+      }
+    ],
+    "filledSize": 0.000249,
+    "remaining": 0,
+    "disposition": "filled",
+    "consumed": {
+      "ask": [[0.5, 0.000249]]
+    },
+    "duplicateLevelsDropped": 0,
+    "orderFee": {
+      "perFillFee": 0,
+      "orderMinimum": 0,
+      "fixedFee": 0,
+      "orderLevelDue": true,
+      "total": 0,
+      "feeModel": "verified",
+      "denomination": "cash",
+      "evidence": "verified"
+    }
+  }
+}

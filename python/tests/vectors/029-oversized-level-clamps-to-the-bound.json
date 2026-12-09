@@ -1,0 +1,69 @@
+{
+  "id": "029",
+  "rule": 3,
+  "name": "a level deeper than the model domain clamps to the bound",
+  "note": "Opus L4 pass 5 F1. A level size is VENUE data — the book bus checks only that it is finite — and both consumers hand the book straight to the model, so refusing an oversized level aborted the whole evaluation: a backtest run, or the paper engine's cross-account matching pass for that outcome, repeating on every book update while the order existed. Depth past MAX_MODEL_SHARES is not nonsense, it is more liquidity than the model plans in, so the level CLAMPS to 999999999 and matching continues. BOTH of a level's roles clamp, and this walk pins each separately: at 0.50 the participation cap binds (a quarter of the clamped lot is 249999999.75 shares, floored to whole micro-shares), at 0.55 the lot binds (999999999 clamped minus the 900000000 an earlier order already took leaves 99999999). A port that clamps neither raises FillModelInputError; one that clamps only the cap fills 249999999.75 at 0.55 as well; one that clamps only the lot takes the whole 400000000-share order at 0.50, since a quarter of 5e9 covers it. Order sizes are still a caller contract and still raise; a non-finite or negative LEVEL size still raises, with its own message.",
+  "input": {
+    "venue": "sxbet",
+    "nowMs": 1757000001000,
+    "config": { "participationCap": 0.25 },
+    "consumed": { "ask": [[0.55, 900000000]] },
+    "order": {
+      "side": "buy",
+      "price": 0.6,
+      "remaining": 400000000,
+      "tif": "GTC",
+      "resting": false
+    },
+    "book": {
+      "tsRecv": 1757000000000,
+      "bids": [],
+      "asks": [
+        { "price": 0.5, "size": 5000000000 },
+        { "price": 0.55, "size": 5000000000 }
+      ]
+    }
+  },
+  "expected": {
+    "fills": [
+      {
+        "price": 0.5,
+        "size": 249999999.75,
+        "fee": 0,
+        "feeModel": "verified",
+        "liquidity": "taker",
+        "rule": "marketable_walk",
+        "bookTs": 1757000000000
+      },
+      {
+        "price": 0.55,
+        "size": 99999999,
+        "fee": 0,
+        "feeModel": "verified",
+        "liquidity": "taker",
+        "rule": "marketable_walk",
+        "bookTs": 1757000000000
+      }
+    ],
+    "filledSize": 349999998.75,
+    "remaining": 50000001.25,
+    "disposition": "open",
+    "consumed": {
+      "ask": [
+        [0.5, 249999999.75],
+        [0.55, 999999999]
+      ]
+    },
+    "duplicateLevelsDropped": 0,
+    "orderFee": {
+      "perFillFee": 0,
+      "orderMinimum": 0,
+      "fixedFee": 0,
+      "orderLevelDue": false,
+      "total": 0,
+      "feeModel": "verified",
+      "denomination": "cash",
+      "evidence": "verified"
+    }
+  }
+}

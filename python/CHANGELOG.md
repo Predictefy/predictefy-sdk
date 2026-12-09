@@ -1,0 +1,333 @@
+# Changelog
+
+Notable changes to `predictefy`. Dates are UTC.
+
+## Unreleased
+
+## 1.0.0b14 (2026-12-08)
+
+### Added
+
+- PM Scanner support for the six `/v1/pm-scanner/*` feeds: wire types, query builders, client
+  methods and package exports. Row validators check that each page is pairwise disjoint and
+  reject malformed bare pages (#5427, #5430).
+
+## 1.0.0b13 (2026-12-06)
+
+### Fixed
+
+- The `httpx` runtime dependency is capped at `<1` so a prerelease cannot break installs (#5157).
+
+## 1.0.0b12 (2026-12-05)
+
+### Added
+
+- `ExecutionStatus` includes `partly_filled`: the venue reported a partial fill and the rest of
+  the order is still open. Open-order reads include it.
+- `FetchEventsParams.sort` accepts `totalVolume`.
+- `fetch_venue_metrics()` accepts keyword-only `metric`, `from_` and `to` for a daily
+  history: one row per venue per UTC day over at most 366 days, with `reason: "no_stored_value"` on
+  a day that stored nothing. The response type carries optional `from`, `to` and `series` keys.
+- Market rewards. The `MarketRewards`, `RewardProgram`, `RewardAmount`, `RewardPeriod`,
+  `RewardConstraint`, `RewardSource` and `RewardProgramType` types are exported, and market list
+  reads accept `incentives`: `"any"` or a list of program types.
+- `MatchedMarketPair` is exported. Pairs for two-team game winners carry `selectedOutcomeIdA` and
+  `selectedOutcomeIdB`, and `tieDisclosure` (`TieDisclosure`, `TieDisclosureVenue`) says when the
+  venues settle a tie, a draw or a no contest differently. `servingClass` adds `"exact"`.
+- Pair rows carry optional `listed` and `listMark` (`"proven"` or `"scored"`).
+- `disruptionDisclosure` is typed as `DisruptionDisclosure`, with the exported
+  `VenueDisruptionDisclosure`, `DisruptionSettlementClause` and `WinThresholdCancellationClause`.
+- Arbitrage rows carry optional `liquidityUsd`, and each leg carries optional `bestAsk` and
+  `sizeAtPrice`.
+- `UnifiedEvent` carries optional `newestAt` and `newestAtSource`.
+- Catalog provenance `source` adds `"overlay-stale"`.
+
+### Changed
+
+- `SportsDisclosureClassKey` and `SportsDisclosureBasis` follow the API enum members and order,
+  including American football classes and disclosure bases.
+- Deprecated diagnostics that the API no longer fills. Movers coverage `reason` is always `None`
+  and `failedChunks` is always `0`, and `ResolutionEquivalenceCheck` `basis` is always `None`.
+- A Polymarket row's `asOf` is the price observation time: the later of the snapshot and the
+  verified observation, never later than now.
+- Backtests use Novig's live taker fee coefficient of `0.06` for straight contracts.
+  The estimate uses the live rate because match-time status is unavailable.
+
+### Fixed
+
+- Volume reporting allows up to five seconds for `flush()`. `Predictefy.close()` stops the
+  reporter and closes the HTTP connections.
+- `Retry-After` uses the default one-second delay for negative or non-finite seconds and
+  unreadable dates. Dates without a timezone use UTC.
+- Streaming reads decode error bodies up to 64 KiB, including HTTP 429 responses. For larger
+  bodies, the SDK uses the HTTP status.
+- `serve_conditional()` drops stale served-order IDs after a complete sweep and remembers at
+  most 100,000. It raises `ValueError` before polling unless `poll_s` is a finite, non-negative
+  number and `max_pages` is a positive integer.
+
+### Security
+
+- The SDK explicitly disables HTTP redirects for API requests.
+
+## 1.0.0b11 (2026-11-10)
+
+### Added
+
+- 2026-11-10: Hyperliquid scale-order (multi-order) build types. `ExecMultiOrderLeg` types one
+  leg of a build carrying 2 to 20 orders for ONE asset; `ExecDryRunGroupBuild` types the
+  non-persisted preview, which has no execution id and no group id. `ExecBuildResult` is the
+  union of `Execution`, `ExecDryRunBuild` and `ExecDryRunGroupBuild`, and `Execution` carries
+  optional `groupId`, `groupIndex`, `groupNotionalUsd` and `executions` on a group member.
+  Scale orders are not yet enabled on the hosted API, so a build that carries `orders` is
+  refused until they are; sign the action once and submit with the leader's `executionId`.
+- 2026-11-09: the `predictefy` CLI gains a `sports` family that mirrors every Python
+  SDK sports read: `sports launches`, `facets`, `competitions`, `teams`, `fixtures`,
+  `fixture`, `screen`, `compare` and `history`. Each command takes the SDK filters and
+  keeps `--json`; every table states that fair and edge are Predictefy's own
+  definitions and that the answer is a price comparison, not an arbitrage claim.
+- 2026-11-08: `fetch_matched_markets()` and its deprecated `fetch_matched_prices()`
+  alias document the optional `servingClass` response field, whose value is
+  `'partial-cluster outright pair'` on admitted partial-cluster outright pairs.
+  Complete-cluster pairs omit the field.
+- 2026-11-08: `Predictefy.volume_reporter` is the SDK volume reporting core (card 552 lane 4),
+  ported from the merged TypeScript core. `report()` validates an allowlisted observation and
+  returns immediately while one daemon thread delivers bounded batches; `counters` exposes
+  queue and delivery outcomes, and `flush()` / `shutdown()` are bounded. Reporting is inert
+  without an API key and never changes a trade request or result. The supporting
+  `build_sdk_volume_observation()` and `encode_sdk_volume_batch()` helpers are exported for
+  pre-flight checks, including `placedAmounts` on order references.
+- 2026-11-08: `fetch_sports_launches()` reads `GET /v1/sports/launches` and returns the full
+  `success`, `data`, `meta` envelope, with launch status per sport, coverage records and the
+  soccer settlement disclosure.
+- 2026-11-08: `SportsLaunchRecord.venueJoins` and the exported `SportsLaunchVenueJoin` type
+  carry each venue's `venue` and `joinedAt` in `venues` order. The field is optional for older
+  servers. `joinedAt` follows the window-start convention; xo retains its documented
+  api-2 roll completion time.
+
+- Market searches now expose optional `meta.searchFallback` when semantic or hybrid requests serve lexical results.
+  It contains `requestedMode`, `servedMode: 'lexical'`, and `reason`: `timeout` or `index_unavailable`.
+  Cursor continuation pages retain the marker and original reason.
+  Successful semantic, hybrid, and lexical responses omit it.
+
+- Optional freshness fields: per-leg `asOf`, `bookSource` and `live`, plus row `assessedAt`. Use `.get()` for `None` when older responses omit them. Missing books have null leg fields. `live` describes the assessment, not venue capability or current freshness; false can describe a venue observation or a Predictefy observation up to 60 seconds old. Inspect `bookSource` for venue observations. `assessedAt` is non-null when present. Allow at least 30 seconds between published or streamed updates.
+- `fetch_movers` mirrors the measured-relative landing profile: `FetchMoversParams.profile`
+  accepts `"landing-relative24h-v1"`, relative rows are typed as `RelativeLandingMover`, the
+  legacy probability-delta row is public as `ProbabilityDeltaMover`, and `MoverResponseMeta`
+  gains optional acknowledgements that only the relative profile emits: `profile`, `unit`,
+  `window`, `rowPolicy`, `volumePolicy`, `volume24hMin`, `venues` and `measuredCoverage`.
+- 2026-10-29: a bounded partial movers publication now serves coverage instead of failing.
+  `MoverResponseMeta` gains optional `partial` and `publication`, and the new public
+  `MoversPublicationCoverage` type carries `partial`, `eligible`, `captured`, `omitted`,
+  nullable `reason` (`"outcome_capacity"` or `"failed_chunks"`), `pastCloseExcluded`,
+  `failedChunks`, `staleOmitted` and the optional `omittedByVenue`.
+
+### Changed
+
+- 2026-10-31: `SportsLaunchRecord` now carries coverage facts only (`launchedAt`,
+  `snapshotAt`, `venues`, `venueCount`, `servedPairs`); no sport had launched under the
+  earlier shape (card 585).
+
+- Type break: `MoverMarket["mover"]` is now the union
+  `ProbabilityDeltaMover | RelativeLandingMover`, told apart by `unit`
+  (`"probability_delta"` or `"relative_change"`). Callers that never pass `profile` still
+  receive only the probability-delta shape at runtime, but static type checkers now see the
+  union, so narrow on `unit` before reading relative fields.
+
+## 1.0.0b10 (2026-11-10, not published)
+
+Not published. Its changes ship in 1.0.0b11.
+
+## 1.0.0b9 (2026-10-06)
+
+### Added
+
+- `fetch_fixture_price_history` returns the recorded History envelope with public
+  `FixturePriceHistory*` and `SportsPriceHistoryResponse` types, gated by sports/history switches.
+- `router.fetch_arbitrage` accepts USD `stake`, validates cents and limits, and sends two decimals;
+  public `ArbitrageStake*` types describe allocations, gated by the stake switch.
+- `UnifiedMarket.eventImage` types the nullable parent-event artwork already available on the wire.
+- `MarketOutcome.image` types optional venue outcome art, and `ImageSource` names provenance.
+- The matched-pair methods (`fetch_market_matches`, `fetch_matches`, `fetch_matched_markets`,
+  `fetch_matched_prices`) take `pairVenues` in their params, as a string or a list sent as one
+  comma-separated value: both legs must be on the listed venues, at least two venues, browse only.
+- `(page.meta or {}).get("pairVenues")` lists the venues the server applied to a matched-pair page; a
+  missing echo means the filter was not applied.
+- `fetch_markets`, `fetch_events`, their aliases and `iterate_markets` take `closeAfter` and
+  `closeBefore` as str, int (epoch milliseconds), a timezone-aware datetime (a naive datetime raises
+  ValueError before any request) or date; for events, the bounds filter member markets before grouping,
+  and `FetchEventsParams` is exported. A page from a server that ignored the bounds raises
+  `PredictefyError` code `CLOSE_BOUNDS_IGNORED`.
+- Markets and events carry `volume24hUsd`, `volume24hUnit`, `volume24hAsOf` and `priceChangeAsOf`:
+  the 24-hour volume in USD where the venue reports dollars (None otherwise), the native unit of
+  `volume24h`, and the time each figure was computed.
+
+### Changed
+
+- Type break: `UnifiedMarket` gains required nullable `imageResolved` and `imageSource` keys; hand-built
+  dicts checked by mypy or pyright must add both.
+- A `pairVenues` entry the deployment does not serve now answers 400 naming it, instead of an empty or
+  narrowed page; an accepted filter is echoed as `meta.pairVenues`.
+- Hosted data API can gzip with `Accept-Encoding: gzip` when enabled; SDK decoding is automatic.
+  Page responses are otherwise unchanged.
+
+### Docs
+
+- Expanded discrepancy-leg documentation names the resolved picture pair and optional
+  `volume24hSource`, with tests checking keys and nullability against OpenAPI.
+
+## 1.0.0b8 — 2026-09-29
+
+Sports is live from 2026-09-29. The `ROUTE_NOT_FOUND` handling stays for deployments with it
+switched off; the sports docstrings and README now say so instead of describing a dark launch.
+
+### Added
+
+- Sports reads: `fetch_sports_facets`, `fetch_sports_screen`, `fetch_sports_competitions`,
+  `fetch_sports_teams`, `fetch_sports_fixtures`, `fetch_sports_fixture`, and
+  `compare_fixture_prices`, with public Python 3.10-compatible wire types and keyword-only
+  filters after the positional fixture id. Lists retain `.meta`, paged lists retain `.page`
+  and `.next_cursor` (`None` on the last page), and facets and fixture detail keep the full
+  envelope. Dark calls preserve `NotFoundError` code `ROUTE_NOT_FOUND` without retrying or
+  fabricating empty results and are not charged; the screen has a second switch. This is
+  a price comparison using Predictefy's own fair, edge, and hold definitions. No server change
+  or Python CLI sports command.
+- Sends a User-Agent of the form `predictefy-<name>/<version>`.
+
+### Docs
+
+- README: the conditional-order and paper-order caps no longer list the retired Scale plan.
+
+## 1.0.0b7 — 2026-09-18
+
+### Added
+
+- `client.fetch_discrepancy_history(...)` — the persisted trail behind the live discrepancy list
+  (`GET /v1/discrepancies/history`), newest first. Keyword-only filters like
+  `fetch_discrepancies`; OFFSET-paged, so it is walked with `.page["hasMore"]` and a growing
+  `offset`, and a span over 90 days is refused rather than clamped.
+- `client.fetch_book_events(...)` — the order-book capture tape for one outcome
+  (`GET /v1/history/books/events`), `gap` rows included. `since` and `until` are both required;
+  the route names its cursor `meta["cursor"]`, which is lifted onto `.next_cursor` so it pages
+  like every other verb.
+- `client.fetch_usage(...)` — this account's credit balance, period totals and one page of its
+  credit ledger (`GET /v1/usage`). Only the ledger is paged, so the route's page hints are lifted
+  onto the returned snapshot as `hasMore` and `nextCursor`.
+
+### Docs
+
+- README gains paper trading, conditional orders (TP/SL), history replay and backtesting sections
+  mirroring the public guides.
+- Source comments no longer describe paper trading and conditional orders as a dark beta: both
+  have been live by plan since 2026-09-11, so `403 PLAN_REQUIRED` is the plan refusal and a 404
+  now means the operator kill-switch alone.
+
+## 1.0.0b6 — 2026-09-16
+
+### Added
+
+- `client.webhooks.rotate(endpoint_id)` rotates an endpoint's signing secret and returns the new
+  secret once, with `rotatedAt`.
+
+### Fixed
+
+- The server's `retryable` flag is authoritative on 429: an envelope carrying `retryable: false`
+  is raised at once (as `RateLimitError` for the rate-limit codes; code-first mapping still
+  applies) with `retryable` `False` — no backoff, no second request,
+  with or without `retry_on_429`, on the buffered and the streamed (NDJSON) routes alike — and a
+  missing flag keeps the retry-once default.
+
+### Changed
+
+- The API key is redacted from every error field (`message`, `exchange`, and `code`, which is
+  dropped rather than rewritten when it contains the key so the code-first mapping cannot be
+  steered by a secret); non-string diagnostic fields are dropped instead of copied; a
+  transport failure no longer chains the raw driver exception into the traceback.
+- `FeatureDisabledError` (a 503 carrying a dark-feature code) keeps the server-declared
+  `retryable` flag instead of forcing `True`.
+
+## 1.0.0b5 — 2026-09-15
+
+### Added
+
+- `predictefy.backtest`: a replay feed over `GET /v1/history/replay`, Fill Model v1 with fee ports,
+  and an event-driven engine; the engine is causal (no look-ahead), prices fees into cash,
+  keys replay identity per venue and keeps time order.
+- Paper trading methods, priced per order with one fee seam shared with the hosted engine; the
+  shared fill model keeps the first-occurrence rule for duplicate price levels,
+  never overflows, and floors participation capacity.
+- Conditional orders (take-profit / stop-loss): arm, list, cancel, report and the client-fire loop
+  with typed triggers and a strict replay footer.
+- Cross-venue rows carry the match score fields (`matchScore`, `matchBand`, `matchDifferences`)
+  and the qualification check its `differenceKinds` / `matchDeductions`.
+
+### Fixed
+
+- History replay sends the `marketId` selector the API expects, keeps the legacy client protocol,
+  and documents both `marketId` errors.
+
+## 1.0.0b4 — 2026-09-04
+
+### Changed
+
+- `EXCHANGES` follows the documented `Exchange` enum again: Smarkets went dark on 2026-09-02 (the
+  hosted API answers 404 `EXCHANGE_NOT_AVAILABLE`) and left the enum, so the tuple now lists the 16
+  available venues. `client.smarkets` remains as an accessor for source compatibility.
+
+### Docs
+
+- README truth pass from the launch audit: the venue count reads 16 available venues with Smarkets
+  noted as implemented-but-dark, every example resolves an `outcomeId` from the venue catalog
+  before books, tape, or candles (venue-native tickers are not resolved for you), and examples
+  that did not run as written were removed. The PyPI long description is this README, so the
+  fixes reach the registry page with this release.
+
+## 1.0.0b3 — 2026-09-02
+
+### Added
+
+- The synchronous client reaches full 23/23 router REST parity with match discovery,
+  indicative price comparisons, hedges, verified relationships, caller-supplied
+  filters, and the complete typed parameter surface.
+- `qualify_discrepancy` exposes the fail-closed eight-check live qualification
+  evidence for a stored discrepancy.
+- `MarketOutcome` carries all eight price-change windows and tape coverage metadata,
+  and market filters accept every window.
+- Discrepancy lists accept market expansion and the ten-row live cap, while list and
+  qualification responses expose timing metadata.
+
+### Changed
+
+- The package documentation now states that WebSocket streaming is TypeScript-only
+  and names the synchronous polling alternatives.
+
+## 1.0.0b2 — 2026-08-17
+
+### Added
+
+- Execution, funding, bridge and catalog operation coverage. The client accepts
+  pre-signed artifacts only: it never holds or uses a private key.
+
+### Changed
+
+- `data.predictefy.com` and `exec.predictefy.com` are the canonical hosts. The Railway
+  origins stay supported.
+
+### Fixed
+
+- `__version__` reads installed distribution metadata, so it can no longer drift from
+  `pyproject.toml`. The published 1.0.0b1 wheel self-reported `0.1.0`; this is the
+  first release carrying the fix.
+- Venue-state docstrings corrected: pascal, xo and pred are no longer described as
+  data-only venues with no trading lane. Pascal's hosted lane is armed for build,
+  submit and cancel; xo and predictstreet for build and submit; pred stays darked
+  after the venue refused platform-key submits.
+- `fetch_webhooks` reads the documented array, and OHLCV and order-book responses keep
+  their provenance envelopes.
+
+### Removed
+
+- SuiBets and Baozi left every live surface.
+
+## 1.0.0b1 — 2026-08-10
+
+First real publish to PyPI. See `docs/DEPLOYMENT.md` §6.2.83 for the release record.

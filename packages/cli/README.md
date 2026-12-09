@@ -1,0 +1,901 @@
+# @predictefy/cli
+
+Official terminal and AI-agent client for the Predictefy unified prediction-market API. It is a thin wrapper over `@predictefy/sdk`: use the same command shape for every venue and change `--venue <slug>`.
+
+Published on npm, on the `1.0.0-beta` line — check with `npm view @predictefy/cli version` for the exact current version. Pin an exact version rather than tracking `latest`; the version in this repo can run ahead of the registry between publishes.
+
+## Using an LLM or building an agent?
+
+Predictefy provides an MCP server exposing **56 default tools**: **47 read, intelligence, and platform
+tools** across **16 served prediction-market venues** (tracking indicative price discrepancies), plus
+**9 paper tools**. Opting into **10 guardrailed execution tools** gives **66 tools** in total.
+Connect chat clients with `npx -y @predictefy/mcp` using a free
+API key from [portal.predictefy.com/keys](https://portal.predictefy.com/keys). Alternatively, paste
+`https://docs.predictefy.com/llms.txt` into your LLM for instant context. To build autonomous agents
+using the CLI or SDKs, visit the [AI agents guide](https://docs.predictefy.com/guides/agents/).
+
+## Install
+
+From this workspace:
+
+```bash
+pnpm install
+pnpm --filter @predictefy/cli... build
+pnpm --filter @predictefy/cli exec predictefy --help
+```
+
+From npm:
+
+```bash
+npx @predictefy/cli@<version> status
+```
+
+Or install the `predictefy` binary globally:
+
+```bash
+npm install --global @predictefy/cli
+```
+
+Node `>=20.19 <21 || >=22.12` is required. The Predictefy workspace standard is Node 22.
+
+## Authentication
+
+Set an API key in the environment:
+
+```bash
+export PREDICTEFY_API_KEY='pk_...'
+predictefy whoami
+```
+
+Or initialize `~/.predictefy/config.toml`:
+
+```bash
+predictefy config init
+```
+
+Set `PREDICTEFY_HOME` to move the Predictefy config directory. The CLI reads `$PREDICTEFY_HOME/config.toml` when it is set. Environment authentication takes precedence over the config file.
+
+API keys are never accepted as command arguments. `config show` always redacts the stored key:
+
+```bash
+predictefy config show
+```
+
+`status` is public and keyless. Other remote commands use the configured key.
+
+## Output and exit codes
+
+The default output is a compact table or a short set of labeled lines:
+
+```bash
+predictefy markets search "central bank" --venue router --limit 5
+```
+
+For a command backed by one API request, `--json` writes the API response bytes unchanged. It does not rewrap, rename, or pretty-print fields:
+
+```bash
+predictefy markets search "central bank" --venue router --limit 5 --json
+```
+
+The machine contract is the API envelope itself:
+
+```json
+{ "success": true, "data": [] }
+```
+
+An API error envelope is written to stdout unchanged and exits 1:
+
+```json
+{ "success": false, "error": { "code": "NOT_SUPPORTED", "message": "...", "retryable": false } }
+```
+
+`status` is the API's documented raw-JSON exception. `webhooks listen --json` is the streaming exception and writes one delivery object per line (NDJSON). Composite, local, and streaming commands (`venues`, `doctor`, `config`, `skill`, and `watch`) reject `--json` because there is no single API envelope to pass through honestly. `watch` has its own machine mode, `--raw`.
+
+- Exit 0: success.
+- Exit 1: API, transport, config, or doctor-check failure.
+- Exit 2: command usage error.
+
+Errors use stderr, except an API envelope requested with `--json`, which uses stdout.
+
+## Commands
+
+All venue-aware commands accept `--venue <slug>`. The default is `router`. There are no per-venue command namespaces.
+
+The venue-scoped verbs require an explicit `--venue` and exit 2 without one: every `accounts` and
+`trade` verb, `funding requirements` and `funding steps`, every `exec` verb except `exec venues`,
+and the market-scoped `watch` verbs. The `router` default is a catalog aggregate, not an account
+and not an execution route, so there is nothing honest for it to address.
+
+List verbs page with `--limit` plus either `--offset` or `--cursor`, depending on which pagination
+the route serves. `predictefy <command> --help` lists the exact options a command accepts.
+
+### Platform and capabilities
+
+Show the public service snapshot:
+
+```bash
+predictefy status
+```
+
+Prove the configured key works:
+
+```bash
+predictefy whoami
+```
+
+The current API does not expose identity, scopes, plan, or credits through an SDK call. `whoami` says so and uses an authenticated capability request as its proof.
+
+List SDK venues with summaries derived from each venue's honest `has` map:
+
+```bash
+predictefy venues
+```
+
+Fetch source-qualified venue metrics. The server returns `NOT_SUPPORTED` with exit 1 while the hosted service has it switched off:
+
+```bash
+predictefy venues metrics --venue polymarket
+```
+
+Run the sequenced connectivity, key, and catalog checks:
+
+```bash
+predictefy doctor
+```
+
+### Markets and events
+
+Search markets:
+
+```bash
+predictefy markets search "US election" --venue router --search-in both --mode lexical --status active --sort volume --limit 10 --offset 0
+```
+
+`--search-in` accepts `title`, `description`, or `both`. `--mode` accepts `lexical`, `semantic`, or `hybrid`; semantic and hybrid remain subject to server capability flags.
+
+Screen markets across venues with the eight price-change windows:
+
+```bash
+predictefy markets screen "central bank" --venue router --limit 5
+predictefy screen "central bank" --venue router --limit 5  # top-level alias
+```
+
+`markets screen` and the top-level `screen` alias run the same cross-venue screener. They accept the search, status, sort, category/tag, pagination, and venue options shown by `--help`.
+
+Get one venue market:
+
+```bash
+predictefy markets get 0xabc --venue polymarket
+```
+
+List markets:
+
+```bash
+predictefy markets list --venue kalshi --status active --sort liquidity --limit 20
+```
+
+Run `predictefy markets list --help` for the full `--sort` list, including `totalVolume`,
+`closeDate`, and `priceChange24h`.
+
+Page markets with a cursor instead of an offset.
+
+Market cursors capture membership and order at cursor creation.
+SQL pages serve fresh row contents in that order.
+Deleted rows consume their captured positions.
+Inserts, sort changes, and status updates cannot change the walk.
+SQL market walks capture at most 5,000 row IDs.
+Semantic and hybrid walks cover at most 5,000 results.
+Lexical SQL walks report the full matching total when counted; `total` is `null` if counting times out.
+Hot-catalog walks retain their snapshot and its capture time.
+Market cursors have a fixed TTL (time to live) from page one, subject to view retention limits.
+SQL views live in the serving process; another reads host returns the documented cursor expiry error.
+Restart from page one if the view expires or is evicted, or if the cursor reaches another reads host.
+Timestamp-only market cursors minted before frozen views expire.
+
+```bash
+predictefy markets page --venue router --limit 100
+predictefy markets page --venue router --limit 100 --cursor <cursor>
+```
+
+Read the canonical taxonomy and one venue's capability map:
+
+```bash
+predictefy markets categories
+predictefy markets tags --category politics
+predictefy markets has --venue kalshi
+```
+
+Fetch many order books in one batch:
+
+```bash
+predictefy markets orderbooks <outcomeId> <outcomeId> --venue polymarket
+```
+
+Price a walk across one order book. This is a stateless VWAP estimate of what a fill of that size
+would average; it places and prepares nothing. `--side` and `--size` are required:
+
+```bash
+predictefy markets execution-price <outcomeId> --side buy --size 250 --venue polymarket
+predictefy markets execution-price <outcomeId> --side buy --size 250 --detailed
+```
+
+Filter a market array server-side. The positional argument is the criteria JSON and `--markets` is
+the JSON array to filter; both are required:
+
+```bash
+predictefy markets filter '<criteriaJson>' --markets '<marketsJson>'
+```
+
+List events:
+
+```bash
+predictefy events --venue router --status active --sort volume --limit 20
+```
+
+`events --sort` accepts `volume`, `totalVolume`, `newest`, `liquidity`, or `closeDate`.
+
+Get one event, page events, read venue-native event metadata, and list series:
+
+```bash
+predictefy events get <eventId> --venue polymarket
+predictefy events page --venue router --limit 100 --cursor <cursor>
+predictefy events metadata <eventId> --venue kalshi
+predictefy events series --venue kalshi --limit 20
+```
+
+Filter an event array server-side, with the same two-part shape as `markets filter`:
+
+```bash
+predictefy events filter '<criteriaJson>' --events '<eventsJson>'
+```
+
+### Close-date bounds and echoes
+
+**2026-10-10, next client release.** Market list, search, screen, and page commands,
+plus `events` and `events page`, accept exclusive `--close-after` and `--close-before` bounds.
+Use epoch milliseconds, `YYYY-MM-DD` (UTC midnight), or RFC 3339 with `Z` or a
+`+HH:MM`/`-HH:MM` offset. `events series` rejects these bounds.
+
+```bash
+predictefy markets list --close-after 2026-10-05 --close-before 2026-10-07 --json
+predictefy events page --close-after 2026-10-05 --limit 20 --json
+```
+
+2026-10-11 (API close-bound echo, round 8): The close-bound echoes sit in page `meta`
+beside `meta.asOf` and `meta.provenance`.
+Each is present exactly when its matching query parameter was supplied and accepted. Each
+echo is the parsed bound applied by the server, normalized to UTC ISO with millisecond precision:
+`2026-10-05` becomes `2026-10-05T00:00:00.000Z`. Unsupplied bounds add no echo.
+First, continuation, and empty pages follow this rule; equal bounds return an empty page with
+both echoes. Repeat the original bounds when passing a cursor.
+
+2026-10-11 (API close-bound echo, round 8): The TypeScript client refuses pages with missing
+or different requested echoes, or echoes for unsent bounds, with non-retryable `CLOSE_BOUNDS_IGNORED`.
+The CLI inherits the SDK guard. Missing, null, non-string, misplaced, or mismatched echoes
+raise an SDK `PredictefyError` with code `CLOSE_BOUNDS_IGNORED`, status `0`, and `retryable: false`.
+The error message names `meta.closeAfter` or `meta.closeBefore`.
+The command exits `1`; even `--json` prints the error instead of the rejected page. Existing row
+checks remain active. Older servers omit echoes, so bounded calls refuse their pages;
+commands without bounds remain compatible.
+
+The server ships and rolls first. Clients requiring echoes publish with the next SDK release
+in a separate PR stacked on the server PR.
+
+### Live and historical market data
+
+Fetch an order book:
+
+```bash
+predictefy orderbook outcome-token-id --venue polymarket --limit 20
+```
+
+Fetch recent trades:
+
+```bash
+predictefy trades outcome-token-id --venue polymarket --limit 20
+```
+
+Fetch candles:
+
+```bash
+predictefy candles outcome-token-id --venue polymarket --timeframe 1h --limit 100
+```
+
+These three SDK verbs are outcome-keyed. The positional argument keeps the owner-approved `<marketId>` CLI spelling, but callers must supply the venue's outcome/CLOB token identifier used by `fetchOrderBook`, `fetchTrades`, and `fetchOHLCV`.
+
+### Data feeds
+
+Data Feeds are reference-price sources, not prediction-market venues, so they take a feed id and a
+symbol rather than `--venue`:
+
+```bash
+predictefy feeds list
+predictefy feeds markets <feed>
+predictefy feeds ticker <feed> <symbol>
+predictefy feeds tickers <feed> --symbols <symbol>,<symbol>
+predictefy feeds candles <feed> <symbol> --timeframe 1h --since <epochMs> --limit 100
+predictefy feeds orderbook <feed> --symbol <symbol>
+```
+
+Read the oracle side and the stored price history:
+
+```bash
+predictefy feeds oracle-round <feed> <pair>
+predictefy feeds oracle-history <feed> <pair> --limit 20
+predictefy feeds history <feed> <symbol> --from <epochSeconds> --until <epochSeconds> --max-size 500 --order asc
+```
+
+`feeds history --order` accepts `asc` or `desc`. `feeds orderbook` is kept visible rather than
+hidden: a reference feed publishes prices, not depth, so it answers `NOT_SUPPORTED` with exit 1.
+Use `predictefy orderbook` for prediction-market depth.
+
+### Cross-venue intelligence
+
+List clusters with the short form:
+
+```bash
+predictefy clusters --sort similarity --limit 20
+```
+
+List clusters explicitly:
+
+```bash
+predictefy clusters list --has-discrepancy --limit 20
+```
+
+Get one cluster:
+
+```bash
+predictefy clusters get cluster-id
+```
+
+Browse matched MARKET clusters and matched EVENT clusters with the narrower filters:
+
+```bash
+predictefy clusters markets --query "central bank" --relation identity --min-similarity 0.9 --limit 20
+predictefy clusters markets --venues polymarket,kalshi --min-venues 2 --has-discrepancy --limit 20
+predictefy clusters markets --market-id polymarket:0xabc
+predictefy clusters events --category politics --exclude-venues limitless --limit 20
+predictefy clusters events --event-id polymarket:<eventId>
+```
+
+`--relation` accepts `identity`, `subset`, or `superset`. `--market-id` and `--event-id` take the
+canonical `{venue}:{id}` anchor spelling.
+
+**2026-10-10.** Root venue selection follows these rules:
+
+- `clusters markets` and `clusters events` forward a concrete root `--venue` as `venues`, keeping
+  router routes. Matching `--venues` selections are allowed; conflicting selections exit `2`.
+- `clusters`, `clusters list`, `clusters get`, and `events filter` reject a concrete root
+  `--venue`. Default or explicit `router` keeps their existing behavior.
+- These unsupported or conflicting selections fail before the CLI constructs a client.
+
+```bash
+predictefy --venue kalshi clusters markets --limit 20
+predictefy clusters events --venue kalshi --venues kalshi
+```
+
+The following commands are refused with exit `2`:
+
+```bash
+predictefy --venue kalshi clusters markets --venues polymarket
+predictefy --venue kalshi clusters list
+predictefy --venue kalshi events filter '{}' --events '[]'
+```
+
+Show indicative price discrepancies:
+
+```bash
+predictefy discrepancies --live --limit 20
+```
+
+Run the fail-closed qualification checks that turn one indicative discrepancy into an executable
+claim. `--size` is the required USDC size to walk:
+
+```bash
+predictefy discrepancies qualify <clusterId> --size 100
+predictefy discrepancies qualify <clusterId> --size 100 --venues polymarket,kalshi
+```
+
+`discrepancies qualify` accepts its required `--size` and optional `--venues`. It rejects
+inherited `--limit`, `--offset`, `--category`, and `--live`, whether supplied before or after
+`qualify`. A concrete root `--venue` is also unsupported; use `--venues` for the venue allowlist.
+These flags fail with exit `2` before client construction. For example, this command is refused:
+
+```bash
+predictefy discrepancies qualify cluster-1 --size 100 --live
+```
+
+Assess executable arbitrage through the router:
+
+```bash
+predictefy arbitrage --venue router --contracts 100 --stake 100 --executable-only --limit 20
+```
+
+Use `--venue <slug>` to keep assessments with a leg on that venue. Use `--json` to read
+`nextCursor`, then pass it as `--cursor <token>` with the same filters to continue paging.
+
+`--stake 100` adds the server's USD budget allocation (or an unavailable reason); with `--stake`, `--limit` cannot exceed 100.
+
+Discrepancies are indicative. The arbitrage endpoint applies the server's live asks, open-market, depth, fee/gas, and resolution-equivalence checks; the CLI does not weaken or recreate those gates.
+
+### Cross-venue matches
+
+The `matches` family is the pair-shaped view of the same matching work: one market against its
+counterparts on other venues.
+
+```bash
+predictefy matches list --market-id polymarket:0xabc --limit 20
+predictefy matches browse --category politics --min-similarity 0.9 --limit 20
+predictefy matches markets --min-difference 0.05 --sort priceDifference --limit 20
+predictefy matches prices --query "central bank" --limit 20
+```
+
+Anchor the comparison, hedge, and related verbs on one market with `--market-id` or `--slug`:
+
+```bash
+predictefy matches compare --market-id polymarket:0xabc --live --limit 20
+predictefy matches hedges --market-id polymarket:0xabc --limit 20
+predictefy matches related --slug <marketSlug> --limit 20
+predictefy matches events --event-id polymarket:<eventId> --limit 20
+```
+
+`--sort` accepts `priceDifference` or `similarity`. Price gaps reported here are indicative, and
+hedge and related rows are candidates, not instructions.
+
+### Sports odds screen (live since 2026-09-29)
+
+The sports catalog and price comparison commands are live and metered. For these commands,
+`ROUTE_NOT_FOUND` means the sports surface is not switched on for this deployment; the call
+was not charged. `sports screen`
+has a second switch, so the catalog can answer while the screen is still off. Human errors
+include this hint; `--json` preserves the raw API envelope. Missing fixtures and blocks keep
+their distinct errors. No unavailable response is retried, cached, or turned into an empty list.
+
+```bash
+predictefy sports launches
+predictefy sports facets --sport soccer --competition <competitionId>
+predictefy sports competitions --sport soccer
+predictefy sports teams ars --sport soccer --competition <competitionId>
+predictefy sports fixtures --competition <competitionId> --venue kalshi --status live,scheduled
+predictefy sports fixture <fixtureId>
+predictefy sports screen --competition <competitionId> --market-type match_result --limit 5
+predictefy sports screen --market-type spread --line-team team2 --line -2.5 --venues polymarket,kalshi
+predictefy sports compare <fixtureId> --market-type team_total --line-team team1
+predictefy sports history <fixtureId> --interval 1h
+```
+
+`predictefy sports launches` is included in the published `@predictefy/cli` package.
+
+`sports launches` prints one line per sport: the sport, `launched` or `preview`, the venue
+count and the launch date. Each launched sport lists its venues and its served pairs with the
+audited launch snapshot date, so a count is never read as a live total. When a venue's `joinedAt`
+differs from `launchedAt`, a `Joined later:` line lists comma-separated `venue=joinedAt` entries
+using the full timestamps. The line is omitted when no venue joined later. Use `--json` for the
+raw envelope, including the soccer settlement disclosure. `launchStatus` is a label, not a
+filter: preview sports are served too.
+
+History is off by default on the hosted service and reads best-ask prices from History with 90-day sample retention.
+
+Only `sports fixtures` accepts the global `--venue`. Screen and compare take `--venues`,
+`--avg-venues`, and `--avg-weights polymarket:2,kalshi:1`; history takes `--venues` and `--line`
+without averaging options. Other sports commands take no venue.
+Screen accepts `--sort kickoff|edge` and `--line`; compare returns all lines and has no `--line`.
+Screen and fixtures accept `--team <id>`, `--from`, `--to`, `--status`, `--limit`, and `--cursor`.
+Statuses are `scheduled`, `live`, `final`, `postponed`, or `cancelled`. Windows accept dates or
+ISO instants with seconds and an offset. Follow `Next page: --cursor <c>` to continue.
+
+Human tables show the server's American and decimal prices, with an explicit plus sign for
+positive American odds. Best uses net prices when fees are known, or gross prices labelled
+`(gross; fee unknown)`. Missing prices stay absent. `avg`, `fair`, `edge`, and `hold` are
+Predictefy's own calculations: fair is the no-vig average and edge is fair / best minus 1,
+which may be negative. The screen is a price comparison, not an arbitrage claim. `DEGRADED`
+warns that some prices come from the last good snapshot; inspect cell stale flags with `--json`.
+`final` means our keyed markets closed, not a settlement claim.
+
+### Trader Intelligence
+
+Show the cross-venue score leaderboard:
+
+```bash
+predictefy traders leaderboard --window all --limit 20
+```
+
+Pass a venue for its native leaderboard:
+
+```bash
+predictefy traders leaderboard --venue polymarket --window month --limit 20
+```
+
+Fetch one venue wallet profile:
+
+```bash
+predictefy traders wallet 0xabc --venue polymarket
+```
+
+Show the smart-money feed, optionally narrowed to one venue:
+
+```bash
+predictefy traders smart-money --venue kalshi --limit 20
+```
+
+List the attributed trade tape and the current holders for one market:
+
+```bash
+predictefy traders market-trades <marketId> --venue polymarket --limit 50
+predictefy traders market-trades <marketId> --venue polymarket --cursor <cursor>
+predictefy traders holders <marketId> --venue polymarket --limit 50
+```
+
+List one wallet's trades:
+
+```bash
+predictefy traders wallet-trades <address> --venue polymarket --limit 50
+```
+
+Trader identity is capability-qualified per venue. An unsupported venue and verb combination
+returns the server's honest error with exit 1. Scores are informational signals, not advice.
+
+### Portfolio
+
+Fetch a public-address portfolio across selected venues:
+
+```bash
+predictefy portfolio 0xabc --venues polymarket,limitless,opinion
+```
+
+The server returns its honest error envelope with exit 1 while the hosted service has the portfolio feature switched off.
+
+### Accounts
+
+The six hosted account reads. Every verb addresses one account on one venue, so each one requires
+an explicit `--venue`:
+
+```bash
+predictefy accounts capabilities --venue hyperliquid
+predictefy accounts snapshot <accountId> --venue hyperliquid
+predictefy accounts balances <accountId> --venue hyperliquid --limit 50
+predictefy accounts positions <accountId> --venue hyperliquid --limit 50
+predictefy accounts open-orders <accountId> --venue hyperliquid --limit 50
+predictefy accounts fills <accountId> --venue hyperliquid --cursor <cursor>
+```
+
+Start with `accounts capabilities`: it reports which of these resources the venue actually serves.
+
+### Funding and bridging
+
+Read what a venue needs before it can be funded, and build the ordered funding steps. Step bodies
+are venue-shaped, so `--field <key=value>` is repeatable and the server stays authoritative over
+which keys apply. Both verbs require an explicit `--venue`:
+
+```bash
+predictefy funding requirements --venue polymarket
+predictefy funding steps --venue polymarket --owner 0xabc --target-amount 250
+predictefy funding steps --venue hyperliquid --owner 0xabc --field <key>=<value>
+```
+
+Plan a withdraw-bridge-approve route between two venues. This verb names both venues itself, so it
+takes `--from-venue` and `--to-venue` rather than `--venue`:
+
+```bash
+predictefy funding transfer-plan --from-venue polymarket --to-venue hyperliquid --amount 250 --owner 0xabc
+predictefy funding transfer-plan --from-venue polymarket --to-venue hyperliquid --amount 250 --owner 0xabc --exchange <name> --slippage 0.01
+```
+
+Quote and open a cross-chain bridge session, then report the payment hash once you have broadcast
+it yourself:
+
+```bash
+predictefy bridge quote --from-chain 8453 --from-token USDC --from-amount 250000000 --from-address 0xabc --to-venue hyperliquid
+predictefy bridge session create --from-chain 8453 --from-token USDC --from-amount 250000000 --from-address 0xabc --to-venue hyperliquid --payment-currency <caip19>
+predictefy bridge session get <sessionId>
+predictefy bridge session payment <sessionId> --tx-hash 0xdef
+predictefy bridge status --tx-hash 0xdef --from-chain 8453 --to-chain 42161
+```
+
+`bridge quote` also accepts `--to-chain`, `--to-token`, `--to-address`, and `--slippage`.
+
+Every artifact these commands return is unsigned. The CLI prints it; you sign and broadcast it
+yourself. Nothing in this family signs or sends a transaction.
+
+### Billing
+
+```bash
+predictefy billing checkout --pack <id>
+predictefy billing subscribe --plan <id>
+predictefy billing portal
+```
+
+Each command prints a hosted Stripe URL for you to open. The CLI never collects card or payment
+data. Stripe's own webhook operation is deliberately absent: Stripe calls it, a client never does.
+
+### Direct data access
+
+```bash
+predictefy sql "select venue, count(*) from markets group by venue"
+predictefy mappings polymarket:0xabc kalshi:KXFED-26MAR-T4.00
+```
+
+`sql` runs one read-only statement and requires an API key with the `sql` scope. The scope is
+enforced by the server, not by the CLI: a key without it gets the server's authorization error with
+exit 1. Rows print as a table keyed by the server's own field order, and a server-truncated result
+says so. `mappings` resolves one or more `venue:marketId` pairs to their canonical
+`marketPk`/`clusterId`/`status`.
+
+### Webhooks
+
+Create, inspect, and delete account-owned endpoints:
+
+```bash
+predictefy webhooks create --url https://hooks.example.com/predictefy --events ingest.run.completed,execution.status.changed
+predictefy webhooks list
+predictefy webhooks delete <id>
+```
+
+Listen to an existing endpoint by polling recent deliveries every two seconds:
+
+```bash
+predictefy webhooks listen --endpoint <id>
+```
+
+Without `--endpoint`, `listen` creates a temporary endpoint at the clearly non-routable
+`https://predictefy-cli-listen.invalid/temporary`, subscribes to `--events` (or all three v1
+events), polls until `SIGINT`, and deletes the endpoint on exit. Cleanup is best-effort; a failed
+delete prints the endpoint id and a manual cleanup reminder.
+
+Forward payloads to a local development server:
+
+```bash
+predictefy webhooks listen --endpoint <id> --forward http://localhost:3000/hooks
+```
+
+Forwarding accepts only `localhost`, `127.0.0.1`, or `::1`. It POSTs the delivery payload with
+`X-Predictefy-Event` and rejects HTTP redirects. The listener reports forward failures on stderr
+and keeps polling. Use `--interval <seconds>` to change the polling interval. Human output is one
+line per delivery. `--json` emits the delivery object verbatim as one NDJSON line, not an API
+envelope.
+
+### Streaming
+
+`watch` opens a hosted WebSocket, prints frames until Ctrl-C, then unsubscribes and closes the
+socket:
+
+```bash
+predictefy watch orderbook <marketId> --venue polymarket
+predictefy watch trades <marketId> --venue polymarket
+predictefy watch price <marketId> --venue rain --market-address 0xabc
+predictefy watch feed-ticker <feed> <symbol>
+predictefy watch arbitrage
+```
+
+`watch orderbook`, `watch trades`, and `watch price` each address one market on one venue and
+require an explicit `--venue`. `watch price` also requires `--market-address`, the on-chain market
+contract address.
+
+Human output is one compact line per frame. `--raw` emits one JSON frame per line (NDJSON) instead,
+which is the form to pipe into another process:
+
+```bash
+predictefy watch orderbook <marketId> --venue polymarket --raw
+```
+
+`watch` rejects `--json`, because a stream has no single API envelope to pass through.
+
+`watch arbitrage` needs a plan entitling the `arbitrage` feature. The entitlement is re-checked
+while the socket is open, so a denial, or a mid-stream revocation, arrives as a
+`PLAN_UPGRADE_REQUIRED` error frame on a socket that stays open. The CLI prints those error frames
+to stderr rather than exiting silently, so a revoked stream never looks like a quiet market. Every
+verb behaves the same way: a venue that does not serve a subscription answers `NOT_SUPPORTED` on an
+open socket, and that frame is printed too.
+
+Ctrl-C is the only clean ending. If the socket closes on its own, the CLI prints the close code and
+reason to stderr and exits non-zero, so a dead stream is never mistaken for a quiet one. The hosted
+stream requires an API key, so `watch` fails fast with a named error when none is configured,
+before opening a socket the server would immediately close.
+
+### Guarded trading
+
+Trading is not limited to a venue list in this CLI. Every trading verb first reads the server's
+execution venue registry (`GET /v1/exec/venues`) at runtime and allows exactly the venues whose row arms the
+requested verb. When a venue or verb is not armed, the CLI reports that refusal and names the venues
+that are armed, so the answer comes from the deployment rather than from a list baked into the
+client. Run `predictefy exec venues` to read that registry yourself.
+
+The three local gates are unchanged. None substitutes for another, and each covers a different
+set of verbs:
+
+1. `[trading] enabled = true` in `~/.predictefy/config.toml`, for `trade buy`, `trade sell`,
+   `trade submit`, `trade cancel`, and `trade modify`.
+2. `PREDICTEFY_EXEC_BASE_URL`, the isolated execution origin. It has no default, and every command
+   that talks to the execution service needs it, reads included: all of `exec *` and `trade status`.
+3. `PREDICTEFY_EVM_PRIVATE_KEY`, for `trade buy`, `trade sell`, `trade submit`, `trade cancel`, and `trade modify`,
+   **including an unsigned preview**. A preview is built for your account, so the CLI reads the key
+   to derive its address and puts that address in the build body; nothing is signed and nothing is
+   sent. `exec *` and `trade status` never read the key.
+
+```toml
+[trading]
+enabled = true
+```
+
+```bash
+export PREDICTEFY_EXEC_BASE_URL='https://execution.example.com'
+export PREDICTEFY_EVM_PRIVATE_KEY='0x...'
+```
+
+Never place a signing key in argv or `config.toml`. The key is environment-only, is never printed,
+and is never sent to Predictefy; the signer holds it in-process and only signatures leave. Every
+byte the CLI writes, including `--json` envelopes, passes through one redaction seam that removes
+the API key, the signing key, and any configured venue credential, matching case-insensitively and
+with or without a `0x` prefix.
+
+Signing routes on the venue **you** typed, never on the shape or the self-declared venue of the
+artifact the server returned; an artifact stamped for a different venue than `--venue` is refused
+by name. Before signing an EIP-712 envelope, the CLI matches it against that venue's pinned
+exchange domain (name, version, `chainId`, and a `verifyingContract` from the venue's known-exchange
+allowlist), the exact struct of its deployed exchange (field names, types, count and order, not just
+the struct name), and your own intent: the struct's signer field must be your signing address, and
+its side must be the buy or sell you asked for. Where the struct routes value or names a
+counterparty — `beneficiary` on XO, `taker` on Opinion, PredictStreet, and PRED — that field must be
+the zero address or your own account. Anything else, including a token `Permit` or any other
+valid-but-unrelated typed data, is refused naming the field that failed, with no signature bytes
+produced.
+
+Hyperliquid's native L1 path is pinned the same way. The signer canonicalizes the visible action,
+recomputes the official msgpack `connectionId` with its nonce and expiry, and binds the network
+source. It also requires the real `Exchange` domain and refuses actions outside `order`, `cancel`,
+`cancelByCloid`, and `modify`.
+
+A venue with no pinned envelope and no native path fails with a message naming what is supported,
+and nothing is signed or sent.
+
+**Always preview first.** The default builds and prints the unsigned artifact plus its notional and
+fee bounds. It signs nothing and submits nothing:
+
+```bash
+predictefy trade buy <marketId> YES <size> --venue <slug> --price <limitPrice>
+predictefy trade sell <marketId> NO <size> --venue <slug> --price <limitPrice> --preview
+```
+
+The CLI preserves long token IDs and IDs with leading zeros exactly as entered.
+
+The preview prints a canonical digest and its exact second-step command. After a human confirms
+the artifact, submit that persisted execution instead of rebuilding it:
+
+```bash
+predictefy trade submit <executionId> --venue <slug> --side buy \
+  --artifact-digest <digest-from-preview> --yes
+```
+
+`trade submit` reloads the named execution, recomputes its digest, and refuses before signing when
+it differs from `--artifact-digest`. Under `--json`, confirmation details go to stderr so stdout
+stays a clean API envelope. The old one-shot `trade buy|sell --yes` path no longer exists.
+
+**Read that artifact — it is your verification surface for the values the pins cannot cover.** The
+order amounts (`makerAmount`/`takerAmount`) and the outcome `tokenId` are NOT pinned. Amounts are
+each venue's own tick- and decimal-scaled derivation of price times size, and the token is resolved
+from your market through the venue's catalog, so the CLI cannot re-derive either without duplicating
+every venue's rounding rules, which would refuse legitimate orders. The honest consequence: an
+execution origin that has been compromised can put different values in the preview, so check the
+amounts and token. Once the exact digest is confirmed, any value swap changes the digest and is
+refused before signing.
+
+The `<marketId>` positional keeps the owner-approved CLI spelling but takes the venue's own outcome
+id. The outcome must be `YES` or `NO`, the size positive, and `--price` is required and lies in
+`(0, 1]`.
+
+`--tif` accepts `Alo`, `Ioc`, or `Gtc` and applies to `hyperliquid` only, the one builder that takes
+the field. It has no default: omit it and each venue applies its own. Passing it for another venue
+is refused locally, before any network call, because most builders reject the key outright and
+`pascal` rejects the value: its vocabulary is uppercase `GTC | GTT | IOC`, which this flag
+deliberately does not translate.
+
+`trade buy` and `trade sell` refuse `--venue polymarket_us` by name. The CLI derives one generic
+order body (`outcome`, `outcomeSide`, `isBuy`, `price`, `size`, `owner`) and the `polymarket_us`
+builder takes a different vocabulary entirely (`marketId`, `outcomeId`, `side`, `type`, `amount`),
+so every field would be rejected. Use the REST API or the SDK for `polymarket_us` orders; its other
+verbs are unaffected.
+
+Additive venue-shaped build fields go through `--field <key=value>`, which is repeatable. It is the
+escape hatch for request-body keys the server, not the CLI, is authoritative over. A value parses as
+JSON when it can, so numbers, booleans, and objects survive; anything else stays a literal string:
+
+```bash
+predictefy trade buy <marketId> YES <size> --venue <slug> --price <limitPrice> --field <key>=<value> --field <key>=<value>
+```
+
+`--field` is additive only. It cannot set `venue`, `owner`, `signer`, `funder`, `isBuy`, `side`,
+`price`, `size`, `outcome`, `outcomeSide`, `asset`, `targetAmount`, `dryRun`, or `idempotencyKey`:
+those come from the command's own arguments, `--venue`, its dedicated flags, and the signing key,
+and the safety gates already ran against them. Setting one would move the request to a different
+venue, account, side, price, or size than the one you typed, past the gate that checked it. Passing
+one is a usage error (exit 2) before any network call. The same rule covers `funding steps`.
+
+Modify, cancel, or inspect a stored execution:
+
+```bash
+predictefy trade modify <executionId> --venue hyperliquid --price <limitPrice>
+predictefy trade modify <executionId> --venue hyperliquid --size <size> --field <key>=<value>
+predictefy trade cancel <executionId> --venue hyperliquid
+predictefy trade status <executionId> --venue <slug>
+predictefy trade status <executionId> --venue <slug> --refresh
+```
+
+`trade modify` needs at least one of `--price`, `--size`, or `--field`, and uses the same additive
+`--field` escape hatch for venue-shaped modify bodies. Modify and cancel sign client-side and
+therefore require `PREDICTEFY_EVM_PRIVATE_KEY`; only Hyperliquid's cancel/modify artifact is
+signable by the local EVM key today, so both verbs refuse another venue by name before signing.
+`trade status` signs nothing, so it needs only `PREDICTEFY_EXEC_BASE_URL`; `--refresh` re-reads
+status from the venue using the venue credentials below.
+
+### Venue credentials
+
+Some execution routes require credentials the venue issued to you. Predictefy never holds them, so
+the CLI forwards them from your environment on the calls that need them: `trade submit` and
+`trade status --refresh`. They are accepted from the environment only,
+never from command arguments, where they would land in the process list, shell history, and CI
+logs:
+
+```bash
+export PREDICTEFY_VENUE_CRED_XO_API_KEY='...'
+export PREDICTEFY_VENUE_CRED_XO_API_SECRET='...'
+export PREDICTEFY_VENUE_CRED_XO_API_PASSPHRASE='...'
+```
+
+The name is `PREDICTEFY_VENUE_CRED_<VENUE>_<FIELD>`. `<VENUE>` is the venue slug upper-cased with
+separators removed, so `polymarket_us` becomes `POLYMARKETUS` and can never be confused with
+`POLYMARKET`. `<FIELD>` is the request field in `SCREAMING_SNAKE_CASE`, so `ACCESS_TOKEN` becomes
+`accessToken`. Any value set this way is redacted from CLI output like the other secrets.
+
+### Execution lifecycle
+
+The read-only view of the isolated execution service. Every verb except `exec venues` requires an
+explicit `--venue`:
+
+```bash
+predictefy exec venues
+predictefy exec orders --venue <slug> --status open --limit 50
+predictefy exec trades --venue <slug> --limit 50 --cursor <cursor>
+predictefy exec positions --venue <slug> --limit 50
+predictefy exec balance --venue <slug>
+```
+
+`exec venues` prints one row per venue the execution service arms, with its `build`, `submit`,
+`cancel`, `modify`, and `redeem` flags and the geo-restriction gate. Run it first when a trade is
+refused. `exec orders --status` accepts `open`, `closed`, or `all` and defaults to `open`.
+
+These verbs read; they never sign. They therefore take exactly one requirement,
+`PREDICTEFY_EXEC_BASE_URL`, because there is no other origin to read from, and neither the
+`[trading]` opt-in nor a signing key. `trade status` follows the same rule, so no read is gated more
+tightly than its neighbour.
+
+## Agent skill installation
+
+Install the cross-tool skill standard:
+
+```bash
+predictefy skill install --agents
+```
+
+Install for Claude Code:
+
+```bash
+predictefy skill install --claude
+```
+
+With neither target flag, the CLI uses `~/.claude/skills/predictefy-cli/` when `~/.claude` exists; otherwise it uses `~/.agents/skills/predictefy-cli/`. Pass both flags to install both targets.
+
+Preview target paths and the generated manifest without writing:
+
+```bash
+predictefy skill install --agents --read-only --dry-run
+```
+
+The manifest teaches the full command surface, the API-envelope and streaming NDJSON contracts, and this safe sequence:
+
+```bash
+predictefy doctor
+predictefy markets search "central bank" --venue router --json
+```
+
+`--read-only` records that posture in the manifest and forbids webhook mutations, temporary listeners, confirmed trades, and cancellation. Existing-endpoint listening remains read-only.

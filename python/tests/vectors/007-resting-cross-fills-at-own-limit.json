@@ -1,0 +1,48 @@
+{
+  "id": "007",
+  "rule": 2,
+  "name": "a resting order fills at its own limit when the quote crosses it",
+  "note": "The maker earns 0.50, not the crossing level's better 0.48 — v1 models no price improvement. Only the crossing level is taken; the ladder behind it is not swept. Note that `consumed` is keyed by the LEVEL price (0.48), not the fill price (0.50).",
+  "input": {
+    "venue": "sxbet",
+    "nowMs": 1757000001000,
+    "config": { "participationCap": 1 },
+    "order": { "side": "buy", "price": 0.5, "remaining": 100, "tif": "GTC", "resting": true },
+    "book": {
+      "tsRecv": 1757000000000,
+      "bids": [],
+      "asks": [
+        { "price": 0.48, "size": 60 },
+        { "price": 0.49, "size": 999 }
+      ]
+    }
+  },
+  "expected": {
+    "fills": [
+      {
+        "price": 0.5,
+        "size": 60,
+        "fee": 0,
+        "feeModel": "verified",
+        "liquidity": "maker",
+        "rule": "resting_cross",
+        "bookTs": 1757000000000
+      }
+    ],
+    "filledSize": 60,
+    "remaining": 40,
+    "disposition": "open",
+    "consumed": { "ask": [[0.48, 60]] },
+    "duplicateLevelsDropped": 0,
+    "orderFee": {
+      "perFillFee": 0,
+      "orderMinimum": 0,
+      "fixedFee": 0,
+      "orderLevelDue": false,
+      "total": 0,
+      "feeModel": "verified",
+      "denomination": "cash",
+      "evidence": "verified"
+    }
+  }
+}

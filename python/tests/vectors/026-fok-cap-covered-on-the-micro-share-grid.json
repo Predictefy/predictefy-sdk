@@ -1,0 +1,34 @@
+{
+  "id": "026",
+  "rule": 1,
+  "name": "a capped FOK one whole micro-share short rejects atomically",
+  "note": "The default 25 percent cap leaves 999999999.5 micro-shares from the displayed 3999.999998 shares. Available liquidity is floored to 999999999 whole micro-shares, one short of the 1000000000-micro-share order. Never invent liquidity: the FOK is rejected before fills, fees or consumption are recorded. With a deeper lot, the planner must take the missing micro-share there; it cannot round the first lot up.",
+  "input": {
+    "venue": "sxbet",
+    "nowMs": 1757000001000,
+    "order": { "side": "buy", "price": 0.6, "remaining": 1000, "tif": "FOK", "resting": false },
+    "book": {
+      "tsRecv": 1757000000000,
+      "bids": [],
+      "asks": [{ "price": 0.5, "size": 3999.999998 }]
+    }
+  },
+  "expected": {
+    "fills": [],
+    "filledSize": 0,
+    "remaining": 1000,
+    "disposition": "rejected",
+    "consumed": {},
+    "duplicateLevelsDropped": 0,
+    "orderFee": {
+      "perFillFee": 0,
+      "orderMinimum": 0,
+      "fixedFee": 0,
+      "orderLevelDue": false,
+      "total": 0,
+      "feeModel": "verified",
+      "denomination": "cash",
+      "evidence": "verified"
+    }
+  }
+}

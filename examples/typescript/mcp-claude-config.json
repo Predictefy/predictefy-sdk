@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "predictefy": {
+      "command": "npx",
+      "args": ["-y", "@predictefy/mcp"],
+      "env": {
+        "PREDICTEFY_API_KEY": "pk_live_YOUR_KEY"
+      }
+    }
+  }
+}
