@@ -1,5 +1,7 @@
 # @predictefy/mcp
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-predictefy-predictefy-sdk-89c4714b/badge.svg)](https://www.tensorblock.co/mcp/servers/github-predictefy-predictefy-sdk-89c4714b)
+
 Guardrailed [Model Context Protocol](https://modelcontextprotocol.io) interface to
 [Predictefy](https://predictefy.com), the unified prediction-market intelligence and
 execution infrastructure. It gives AI agents one normalized tool surface over **16
