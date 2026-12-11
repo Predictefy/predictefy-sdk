@@ -4,6 +4,20 @@ Notable changes to `@predictefy/mcp`. Dates are UTC.
 
 ## Unreleased
 
+## 1.0.0-beta.16 (2026-12-11)
+
+Requires `@predictefy/sdk` 1.0.0-beta.16.
+
+### Added
+
+- Four read-only PM Scanner Phase 3 tools: `pm_scanner_neg_risk`, `pm_scanner_logical`,
+  `pm_scanner_opposing_bids` and the stateless `pm_scanner_futures_hedge` calculator (#5645).
+
+### Fixed
+
+- At the offset cap, `pm_scanner_neg_risk` now suggests `strategy` instead of the `minPairScore`
+  filter it rejects (#5653).
+
 ## 1.0.0-beta.15 (2026-12-08)
 
 Requires `@predictefy/sdk` 1.0.0-beta.15.

@@ -1,4 +1,4 @@
-// Board #79/#80: the six read-only pm_scanner_* tools over /v1/pm-scanner/*. Exercised through a
+// Board #79/#80: the six read-only Phase 1/2 pm_scanner_* tools over /v1/pm-scanner/*. Exercised through a
 // real MCP client with an injected fetch, so routing, query shape and the void-model rule are
 // pinned at the SDK boundary.
 import { afterEach, describe, expect, it } from '@jest/globals';
@@ -15,6 +15,13 @@ const TOOLS = [
   { name: 'pm_scanner_low_hold', path: '/v1/pm-scanner/low-hold' },
   { name: 'pm_scanner_best_odds', path: '/v1/pm-scanner/best-odds' },
   { name: 'pm_scanner_line_movements', path: '/v1/pm-scanner/line-movements' },
+];
+
+const PHASE3_TOOLS = [
+  'pm_scanner_neg_risk',
+  'pm_scanner_logical',
+  'pm_scanner_opposing_bids',
+  'pm_scanner_futures_hedge',
 ];
 
 const ASOF = '2026-12-07T12:00:00.000Z';
@@ -41,15 +48,18 @@ afterEach(async () => {
 });
 
 describe('pm scanner tool surface', () => {
-  it('registers exactly the six tools, read-only and under 1024 characters', async () => {
+  it('registers exactly the ten tools, read-only and under 1024 characters', async () => {
     rig = await connect();
     const { tools } = await rig.client.listTools();
     const found = tools.filter((tool) => tool.name.startsWith('pm_scanner_'));
-    expect(found.map((tool) => tool.name).sort()).toEqual(TOOLS.map((tool) => tool.name).sort());
+    // Board #81: the four Phase 3 tools are pinned in pm-scanner-phase3-tools.test.ts.
+    expect(found.map((tool) => tool.name).sort()).toEqual(
+      [...TOOLS.map((tool) => tool.name), ...PHASE3_TOOLS].sort(),
+    );
     for (const tool of found) {
       expect(tool.annotations).toMatchObject({ readOnlyHint: true, destructiveHint: false });
       expect((tool.description ?? '').length).toBeLessThan(1024);
-      expect(tool.description).toContain(`GET /v1/pm-scanner/`);
+      expect(tool.description).toMatch(/(GET|POST) \/v1\/pm-scanner\//);
     }
     expect(rig.calls).toHaveLength(0);
   });

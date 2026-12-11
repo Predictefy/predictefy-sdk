@@ -31,6 +31,7 @@ from typing import (
     Literal,
     Mapping,
     Optional,
+    Sequence,
     TypeAlias,
     TypedDict,
     TypeVar,
@@ -42,6 +43,12 @@ from urllib.parse import quote
 import httpx
 
 from ._http import HttpClient, _declared_not_retryable, _json_object, parse_retry_after
+from ._pm_scanner_phase3_validators import (
+    is_pm_scanner_futures_hedge_result,
+    is_pm_scanner_logical_item,
+    is_pm_scanner_neg_risk_item,
+    is_pm_scanner_opposing_bids_item,
+)
 from ._pm_scanner_validators import (
     is_pm_scanner_best_odds_item,
     is_pm_scanner_line_movements_item,
@@ -50,6 +57,13 @@ from ._pm_scanner_validators import (
     is_pm_scanner_plus_ev_item,
 )
 from .errors import NetworkError, PredictefyError, ValidationError
+from .feeds import (
+    FeedDirectoryEntry,
+    FeedMarket,
+    FeedOracleRound,
+    FeedTicker,
+    FetchFeedHistoricalPricesParams,
+)
 from .pm_scanner import (
     PmScannerArbitragePage,
     PmScannerArbitrageParams,
@@ -67,6 +81,19 @@ from .pm_scanner import (
     build_pm_scanner_query,
     is_pm_scanner_arbitrage_item,
     validate_pm_scanner_page,
+)
+from .pm_scanner_phase3 import (
+    PmScannerFuturesHedgeRequest,
+    PmScannerFuturesHedgeResult,
+    PmScannerLogicalPage,
+    PmScannerLogicalParams,
+    PmScannerNegRiskPage,
+    PmScannerNegRiskParams,
+    PmScannerOpposingBidsPage,
+    PmScannerOpposingBidsParams,
+    PmScannerPhase3Feed,
+    build_pm_scanner_futures_hedge_body,
+    build_pm_scanner_phase3_query,
 )
 from .sports import (
     SportsFacetsResponse,
@@ -1629,6 +1656,150 @@ class PageList(list[_PageItem]):
 ArbitrageAssessments: TypeAlias = PageList[ArbitrageAssessment]
 
 
+class _RequiredSparklineRequestItem(TypedDict):
+    outcomeId: str
+
+
+class SparklineRequestItem(_RequiredSparklineRequestItem, total=False):
+    """One fetchSparklines item. A bare outcome id string is accepted in its place."""
+
+    #: Narrows to one stored market when several markets share a native outcome id.
+    marketId: str
+
+
+class FetchSparklinesOptions(TypedDict, total=False):
+    #: Trailing window ending now, 1 to 720 hours (default 168).
+    hours: int
+    #: Bucket size (default ``1h``).
+    resolution: Literal["1h", "1d"]
+
+
+SparklineStatus: TypeAlias = Literal["ok", "empty", "unknown", "unchecked"]
+SparklineLane: TypeAlias = Literal["stored", "trade-derived", "rest-derived", "rollup"]
+
+
+class SparklineSeries(TypedDict):
+    """Closing prices for one outcome; ``timestamps`` (Unix ms) pairs with ``closes``.
+
+    Read ``status`` before drawing: ``empty`` means no points in the window, ``unknown``
+    means no recorded history, and ``unchecked`` means the coverage check did not finish.
+    """
+
+    #: The outcome id exactly as requested.
+    id: str
+    marketId: Optional[str]
+    status: SparklineStatus
+    #: The stored outcome id the points came from; ``None`` without points.
+    outcomeId: Optional[str]
+    #: True when the id matched several stored outcomes and the densest series was kept.
+    ambiguous: bool
+    lane: Optional[SparklineLane]
+    timestamps: list[float]
+    closes: list[float]
+    sourceTypes: list[PriceCandleSourceType]
+    quality: Optional[PriceCandleQuality]
+    #: True only when every returned point is a venue-issued true candle.
+    isTrueCandle: bool
+
+
+class _RequiredSparklineMeta(TypedDict):
+    provenance: Literal["predictefy-store"]
+    resolution: Literal["1h", "1d"]
+    start: str
+    end: str
+    #: True when the plan's trailing history window moved ``start``.
+    clampedToPlanWindow: bool
+    #: Total points returned; also the metered units.
+    points: int
+
+
+class SparklineMeta(_RequiredSparklineMeta, total=False):
+    """fetchSparklines batch metadata, attached as ``.meta`` on the returned list."""
+
+    #: Requested outcomes served from recently saved results (up to 60 seconds old by default).
+    cacheHits: int
+
+
+class EventMatchesParams(TypedDict, total=False):
+    """GET /api/router/fetchEventMatches query. Omit ``eventId`` to browse pairs."""
+
+    #: The canonical ``{venue}:{eventId}`` anchor; its presence selects lookup mode.
+    eventId: str
+    query: str
+    category: str
+    #: Minimum uncalibrated similarity in [0, 1]. It is never a confidence.
+    minSimilarity: float
+    limit: int
+    offset: int
+    page: int
+
+
+class EventRef(TypedDict):
+    """A lean reference to one event; hydrate its markets with ``fetch_event``."""
+
+    venue: str
+    eventId: str
+    #: The canonical ``{venue}:{eventId}``.
+    eventPk: str
+    title: Optional[str]
+    marketCount: Optional[int]
+
+
+class _RequiredEventMatchResult(TypedDict):
+    matchQuality: JsonDict
+    event: EventRef
+    clusterId: str
+    #: Uncalibrated similarity score, never a confidence.
+    similarity: Optional[float]
+    #: Deprecated. Always ``None``.
+    reasoning: None
+    asOf: Optional[str]
+
+
+class EventMatchResult(_RequiredEventMatchResult, total=False):
+    """One cross-venue event match. It is for discovery: events carry no prices, so a
+    match is never a price claim."""
+
+    #: Browse mode only: the first event of the pair.
+    sourceEvent: EventRef
+
+
+class ExecuteSqlParams(TypedDict):
+    #: One read-only statement (``SELECT``, ``WITH`` ending in ``SELECT``, or ``EXPLAIN``).
+    query: str
+
+
+class SqlField(TypedDict):
+    name: str
+
+
+class SqlResult(TypedDict):
+    """POST /v1/sql result. Check ``truncated`` before treating ``rows`` as complete."""
+
+    rows: list[JsonDict]
+    fields: list[SqlField]
+    rowCount: int
+    truncated: bool
+
+
+class MappingPair(TypedDict):
+    #: Venue id; it cannot contain ``:``.
+    venue: str
+    marketId: str
+
+
+class MappingResult(TypedDict):
+    """One POST /v1/mappings result. An unknown market has all three ids ``None``."""
+
+    venue: str
+    marketId: str
+    #: Predictefy's combined market id in ``venue:marketId`` form.
+    marketPk: Optional[str]
+    #: Id of the group of matched markets.
+    clusterId: Optional[str]
+    status: Optional[str]
+
+
 def _unwrap_list(env: Mapping[str, Any]) -> PageList[Any]:
     """Unwrap ``{success,data,meta?,page?}``: return data as a PageList with hints attached."""
     out = PageList(env.get("data") or [])
@@ -2083,6 +2254,27 @@ class ExchangeClient:
         """
         return self._http.request("GET", self._path("fetchOHLCV"), query=params)
 
+    def fetch_sparklines(
+        self,
+        items: Sequence[Union[str, SparklineRequestItem]],
+        options: Optional[FetchSparklinesOptions] = None,
+    ) -> PageList[SparklineSeries]:
+        """POST /api/{exchange}/fetchSparklines: closing prices for up to 50 outcomes.
+
+        Reads stored history only (never a venue call). One series per item, in request
+        order, with the batch :class:`SparklineMeta` on ``.meta``. Venue-scoped: the router
+        does not serve it.
+        """
+        if isinstance(items, str):  # a str would be sent as one item per character
+            raise TypeError("items must be a sequence of outcome ids, not a str")
+        args: list[Any] = [list(items)]
+        chosen = {key: value for key, value in (options or {}).items() if value is not None}
+        if chosen:
+            args.append(chosen)
+        return _unwrap_list(
+            self._http.request("POST", self._path("fetchSparklines"), body={"args": args})
+        )
+
     def fetch_order_book(
         self, params: Union[str, Mapping[str, Any]]
     ) -> FetchOrderBookResponse:
@@ -2167,6 +2359,7 @@ _ROUTER_VERBS = (
     "fetch_tags",
     "get_execution_price",
     "get_execution_price_detailed",
+    "fetch_event_matches",
     "fetch_market_matches",
     "fetch_matches",
     "fetch_matched_markets",
@@ -2243,6 +2436,21 @@ class RouterClient:
     def fetch_tags(self, params: Optional[FetchTagsParams] = None) -> list[CanonicalTag]:
         """GET /api/router/fetchTags — canonical tags across all venues."""
         return self._ex.fetch_tags(params)
+
+    def fetch_event_matches(
+        self, params: Optional[EventMatchesParams] = None
+    ) -> PageList[EventMatchResult]:
+        """GET /api/router/fetchEventMatches: the same real-world event on other venues.
+
+        Pass ``eventId`` as ``{venue}:{eventId}`` for a lookup, or omit it to browse pairs.
+        ``similarity`` is an uncalibrated score, never a confidence. Events carry no prices,
+        so use the market comparison verbs for any price question.
+        """
+        return _unwrap_list(
+            self._ex._http.request(
+                "GET", self._ex._path("fetchEventMatches"), query=dict(params or {})
+            )
+        )
 
     def fetch_market_matches(
         self, params: Optional[FetchMarketMatchesParams] = None
@@ -2438,6 +2646,84 @@ class WebhookEndpointRotated(TypedDict):
     createdAt: str
     secret: str
     rotatedAt: str
+
+
+class FeedsClient:
+    """Data Feeds (``client.feeds``): Binance and Chainlink REFERENCE prices.
+
+    A lane apart from prediction-market venues. While the feature is off, every route
+    answers 503 ``FEEDS_UNAVAILABLE`` (a :class:`FeatureDisabledError`). An operation a feed
+    does not support answers 501 ``NOT_SUPPORTED``; ``list()`` reports each capability map.
+    """
+
+    def __init__(self, http: HttpClient) -> None:
+        self._http = http
+
+    def _path(self, feed: str, verb: str) -> str:
+        return f"/api/feeds/{quote(str(feed), safe='')}/{verb}"
+
+    def list(self) -> list[FeedDirectoryEntry]:
+        """GET /api/feeds: the feed directory with each feed's capability map."""
+        return self._http.request("GET", "/api/feeds")["data"]
+
+    def load_markets(self, feed: str) -> dict[str, FeedMarket]:
+        """GET /api/feeds/{feed}/loadMarkets: the feed's price pairs, keyed by symbol."""
+        return self._http.request("GET", self._path(feed, "loadMarkets"))["data"]
+
+    def fetch_ticker(self, feed: str, symbol: str) -> FeedTicker:
+        """GET /api/feeds/{feed}/fetchTicker: the latest reference price for one pair."""
+        return self._http.request(
+            "GET", self._path(feed, "fetchTicker"), query={"symbol": symbol}
+        )["data"]
+
+    def fetch_tickers(
+        self, feed: str, symbols: Optional[Sequence[str]] = None
+    ) -> dict[str, FeedTicker]:
+        """GET /api/feeds/{feed}/fetchTickers: reference prices keyed by symbol.
+
+        Pass up to 20 symbols, or omit ``symbols`` for every pair on the feed.
+        """
+        if isinstance(symbols, str):  # a str would be joined one character at a time
+            raise TypeError("symbols must be a sequence of symbols, not a str")
+        query = {"symbols": ",".join(symbols)} if symbols else None
+        return self._http.request("GET", self._path(feed, "fetchTickers"), query=query)["data"]
+
+    def fetch_oracle_round(self, feed: str, symbol: str) -> FeedOracleRound:
+        """GET /api/feeds/{feed}/fetchOracleRound: the latest Chainlink price update.
+
+        ``symbol`` is the oracle pair, for example ``BTC/USD``. Binance answers 501.
+        """
+        return self._http.request(
+            "GET", self._path(feed, "fetchOracleRound"), query={"symbol": symbol}
+        )["data"]
+
+    def fetch_oracle_history(
+        self, feed: str, symbol: str, *, limit: Optional[int] = None
+    ) -> PageList[FeedOracleRound]:
+        """GET /api/feeds/{feed}/fetchOracleHistory: recent Chainlink updates, newest first.
+
+        ``limit`` is 1 to 50 (default 10). The list can be shorter than ``limit``: an update
+        with no recorded price is skipped, never padded. ``.meta`` holds the list metadata.
+        """
+        return _unwrap_list(
+            self._http.request(
+                "GET",
+                self._path(feed, "fetchOracleHistory"),
+                query={"symbol": symbol, "limit": limit},
+            )
+        )
+
+    def fetch_historical_prices(
+        self, feed: str, params: FetchFeedHistoricalPricesParams
+    ) -> PageList[FeedTicker]:
+        """GET /api/feeds/{feed}/fetchHistoricalPrices: reference prices in a time range.
+
+        ``fromTimestamp`` and ``untilTimestamp`` are inclusive Unix seconds. A range with no
+        observations is an empty list. ``.meta`` holds the list metadata.
+        """
+        return _unwrap_list(
+            self._http.request("GET", self._path(feed, "fetchHistoricalPrices"), query=params)
+        )
 
 
 class WebhooksClient:
@@ -2708,6 +2994,38 @@ class ExecPrecheckRefused(TypedDict):
 
 
 ExecPrecheckResult: TypeAlias = Union[ExecPrecheckAccepted, ExecPrecheckRefused]
+
+
+ExecCallerAuthPurpose: TypeAlias = Literal["submit", "refresh"]
+
+
+class _RequiredExecCallerAuthRequest(TypedDict):
+    venue: str
+    purpose: ExecCallerAuthPurpose
+    intent: str
+    method: Literal["GET", "POST", "DELETE"]
+    #: Exact path Predictefy will send, including the venue API prefix.
+    path: str
+    #: Header names the caller must return on the matching submit or refresh.
+    headers: list[str]
+    timestampUnit: Literal["milliseconds"]
+    #: Symmetric freshness bound enforced before any venue call.
+    timestampWindowMs: int
+    messageFormat: str
+    signatureAlgorithms: list[str]
+
+
+class ExecCallerAuthRequest(_RequiredExecCallerAuthRequest, total=False):
+    """The exact venue request the caller must authenticate with its own key."""
+
+    #: The venue canonical query line; present (possibly empty) when the venue signs it.
+    canonicalQuery: str
+    #: Exact JSON body Predictefy will send, when the request has one.
+    body: Any
+    #: Exact raw body bytes to authenticate and to return unchanged on submit.
+    bodyString: str
+    #: Lowercase hex SHA-256 of ``bodyString``, or of zero bytes for a bodyless request.
+    bodySha256: str
 
 
 class ExecTrade(TypedDict):
@@ -3013,6 +3331,25 @@ class ExecClient:
         suffix = self._order_path(execution_id, "/cancel")
         return self._post(venue, suffix, dict(params or {}), idempotency_key)
 
+    def build_batch_cancel(
+        self,
+        venue: str,
+        execution_ids: Sequence[str],
+        *,
+        idempotency_key: Optional[str] = None,
+    ) -> Execution:
+        """POST /v1/exec/{venue}/orders/batch-cancel: ONE unsigned cancel for 1 to 20 orders.
+
+        ``execution_ids`` are distinct owned executions on this venue; results follow their
+        order. Submit the RETURNED build's own ``executionId`` with ``submit_order``, then
+        read ``submittedArtifact['results']`` for each target. A venue without batch
+        cancellation answers ``NOT_IMPLEMENTED``.
+        """
+        if isinstance(execution_ids, str):  # a str would be sent as one id per character
+            raise TypeError("execution_ids must be a sequence of execution ids, not a str")
+        body = {"executionIds": list(execution_ids)}
+        return self._post(venue, "/orders/batch-cancel", body, idempotency_key)
+
     def build_modify(
         self,
         venue: str,
@@ -3040,6 +3377,26 @@ class ExecClient:
         """
         path = self._path(venue, self._order_path(execution_id, "/refresh"))
         return self._http.request("POST", path, body=dict(params or {}))["data"]
+
+    def caller_auth_request(
+        self,
+        venue: str,
+        execution_id: str,
+        *,
+        purpose: Optional[ExecCallerAuthPurpose] = None,
+        subaccount: Optional[int] = None,
+    ) -> ExecCallerAuthRequest:
+        """GET .../orders/{executionId}/caller-auth-request: the venue request to authenticate.
+
+        Returns the exact method, path, body and header names. The caller authenticates that
+        request with its own tooling and passes the header values to submit or refresh; this
+        SDK never receives the key. ``purpose`` defaults to ``submit`` on the server.
+        ``subaccount`` is the submit-only Kalshi subaccount. A venue without a caller-signed
+        path answers 501.
+        """
+        path = self._path(venue, self._order_path(execution_id, "/caller-auth-request"))
+        query = {"purpose": purpose, "subaccount": subaccount}
+        return self._http.request("GET", path, query=query)["data"]
 
     def _fetch_orders(
         self,
@@ -3498,6 +3855,73 @@ class BridgePassthroughResponse(TypedDict):
     meta: BridgeMeta
 
 
+class _RequiredTransferPlanParams(TypedDict):
+    fromVenue: str
+    toVenue: str
+    #: Human decimal amount withdrawn from ``fromVenue``, before its flat withdrawal fee.
+    amount: str
+    #: The caller's own address: withdrawal destination, bridge payer and approver.
+    owner: str
+
+
+class TransferPlanParams(_RequiredTransferPlanParams, total=False):
+    """GET /v1/funding/transfer-plan parameters."""
+
+    #: Destination exchange for the final finite approval (default ``ctf``).
+    exchange: Literal["ctf", "neg_risk"]
+    #: Decimal fraction for the bridge leg, 0 to 1 (``"0.005"`` means 0.5%).
+    slippage: str
+
+
+class TransferPlanWithdrawRequest(TypedDict):
+    """Server-built withdraw request. The caller signs it and posts it to the venue itself."""
+
+    action: JsonDict
+    #: Equals ``action['time']``; the venue rejects any other nonce.
+    nonce: int
+    typedData: JsonDict
+    #: Flat fee the venue takes out of the withdrawal itself.
+    feeUsdc: str
+    #: What arrives on the destination chain: the requested amount minus ``feeUsdc``.
+    netAmount: str
+    #: Where the CALLER posts the signed request; Predictefy never submits it.
+    submission: JsonDict
+
+
+# Functional syntax because ``await`` is a Python keyword. Every leg has ``signer: "caller"``.
+TransferPlanWithdrawLeg = TypedDict("TransferPlanWithdrawLeg", {
+    "index": int, "kind": Literal["venue_withdraw"], "signer": Literal["caller"],
+    "summary": str, "venue": str, "withdraw": TransferPlanWithdrawRequest, "await": str,
+})
+#: ``request`` is a reference to GET /v1/bridge/quote, not an embedded quote: quotes expire
+#: while the withdrawal is in flight, so request one after the funds arrive.
+TransferPlanBridgeLeg = TypedDict("TransferPlanBridgeLeg", {
+    "index": int, "kind": Literal["bridge_quote"], "signer": Literal["caller"],
+    "summary": str, "request": JsonDict, "destination": JsonDict, "await": str,
+})
+TransferPlanApproveLeg = TypedDict("TransferPlanApproveLeg", {
+    "index": int, "kind": Literal["collateral_approve"], "signer": Literal["caller"],
+    "summary": str, "venue": str, "steps": list[ExecutableFundingStep], "await": str,
+})
+TransferPlanLeg: TypeAlias = Union[
+    TransferPlanWithdrawLeg, TransferPlanBridgeLeg, TransferPlanApproveLeg
+]
+
+
+class TransferPlan(TypedDict):
+    """The ordered caller-signed legs that move collateral from one venue to another."""
+
+    fromVenue: str
+    toVenue: str
+    owner: str
+    amount: str
+    #: What the bridge and approval legs move, after the withdrawal fee.
+    bridgeAmount: str
+    #: States that the caller signs and submits every leg and no funds transit Predictefy.
+    custody: str
+    legs: list[TransferPlanLeg]
+
+
 class FundingClient:
     """Funding requirements, caller-signable step builders, and provider bridge passthroughs.
 
@@ -3531,6 +3955,17 @@ class FundingClient:
         """
         path = self._venue_path(venue, "/steps")
         return self._http.request("POST", path, body=dict(params))["data"]
+
+    def get_transfer_plan(self, params: TransferPlanParams) -> TransferPlan:
+        """GET /v1/funding/transfer-plan: the ordered legs between two venues.
+
+        Venues are custody islands: nothing moves between them through Predictefy. The plan
+        lists a withdraw request, a bridge-quote reference and the destination approval, and
+        the caller signs and submits every leg. The withdraw leg binds its own timestamp, so
+        request a fresh plan instead of reusing one. An unsupported direction answers 400
+        ``TRANSFER_PLAN_UNSUPPORTED``.
+        """
+        return self._http.request("GET", "/v1/funding/transfer-plan", query=params)["data"]
 
     def get_bridge_quote(self, params: BridgeQuoteParams) -> BridgePassthroughResponse:
         """GET /v1/bridge/quote — the provider's own quote, verbatim.
@@ -3655,6 +4090,8 @@ class Predictefy:
         self.account = AccountClient(self._http)
         #: Hosted funding requirements/steps and bridge passthroughs — unsigned material only.
         self.funding = FundingClient(self._http)
+        #: Binance and Chainlink reference prices; apart from prediction-market venues.
+        self.feeds = FeedsClient(self._http)
         #: Reporting core for normalized SDK observations (card 552 lane 4).
         #: Best effort only: it never touches trade requests and never raises into them.
         #: Reporting stays inert without an API key. Venue emission adapters ship separately.
@@ -3820,6 +4257,15 @@ class Predictefy:
         path = f"/v1/clusters/{quote(str(cluster_id), safe='')}"
         return self._http.request("GET", path)["data"]
 
+    def fetch_mappings(self, pairs: Sequence[MappingPair]) -> list[MappingResult]:
+        """POST /v1/mappings: look up Predictefy ids for 1 to 200 (venue, marketId) pairs.
+
+        Results follow input order. An unknown market keeps its row with ``marketPk``,
+        ``clusterId`` and ``status`` all ``None``.
+        """
+        body = {"pairs": [dict(pair) for pair in pairs]}
+        return self._http.request("POST", "/v1/mappings", body=body)["data"]
+
     def fetch_venue_metrics(
         self,
         venue: Optional[str] = None,
@@ -3876,6 +4322,16 @@ class Predictefy:
         if next_cursor is not None:  # absent entirely on the last page
             snapshot["nextCursor"] = next_cursor
         return snapshot
+
+    def execute_sql(self, params: Union[str, ExecuteSqlParams]) -> SqlResult:
+        """POST /v1/sql: run one read-only SQL statement over the market catalog.
+
+        Pass the statement itself or ``{"query": ...}``. Needs an Enterprise key with the
+        ``sql`` scope; the route answers 404 when it is unavailable for the account. Check
+        ``truncated`` before treating ``rows`` as the full result.
+        """
+        body = {"query": params} if isinstance(params, str) else dict(params)
+        return self._http.request("POST", "/v1/sql", body=body)["data"]
 
     def fetch_discrepancies(
         self,
@@ -4262,6 +4718,16 @@ class Predictefy:
         if "feed" in extra:
             raise ValueError("invalid or duplicate pm-scanner query parameter: 'feed'")
         query = build_pm_scanner_query(params, feed=feed, **extra)
+        return self._pm_scanner_page(path, query, check_item)
+
+    def _pm_scanner_page(
+        self,
+        path: str,
+        query: Mapping[str, str],
+        check_item: Callable[[object], bool],
+        max_limit: int = 200,
+    ) -> dict[str, Any]:
+        """GET one bare page: one 429 retry, then the fail-closed page and row checks."""
         http = self._http
         req_kwargs: dict[str, Any] = {"params": query} if query else {}
         attempt = 0
@@ -4289,7 +4755,7 @@ class Predictefy:
                 and "success" not in body
             ):
                 return validate_pm_scanner_page(
-                    body, status=resp.status_code, check_item=check_item
+                    body, status=resp.status_code, check_item=check_item, max_limit=max_limit
                 )
             http._raise_api_error(resp, body)
 
@@ -4399,6 +4865,91 @@ class Predictefy:
                 check_item=is_pm_scanner_line_movements_item,
             ),
         )
+
+    def _pm_scanner_phase3_feed(
+        self,
+        feed: PmScannerPhase3Feed,
+        params: Mapping[str, Any] | None,
+        extra: Mapping[str, Any],
+        check_item: Callable[[object], bool],
+    ) -> dict[str, Any]:
+        """Fetch one Phase 3 bare page (up to 500 rows) through the shared page transport."""
+        if "feed" in extra:
+            raise ValueError("invalid or duplicate pm-scanner query parameter: 'feed'")
+        query = build_pm_scanner_phase3_query(params, feed=feed, **extra)
+        return self._pm_scanner_page(f"/v1/pm-scanner/{feed}", query, check_item, max_limit=500)
+
+    def fetch_pm_scanner_neg_risk(
+        self,
+        params: PmScannerNegRiskParams | None = None,
+        **kwargs: Any,
+    ) -> PmScannerNegRiskPage:
+        """GET /v1/pm-scanner/neg-risk: negative-risk multi-outcome basket opportunities.
+
+        Returns the bare page object directly. A row is labeled "arbitrage" only when it is
+        executable, not indicative and its worst case is positive; every other row stays an
+        "indicative price discrepancy" with reason codes. A contradictory row raises
+        NetworkError, and a 503 unavailable page raises ServerError.
+        """
+        return cast(
+            PmScannerNegRiskPage,
+            self._pm_scanner_phase3_feed("neg-risk", params, kwargs, is_pm_scanner_neg_risk_item),
+        )
+
+    def fetch_pm_scanner_logical(
+        self,
+        params: PmScannerLogicalParams | None = None,
+        **kwargs: Any,
+    ) -> PmScannerLogicalPage:
+        """GET /v1/pm-scanner/logical: cross-market logical implication opportunities.
+
+        Every pair on a row has a verified score of at least 80. Labels and errors follow
+        ``fetch_pm_scanner_neg_risk``.
+        """
+        return cast(
+            PmScannerLogicalPage,
+            self._pm_scanner_phase3_feed("logical", params, kwargs, is_pm_scanner_logical_item),
+        )
+
+    def fetch_pm_scanner_opposing_bids(
+        self,
+        params: PmScannerOpposingBidsParams | None = None,
+        **kwargs: Any,
+    ) -> PmScannerOpposingBidsPage:
+        """GET /v1/pm-scanner/opposing-bids: an ask on one venue under a bid on another.
+
+        Each row pairs two matched venues with a score of at least 80. Labels and errors
+        follow ``fetch_pm_scanner_neg_risk``.
+        """
+        return cast(
+            PmScannerOpposingBidsPage,
+            self._pm_scanner_phase3_feed(
+                "opposing-bids", params, kwargs, is_pm_scanner_opposing_bids_item
+            ),
+        )
+
+    def evaluate_pm_scanner_futures_hedge(
+        self, request: PmScannerFuturesHedgeRequest
+    ) -> PmScannerFuturesHedgeResult:
+        """POST /v1/pm-scanner/futures-hedge: size a hedge for an existing position.
+
+        A stateless calculator: it places no order and stores nothing. The request is checked
+        locally first, so a malformed body raises ValueError before any network call.
+        ``lockedProfitUsd`` is non-null only with a verified complementary identity, a
+        complete cost basis and a positive worst case; a result that contradicts that raises
+        NetworkError. Against a ``caller_hypothetical`` quote the figure is relative to that
+        quote and is not a live fillable lock.
+        """
+        body = build_pm_scanner_futures_hedge_body(request)
+        result = self._http.request("POST", "/v1/pm-scanner/futures-hedge", body=body)["data"]
+        if not is_pm_scanner_futures_hedge_result(result):
+            raise NetworkError(
+                status=200,
+                code="INVALID_RESPONSE",
+                message="unexpected PM scanner futures hedge body from API",
+                retryable=False,
+            )
+        return cast(PmScannerFuturesHedgeResult, result)
 
     def fetch_smart_money(self, params: Params = None) -> PageList:
         """GET /v1/traders/smart-money — ranked cross-venue scored-trade feed."""

@@ -1,6 +1,6 @@
 {
   "name": "@predictefy/sdk",
-  "version": "1.0.0-beta.15",
+  "version": "1.0.0-beta.16",
   "description": "Official TypeScript client for the Predictefy unified prediction-market API. Thin and global-fetch based, with ethers for client-side signing.",
   "type": "module",
   "main": "./dist/index.js",
@@ -41,14 +41,14 @@
     "viem": "^2.55.1"
   },
   "license": "MIT",
-  "homepage": "https://docs.predictefy.com",
+  "homepage": "https://predictefy.com",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Predictefy/predictefy-sdk.git",
     "directory": "packages/sdk"
   },
   "bugs": {
-    "url": "https://github.com/Predictefy/predictefy-sdk/issues",
+    "url": "https://docs.predictefy.com/guides/support/",
     "email": "support@predictefy.com"
   },
   "publishConfig": {

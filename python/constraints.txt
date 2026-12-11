@@ -1,4 +1,4 @@
-# Reproducible Linux CI closure for build, hatchling, httpx, and pytest on Python 3.10-3.13.
+# Reproducible Linux CI closure for build, hatchling, httpx, websockets, and pytest on Python 3.10-3.13.
 anyio==4.14.2
 build==1.4.4
 certifi==2026.6.17
@@ -18,3 +18,4 @@ pytest==9.0.3
 tomli==2.4.1; python_version < "3.11" # Python 3.10: build/Hatchling/pytest need TOML.
 trove-classifiers==2026.6.1.19
 typing_extensions==4.16.0; python_version < "3.13" # Python 3.10 closure; also 3.11-3.12.
+websockets==15.0.1

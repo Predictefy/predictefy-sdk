@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "predictefy"
-version = "1.0.0b14"
+version = "1.0.0b15"
 description = "Official Python client + CLI for the Predictefy unified prediction-market API."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -27,8 +27,9 @@ classifiers = [
   "Programming Language :: Python :: 3.13",
   "Typing :: Typed",
 ]
-# Single runtime dependency — the SDK is a thin typed client; all venue logic is server-side.
-dependencies = ["httpx>=0.27,<1"]
+# Thin typed client; all venue logic is server-side. httpx serves REST and websockets
+# serves the async stream client (AsyncPredictefyStream).
+dependencies = ["httpx>=0.27,<1", "websockets>=13,<16"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]

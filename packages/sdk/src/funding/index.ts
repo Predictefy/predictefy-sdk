@@ -301,7 +301,6 @@ export class FundingClient {
    * collateral from one venue to another — a withdraw request, a bridge-quote reference, and
    * the destination approval. Every leg is signed and submitted by the caller. The withdraw
    * leg's signature binds its own timestamp, so request a fresh plan rather than reusing one.
-   * Python parity is not shipped for this operation yet.
    */
   async getTransferPlan(params: TransferPlanParams): Promise<TransferPlan> {
     return (

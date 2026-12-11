@@ -22,7 +22,7 @@ export interface PmScannerToolDeps {
   api: Predictefy;
 }
 
-const PAGE_HINT =
+export const PAGE_HINT =
   ' Rows are an offset page: if hasMore, repeat with offset+limit. If truncated, lower limit and ' +
   'repeat from offset+returned.';
 
@@ -46,16 +46,21 @@ const ladderFilters = {
 };
 
 /** Drop undefined entries and validate the venue, so an omitted arg never becomes `?x=undefined`. */
-function clean<T extends { venue?: string | undefined }>(args: T): T {
+export function clean<T extends { venue?: string | undefined }>(args: T): T {
   if (args.venue !== undefined) assertVenue(args.venue);
   return Object.fromEntries(Object.entries(args).filter(([, v]) => v !== undefined)) as T;
 }
 
 /**
  * Serialize one scanner page: rows are budgeted whole, paging fields stay beside them. On an
- * offset-capped feed, a next offset past the cap is never suggested; callers must narrow filters.
+ * offset-capped feed, a next offset past the cap is never suggested; callers must narrow filters
+ * (`narrowWith` names the feed's own filters).
  */
-function pagePayload(page: PmScannerPage<unknown>, capped: boolean): string {
+export function pagePayload(
+  page: PmScannerPage<unknown>,
+  capped: boolean,
+  narrowWith = 'fixtureId, marketType, period or venue filters',
+): string {
   const { items, ...rest } = page;
   const next = page.offset + items.length;
   const extra: Record<string, unknown> =
@@ -63,7 +68,7 @@ function pagePayload(page: PmScannerPage<unknown>, capped: boolean): string {
       ? {
           ...rest,
           nextOffset: null,
-          pagingNote: `Offset cap ${MAX_PHASE2_OFFSET} reached: do not page further; narrow with fixtureId, marketType, period or venue filters instead.`,
+          pagingNote: `Offset cap ${MAX_PHASE2_OFFSET} reached: do not page further; narrow with ${narrowWith} instead.`,
         }
       : rest;
   return capCompleteSet([...items], extra, 'Lower `limit` or add filters, then repeat.');

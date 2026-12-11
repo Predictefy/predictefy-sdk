@@ -372,15 +372,18 @@ def is_pm_scanner_arbitrage_item(item: object) -> bool:
 def _paging_ok(total: int, limit: int, offset: int, has_more: bool, count: int) -> bool:
     return count <= limit and (offset + count <= total if count > 0 else offset >= total) and has_more is (offset + count < total)
 
-def classify_pm_scanner_body(body: object, status: int = 200, *, check_item: Callable[[object], bool] | None = None) -> PmScannerBodyKind:
-    """Classify a bare PM scanner page body (mirrors classifyPmScannerBody in TS SDK)."""
+def classify_pm_scanner_body(body: object, status: int = 200, *, check_item: Callable[[object], bool] | None = None, max_limit: int = 200) -> PmScannerBodyKind:
+    """Classify a bare PM scanner page body (mirrors classifyPmScannerBody in TS SDK).
+
+    ``max_limit`` is the largest page size the feed serves: 200 by default, 500 for Phase 3.
+    """
     if not _is_int(status) or not isinstance(body, dict) or "snapshotGeneratedAtMs" not in body or "snapshotExpiresAtMs" not in body:
         return "invalid"
     gen, exp = body["snapshotGeneratedAtMs"], body["snapshotExpiresAtMs"]
     total, limit, offset, has_more, items = body.get("total"), body.get("limit"), body.get("offset"), body.get("hasMore"), body.get("items")
     if not (
         (gen is None or _is_int(gen)) and (exp is None or _is_int(exp)) and _is_int(total) and total >= 0
-        and _is_int(limit) and 1 <= limit <= 200 and _is_int(offset) and offset >= 0 and isinstance(has_more, bool) and isinstance(items, list)
+        and _is_int(limit) and 1 <= limit <= max_limit and _is_int(offset) and offset >= 0 and isinstance(has_more, bool) and isinstance(items, list)
     ):
         return "invalid"
     if status == 200 and body.get("status") == "ok":
@@ -389,9 +392,9 @@ def classify_pm_scanner_body(body: object, status: int = 200, *, check_item: Cal
         return "unavailable"
     return "invalid"
 
-def validate_pm_scanner_page(body: object, *, status: int = 200, check_item: Callable[[object], bool] | None = None) -> dict[str, Any]:
+def validate_pm_scanner_page(body: object, *, status: int = 200, check_item: Callable[[object], bool] | None = None, max_limit: int = 200) -> dict[str, Any]:
     """Validate a bare PM scanner page; raise NetworkError (INVALID_RESPONSE) or ServerError (503)."""
-    kind = classify_pm_scanner_body(body, status, check_item=check_item)
+    kind = classify_pm_scanner_body(body, status, check_item=check_item, max_limit=max_limit)
     if kind == "ok":
         return body  # type: ignore[return-value]
     if kind == "unavailable":

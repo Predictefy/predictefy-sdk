@@ -14,11 +14,17 @@ data, and your summaries must preserve that distinction.
 
 ## Start here
 
-All four integration paths are live today: REST (`https://data.predictefy.com`), TypeScript SDK
-(`npm install @predictefy/sdk`), Python SDK (`pip install predictefy`), CLI
-(`npm install -g @predictefy/cli`), and the MCP server (`npx -y @predictefy/mcp`).
-Public SDK source, OpenAPI specification, and runnable examples live at
-https://github.com/Predictefy/predictefy-sdk.
+Five integration paths are live, and all of them use the same API key:
+
+- **REST API:** `https://data.predictefy.com`. Needs only an API key. Steps 1 to 4 below.
+- **TypeScript SDK:** `npm install @predictefy/sdk`.
+- **Python SDK:** `pip install predictefy`.
+- **CLI:** `npm install --global @predictefy/cli`, which installs the `predictefy` binary.
+- **MCP server:** `npx -y @predictefy/mcp`, for Claude Desktop or any MCP-compatible client.
+
+The packages are on beta version lines: pin the exact version shown on npm or PyPI. The client
+source is public under the MIT license at https://github.com/Predictefy/predictefy-sdk. See
+"SDKs and MCP" below for the client details.
 
 ### 1. Get an API key
 
@@ -108,8 +114,8 @@ Every read route is `/api/{exchange}/{verb}`. The verb names are exchange-style.
 execution-price calculators across all served venues.
 
 The complete endpoint contract is at https://docs.predictefy.com/api/ — generated directly from the
-OpenAPI 3.1 spec, so it cannot drift from the API. The raw spec file is not published as a
-standalone download today; use the reference pages or the full corpus below.
+OpenAPI 3.1 spec, so it cannot drift from the API. The same public spec is a download at
+https://docs.predictefy.com/openapi.yaml and https://docs.predictefy.com/openapi.json.
 
 ## Capability introspection
 
@@ -462,10 +468,14 @@ Predictefy's contract is capability-honest. Preserve that when you summarize:
 - [Venue coverage](https://docs.predictefy.com/reference/venues/): the per-venue capability matrix.
 - [Trader Intelligence](https://docs.predictefy.com/reference/trader-intelligence/): wallet-attributed tapes, leaderboards, smart money.
 - [Pricing, credits & billing](https://docs.predictefy.com/guides/credits/): plans, action costs, overage.
+- [Architecture and normalization](https://docs.predictefy.com/guides/architecture/): unified schema, matching, history, metering, errors.
+- [Compare integration options](https://docs.predictefy.com/guides/comparison/): Predictefy, client-side wrappers and direct venue APIs.
 
 ## Optional
 
 - [Full documentation corpus](https://docs.predictefy.com/llms-full.txt): every page above, concatenated, plus a table of every API operation.
+- [OpenAPI spec](https://docs.predictefy.com/openapi.json): the public API contract as JSON, also at /openapi.yaml.
+- [Client source](https://github.com/Predictefy/predictefy-sdk): the SDKs, CLI and MCP server, MIT licensed.
 - [Developer dashboard](https://portal.predictefy.com/keys): create keys, view usage and the credit ledger.
 
 For Polymarket, `asOf` is the later of the price snapshot time and a valid catalog observation time, never later than now. Other venues retain their snapshot time.

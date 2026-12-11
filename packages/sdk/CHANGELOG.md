@@ -4,6 +4,18 @@ Notable changes to `@predictefy/sdk`. Dates are UTC.
 
 ## Unreleased
 
+## 1.0.0-beta.16 (2026-12-11)
+
+### Added
+
+- PM Scanner Phase 3 client methods: `fetchPmScannerNegRisk`, `fetchPmScannerLogical`,
+  `fetchPmScannerOpposingBids` and `evaluatePmScannerFuturesHedge`. The package exports their
+  param, row, request and result types, plus `isPmScannerPhase3Row` and
+  `isPmScannerFuturesHedgeResult`. A row labeled `arbitrage` without every live gate, or a
+  `lockedProfitUsd` without its gates, is rejected as `INVALID_RESPONSE` (#5645).
+- `SportsCompetitionsParams` and `SportsTeamsParams` take an optional `limit`, an integer 1..200.
+  The SDK rejects a value outside that range with `VALIDATION_ERROR` before any request (#5653).
+
 ## 1.0.0-beta.15 (2026-12-08)
 
 ### Added

@@ -299,17 +299,19 @@ export function isIsoDateTime(value: unknown): value is string {
 }
 
 const isCount = (v: unknown): boolean => typeof v === 'number' && Number.isInteger(v) && v >= 0;
-const isPageLimit = (v: unknown): boolean =>
-  typeof v === 'number' && Number.isSafeInteger(v) && v >= 1 && v <= 200;
+const isPageLimit = (v: unknown, max: number): boolean =>
+  typeof v === 'number' && Number.isSafeInteger(v) && v >= 1 && v <= max;
 const isMsOrNull = (v: unknown): boolean =>
   v === null || (typeof v === 'number' && Number.isInteger(v));
 
 /** Classifies a bare page body. A 200 must be a full `ok` page, a 503 only the exact empty
- *  `unavailable` page; anything else is `invalid`. `checkItem` lets a feed vet each row. */
+ *  `unavailable` page; anything else is `invalid`. `checkItem` lets a feed vet each row, and
+ *  `maxLimit` is the feed's page-size ceiling (200, or 500 on the Phase 3 feeds). */
 export function classifyPmScannerBody(
   body: unknown,
   status: number,
   checkItem?: (item: unknown) => boolean,
+  maxLimit = 200,
 ): PmScannerBodyKind {
   if (typeof body !== 'object' || body === null || Array.isArray(body)) return 'invalid';
   const b = body as Record<string, unknown>;
@@ -317,7 +319,7 @@ export function classifyPmScannerBody(
     isMsOrNull(b.snapshotGeneratedAtMs) &&
     isMsOrNull(b.snapshotExpiresAtMs) &&
     isCount(b.total) &&
-    isPageLimit(b.limit) &&
+    isPageLimit(b.limit, maxLimit) &&
     isCount(b.offset) &&
     typeof b.hasMore === 'boolean' &&
     Array.isArray(b.items);
@@ -377,6 +379,8 @@ const DECIMAL_FILTERS = [
   'minEvRoi',
   'minConfidence',
   'maxEffectiveHold',
+  'minWorstCaseNetProfit',
+  'minPairScore',
 ] as const;
 
 /** Copies the params, rewriting each decimal filter through formatPlainDecimal. */

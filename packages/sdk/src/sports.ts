@@ -641,15 +641,17 @@ export interface SportsFacetsParams {
   sport?: string;
   competition?: string;
 }
-/** Competition catalog filters. */
+/** Competition catalog filters; limit caps the rows returned, an integer 1..200. */
 export interface SportsCompetitionsParams {
   sport?: string;
+  limit?: number;
 }
-/** Team catalog filters; q searches team names. */
+/** Team catalog filters; q searches team names and limit is an integer 1..200. */
 export interface SportsTeamsParams {
   sport?: string;
   competition?: string;
   q?: string;
+  limit?: number;
 }
 /** Fixture filters; dates are ISO strings with seconds and an offset, dates, or Date objects. */
 export interface SportsFixturesParams {

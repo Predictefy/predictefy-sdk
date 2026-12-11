@@ -1,4 +1,5 @@
-// `predictefy pm-scanner *` reads the six /v1/pm-scanner/* feeds (Board #79/#80).
+// `predictefy pm-scanner *` reads the six /v1/pm-scanner/* feeds (Board #79/#80), the three
+// Phase 3 feeds neg-risk, logical and opposing-bids, and the futures-hedge calculator (Board #81).
 // WHY: Only the API decides the "arbitrage" label, so the tables print the label column verbatim.
 // The plus-ev feed has no void-model switch, so this command takes no such option.
 import { InvalidArgumentError, Option, type Command } from 'commander';
@@ -8,12 +9,18 @@ import type {
   PmScannerCurveRow,
   PmScannerLeg,
   PmScannerLineMovementRow,
+  PmScannerLogicalRow,
+  PmScannerNegRiskRow,
+  PmScannerOpposingBidRow,
   PmScannerPage,
+  PmScannerPhase3Leg,
+  PmScannerPhase3RowBase,
   PmScannerPlusEvRow,
 } from '@predictefy/sdk';
 import { nonNegativeInteger, positiveInteger, unitInterval, UsageError } from '../args.js';
 import { formatTable } from '../output.js';
 import { defined, type CommandContext } from './context.js';
+import { registerFuturesHedge } from './pm-scanner-hedge.js';
 
 const ARBITRAGE_KINDS = [
   'two_way',
@@ -27,6 +34,13 @@ const ARBITRAGE_KINDS = [
 ];
 const MAX_LIMIT = 200;
 const MAX_PHASE2_OFFSET = 10_000;
+const MAX_PHASE3_LIMIT = 500;
+const MAX_PROFIT_FILTER = 1_000_000_000;
+const PHASE2_NARROW = '--fixture-id, --market-type, --period, --venue';
+// neg-risk has no pair score (the API rejects minPairScore), so it narrows by --strategy instead.
+const PHASE3_NARROW = '--venue, --executable-only, --min-worst-case-net-profit';
+const PAIR_SCORE_NARROW = `${PHASE3_NARROW}, --min-pair-score`;
+const NEG_RISK_NARROW = `${PHASE3_NARROW}, --strategy`;
 const FINITE_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 
 function finiteNumber(value: string): number {
@@ -40,6 +54,30 @@ function finiteNumber(value: string): number {
 function limit(value: string): number {
   const parsed = positiveInteger(value);
   if (parsed > MAX_LIMIT) throw new InvalidArgumentError(`limit must be at most ${MAX_LIMIT}`);
+  return parsed;
+}
+
+function phase3Limit(value: string): number {
+  const parsed = positiveInteger(value);
+  if (parsed > MAX_PHASE3_LIMIT) {
+    throw new InvalidArgumentError(`limit must be at most ${MAX_PHASE3_LIMIT}`);
+  }
+  return parsed;
+}
+
+function profitFloor(value: string): number {
+  const parsed = finiteNumber(value);
+  if (Math.abs(parsed) > MAX_PROFIT_FILTER) {
+    throw new InvalidArgumentError(
+      `must be between -${MAX_PROFIT_FILTER} and ${MAX_PROFIT_FILTER}`,
+    );
+  }
+  return parsed;
+}
+
+function pairScore(value: string): number {
+  const parsed = finiteNumber(value);
+  if (parsed < 80 || parsed > 100) throw new InvalidArgumentError('expected a number in [80, 100]');
   return parsed;
 }
 
@@ -91,14 +129,15 @@ function legText(leg: PmScannerLeg): string {
   return `${leg.venue} ${leg.rule.kind} ${leg.rule.line} ${leg.purchasedSide}@${cell(leg.price)}`;
 }
 
-/** Shared page footer: rows shown against the live total, paging and snapshot expiry. */
-function footer(page: PmScannerPage<unknown>, capped: boolean): string {
+/** Shared page footer: rows shown against the live total, paging and snapshot expiry. `narrow`
+ *  names the feed's own filters to suggest at the offset cap. */
+function footer(page: PmScannerPage<unknown>, capped: boolean, narrow: string): string {
   const next = page.offset + page.limit;
   // Offset-capped feeds reject offsets above the cap, so past it the only way on is narrower filters.
   const more = !page.hasMore
     ? ''
     : capped && (next > MAX_PHASE2_OFFSET || page.offset >= MAX_PHASE2_OFFSET)
-      ? `; offset cap ${MAX_PHASE2_OFFSET} reached: narrow filters (--fixture-id, --market-type, --period, --venue) instead of paging further`
+      ? `; offset cap ${MAX_PHASE2_OFFSET} reached: narrow filters (${narrow}) instead of paging further`
       : `; more rows: repeat with --offset ${next}`;
   const expires =
     page.snapshotExpiresAtMs === null
@@ -111,10 +150,11 @@ function render<T>(
   headers: string[],
   row: (item: T) => unknown[],
   capped = true,
+  narrow = PHASE2_NARROW,
 ): (value: unknown) => string {
   return (value) => {
     const page = value as PmScannerPage<T>;
-    return formatTable(headers, page.items.map(row)) + footer(page, capped);
+    return formatTable(headers, page.items.map(row)) + footer(page, capped, narrow);
   };
 }
 
@@ -206,11 +246,76 @@ const formatMovements = render<PmScannerLineMovementRow>(
   ],
 );
 
+function phase3LegText(leg: PmScannerPhase3Leg): string {
+  return `${leg.venue} ${leg.action} ${leg.side}@${cell(leg.price)}`;
+}
+
+/** A Phase 3 table: the row's own columns between the shared label and money columns. `narrow`
+ *  names the feed's own filters to suggest at the offset cap. */
+function renderPhase3<T extends PmScannerPhase3RowBase>(
+  headers: string[],
+  columns: (row: T) => unknown[],
+  narrow: string,
+): (value: unknown) => string {
+  return render<T>(
+    ['Row', 'Label', ...headers, 'Worst case', 'Best case', 'Cost', 'As of', 'Legs', 'Reasons'],
+    (r) => [
+      r.rowKey,
+      r.label,
+      ...columns(r),
+      cell(r.worstCaseNetProfit),
+      cell(r.bestCaseNetProfit),
+      cell(r.totalCost),
+      r.asOf,
+      r.legs.map(phase3LegText).join('; '),
+      r.reasons.join(','),
+    ],
+    true,
+    narrow,
+  );
+}
+
+const formatNegRisk = renderPhase3<PmScannerNegRiskRow>(
+  ['Strategy', 'Siblings'],
+  (r) => [r.strategy, r.siblingCount],
+  NEG_RISK_NARROW,
+);
+
+const formatLogical = renderPhase3<PmScannerLogicalRow>(
+  ['Relation', 'Min score'],
+  (r) => [r.relationId, cell(Math.min(...r.pairScores.map((p) => p.score)))],
+  PAIR_SCORE_NARROW,
+);
+
+const formatOpposingBids = renderPhase3<PmScannerOpposingBidRow>(
+  ['Pair', 'Score', 'Spread'],
+  (r) => [r.pairKey, cell(r.pairScore), cell(r.spread)],
+  PAIR_SCORE_NARROW,
+);
+
+/** Filters shared by the three Phase 3 feeds (the global --venue is the venue filter). */
+function addPhase3Filters(command: Command, pairScoreFilter: boolean): void {
+  command.option('--executable-only', 'keep only executable rows');
+  command.option(
+    '--min-worst-case-net-profit <usd>',
+    'minimum worst-case net profit, USD',
+    profitFloor,
+  );
+  if (pairScoreFilter) {
+    command.option('--min-pair-score <n>', 'minimum match pair score, 80..100', pairScore);
+  }
+  command.option('--limit <n>', `maximum rows, 1..${MAX_PHASE3_LIMIT}`, phase3Limit);
+  command.option('--offset <n>', `row offset, 0..${MAX_PHASE2_OFFSET}`, boundedOffset);
+}
+
 export function registerPmScanner(context: CommandContext): void {
   const { program, client, remote } = context;
   const scanner = program
     .command('pm-scanner')
-    .description('live prediction-market scanner feeds (arbitrage, middles, +EV, hold, odds)');
+    .description(
+      'live prediction-market scanner feeds (arbitrage, middles, +EV, hold, odds, neg-risk, ' +
+        'logical, opposing bids) and the futures-hedge calculator',
+    );
 
   /** Register one feed: build typed params from flags plus the global --venue, then print. */
   function feed(
@@ -309,4 +414,39 @@ export function registerPmScanner(context: CommandContext): void {
     (sdk, params) => sdk.fetchPmScannerLineMovements(params),
     formatMovements,
   );
+
+  feed(
+    'neg-risk',
+    'negative-risk multi-outcome baskets; only rows labeled "arbitrage" passed every live gate',
+    (c) => {
+      c.addOption(
+        new Option('--strategy <s>').choices([
+          'all_yes_complete_set',
+          'all_no_complete_set',
+          'convert_no_to_yes',
+        ]),
+      );
+      addPhase3Filters(c, false);
+    },
+    (sdk, params) => sdk.fetchPmScannerNegRisk(params),
+    formatNegRisk,
+  );
+
+  feed(
+    'logical',
+    'cross-market logical implication baskets with verified pair scores (>= 80)',
+    (c) => addPhase3Filters(c, true),
+    (sdk, params) => sdk.fetchPmScannerLogical(params),
+    formatLogical,
+  );
+
+  feed(
+    'opposing-bids',
+    'buy at the ask on one venue against a higher opposing bid on a matched venue',
+    (c) => addPhase3Filters(c, true),
+    (sdk, params) => sdk.fetchPmScannerOpposingBids(params),
+    formatOpposingBids,
+  );
+
+  registerFuturesHedge(context, scanner);
 }

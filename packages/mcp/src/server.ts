@@ -45,6 +45,7 @@ import { createLocalSigning, redactingRun, venueCredentialEnv } from './local-si
 import { registerIntelTools } from './intel-tools.js';
 import { registerSportsTools } from './sports-tools.js';
 import { registerPmScannerTools } from './pm-scanner-tools.js';
+import { registerPmScannerPhase3Tools } from './pm-scanner-phase3-tools.js';
 import {
   CLOSE_DATE_ECHO_RULES,
   closeDateFilterSchema,
@@ -1552,6 +1553,8 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
   registerSportsTools(server, { run, api });
   // Board #79/#80: the six read-only PM scanner feeds.
   registerPmScannerTools(server, { run, api });
+  // Board #81: the Phase 3 feeds (neg-risk, logical, opposing-bids) and the futures-hedge calculator.
+  registerPmScannerPhase3Tools(server, { run, api });
   registerDataTools(server, { run, api, apiMaxOffset });
   registerPlatformTools(server, { run, api });
   // Paper trading joins them rather than the trade gate: a simulated order reaches no venue and

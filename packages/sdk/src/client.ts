@@ -70,6 +70,21 @@ import type {
 } from './pm-scanner.js';
 import { classifyPmScannerBody, isPmScannerArbitrageItem, pmScannerQuery } from './pm-scanner.js';
 import type {
+  PmScannerFuturesHedgeRequest,
+  PmScannerFuturesHedgeResult,
+  PmScannerLogicalParams,
+  PmScannerLogicalRow,
+  PmScannerNegRiskParams,
+  PmScannerNegRiskRow,
+  PmScannerOpposingBidRow,
+  PmScannerOpposingBidsParams,
+} from './pm-scanner-phase3.js';
+import {
+  PM_SCANNER_PHASE3_MAX_LIMIT,
+  isPmScannerFuturesHedgeResult,
+  isPmScannerPhase3Row,
+} from './pm-scanner-phase3.js';
+import type {
   ArchivedOrderBookSeries,
   ArchivedOrderBookSeriesMeta,
   ArbitrageAssessment,
@@ -614,6 +629,25 @@ function sportsQuery(params: object): Record<string, unknown> {
     }
   }
   return query;
+}
+
+const SPORTS_CATALOG_MAX_LIMIT = 200;
+
+// WHY: The catalog routes cap limit at 1..200, so a bad value fails here instead of costing a call.
+function sportsCatalogQuery(params: { limit?: number }, method: string): Record<string, unknown> {
+  const { limit } = params;
+  const valid =
+    limit === undefined ||
+    (Number.isInteger(limit) && limit >= 1 && limit <= SPORTS_CATALOG_MAX_LIMIT);
+  if (!valid) {
+    throw new ValidationError({
+      status: 400,
+      code: 'VALIDATION_ERROR',
+      message: `${method}: limit must be an integer between 1 and ${SPORTS_CATALOG_MAX_LIMIT}`,
+      retryable: false,
+    });
+  }
+  return sportsQuery(params);
 }
 
 function execResult<T extends object>(data: T, warnings: string[] | undefined): ExecResult<T> {
@@ -3444,7 +3478,7 @@ export class Predictefy {
   ): Promise<SportsListOf<SportsCompetition>> {
     return sportsList(
       await this.http.request<SportsCompetition[], SportsMeta>('GET', '/v1/sports/competitions', {
-        query: sportsQuery(params),
+        query: sportsCatalogQuery(params, 'fetchSportsCompetitions'),
       }),
     );
   }
@@ -3456,7 +3490,7 @@ export class Predictefy {
   async fetchSportsTeams(params: SportsTeamsParams = {}): Promise<SportsListOf<SportsTeam>> {
     return sportsList(
       await this.http.request<SportsTeam[], SportsMeta>('GET', '/v1/sports/teams', {
-        query: sportsQuery(params),
+        query: sportsCatalogQuery(params, 'fetchSportsTeams'),
       }),
     );
   }
@@ -3574,10 +3608,11 @@ export class Predictefy {
     path: string,
     params: object,
     checkItem?: (item: unknown) => boolean,
+    maxLimit?: number,
   ): Promise<PmScannerPage<T>> {
     const env = await this.http.request<PmScannerPage<T>>('GET', path, {
       query: pmScannerQuery(params),
-      bareBody: (body, status) => classifyPmScannerBody(body, status, checkItem),
+      bareBody: (body, status) => classifyPmScannerBody(body, status, checkItem, maxLimit),
     });
     return env.data;
   }
@@ -3631,6 +3666,60 @@ export class Predictefy {
     params: PmScannerLineMovementsParams = {},
   ): Promise<PmScannerPage<PmScannerLineMovementRow>> {
     return this.pmScannerFeed('/v1/pm-scanner/line-movements', params);
+  }
+
+  /** One Phase 3 feed (Board #81): pages hold up to 500 rows, and every row must carry a real
+   *  asOf and may say "arbitrage" only when executable, non-indicative and positive. */
+  private async pmScannerPhase3Feed<T>(path: string, params: object): Promise<PmScannerPage<T>> {
+    return this.pmScannerFeed(path, params, isPmScannerPhase3Row, PM_SCANNER_PHASE3_MAX_LIMIT);
+  }
+
+  /** GET /v1/pm-scanner/neg-risk: negative-risk multi-outcome baskets across the served
+   *  prediction-market venues. Needs the arbitrage plan feature. A 503 (no live snapshot) throws
+   *  PlatformUnavailableError. */
+  async fetchPmScannerNegRisk(
+    params: PmScannerNegRiskParams = {},
+  ): Promise<PmScannerPage<PmScannerNegRiskRow>> {
+    return this.pmScannerPhase3Feed('/v1/pm-scanner/neg-risk', params);
+  }
+
+  /** GET /v1/pm-scanner/logical: cross-market logical implication baskets backed by verified pair
+   *  scores (>= 80). Needs the arbitrage plan feature. */
+  async fetchPmScannerLogical(
+    params: PmScannerLogicalParams = {},
+  ): Promise<PmScannerPage<PmScannerLogicalRow>> {
+    return this.pmScannerPhase3Feed('/v1/pm-scanner/logical', params);
+  }
+
+  /** GET /v1/pm-scanner/opposing-bids: buy at the ask on one venue while a higher opposing bid
+   *  sits on a matched venue (pair score >= 80). Needs the arbitrage plan feature. */
+  async fetchPmScannerOpposingBids(
+    params: PmScannerOpposingBidsParams = {},
+  ): Promise<PmScannerPage<PmScannerOpposingBidRow>> {
+    return this.pmScannerPhase3Feed('/v1/pm-scanner/opposing-bids', params);
+  }
+
+  /** POST /v1/pm-scanner/futures-hedge: stateless hedge sizing calculator for an existing
+   *  position. Read-only (no order, no signing, no persistence) and open to every plan. The POST
+   *  is never replayed automatically. A result whose lockedProfitUsd breaks the documented gates
+   *  is rejected as INVALID_RESPONSE. */
+  async evaluatePmScannerFuturesHedge(
+    request: PmScannerFuturesHedgeRequest,
+  ): Promise<PmScannerFuturesHedgeResult> {
+    const env = await this.http.request<PmScannerFuturesHedgeResult>(
+      'POST',
+      '/v1/pm-scanner/futures-hedge',
+      { body: request },
+    );
+    if (!isPmScannerFuturesHedgeResult(env.data)) {
+      throw new NetworkError({
+        status: 200,
+        code: 'INVALID_RESPONSE',
+        message: 'unexpected response body from API',
+        retryable: false,
+      });
+    }
+    return env.data;
   }
 
   /** GET /v1/traders/smart-money — ranked cross-venue scored-trade feed. */

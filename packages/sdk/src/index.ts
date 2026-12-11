@@ -53,6 +53,8 @@ export * from './types.js';
 export * from './sports.js';
 // Board #79/#80: PM scanner wire types for the six /v1/pm-scanner/* feeds.
 export * from './pm-scanner.js';
+// Board #81: Phase 3 neg-risk, logical, opposing-bids feeds and the futures-hedge calculator.
+export * from './pm-scanner-phase3.js';
 export * from './volume-observations.js';
 export * from './volume-reporter.js';
 export * from './account/index.js';

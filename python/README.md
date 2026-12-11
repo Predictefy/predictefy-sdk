@@ -20,8 +20,9 @@ venue-history lane. Their execution lanes — like every other venue's — are r
 the separate execution service (`client.exec`, see below), and only where the deployment has
 armed them; `client.exec.list_venues()` is the honest answer for any given deployment.
 
-Thin by design: **one runtime dependency (`httpx`)**, Python 3.10+, synchronous. All venue
-logic lives server-side; this SDK is a typed wrapper over the hosted REST API.
+Thin by design: **two runtime dependencies** (`httpx` for REST, `websockets` for the async
+stream client), Python 3.10+. REST calls are synchronous; streaming is `asyncio`. All venue
+logic lives server-side; this SDK is a typed wrapper over the hosted REST and stream APIs.
 
 ## Install
 
@@ -111,13 +112,107 @@ qualification = client.qualify_discrepancy({
 print(qualification["label"], qualification["disqualifiedBy"])
 ```
 
-## Streaming availability
+## Streaming (async WebSocket)
 
-WebSocket streaming helpers are **TypeScript-only today**; the Python SDK is synchronous REST
-and does not expose `watch_*` or subscription methods. Python users can poll
-`fetch_order_book` / `fetch_order_books` for depth, `fetch_trades` for tape updates,
-`client.router.compare_market_prices` for cross-venue prices, and
-`client.router.fetch_arbitrage` for the current assessed surface.
+`AsyncPredictefyStream` streams from `wss://stream.predictefy.com/v1/stream` over ONE shared
+socket. It mirrors the TypeScript SDK's stream helpers: `watch_order_book`,
+`watch_order_books`, `watch_trades`, `watch_arbitrage` and `watch_feed_ticker`.
+`watchAllOrderBooks` and `watchPrices` are TypeScript-only for now.
+
+```python
+import asyncio
+from predictefy import AsyncPredictefyStream, PredictefyStreamError
+
+async def main() -> None:
+    async with AsyncPredictefyStream(api_key="pk_live_...") as stream:
+        async with stream.watch_order_book("polymarket", "0xabc...") as books:
+            async for event in books:  # every event carries a FULL book
+                print(event.book.bids[:1], event.book.asks[:1])
+
+asyncio.run(main())
+```
+
+- **Auth:** the key is sent only in the first-frame `{"op": "auth"}` handshake, never in the
+  URL. `stream_url` must be `wss://` (`ws://` only for loopback) and must not carry a key.
+  `repr()` of the client prints `api_key='***'`, and the socket's frame logging is silenced.
+- **Acks and errors:** each `watch_*` iterator waits for its own `subscribed` ack (bounded by
+  `subscribe_timeout`). A per-subscription error such as `PLAN_UPGRADE_REQUIRED`,
+  `NOT_SUPPORTED` or `MARKET_NOT_FOUND` raises `PredictefyStreamError` on that iterator only;
+  sibling iterators keep streaming. Pass `on_error=` to also observe every error frame.
+- **Close codes:** `4001` (bad key), `4002` (no credits), `4004` (connection cap) and `1008`
+  fail fast with zero retries. `4008` (auth rate limit) waits at least 60s. Other drops
+  (`4003`, `1001`, network) reconnect with jittered exponential backoff and resubscribe.
+- **Credit-burn guard:** the retry budget resets only after a connection stays healthy for
+  60s, and reconnect attempts are capped at 6 per minute, so a flapping link cannot burn
+  prepaid connection-minutes.
+- **Shared subscriptions:** iterators on the same market share one server subscription; the
+  server `unsubscribe` is sent when the last one exits. The connection allows at most 50
+  subscriptions across all channels, and resubscribes are paced to 50 per 10s.
+- **Backpressure:** order books and feed tickers are conflated (you always read the latest
+  unread book). Trades use a bounded queue (`max_trade_queue_size`); when it overflows, the
+  next trade reports `dropped_count`. Arbitrage yields the latest whole surface.
+
+`watch_arbitrage()` reassembles chunked snapshots and applies deltas, so each item is the
+WHOLE current surface. Rows are relayed unchanged: `label` is `"arbitrage"` only when every
+live gate passed, otherwise `"indicative price discrepancy"` with its reason codes. After a
+sequence gap, deltas are ignored until a fresh snapshot arrives. If no arbitrage frame arrives
+for 60s, the client reconnects. If `publishedAt` stays frozen for 90s, `on_arbitrage_status`
+receives a `stale` status, then `recovered` when it advances (`include_status=True` also
+yields these on the iterator).
+
+All five helpers share one client. Omit `api_key` and the client reads `PREDICTEFY_API_KEY`;
+with neither set it raises `PredictefyStreamError` code `STREAM_AUTH_REQUIRED`. The socket
+reconnects and resubscribes on its own, so the loops below keep running across drops.
+
+```python
+import asyncio
+from predictefy import AsyncPredictefyStream, PredictefyStreamError
+
+def on_arbitrage_status(status) -> None:  # plain function, not a coroutine
+    print("arbitrage surface", status.status, status.reason)  # "stale" or "recovered"
+
+async def books(stream: AsyncPredictefyStream) -> None:
+    # Venue-native ids: Hyperliquid takes the HIP-4 outcomeId "100014910" (the outcome coin
+    # "#14910" also works), Predict.fun takes "predictfun:{id}:1" (1 = first outcome, 2 = its
+    # complement). Pass several ids to share one iterator; event.market_id says which book.
+    async with stream.watch_order_books("hyperliquid", ["100014910"]) as many:
+        async for event in many:
+            print(event.venue, event.market_id, event.book.bids[:1], event.book.asks[:1])
+
+async def predictfun(stream: AsyncPredictefyStream) -> None:
+    async with stream.watch_order_book("predictfun", "predictfun:32153:1") as one:
+        async for event in one:
+            print(event.type, event.book.bids[:1])
+
+async def arbitrage(stream: AsyncPredictefyStream) -> None:
+    async with stream.watch_arbitrage(venues=["polymarket", "kalshi"], min_edge=0.02) as surfaces:
+        async for surface in surfaces:  # the WHOLE current surface each time
+            for row in surface.rows:
+                print(row["label"], row["executable"], row.get("reasons"))
+
+async def feed(stream: AsyncPredictefyStream) -> None:
+    async with stream.watch_feed_ticker("binance", "BTC/USDT") as ticker:
+        async for event in ticker:
+            print(event.feed, event.symbol, event.data["last"])
+
+async def main() -> None:
+    # api_key is optional here: it falls back to the PREDICTEFY_API_KEY env var.
+    try:
+        async with AsyncPredictefyStream(on_arbitrage_status=on_arbitrage_status) as stream:
+            await asyncio.gather(books(stream), predictfun(stream), arbitrage(stream), feed(stream))
+    except PredictefyStreamError as exc:
+        print(exc.code, exc)
+
+asyncio.run(main())
+```
+
+```python
+async with stream.watch_trades("polymarket", "tok-1", status="pending") as trades:
+    async for t in trades:
+        print(t.trade["id"], t.status, t.drop_reason, t.dropped_count)
+```
+
+Prefer `async with` (or call `aclose()`) so a `break` releases the subscription at once.
 
 **Beta return-shape change:** `fetch_ohlcv` and `fetch_order_book` return the full
 `{"success", "data", "meta"?}` response envelope. Before this fix they returned only
@@ -286,8 +381,10 @@ client.exec.submit_order("polymarket", {
 | `exec.submit_order(venue, params)`                                       | `POST /v1/exec/{venue}/orders/submit`       |
 | `exec.fetch_order(venue, execution_id)`                                  | `GET /v1/exec/{venue}/orders/{executionId}` |
 | `exec.build_cancel(venue, execution_id, params=None)`                    | `POST .../orders/{executionId}/cancel`      |
+| `exec.build_batch_cancel(venue, execution_ids)`                          | `POST /v1/exec/{venue}/orders/batch-cancel` |
 | `exec.build_modify(venue, execution_id, params)`                         | `POST .../orders/{executionId}/modify`      |
 | `exec.refresh_order_status(venue, execution_id, params)`                 | `POST .../orders/{executionId}/refresh`     |
+| `exec.caller_auth_request(venue, execution_id)`                          | `GET .../{executionId}/caller-auth-request` |
 | `exec.fetch_open_orders / fetch_closed_orders / fetch_all_orders(venue)` | `GET /v1/exec/{venue}/orders`               |
 | `exec.fetch_my_trades(venue)`                                            | `GET /v1/exec/{venue}/trades`               |
 | `exec.fetch_positions(venue)`                                            | `GET /v1/exec/{venue}/positions`            |
@@ -295,6 +392,12 @@ client.exec.submit_order("polymarket", {
 
 Build, cancel, modify, and submit each require a unique `Idempotency-Key`; the SDK mints one
 per call unless you pass `idempotency_key=`. Refresh takes none — it only reads venue state.
+
+`build_batch_cancel` builds ONE unsigned cancel for 1 to 20 of your own executions on one venue.
+Submit the returned `executionId`, then read `submittedArtifact["results"]` for each target, in
+request order. `caller_auth_request` returns the exact venue request (method, path, body and
+header names) that you authenticate with your own key. The SDK never receives that key, and a
+venue without a caller-signed path raises `NotSupportedError`.
 
 `precheck_order` returns `{"ok": True, "result": preview}` when the builder accepts the market,
 or `{"ok": False, "refusal": error}` for a typed server refusal; a transport failure still
@@ -452,6 +555,7 @@ print(quote["meta"]["provenance"])             # which provider answered: glide 
 | ----------------------------------------------------------- | --------------------------------------------- |
 | `funding.get_requirements(venue)`                           | `GET /v1/funding/{venue}/requirements`        |
 | `funding.build_funding_steps(venue, params)`                | `POST /v1/funding/{venue}/steps`              |
+| `funding.get_transfer_plan(params)`                         | `GET /v1/funding/transfer-plan`               |
 | `funding.get_bridge_quote(params)`                          | `GET /v1/bridge/quote`                        |
 | `funding.create_bridge_session(params)`                     | `POST /v1/bridge/session`                     |
 | `funding.get_bridge_session(session_id)`                    | `GET /v1/bridge/session/{sessionId}`          |
@@ -493,6 +597,21 @@ unified funding remains roadmap. Hyperliquid in particular withdraws to **Arbitr
 the venue's `withdraw3` action is its Arbitrum bridge; reaching another chain means withdrawing to
 Arbitrum first and then bridging onward with `get_bridge_quote`.
 
+`get_transfer_plan` does not change that posture. It returns the ordered legs for moving collateral
+from one venue to another (a withdraw request, a bridge-quote reference and the destination
+approval), and you sign and submit every leg yourself. The withdraw leg binds its own timestamp,
+so request a fresh plan instead of reusing one. An unsupported direction raises `ValidationError`
+with code `TRANSFER_PLAN_UNSUPPORTED`.
+
+```python
+plan = client.funding.get_transfer_plan({
+    "fromVenue": "hyperliquid", "toVenue": "polymarket", "amount": "100",
+    "owner": "0x1111111111111111111111111111111111111111",
+})
+for leg in plan["legs"]:
+    print(leg["index"], leg["kind"], leg["await"])   # every leg has signer "caller"
+```
+
 ## Clusters & indicative price discrepancies
 
 ```python
@@ -517,6 +636,110 @@ print(trail.page["total"], trail.page["hasMore"])
 A row is written only when the content CHANGES, so the series is event-spaced rather than evenly
 sampled. This route is OFFSET-paged, not cursor-paged: walk it with `.page["hasMore"]` and a
 growing `offset`. The window defaults to the last 24 hours and a span over 90 days is rejected.
+
+## PM Scanner Phase 3
+
+Three live feeds and one calculator extend the six `/v1/pm-scanner/*` feeds. All four are
+read-only: the SDK places no order and signs nothing.
+
+```python
+baskets = client.fetch_pm_scanner_neg_risk(strategy="all_yes_complete_set", limit=100)
+chains = client.fetch_pm_scanner_logical(min_pair_score=90, executable_only=True)
+gaps = client.fetch_pm_scanner_opposing_bids({"venue": "kalshi", "minWorstCaseNetProfit": 1})
+
+for row in baskets["items"]:
+    print(row["label"], row["worstCaseNetProfit"], row["reasons"])
+```
+
+| Method                                                   | Route                               |
+| -------------------------------------------------------- | ----------------------------------- |
+| `fetch_pm_scanner_neg_risk(params=None, **filters)`      | `GET /v1/pm-scanner/neg-risk`       |
+| `fetch_pm_scanner_logical(params=None, **filters)`       | `GET /v1/pm-scanner/logical`        |
+| `fetch_pm_scanner_opposing_bids(params=None, **filters)` | `GET /v1/pm-scanner/opposing-bids`  |
+| `evaluate_pm_scanner_futures_hedge(request)`             | `POST /v1/pm-scanner/futures-hedge` |
+
+Each feed returns the bare page object (`status`, `total`, `limit`, `offset`, `hasMore`, `items`)
+with up to 500 rows per page. A row is labeled `arbitrage` only when it is executable, not
+indicative, and its worst case is positive at 6 decimal places. Every other row stays an
+`indicative price discrepancy` and lists machine-readable `reasons`. The SDK checks that rule on
+every row and raises `NetworkError` (`INVALID_RESPONSE`) for a contradictory page. A 503 page with
+`status: "unavailable"` raises `ServerError`, so retry after the `Retry-After` delay. A filter the
+feed does not take, or a value outside its bounds, raises `ValueError` before any request.
+
+```python
+result = client.evaluate_pm_scanner_futures_hedge({
+    "position": {"venue": "sxbet", "contracts": 100, "entryPrice": 0.3, "feesPaidUsd": 0},
+    "hedge": {"venue": "sxbet", "quotePrice": 0.5, "maxContracts": 500},
+    "complementaryIdentityVerified": True,
+    "mode": "equal_profit",
+})
+print(result["hedgeContracts"], result["lockedProfitUsd"], result["quoteSource"])
+```
+
+`lockedProfitUsd` is non-null only with a verified complementary identity, a complete cost basis,
+and a positive worst case. With `quoteSource: "caller_hypothetical"` the figure is relative to the
+price you supplied, so it is not a live fillable lock. The SDK validates the request locally first,
+and its error messages name the field without repeating your position values.
+
+## Data feeds
+
+`client.feeds` reads Binance and Chainlink **reference** prices. They are a separate lane from
+prediction-market venues.
+
+```python
+feeds = client.feeds.list()                                   # names and capability maps
+ticker = client.feeds.fetch_ticker("binance", "BTC/USDT")
+tickers = client.feeds.fetch_tickers("binance", ["BTC/USDT", "ETH/USDT"])
+latest = client.feeds.fetch_oracle_round("chainlink", "BTC/USD")
+rounds = client.feeds.fetch_oracle_history("chainlink", "BTC/USD", limit=20)
+prices = client.feeds.fetch_historical_prices("binance", {
+    "symbol": "BTC/USDT", "fromTimestamp": 1795690800, "untilTimestamp": 1795694400,
+})
+print(prices.meta["asOf"], prices.meta["cached"])
+```
+
+| Method                                                 | Route                                         |
+| ------------------------------------------------------ | --------------------------------------------- |
+| `feeds.list()`                                         | `GET /api/feeds`                              |
+| `feeds.load_markets(feed)`                             | `GET /api/feeds/{feed}/loadMarkets`           |
+| `feeds.fetch_ticker(feed, symbol)`                     | `GET /api/feeds/{feed}/fetchTicker`           |
+| `feeds.fetch_tickers(feed, symbols=None)`              | `GET /api/feeds/{feed}/fetchTickers`          |
+| `feeds.fetch_oracle_round(feed, symbol)`               | `GET /api/feeds/{feed}/fetchOracleRound`      |
+| `feeds.fetch_oracle_history(feed, symbol, limit=None)` | `GET /api/feeds/{feed}/fetchOracleHistory`    |
+| `feeds.fetch_historical_prices(feed, params)`          | `GET /api/feeds/{feed}/fetchHistoricalPrices` |
+
+While the feature is off for a deployment, every route raises `FeatureDisabledError` (503
+`FEEDS_UNAVAILABLE`). An operation a feed does not support raises `NotSupportedError`, and `list()`
+shows each feed's capability map. The oracle methods send the pair as `symbol`, because the older
+`feed` query parameter is deprecated. The two list methods return a `PageList` whose `.meta` holds
+`asOf`, `provenance` and `cached`. The feed OHLCV and order-book routes are not wrapped yet.
+
+## SQL, mappings, sparklines and event matches
+
+```python
+result = client.execute_sql("SELECT 1 AS result")       # Enterprise key with the sql scope
+mappings = client.fetch_mappings([{"venue": "polymarket", "marketId": "2252244"}])
+spark = client.kalshi.fetch_sparklines(
+    ["kalshi:KXFEDDECISION-26DEC-CUT:yes"], {"hours": 24, "resolution": "1h"}
+)
+matches = client.router.fetch_event_matches({"eventId": "polymarket:fed-december"})
+```
+
+| Method                                          | Route                                  |
+| ----------------------------------------------- | -------------------------------------- |
+| `execute_sql(query)`                            | `POST /v1/sql`                         |
+| `fetch_mappings(pairs)`                         | `POST /v1/mappings`                    |
+| `<venue>.fetch_sparklines(items, options=None)` | `POST /api/{exchange}/fetchSparklines` |
+| `router.fetch_event_matches(params=None)`       | `GET /api/router/fetchEventMatches`    |
+
+- `execute_sql` runs one read-only statement. Check `result["truncated"]` before you treat `rows` as
+  the full result.
+- `fetch_mappings` takes 1 to 200 pairs and answers in input order. An unknown market keeps its row
+  with `marketPk`, `clusterId` and `status` set to `None`.
+- `fetch_sparklines` reads stored history for up to 50 outcomes of one venue. Read each series'
+  `status` before you draw it, and read the batch metadata from `spark.meta`.
+- `fetch_event_matches` finds the same real-world event on other venues. `similarity` is an
+  uncalibrated score, never a confidence, and an event match carries no prices.
 
 ## Sports odds screen (live since 2026-09-29)
 

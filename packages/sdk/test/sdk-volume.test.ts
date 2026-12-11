@@ -1182,9 +1182,12 @@ import { spawnSync } from 'node:child_process';
 // temp dir, serves it over a local HTTPS server that answers 40 ms after each request ends, and
 // runs the caller's child script. The exit drain is best-effort and capped at 150 ms
 // (exitTimeoutMs), so each caller takes only the budget its assertions need.
+// requestTimeoutMs optionally widens the reporter's fixed 1000 ms per-request timeout in the
+// transpiled copy only, for callers that prove delivery rather than the production timeout.
 async function runTlsVolumeChild(
   script: (context: { reporterPath: string; origin: string }) => string,
   deadlineMs = 5000,
+  requestTimeoutMs?: number,
 ): Promise<{ code: number | null; output: string; errors: string; bodies: string[] }> {
   const directory = mkdtempSync(join(tmpdir(), 'sdk-volume-tls-'));
   let server: ReturnType<typeof createHttpsServer> | undefined;
@@ -1240,7 +1243,16 @@ async function runTlsVolumeChild(
     if (!address || typeof address === 'string') throw new Error('No local address');
     writeFileSync(join(directory, 'package.json'), '{"type":"module"}');
     for (const name of ['volume-observations', 'version', 'volume-reporter']) {
-      const source = readFileSync(new URL(`../src/${name}.ts`, import.meta.url), 'utf8');
+      let source = readFileSync(new URL(`../src/${name}.ts`, import.meta.url), 'utf8');
+      if (name === 'volume-reporter' && requestTimeoutMs !== undefined) {
+        const widened = source.replace(
+          /requestTimeoutMs: 1000,/,
+          `requestTimeoutMs: ${requestTimeoutMs},`,
+        );
+        // Fail loudly if the production constant moves, so the override cannot silently no-op.
+        if (widened === source) throw new Error('requestTimeoutMs constant not found');
+        source = widened;
+      }
       writeFileSync(
         join(directory, name + '.js'),
         ts.transpileModule(source, {
@@ -1290,6 +1302,12 @@ async function runTlsVolumeChild(
 
 // 2026-11-11: Deterministic TLS delivery proof. An explicit flush is not the exit drain, so a
 // generous budget proves the real https path and the counted ack without a wall-clock race.
+// 2026-12-11: The reporter unrefs its socket and timers by design, so a child that only awaits
+// flush() has an empty event loop, beforeExit fires, and the 150 ms exit drain aborts the POST
+// (sent 0 on a starved runner, PR #5697 flake). The child now holds the loop open with a ref'd
+// interval so the explicit 5000 ms flush budget is the real bound. Its transpiled reporter also
+// widens the 1000 ms request timeout (one attempt per flush) to 4000 ms. The delivery, ack and
+// elapsed assertions are unchanged.
 it('delivers a batch to a responding TLS server on an explicit flush', async () => {
   const result = await runTlsVolumeChild(
     ({ reporterPath, origin }) => `
@@ -1297,9 +1315,12 @@ it('delivers a batch to a responding TLS server on an explicit flush', async () 
         const reporter = new SdkVolumeReporter({apiKey:'child-key',baseUrl:${JSON.stringify(origin)}});
         reporter.report(${JSON.stringify(observation())});
         const started = Date.now();
+        const keepAlive = setInterval(() => {}, 50);
         await reporter.flush({timeoutMs:5000});
+        clearInterval(keepAlive);
         console.log(JSON.stringify({sent:reporter.counters.sent,elapsed:Date.now()-started}));`,
     10000,
+    4000,
   );
   expect(result.code).toBe(0);
   expect(result.errors).toBe('');

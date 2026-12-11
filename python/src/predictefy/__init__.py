@@ -5,7 +5,8 @@
     client = Predictefy(api_key="pk_...")
     markets = client.polymarket.fetch_markets({"limit": 5, "query": "fed"})
 
-Thin by design: one runtime dependency (``httpx``), all venue logic server-side.
+Thin by design: ``httpx`` for REST and ``websockets`` for the async stream client
+(``AsyncPredictefyStream``); all venue logic is server-side.
 """
 
 from __future__ import annotations
@@ -153,6 +154,30 @@ from .client import (
     VenueMetricDayValue,
     VenueMetricValue,
     WebhooksClient,
+    EventMatchesParams,
+    EventMatchResult,
+    EventRef,
+    ExecCallerAuthPurpose,
+    ExecCallerAuthRequest,
+    ExecuteSqlParams,
+    FeedsClient,
+    FetchSparklinesOptions,
+    MappingPair,
+    MappingResult,
+    SparklineLane,
+    SparklineMeta,
+    SparklineRequestItem,
+    SparklineSeries,
+    SparklineStatus,
+    SqlField,
+    SqlResult,
+    TransferPlan,
+    TransferPlanApproveLeg,
+    TransferPlanBridgeLeg,
+    TransferPlanLeg,
+    TransferPlanParams,
+    TransferPlanWithdrawLeg,
+    TransferPlanWithdrawRequest,
 )
 from .errors import (
     AuthenticationError,
@@ -166,6 +191,18 @@ from .errors import (
     ScopeError,
     ServerError,
     ValidationError,
+)
+from .feeds import (
+    FeedCapabilities,
+    FeedDirectoryEntry,
+    FeedListMeta,
+    FeedMarket,
+    FeedName,
+    FeedOracleRound,
+    FeedProvenance,
+    FeedProvenanceSource,
+    FeedTicker,
+    FetchFeedHistoricalPricesParams,
 )
 
 from .sports import (
@@ -283,6 +320,34 @@ from .pm_scanner import (
     PmScannerPushPolicy,
     PmScannerUnavailablePage,
 )
+from .pm_scanner_phase3 import (
+    PmScannerFuturesHedgeAskLevel,
+    PmScannerFuturesHedgeCost,
+    PmScannerFuturesHedgeFeeMeta,
+    PmScannerFuturesHedgeMode,
+    PmScannerFuturesHedgePosition,
+    PmScannerFuturesHedgeQuote,
+    PmScannerFuturesHedgeQuoteSource,
+    PmScannerFuturesHedgeRequest,
+    PmScannerFuturesHedgeResult,
+    PmScannerFuturesHedgeResultMode,
+    PmScannerFuturesHedgeScenarios,
+    PmScannerLogicalPage,
+    PmScannerLogicalParams,
+    PmScannerLogicalRow,
+    PmScannerNegRiskPage,
+    PmScannerNegRiskParams,
+    PmScannerNegRiskRow,
+    PmScannerNegRiskStrategy,
+    PmScannerOpposingBidRow,
+    PmScannerOpposingBidsPage,
+    PmScannerOpposingBidsParams,
+    PmScannerPairScore,
+    PmScannerPhase3Feed,
+    PmScannerPhase3Leg,
+    PmScannerPhase3Params,
+    PmScannerRelationKind,
+)
 
 # 2026-11-08 (card 552 lane 4): SDK volume reporting core, ported from the TypeScript core.
 from .volume_observations import (
@@ -305,6 +370,27 @@ from .volume_reporter import (
     SdkVolumeCounters,
     SdkVolumeReporter,
 )
+
+# 2026-12-10 (b15 Python stream): async WebSocket client with TypeScript SDK stream parity.
+from ._stream_protocol import (
+    DEFAULT_STREAM_URL,
+    STREAM_MAX_SUBS_PER_CONN,
+    ArbitrageSurfaceAssembler,
+)
+from ._stream_buffers import StreamWatch
+from ._stream_types import (
+    PredictefyStreamError,
+    StreamArbitrageStatus,
+    StreamArbitrageSurface,
+    StreamErrorEvent,
+    StreamFeedTickerEvent,
+    StreamOrderBook,
+    StreamOrderBookEvent,
+    StreamOrderBookLevel,
+    StreamTradeDisclosure,
+    StreamTradeEvent,
+)
+from .stream import AsyncPredictefyStream, StreamTransport, StreamTransportClosed
 
 # Read from installed metadata so the dunder can never drift from pyproject again
 # (the 1.0.0b1 wheel shipped self-reporting 0.1.0). Fallback covers running from a
@@ -608,4 +694,81 @@ __all__ = [
     "ServerError",
     "FeatureDisabledError",
     "NetworkError",
+    "EventMatchesParams",
+    "EventMatchResult",
+    "EventRef",
+    "ExecCallerAuthPurpose",
+    "ExecCallerAuthRequest",
+    "ExecuteSqlParams",
+    "FeedsClient",
+    "FetchSparklinesOptions",
+    "MappingPair",
+    "MappingResult",
+    "SparklineLane",
+    "SparklineMeta",
+    "SparklineRequestItem",
+    "SparklineSeries",
+    "SparklineStatus",
+    "SqlField",
+    "SqlResult",
+    "TransferPlan",
+    "TransferPlanApproveLeg",
+    "TransferPlanBridgeLeg",
+    "TransferPlanLeg",
+    "TransferPlanParams",
+    "TransferPlanWithdrawLeg",
+    "TransferPlanWithdrawRequest",
+    "FeedCapabilities",
+    "FeedDirectoryEntry",
+    "FeedListMeta",
+    "FeedMarket",
+    "FeedName",
+    "FeedOracleRound",
+    "FeedProvenance",
+    "FeedProvenanceSource",
+    "FeedTicker",
+    "FetchFeedHistoricalPricesParams",
+    "PmScannerFuturesHedgeAskLevel",
+    "PmScannerFuturesHedgeCost",
+    "PmScannerFuturesHedgeFeeMeta",
+    "PmScannerFuturesHedgeMode",
+    "PmScannerFuturesHedgePosition",
+    "PmScannerFuturesHedgeQuote",
+    "PmScannerFuturesHedgeQuoteSource",
+    "PmScannerFuturesHedgeRequest",
+    "PmScannerFuturesHedgeResult",
+    "PmScannerFuturesHedgeResultMode",
+    "PmScannerFuturesHedgeScenarios",
+    "PmScannerLogicalPage",
+    "PmScannerLogicalParams",
+    "PmScannerLogicalRow",
+    "PmScannerNegRiskPage",
+    "PmScannerNegRiskParams",
+    "PmScannerNegRiskRow",
+    "PmScannerNegRiskStrategy",
+    "PmScannerOpposingBidRow",
+    "PmScannerOpposingBidsPage",
+    "PmScannerOpposingBidsParams",
+    "PmScannerPairScore",
+    "PmScannerPhase3Feed",
+    "PmScannerPhase3Leg",
+    "PmScannerPhase3Params",
+    "PmScannerRelationKind",
+    "ArbitrageSurfaceAssembler",
+    "AsyncPredictefyStream",
+    "DEFAULT_STREAM_URL",
+    "PredictefyStreamError",
+    "STREAM_MAX_SUBS_PER_CONN",
+    "StreamArbitrageStatus",
+    "StreamArbitrageSurface",
+    "StreamErrorEvent",
+    "StreamFeedTickerEvent",
+    "StreamOrderBook",
+    "StreamOrderBookEvent",
+    "StreamOrderBookLevel",
+    "StreamTradeDisclosure",
+    "StreamTradeEvent",
+    "StreamTransport",
+    "StreamTransportClosed",
+    "StreamWatch",
 ]

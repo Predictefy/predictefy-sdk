@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Predictefy Unified Data and Execution API
-  version: 1.0.0-beta.15
+  version: 1.0.0-beta.16
   description: 'Read prediction-market data at `https://data.predictefy.com`. Set
     `{exchange}` to a venue ID such as `polymarket`. A venue is the exchange that
     lists the market. The API covers all 16 public venues plus `router` for operations
@@ -14208,7 +14208,13 @@ paths:
         Repeat an open checkout for the same plan and interval to reuse its link.
         Choosing a different plan or interval starts a replacement checkout. An existing
         active, trialing, past-due, unpaid, or paused subscription returns `409 SUBSCRIPTION_EXISTS`.
-        This request uses zero credits. Unavailable billing returns `503 BILLING_UNAVAILABLE`.'
+        This request uses zero credits. Unavailable billing returns `503 BILLING_UNAVAILABLE`.
+
+        Trial checkouts are started by Predictefy''s own servers only. A request that
+        sets `trialCampaign` without the server credential returns `403 EDGE_AUTH_REQUIRED`.
+        During a trial the account keeps Free plan limits and receives no plan credits.
+        The plan''s limits and its monthly credits start with the first full-price
+        invoice.'
       requestBody:
         required: true
         content:
@@ -14230,6 +14236,20 @@ paths:
                   description: Billing interval. `year` charges the plan's annual
                     price (12 x monthly) and grants twelve months of credits up-front
                     on the paid annual invoice. Any other value is a 400.
+                trialCampaign:
+                  type: string
+                  enum:
+                  - year_end_2026_dollar_trial
+                  description: Server-to-server only. Starts the $1 3-day Builder
+                    trial checkout. Requires `planId` `builder` on the `month` interval,
+                    and the server credential; without it the request is a `403 EDGE_AUTH_REQUIRED`.
+                    Any other value is a 400.
+                clientReferenceId:
+                  type: string
+                  maxLength: 128
+                  description: Server-to-server only, and only with `trialCampaign`.
+                    A buyer reference stored on the Stripe Checkout session. Sent
+                    without `trialCampaign` it is a 400.
             example:
               planId: builder
               interval: month
@@ -14253,6 +14273,9 @@ paths:
                       required:
                       - url
                       properties:
+                        sessionId:
+                          type: string
+                          description: ID of the Stripe Checkout session behind `url`.
                         url:
                           type:
                           - string
@@ -14260,18 +14283,20 @@ paths:
               example:
                 success: true
                 data:
+                  sessionId: cs_example
                   url: https://checkout.stripe.com/c/pay/cs_example
         '400':
           $ref: '#/components/responses/MeteredBadRequest'
-          description: 'VALIDATION_ERROR: planId missing/invalid, or interval not
-            ''month'' / ''year'''
+          description: 'VALIDATION_ERROR: planId missing/invalid, interval not ''month''
+            / ''year'', an unknown trialCampaign, a trialCampaign for another plan
+            or interval, or an invalid clientReferenceId'
         '401':
           $ref: '#/components/responses/Unauthorized'
           description: 'UNAUTHORIZED: a valid API key is required.'
         '403':
           $ref: '#/components/responses/Forbidden'
           description: 'SCOPE_MISSING: API key lacks the route''s required scope (RBAC
-            v1)'
+            v1). EDGE_AUTH_REQUIRED: trialCampaign was set without the server credential.'
         '404':
           $ref: '#/components/responses/BillingPlanNotFound'
           description: 'PLAN_NOT_FOUND: unknown, inactive, or unpriced plan, or no
@@ -18403,6 +18428,7 @@ paths:
         Copy the competition ID to filter fixture requests.
       parameters:
       - $ref: '#/components/parameters/SportsSport'
+      - $ref: '#/components/parameters/SportsCatalogLimit'
       responses:
         '200':
           description: Successful snapshot response.
@@ -18468,6 +18494,7 @@ paths:
       - $ref: '#/components/parameters/SportsSport'
       - $ref: '#/components/parameters/SportsCompetition'
       - $ref: '#/components/parameters/SportsTeamQuery'
+      - $ref: '#/components/parameters/SportsCatalogLimit'
       responses:
         '200':
           description: Successful snapshot response.
@@ -21393,6 +21420,17 @@ components:
         minimum: 1
         maximum: 200
         default: 50
+    SportsCatalogLimit:
+      name: limit
+      in: query
+      required: false
+      description: Maximum number of rows to return from the sorted list. If you omit
+        it, competitions return every row and teams return up to 200. A value outside
+        1 to 200 returns 400.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 200
     SportsCursor:
       name: cursor
       in: query

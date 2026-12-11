@@ -1,6 +1,6 @@
 {
   "name": "@predictefy/cli",
-  "version": "1.0.0-beta.15",
+  "version": "1.0.0-beta.16",
   "description": "Official terminal and AI-agent client for the Predictefy unified prediction-market API.",
   "type": "module",
   "main": "./dist/index.js",
@@ -33,14 +33,14 @@
     "commander": "^14.0.3"
   },
   "license": "MIT",
-  "homepage": "https://docs.predictefy.com",
+  "homepage": "https://predictefy.com",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Predictefy/predictefy-sdk.git",
     "directory": "packages/cli"
   },
   "bugs": {
-    "url": "https://github.com/Predictefy/predictefy-sdk/issues",
+    "url": "https://docs.predictefy.com/guides/support/",
     "email": "support@predictefy.com"
   },
   "publishConfig": {

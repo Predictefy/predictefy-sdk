@@ -4,6 +4,31 @@ Notable changes to `predictefy`. Dates are UTC.
 
 ## Unreleased
 
+## 1.0.0b15 (2026-12-11)
+
+### Added
+
+- Async WebSocket streaming: `AsyncPredictefyStream` with `watch_order_book()`,
+  `watch_order_books()`, `watch_trades()`, `watch_arbitrage()` and `watch_feed_ticker()` on one
+  shared socket. It authenticates with the first-frame handshake, waits for each subscription
+  ack, isolates per-subscription errors, and fails fast on `4001`/`4002`/`4004`/`1008`. It
+  waits at least 60s after `4008` and resets backoff only after a healthy connection (max 6
+  reconnects per minute). Books are conflated, trades are bounded with `dropped_count`, and the
+  arbitrage surface is reassembled from chunks and deltas. Adds the `websockets>=13,<16`
+  runtime dependency (#5677, #5679).
+- 18 OpenAPI parity operations, including PM Scanner Phase 3 (#5652):
+  - PM Scanner Phase 3: `fetch_pm_scanner_neg_risk()`, `fetch_pm_scanner_logical()` and
+    `fetch_pm_scanner_opposing_bids()` read the three bare-page feeds (up to 500 rows per page),
+    and `evaluate_pm_scanner_futures_hedge()` calls the hedge calculator. Row validators reject a
+    page whose `arbitrage` label contradicts its `executable`, `indicative` or worst-case fields.
+  - Data Feeds: `client.feeds` with `list()`, `load_markets()`, `fetch_ticker()`,
+    `fetch_tickers()`, `fetch_oracle_round()`, `fetch_oracle_history()` and
+    `fetch_historical_prices()`.
+  - `execute_sql()` for `POST /v1/sql` and `fetch_mappings()` for `POST /v1/mappings`.
+  - `fetch_sparklines()` on each venue client, and `router.fetch_event_matches()`.
+  - `exec.build_batch_cancel()` and `exec.caller_auth_request()`.
+  - `funding.get_transfer_plan()` for `GET /v1/funding/transfer-plan`.
+
 ## 1.0.0b14 (2026-12-08)
 
 ### Added

@@ -4,6 +4,22 @@ Notable changes to `@predictefy/cli`. Dates are UTC.
 
 ## Unreleased
 
+## 1.0.0-beta.16 (2026-12-11)
+
+Requires `@predictefy/sdk` 1.0.0-beta.16.
+
+### Added
+
+- `predictefy pm-scanner neg-risk|logical|opposing-bids` for the PM Scanner Phase 3 feeds, and
+  `predictefy pm-scanner futures-hedge` for the stateless hedge calculator (#5645).
+
+### Fixed
+
+- At the offset cap, `pm-scanner neg-risk` now suggests `--strategy` instead of the
+  `--min-pair-score` filter it rejects (#5653).
+- `pm-scanner futures-hedge` rejects a blank or over-64-character `--fee-category` locally with
+  exit code 2 (#5653).
+
 ## 1.0.0-beta.15 (2026-12-08)
 
 Requires `@predictefy/sdk` 1.0.0-beta.15.
