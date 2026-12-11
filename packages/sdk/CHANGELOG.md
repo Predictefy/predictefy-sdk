@@ -4,6 +4,29 @@ Notable changes to `@predictefy/sdk`. Dates are UTC.
 
 ## Unreleased
 
+## 1.0.0-beta.17 (2026-12-11)
+
+### Changed
+
+- No client API changes. This is the first release published from GitHub Actions through npm and
+  PyPI Trusted Publishing (OIDC), in lockstep with `@predictefy/cli`, `@predictefy/mcp` and
+  `predictefy` 1.0.0b16 (#5739).
+
+### Fixed
+
+These hosted API fixes need no client code change:
+
+- An acknowledged `watchArbitrage` subscription now stays open through a publisher gap and gets
+  its initial list from the next frame. Before, it ended with `NOT_SUPPORTED` after about 35
+  seconds (#5734).
+- `fetchPmScannerBestOdds` fills the row cap with selections quoted on more venues first, then
+  takes turns across fixtures. Before, the first few fixtures by id could fill the whole page
+  (#5744).
+- `router.fetchMatchedMarkets` returns the same pairs with lower latency (#5740).
+- PRED markets with a fixture now state `closeDate` from the fixture kickoff time (#5747).
+- Opinion markets without two distinct, non-blank YES and NO token ids are no longer listed as
+  open markets with zero outcomes (#5731).
+
 ## 1.0.0-beta.16 (2026-12-11)
 
 ### Added

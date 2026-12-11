@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Predictefy Unified Data and Execution API
-  version: 1.0.0-beta.16
+  version: 1.0.0-beta.17
   description: 'Read prediction-market data at `https://data.predictefy.com`. Set
     `{exchange}` to a venue ID such as `polymarket`. A venue is the exchange that
     lists the market. The API covers all 16 public venues plus `router` for operations

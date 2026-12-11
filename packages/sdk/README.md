@@ -53,8 +53,8 @@ To build autonomous agents with this SDK or the published agent skill, read the
 
 ## Quickstart
 
-> **Release status:** `@predictefy/sdk@1.0.0-beta.16` is published on npm. The current
-> Python SDK release is `predictefy==1.0.0b15` on PyPI.
+> **Release status:** `@predictefy/sdk@1.0.0-beta.17` is published on npm. The current
+> Python SDK release is `predictefy==1.0.0b16` on PyPI.
 
 ```ts
 import Predictefy from '@predictefy/sdk';

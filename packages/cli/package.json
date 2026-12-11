@@ -1,6 +1,6 @@
 {
   "name": "@predictefy/cli",
-  "version": "1.0.0-beta.16",
+  "version": "1.0.0-beta.17",
   "description": "Official terminal and AI-agent client for the Predictefy unified prediction-market API.",
   "type": "module",
   "main": "./dist/index.js",

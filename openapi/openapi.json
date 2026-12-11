@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Predictefy Unified Data and Execution API",
-    "version": "1.0.0-beta.16",
+    "version": "1.0.0-beta.17",
     "description": "Read prediction-market data at `https://data.predictefy.com`. Set `{exchange}` to a venue ID such as `polymarket`. A venue is the exchange that lists the market. The API covers all 16 public venues plus `router` for operations that combine venues. Send your Predictefy API key in the `Authorization: Bearer` header.\nSend trading requests to `https://exec.predictefy.com` with a key that has `trade` permission. Check [venue coverage](/reference/venues/) for data and `GET /v1/exec/venues` for trading.\n`asOf` tells you when data was observed. `provenance` tells you where it came from. Market responses include freshness timestamps (`asOf`), data source labels (`provenance`), and venue capabilities (`capabilities`). The event schemas declare optional `asOf` and `provenance`. The order-book schemas declare optional `asOf`, `provenance`, and `sourceMetadata`. `null` means the venue or system affirmatively knows an applicable value is absent. Field omission means the field is not applicable to that venue or record class.\nFor live updates over WebSocket, see the [WebSocket API reference](/reference/streaming/)."
   },
   "servers": [

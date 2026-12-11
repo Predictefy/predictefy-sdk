@@ -1,6 +1,6 @@
 {
   "name": "@predictefy/mcp",
-  "version": "1.0.0-beta.16",
+  "version": "1.0.0-beta.17",
   "description": "Guardrailed Model Context Protocol server for Predictefy. Read and intelligence tools by default; trade tools require separate explicit arming.",
   "type": "module",
   "main": "./dist/index.js",

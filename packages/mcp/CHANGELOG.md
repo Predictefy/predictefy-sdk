@@ -4,6 +4,23 @@ Notable changes to `@predictefy/mcp`. Dates are UTC.
 
 ## Unreleased
 
+## 1.0.0-beta.17 (2026-12-11)
+
+Requires `@predictefy/sdk` 1.0.0-beta.17.
+
+### Changed
+
+- No tool changes. Version aligned with `@predictefy/sdk` 1.0.0-beta.17, the first release
+  published through npm Trusted Publishing (OIDC) (#5739).
+
+### Fixed
+
+These hosted API fixes need no client code change:
+
+- `pm_scanner_best_odds` fills the row cap with selections quoted on more venues first, then takes
+  turns across fixtures (#5744).
+- `get_matched_markets` returns the same pairs with lower latency (#5740).
+
 ## 1.0.0-beta.16 (2026-12-11)
 
 Requires `@predictefy/sdk` 1.0.0-beta.16.
