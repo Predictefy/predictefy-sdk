@@ -4,6 +4,13 @@ Notable changes to `predictefy`. Dates are UTC.
 
 ## Unreleased
 
+## 1.0.0b17 (2026-12-12)
+
+### Fixed
+
+- Fixed a `watch_arbitrage()` timeout caused by copying large surfaces in the WebSocket receive
+  loop. The client now copies a surface only when the iterator reads it (#5789).
+
 ## 1.0.0b16 (2026-12-11)
 
 ### Changed

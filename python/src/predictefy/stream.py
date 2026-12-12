@@ -444,7 +444,7 @@ class AsyncPredictefyStream:
         status = self._arb_health.observe(msg.data.get("publishedAt"), msg.ts, self._clock())
         if status is not None:
             self._emit_status(status)
-        surface = self._assembler.feed(msg.data, msg.ts)
+        surface = self._assembler._assemble(msg.data, msg.ts)
         if surface is not None:
             self._fan_out(ARBITRAGE_KEY, None, surface)
 

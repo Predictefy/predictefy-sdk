@@ -119,6 +119,23 @@ class TradeConsumer(Consumer):
         return event
 
 
+def _copy_json(value: Any) -> Any:
+    """Copy a decoded JSON tree. Scalar values are immutable."""
+    if isinstance(value, dict):
+        mapping = value.copy()
+        for key, child in value.items():
+            if isinstance(child, (dict, list)):
+                mapping[key] = _copy_json(child)
+        return mapping
+    if isinstance(value, list):
+        items = value.copy()
+        for index, child in enumerate(value):
+            if isinstance(child, (dict, list)):
+                items[index] = _copy_json(child)
+        return items
+    return value
+
+
 class ArbitrageConsumer(Consumer):
     """Latest assembled surface; status events (when requested) are delivered first."""
 
@@ -141,7 +158,14 @@ class ArbitrageConsumer(Consumer):
         if self._statuses:
             return self._statuses.popleft()
         surface, self._surface = self._surface, None
-        return surface
+        if surface is None:
+            return None
+        # Copy only the surface this iterator reads. A buffered update may be superseded.
+        return replace(
+            surface,
+            rows=tuple(_copy_json(row) for row in surface.rows),
+            judge=surface.judge.copy() if surface.judge is not None else None,
+        )
 
 
 class StreamWatch(Generic[T]):

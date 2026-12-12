@@ -11,7 +11,7 @@ from __future__ import annotations
 import copy
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 from urllib.parse import parse_qsl, urlsplit
 
@@ -516,13 +516,18 @@ class ArbitrageSurfaceAssembler:
             heartbeat_ms=int(first["heartbeatMs"]),
             contracts=int(first["contracts"]),
             limit=int(first["limit"]),
-            rows=copy.deepcopy(tuple(self._rows.values())),  # caller edits never reach _rows
+            rows=tuple(self._rows.values()),
             judge=dict(judge) if ok_judge else None,
             ts=ts,
         )
 
     def feed(self, data: Any, ts: int = 0) -> Optional[StreamArbitrageSurface]:
         """Consume one wire frame; return the whole surface when a logical frame completes."""
+        surface = self._assemble(data, ts)
+        return replace(surface, rows=copy.deepcopy(surface.rows)) if surface is not None else None
+
+    def _assemble(self, data: Any, ts: int) -> Optional[StreamArbitrageSurface]:
+        """Assemble a surface with shared rows for the stream's internal buffers."""
         frame = _validated(data) if isinstance(data, dict) else None
         if frame is None:
             return None

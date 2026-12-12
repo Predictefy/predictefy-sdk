@@ -7,12 +7,15 @@ Time is faked: the client's ``clock`` and ``sleep`` hooks advance a virtual cloc
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Union
 
 import pytest
 
 from predictefy import AsyncPredictefyStream, PredictefyStreamError, StreamTransportClosed
+from predictefy import _stream_protocol as proto
 from predictefy._stream_types import StreamArbitrageStatus, StreamArbitrageSurface
 
 pytestmark = pytest.mark.anyio
@@ -636,6 +639,67 @@ def r(cluster: str) -> Dict[str, Any]:
         "executable": False,
         "reasons": ["depth"],
     }
+
+
+async def test_live_arbitrage_snapshot_and_heartbeat_conflate_before_copying_rows(
+    server: FakeServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Replay the hosted snapshot's envelope and size with synthetic market IDs and rows.
+    seq, limit, parts = 1840138427248640, 48848, 454
+    copied_sizes: List[int] = []
+
+    def record_copy(rows: Any) -> Any:
+        copied_sizes.append(len(rows))
+        return copy.deepcopy(rows)
+
+    monkeypatch.setattr(proto, "copy", SimpleNamespace(deepcopy=record_copy))
+    async with make(server) as stream:
+        async with stream.watch_arbitrage() as surfaces:
+            server.last.push(
+                arb(seq - 1, "snapshot", "2026-12-11T17:29:38.000Z", limit,
+                    {"i": 1, "n": parts}, rows=[r("abandoned")])
+            )
+            with pytest.raises(asyncio.TimeoutError):
+                await bounded(surfaces.__anext__(), timeout=0.01)
+            for i in range(1, parts + 1):
+                start, stop = (i - 1) * limit // parts, i * limit // parts
+                server.last.push(
+                    arb(
+                        seq, "snapshot", "2026-12-11T17:29:40.931Z", limit, {"i": i, "n": parts},
+                        rows=[r(str(index)) for index in range(start, stop)], intervalMs=1000,
+                        heartbeatMs=30000, computedAt="2026-12-11T17:29:37.976Z",
+                    )
+                )
+            server.last.push(
+                arb(
+                    seq + 1, "delta", "2026-12-11T17:29:44.606Z", limit, {"i": 1, "n": 1},
+                    upserts=[], removes=[], intervalMs=1000, heartbeatMs=30000,
+                    computedAt="2026-12-11T17:29:41.749Z",
+                )
+            )
+            await until(lambda: server.last.inbox.empty())
+            assert copied_sizes == []
+            event = await nxt(surfaces)
+            assert isinstance(event, StreamArbitrageSurface)
+            assert (event.kind, event.seq, len(event.rows)) == ("delta", seq + 1, limit)
+            assert event.rows[-1] == r(str(limit - 1))
+
+
+async def test_arbitrage_consumers_get_independent_rows(server: FakeServer) -> None:
+    async with make(server) as stream:
+        async with stream.watch_arbitrage() as left, stream.watch_arbitrage() as right:
+            row = {**r("a"), "evidence": [None, {"value": 1.7976931348623157e308}]}
+            server.last.push(
+                arb(1, "snapshot", "2026-12-10T00:00:01Z", 1, {"i": 1, "n": 1}, rows=[row])
+            )
+            first = await nxt(left)
+            assert first.rows[0] == row
+            first.rows[0]["evidence"][1]["value"] = "tampered"
+            assert (await nxt(right)).rows[0] == row
+            server.last.push(
+                arb(2, "delta", "2026-12-10T00:00:02Z", 1, {"i": 1, "n": 1}, upserts=[], removes=[])
+            )
+            assert (await nxt(left)).rows[0] == row
 
 
 async def test_arbitrage_assembles_chunks_and_resets_on_reconnect(server: FakeServer) -> None:

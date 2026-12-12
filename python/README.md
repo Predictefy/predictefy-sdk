@@ -153,7 +153,8 @@ asyncio.run(main())
   next trade reports `dropped_count`. Arbitrage yields the latest whole surface.
 
 `watch_arbitrage()` reassembles chunked snapshots and applies deltas, so each item is the
-WHOLE current surface. Rows are relayed unchanged: `label` is `"arbitrage"` only when every
+WHOLE current surface. A subscription acknowledgment can arrive before the first complete
+snapshot. Rows are relayed unchanged: `label` is `"arbitrage"` only when every
 live gate passed, otherwise `"indicative price discrepancy"` with its reason codes. After a
 sequence gap, deltas are ignored until a fresh snapshot arrives. If no arbitrage frame arrives
 for 60s, the client reconnects. If `publishedAt` stays frozen for 90s, `on_arbitrage_status`

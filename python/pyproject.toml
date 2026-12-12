@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "predictefy"
-version = "1.0.0b16"
+version = "1.0.0b17"
 description = "Official Python client + CLI for the Predictefy unified prediction-market API."
 readme = "README.md"
 requires-python = ">=3.10"
