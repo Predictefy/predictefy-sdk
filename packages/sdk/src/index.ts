@@ -26,6 +26,9 @@ export {
   FundingUnavailableError,
   HyperliquidFundingReconciliationError,
   HyperliquidFundingTimeoutError,
+  WalletApprovalRequiredError,
+  type WalletApprovalRequiredErrorInit,
+  type WalletApprovalTarget,
 } from './errors.js';
 export type { SuccessEnvelope } from './http.js';
 // History replay (GET /v1/history/replay) — the NDJSON tape, page by page.
@@ -60,5 +63,6 @@ export * from './volume-reporter.js';
 export * from './account/index.js';
 export * from './funding/index.js';
 export * from './venue-accounts/index.js';
+export * from './direct/index.js';
 export * from './signers.js';
 export { Predictefy as default } from './client.js';

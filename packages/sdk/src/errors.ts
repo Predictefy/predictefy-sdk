@@ -86,6 +86,8 @@ export interface DirectExecutionOutcomeUnknownErrorInit extends PredictefyErrorI
 export class DirectExecutionOutcomeUnknownError extends PredictefyError {
   readonly executionId: string;
   readonly clientOrderId: string;
+  /** Always true: the order may be live, so the caller must reconcile before any retry. */
+  readonly outcomeUnknown = true as const;
 
   constructor(init: DirectExecutionOutcomeUnknownErrorInit) {
     super(init);
@@ -136,6 +138,46 @@ export class HyperliquidFundingReconciliationError extends PredictefyError {
 
 /** A confirmed transfer did not become visible within the SDK's bounded balance poll. */
 export class HyperliquidFundingTimeoutError extends HyperliquidFundingReconciliationError {}
+
+/** A verified approval target: the token and the exact spender(s) the order needs. */
+export interface WalletApprovalTarget {
+  tokenAddress: string;
+  tokenSymbol: string;
+  chainId: number;
+  spenders: readonly string[];
+  /** Human-readable wallet prompt naming the token and spender(s). */
+  prompt: string;
+}
+
+export interface WalletApprovalRequiredErrorInit extends PredictefyErrorInit {
+  /** Only set when the SDK verified the spender(s) from the order itself. */
+  approval?: WalletApprovalTarget | null;
+}
+
+/**
+ * The venue needs an explicit wallet token approval before it accepts the order. The SDK never
+ * signs or broadens an approval itself. Token and spender fields are filled ONLY from a verified
+ * order context; a hosted error envelope carries none, so they stay null/empty and the error never
+ * recommends approving a contract it could not verify.
+ */
+export class WalletApprovalRequiredError extends PredictefyError {
+  readonly requiresExplicitWalletAuthorization = true as const;
+  readonly tokenAddress: string | null;
+  readonly tokenSymbol: string | null;
+  readonly chainId: number | null;
+  readonly spenders: readonly string[];
+  readonly walletPrompt: string | null;
+
+  constructor(init: WalletApprovalRequiredErrorInit) {
+    const { approval, ...base } = init;
+    super({ ...base, retryable: false });
+    this.tokenAddress = approval?.tokenAddress ?? null;
+    this.tokenSymbol = approval?.tokenSymbol ?? null;
+    this.chainId = approval?.chainId ?? null;
+    this.spenders = approval ? [...approval.spenders] : [];
+    this.walletPrompt = approval?.prompt ?? null;
+  }
+}
 
 /** Replace every occurrence of the API key in a message — keys never leak into
  *  error strings (and the SDK never logs). */
@@ -195,6 +237,15 @@ const NOT_FOUND_CODES = new Set([
   'NOT_FOUND',
 ]);
 
+// Venue codes asking for an explicit wallet approval (for example <VENUE>_MAX_PUSD_APPROVAL_REQUIRED).
+const WALLET_APPROVAL_REQUIRED_CODE_RE = /^[A-Z0-9]+(?:_[A-Z0-9]+)*_APPROVAL_REQUIRED$/;
+const TOO_EARLY_MESSAGE =
+  'HTTP 425 Too Early: the venue is paused or close-only (maintenance window). Retry after the window.';
+const HOSTED_WALLET_APPROVAL_MESSAGE =
+  'The venue requires an explicit wallet approval before accepting this order. No spender is ' +
+  'verified for this response, so confirm the spender for this order in your wallet before ' +
+  'authorizing any allowance.';
+
 /**
  * Map a {status, error} pair onto the typed funnel. Code-first (the platform's
  * codes are the contract), status as fallback so unknown codes still land in the
@@ -206,13 +257,14 @@ export function mapApiError(
   opts: { retryAfterMs?: number } = {},
 ): PredictefyError {
   const code = detail?.code ?? `HTTP_${status}`;
-  const message = detail?.message ?? `HTTP ${status}`;
-  // Server-declared retryable wins; otherwise 429/503 (the platform funnel) and bare
-  // 502/504 (transient gateway blips, e.g. Railway edge restart pages) default to true.
+  const message = detail?.message ?? (status === 425 ? TOO_EARLY_MESSAGE : `HTTP ${status}`);
+  // Server-declared retryable wins; otherwise 429/503 (the platform funnel), bare 502/504
+  // (transient gateway blips, e.g. Railway edge restart pages) and 425 Too Early (venue
+  // matching paused or close-only) default to true.
   const retryable =
     typeof detail?.retryable === 'boolean'
       ? detail.retryable
-      : status === 429 || status === 502 || status === 503 || status === 504;
+      : status === 425 || status === 429 || status === 502 || status === 503 || status === 504;
   const init: PredictefyErrorInit = {
     status,
     code,
@@ -239,6 +291,11 @@ export function mapApiError(
     status === 501
   ) {
     return new NotSupportedError(init);
+  }
+  if (WALLET_APPROVAL_REQUIRED_CODE_RE.test(code)) {
+    // The hosted envelope carries no verified spender, and its message may name spender addresses
+    // the SDK cannot check, so a neutral message replaces it.
+    return new WalletApprovalRequiredError({ ...init, message: HOSTED_WALLET_APPROVAL_MESSAGE });
   }
   if (status === 404 || NOT_FOUND_CODES.has(code)) return new NotFoundError(init);
   if (status === 400) return new ValidationError(init);

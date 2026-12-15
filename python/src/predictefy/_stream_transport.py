@@ -82,12 +82,16 @@ class _Secret:
         return "'***'"
 
 
+DEFAULT_WS_MAX_QUEUE = 2048
+
+
 async def websockets_connect(
     url: str,
     ping_interval: Optional[float],
     ping_timeout: Optional[float],
     *,
     open_timeout: float,
+    max_queue: int = DEFAULT_WS_MAX_QUEUE,
 ) -> StreamTransport:
     """Open a ``websockets`` connection with frame logging silenced."""
     from websockets.asyncio.client import connect
@@ -98,6 +102,7 @@ async def websockets_connect(
         ping_timeout=ping_timeout,
         open_timeout=open_timeout,
         max_size=4 * 1024 * 1024,
+        max_queue=max_queue,
         logger=_SILENT_LOGGER,
     )
     return _WebsocketsTransport(ws)

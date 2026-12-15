@@ -1,8 +1,47 @@
 # Changelog
 
-Notable changes to `predictefy`. Dates are UTC.
+Notable changes to `predictefy`. Dates are UTC. From 1.0.0b18 every release lists its Breaking Changes
+and Deprecations first, with a sunset date when one is set, or says None.
 
 ## Unreleased
+
+## 1.0.0b18 (2026-12-15)
+
+Released in lockstep with `@predictefy/sdk` 1.0.0-beta.18.
+
+### Breaking Changes
+
+None.
+
+### Deprecations
+
+None.
+
+### Added
+
+- `ArbitrageLegReason` accepts `below_min_order_value`, the reason a leg gets when its order would
+  fall below the venue's minimum order value (#5951).
+- `orjson` is a new runtime dependency (`orjson>=3.10,<4`). The stream client uses it to parse
+  `watch_arbitrage()` frames (#5887).
+
+### Changed
+
+- The backtest fee model follows the current Polymarket and Polymarket US schedules. Polymarket
+  finance, politics and tech markets use a 0.05 taker rate, and a valid per-market rate from the
+  venue takes priority. Polymarket US uses its Tier 1 taker rate of 0.11 and rounds each fill's fee
+  to the cent, half to even (#5953).
+
+### Fixed
+
+- `watch_arbitrage()` copies the arbitrage surface only when two or more consumers share one
+  subscription, and the stream socket now buffers up to 2,048 incoming frames. Closing the last
+  arbitrage consumer also clears the reassembled surface, so a later subscription starts fresh
+  (#5856).
+
+These hosted API fixes need no client code change:
+
+- Polymarket no longer depends on the order book `book_hash` field, which the venue removes on
+  Dec 29 (#6033).
 
 ## 1.0.0b17 (2026-12-12)
 

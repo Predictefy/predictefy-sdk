@@ -32,7 +32,7 @@ Keys are created at https://portal.predictefy.com/keys. Sign-up is free and need
 new account starts on the Free plan with 25,000 credits, topped up to 25,000 at the start of each
 UTC month (unused allowance does not carry over). The top-up is applied within a minute of
 00:00 UTC. Trading and cross-venue matching (with each matched pair's stored price difference)
-ship on every plan, Free included; bulk endpoints start at Builder, and arbitrage, price-gap
+ship on every plan, Free included; bulk endpoints start at Advanced, and arbitrage, price-gap
 (`/v1/discrepancies`) queries and history replay start at Pro. Every plan meters all usage in
 credits. The raw `pk_live_…` value is shown once; only its hash and display prefix are stored.
 
@@ -390,16 +390,16 @@ class, and cursor-paged credit ledger. Metered REST responses include `X-Credits
 when already available without another database read, `X-Credits-Remaining`.
 
 Free plan: 25,000 credits/month, 60 requests/minute, 1 API key, 2 WebSocket streams. Paid plans
-are Builder $48.88/month and Pro $149/month, and Enterprise from $2,500. Builder and Pro can also be
-billed annually at 20% less than twelve monthly payments (Builder $469.25/year, Pro
+are Advanced $48.88/month and Pro $149/month, and Enterprise (custom). Advanced and Pro can also be
+billed annually at 20% less than twelve monthly payments (Advanced $469.25/year, Pro
 $1,430.40/year): an annual subscriber receives twelve months of credits up-front when the annual
 invoice is paid. `POST /v1/billing/subscribe` takes `interval: "month" | "year"` (default `month`).
-Included credits: Builder 250,000 a month (3,000,000 a year on annual billing) and Pro 2,000,000 a
+Included credits: Advanced 250,000 a month (3,000,000 a year on annual billing) and Pro 2,000,000 a
 month (24,000,000 a year). Enterprise is 5,000,000+ credits a month, custom price, contact us.
 Plan ladder: cross-venue matching, with each matched pair's stored price difference, on every
-plan; bulk requests from Builder; the arbitrage feed (REST and stream), the `/v1/discrepancies`
+plan; bulk requests from Advanced; the arbitrage feed (REST and stream), the `/v1/discrepancies`
 price-gap feed and history replay from Pro, as are conditional orders and pending fills; history
-window 7 days on Free, 12 months on Builder, unlimited from Pro; commercial use on Enterprise
+window 7 days on Free, 12 months on Advanced, unlimited from Pro; commercial use on Enterprise
 only.
 Upgrades immediately grant the difference above the highest allotment already funded for the
 current period (on annual billing: the monthly difference times the whole months remaining in the
@@ -427,7 +427,8 @@ The TypeScript client is ESM with bundled types on Node `>=20.19 <21 || >=22.12`
 `client.router.fetchMarkets(…)`, `client.exchange('hyperliquid').fetchTrades(…)`), throws typed
 errors (`UnauthorizedError`, `InsufficientCreditsError`, `NotSupportedError`,
 `RateLimitedError`, `PlatformUnavailableError`), and keeps execution behind an explicit
-`execBaseUrl`. The Python client is synchronous, Python 3.10+, one runtime dependency (`httpx`) (`pip install predictefy`),
+`execBaseUrl`. The Python client (`pip install predictefy`) needs Python 3.10+. Its REST client is synchronous,
+`AsyncPredictefyStream` adds async WebSocket streams, and it has three runtime dependencies (`httpx`, `websockets`, `orjson`),
 with snake_case method names (`client.polymarket.fetch_markets(…)`). The MCP server (`npx -y @predictefy/mcp`) exposes 56 tools by default: 47 read/intelligence/platform tools plus 9 paper tools for simulated orders. The 10 execution/collateral tools are off by default; set `MCP_ENABLE_TRADE=true` or `1` to enable them (66 tools in total). Unset or `MCP_ENABLE_TRADE=false` disables those tools. No tool both builds and submits an order.
 
 The REST API needs none of these packages — the HTTP endpoints work with only an API key.

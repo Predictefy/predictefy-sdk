@@ -143,7 +143,11 @@ class ArbitrageConsumer(Consumer):
         super().__init__()
         self.include_status = include_status
         self._surface: Optional[StreamArbitrageSurface] = None
+        self._surface_shared = False
         self._statuses: Deque[StreamArbitrageStatus] = deque(maxlen=32)
+
+    def _is_shared(self) -> bool:
+        return any(len(sub.consumers) > 1 for sub in self.subs)
 
     def push(self, key: Hashable, item: Any) -> None:
         if isinstance(item, StreamArbitrageStatus):
@@ -152,6 +156,7 @@ class ArbitrageConsumer(Consumer):
             self._statuses.append(item)
         else:
             self._surface = item
+            self._surface_shared = self._is_shared()
         self._wake.set()
 
     def _pop(self) -> Any:
@@ -160,7 +165,10 @@ class ArbitrageConsumer(Consumer):
         surface, self._surface = self._surface, None
         if surface is None:
             return None
-        # Copy only the surface this iterator reads. A buffered update may be superseded.
+        shared, self._surface_shared = self._surface_shared, False
+        if not shared and not self._is_shared():
+            return surface
+        # Copy only when sibling consumers share this arbitrage subscription.
         return replace(
             surface,
             rows=tuple(_copy_json(row) for row in surface.rows),

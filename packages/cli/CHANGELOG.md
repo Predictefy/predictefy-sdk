@@ -1,8 +1,26 @@
 # Changelog
 
-Notable changes to `@predictefy/cli`. Dates are UTC.
+Notable changes to `@predictefy/cli`. Dates are UTC. From 1.0.0-beta.18 every release lists its Breaking
+Changes and Deprecations first, with a sunset date when one is set, or says None.
 
 ## Unreleased
+
+## 1.0.0-beta.18 (2026-12-15)
+
+Requires `@predictefy/sdk` 1.0.0-beta.18.
+
+### Breaking Changes
+
+None.
+
+### Deprecations
+
+None.
+
+### Fixed
+
+- `watch` output for trade frames now shows `status`, `dropReason`, `blockNumber`, `provenance`
+  and `seenAt` when the frame carries them (#5945).
 
 ## 1.0.0-beta.17 (2026-12-11)
 

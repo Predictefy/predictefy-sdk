@@ -524,6 +524,8 @@ class AsyncPredictefyStream:
             if sub.consumers or self._subs.get(sub.key) is not sub:
                 continue
             del self._subs[sub.key]
+            if sub.key == ARBITRAGE_KEY:
+                self._assembler.reset()
             transport = self._transport
             if transport is not None and sub.state in ("sent", "active"):
                 try:

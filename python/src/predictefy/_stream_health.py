@@ -56,6 +56,8 @@ class ArbitrageHealth:
     def observe(self, published_at: Any, ts: int, now: float) -> Optional[StreamArbitrageStatus]:
         """Record a frame; return a ``recovered`` status when ``publishedAt`` advances."""
         self.touch(now)
+        if self.published is not None and published_at == self.published[1]:
+            return None
         seconds = iso_seconds(published_at)
         if seconds is None or (self.published is not None and seconds <= self.published[0]):
             return None

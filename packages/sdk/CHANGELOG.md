@@ -1,8 +1,59 @@
 # Changelog
 
-Notable changes to `@predictefy/sdk`. Dates are UTC.
+Notable changes to `@predictefy/sdk`. Dates are UTC. From 1.0.0-beta.18 every release lists its Breaking
+Changes and Deprecations first, with a sunset date when one is set, or says None.
 
 ## Unreleased
+
+## 1.0.0-beta.18 (2026-12-15)
+
+Released in lockstep with `@predictefy/cli`, `@predictefy/mcp` and `predictefy` 1.0.0b18.
+
+### Breaking Changes
+
+- `buildApprovalTx` on Polymarket throws `PolymarketMaxPusdApprovalRequiredError` for an unlimited
+  (max) amount instead of building the transaction. Finite approvals build as before (#6033).
+- `cancelOrdersByMarket` throws `INVALID_MARKET_ID` before any request when `marketId` is missing
+  or blank. Batch-cancel idempotency keys now hash the venue, the market scope and the complete
+  ordered execution id list, so batches `[A]` and `[A, B]` no longer share a key (#5967).
+- `fetchOpenOrders` for Polymarket throws `POLYMARKET_OPEN_ORDERS_ASSET_REQUIRES_MARKET` when
+  `assetId` is given without `marketId`, because Polymarket rejects that filter from 2026-12-14
+  (#5940).
+
+### Deprecations
+
+None.
+
+### Added
+
+- Polymarket max-pUSD approval detection (NEX cutover, #6033). A rejected direct order that asks for
+  an unlimited pUSD approval now throws `PolymarketMaxPusdApprovalRequiredError` with an explicit
+  wallet prompt. The prompt names only spenders the SDK verified from the order's own exchange. It
+  extends the new `WalletApprovalRequiredError`. Finite approvals are never widened. The detector,
+  prompt builder and contract addresses are exported from the funding module
+  (`detectPolymarketMaxPusdApprovalRequirement`, `buildPolymarketMaxPusdApprovalPrompt`,
+  `isPolymarketMaxPusdAmountRequest`, `polymarketApprovalSpenders`,
+  `POLYMARKET_APPROVAL_CONTRACTS`).
+- Polymarket SELL approval helpers (#6046). SELL orders spend outcome tokens, so they need an
+  ERC-1155 operator approval. `readPolymarketSellCtfApproval` and `evaluatePolymarketSellCtfApproval`
+  report readiness through a read-only `eth_call`, and a SELL rejection that names the missing
+  approval throws `PolymarketCtfApprovalRequiredError`. Nothing here builds, signs or sends an
+  approval.
+- `ExecCancelOrdersByMarketParams`: `cancelOrdersByMarket` now requires a non-blank `marketId`
+  (#5967).
+
+### Changed
+
+- HTTP 425 Too Early now maps to a retryable error with a maintenance-window message, for hosted
+  API answers and for direct Polymarket CLOB calls. A 425 body that shows placement or fill
+  evidence is not retryable: reconcile first (#6131).
+- `ArbitrageLegReason` adds `below_min_order_value` (#5951).
+- On Node 20 and 22, the `watch*` stream helpers now use the optional `ws` dependency when it is
+  installed, so the hosted stream compresses frames with `permessage-deflate`. Node 22's built-in
+  `WebSocket` does not offer compression, so a `watchArbitrage` caller downloaded about 180 MB of
+  JSON instead of about 10 to 15 MB. Node 24+, browsers and edge runtimes keep
+  `globalThis.WebSocket`, and bundlers never pull in `ws`. An explicit `options.webSocket` still
+  wins.
 
 ## 1.0.0-beta.17 (2026-12-11)
 

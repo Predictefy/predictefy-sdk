@@ -20,8 +20,8 @@ venue-history lane. Their execution lanes — like every other venue's — are r
 the separate execution service (`client.exec`, see below), and only where the deployment has
 armed them; `client.exec.list_venues()` is the honest answer for any given deployment.
 
-Thin by design: **two runtime dependencies** (`httpx` for REST, `websockets` for the async
-stream client), Python 3.10+. REST calls are synchronous; streaming is `asyncio`. All venue
+Thin by design: **three runtime dependencies** (`httpx` for REST, `websockets` for the async
+stream client, `orjson` for fast stream JSON parsing), Python 3.10+. REST calls are synchronous; streaming is `asyncio`. All venue
 logic lives server-side; this SDK is a typed wrapper over the hosted REST and stream APIs.
 
 ## Install

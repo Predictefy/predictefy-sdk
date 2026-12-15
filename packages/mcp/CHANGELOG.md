@@ -1,8 +1,33 @@
 # Changelog
 
-Notable changes to `@predictefy/mcp`. Dates are UTC.
+Notable changes to `@predictefy/mcp`. Dates are UTC. From 1.0.0-beta.18 every release lists its Breaking
+Changes and Deprecations first, with a sunset date when one is set, or says None.
 
 ## Unreleased
+
+## 1.0.0-beta.18 (2026-12-15)
+
+Requires `@predictefy/sdk` 1.0.0-beta.18.
+
+### Breaking Changes
+
+None.
+
+### Deprecations
+
+None.
+
+### Changed
+
+- The hosted API client treats HTTP 425 Too Early as retryable and reports a maintenance-window
+  message instead of a bare `HTTP 425` (#6131).
+
+### Fixed
+
+These hosted API changes need no client code change:
+
+- Polymarket no longer depends on the order book `book_hash` field, which NEX removes on Dec 29,
+  and hosted order paths detect max-pUSD approval requirements (#6033).
 
 ## 1.0.0-beta.17 (2026-12-11)
 

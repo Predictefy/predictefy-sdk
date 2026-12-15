@@ -429,11 +429,13 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
           ? detail.message
           : response.ok
             ? 'unexpected response body from API'
-            : `HTTP ${response.status}`,
+            : response.status === 425
+              ? 'HTTP 425 Too Early: the venue is paused or close-only (maintenance window). Retry after the window.'
+              : `HTTP ${response.status}`,
       retryable:
         typeof detail?.retryable === 'boolean'
           ? detail.retryable
-          : [429, 502, 503, 504].includes(response.status),
+          : [425, 429, 502, 503, 504].includes(response.status),
       requestId: typeof detail?.requestId === 'string' ? detail.requestId : null,
       exchange: typeof detail?.exchange === 'string' ? detail.exchange : null,
     });

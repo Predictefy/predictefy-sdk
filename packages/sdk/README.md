@@ -53,8 +53,8 @@ To build autonomous agents with this SDK or the published agent skill, read the
 
 ## Quickstart
 
-> **Release status:** `@predictefy/sdk@1.0.0-beta.17` is published on npm. The current
-> Python SDK release is `predictefy==1.0.0b16` on PyPI.
+> **Release status:** `@predictefy/sdk@1.0.0-beta.18` is published on npm. The current
+> Python SDK release is `predictefy==1.0.0b18` on PyPI.
 
 ```ts
 import Predictefy from '@predictefy/sdk';
@@ -1156,6 +1156,14 @@ Streaming is seven `watch*` helpers over the hosted WebSocket: `watchOrderBook`,
 `watchAllOrderBooks`, `watchTrades`, `watchPrices`, `watchArbitrage`, and `watchFeedTicker`. Each
 authenticates over the safe first-frame handshake rather than a `?apiKey=` URL, and each returns a
 close function that unsubscribes and closes the socket.
+
+The socket compresses frames with `permessage-deflate` where the runtime allows it. Node 24+ and
+browsers do this natively. On Node 20 and 22 the built-in `WebSocket` cannot, so the SDK uses the
+optional `ws` dependency when it is installed (npm installs it by default). Without `ws`, Node 22
+falls back to the built-in socket uncompressed. Node 20 only exposes `globalThis.WebSocket` when
+started with `--experimental-websocket`, so without `ws` or that flag the streaming helpers throw
+`NO_WEBSOCKET` unless you pass `options.webSocket`. Pass `options.webSocket` to choose a
+constructor yourself; it always wins.
 
 All responses carry honest-data fields (`asOf`, `provenance`, `capabilities`);
 discrepancies are labeled `indicative price discrepancy` — never "arbitrage".

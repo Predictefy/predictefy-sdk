@@ -541,3 +541,104 @@ def test_surface_rows_are_copies_so_caller_mutation_cannot_corrupt_state() -> No
     assert upd is not None
     assert {r["clusterId"] for r in upd.rows} == {"a", "c"}
     assert upd.rows[0] == row("a")
+
+
+def test_parse_server_frame_uses_orjson_fast_path_and_stdlib_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: List[Any] = []
+
+    def fake_orjson_loads(raw: Any) -> Any:
+        calls.append(raw)
+        if isinstance(raw, (str, bytes)) and (
+            (isinstance(raw, str) and HUGE in raw) or (isinstance(raw, bytes) and HUGE.encode() in raw)
+        ):
+            raise ValueError("number is infinity when parsed as double")
+        return json.loads(raw)
+
+    monkeypatch.setattr(proto, "_orjson_loads", fake_orjson_loads)
+    ok = proto.parse_server_frame('{"type":"auth","status":"ok"}')
+    assert isinstance(ok, proto.AuthOk) and len(calls) == 1
+
+    # Huge >64-bit JSON integer fails orjson and falls back transparently to stdlib json.
+    trade = proto.parse_server_frame(
+        '{"type": "trade", "venue": "p", "marketId": "m", "ts": %s, "blockNumber": %s, '
+        '"data": {"id": "t1", "price": %s}}' % (HUGE, HUGE, HUGE)
+    )
+    assert isinstance(trade, StreamTradeEvent)
+    assert (trade.price, trade.block_number, trade.ts) == (None, None, 0)
+    assert len(calls) == 2
+
+    # Non-string/bytes input returns None cleanly without raising.
+    assert proto.parse_server_frame(None) is None  # type: ignore[arg-type]
+    assert proto.parse_server_frame(b"\xff\xfe\x00") is None
+
+    # With _orjson_loads absent, stdlib json.loads handles everything identically.
+    monkeypatch.setattr(proto, "_orjson_loads", None)
+    assert isinstance(proto.parse_server_frame('{"type":"auth","status":"ok"}'), proto.AuthOk)
+    assert proto.parse_server_frame("not json") is None
+
+
+def test_validated_skips_dict_copy_for_normalized_v2_and_normalizes_variants() -> None:
+    normalized = snap(1, [row("a")], 1, {"i": 1, "n": 1})
+    assert proto._validated(normalized) is normalized
+
+    unchunked = snap(1, [row("a")], 1)
+    res_unchunked = proto._validated(unchunked)
+    assert res_unchunked is not None and res_unchunked is not unchunked
+    assert res_unchunked["part"] == {"i": 1, "n": 1}
+    assert "part" not in unchunked
+
+    float_part = snap(1, [row("a")], 1, {"i": 1.0, "n": 2.0})  # type: ignore[dict-item]
+    res_float = proto._validated(float_part)
+    assert res_float is not None and res_float is not float_part
+    assert res_float["part"] == {"i": 1, "n": 2}
+    assert type(res_float["part"]["i"]) is int and type(res_float["part"]["n"]) is int
+
+    extra_part = snap(1, [row("a")], 1, {"i": 1, "n": 1, "extra": 9})
+    res_extra = proto._validated(extra_part)
+    assert res_extra is not None and res_extra["part"] == {"i": 1, "n": 1}
+    assert extra_part["part"] == {"i": 1, "n": 1, "extra": 9}
+
+
+def test_assembler_rejects_duplicate_cluster_ids_across_chunks_and_bad_rows() -> None:
+    asm = ArbitrageSurfaceAssembler()
+    assert asm.feed(snap(1, [row("a")], 2, {"i": 1, "n": 2})) is None
+    assert asm.feed(snap(1, [row("a")], 2, {"i": 2, "n": 2})) is None
+    assert asm.last_seq is None
+
+    # Valid snapshot followed by multi-part delta with duplicate clusterId across upsert parts.
+    assert asm.feed(snap(2, [row("a"), row("b")], 2)) is not None
+    assert asm.feed(
+        {
+            **ENV,
+            "kind": "delta",
+            "seq": 3,
+            "limit": 2,
+            "upserts": [row("c")],
+            "removes": ["a"],
+            "part": {"i": 1, "n": 2},
+        }
+    ) is None
+    assert asm.feed(
+        {
+            **ENV,
+            "kind": "delta",
+            "seq": 3,
+            "limit": 2,
+            "upserts": [row("c")],
+            "removes": [],
+            "part": {"i": 2, "n": 2},
+        }
+    ) is None
+    assert asm.awaiting_snapshot
+
+    # Adversarial row shapes: None, non-dict, blank/non-str clusterId, bool part.
+    for bad in (
+        snap(4, [None], 1, {"i": 1, "n": 1}),  # type: ignore[list-item]
+        snap(4, ["not-a-dict"], 1, {"i": 1, "n": 1}),  # type: ignore[list-item]
+        snap(4, [{"clusterId": ""}], 1, {"i": 1, "n": 1}),
+        snap(4, [{"clusterId": 123}], 1, {"i": 1, "n": 1}),
+        snap(4, [row("a")], 1, {"i": True, "n": 1}),
+    ):
+        assert proto._validated(bad) is None

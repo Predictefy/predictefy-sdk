@@ -9,10 +9,11 @@ market ids and symbols are venue-native and keep their exact case.
 from __future__ import annotations
 
 import copy
+import importlib
 import json
 import math
 from dataclasses import dataclass, replace
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 from urllib.parse import parse_qsl, urlsplit
 
 from ._stream_types import (
@@ -302,10 +303,33 @@ def _ack(m: Dict[str, Any]) -> Optional[Ack]:
     )
 
 
+def _load_orjson_loads() -> Optional[Callable[[Union[str, bytes]], Any]]:
+    try:
+        mod = importlib.import_module("orjson")
+    except ImportError:
+        return None
+    loads = getattr(mod, "loads", None)
+    return loads if callable(loads) else None
+
+
+_orjson_loads: Optional[Callable[[Union[str, bytes]], Any]] = _load_orjson_loads()
+
+
+def _loads_json(raw: Union[str, bytes]) -> Any:
+    if _orjson_loads is not None:
+        try:
+            return _orjson_loads(raw)
+        except ValueError:
+            # orjson rejects valid arbitrary-precision JSON integers (and non-standard floats)
+            # that stdlib json accepts; fall back only on the rare error path.
+            return json.loads(raw)
+    return json.loads(raw)
+
+
 def parse_server_frame(raw: Union[str, bytes]) -> Optional[ServerFrame]:
     """Parse one server frame. Total: returns ``None`` for anything unrecognized."""
     try:
-        m = json.loads(raw)
+        m = _loads_json(raw)
     except (ValueError, TypeError, RecursionError):
         return None
     if not isinstance(m, dict):
@@ -400,9 +424,15 @@ _ENVELOPE = (
 
 
 def _rows(value: Any) -> bool:
-    return isinstance(value, list) and all(
-        isinstance(r, dict) and _s(r.get("clusterId")) for r in value
-    )
+    if not isinstance(value, list):
+        return False
+    for row in value:
+        if not isinstance(row, dict):
+            return False
+        cluster_id = row.get("clusterId")
+        if not isinstance(cluster_id, str) or not cluster_id:
+            return False
+    return True
 
 
 def _validated(frame: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -417,17 +447,27 @@ def _validated(frame: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         or not _num(frame.get("contracts"))
     ):
         return None
-    if not _int(frame.get("limit")) or frame["limit"] < 0:
+    limit: Any = frame.get("limit")
+    if not _int(limit) or limit < 0:
         return None
     kind = frame.get("kind")
     if kind in ("snapshot", "delta"):
-        if not _int(frame.get("seq")) or frame["seq"] < 0:
+        seq: Any = frame.get("seq")
+        if not _int(seq) or seq < 0:
             return None
-        part = frame.get("part", {"i": 1, "n": 1})  # an unchunked v2 frame is one part
-        if not isinstance(part, dict) or not _int(part.get("i")) or not _int(part.get("n")):
-            return None
-        if not 1 <= part["i"] <= part["n"]:
-            return None
+        raw_part = frame.get("part")
+        if raw_part is None and "part" not in frame:
+            part_i, part_n = 1, 1  # an unchunked v2 frame is one part
+            normalized_part = False
+        else:
+            if not isinstance(raw_part, dict):
+                return None
+            raw_i: Any = raw_part.get("i")
+            raw_n: Any = raw_part.get("n")
+            if not _int(raw_i) or not _int(raw_n) or not 1 <= raw_i <= raw_n:
+                return None
+            part_i, part_n = int(raw_i), int(raw_n)
+            normalized_part = type(raw_i) is int and type(raw_n) is int and len(raw_part) == 2
         if kind == "snapshot" and not _rows(frame.get("rows")):
             return None
         if kind == "delta":
@@ -438,7 +478,9 @@ def _validated(frame: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                 or not all(_s(r) for r in removes)
             ):
                 return None
-        return {**frame, "part": {"i": int(part["i"]), "n": int(part["n"])}}
+        if normalized_part:
+            return frame
+        return {**frame, "part": {"i": part_i, "n": part_n}}
     # A malformed v2 envelope must not slip through the legacy path.
     if "seq" in frame or "part" in frame or "kind" in frame or not _rows(frame.get("rows")):
         return None
@@ -532,11 +574,14 @@ class ArbitrageSurfaceAssembler:
         if frame is None:
             return None
         if frame["kind"] == "legacy":
-            ids = [r["clusterId"] for r in frame["rows"]]
-            if len(set(ids)) != len(ids):
+            raw_rows = frame["rows"]
+            rows_by_id: Dict[str, Dict[str, Any]] = {}
+            for row in raw_rows:
+                rows_by_id[row["clusterId"]] = row
+            if len(rows_by_id) != len(raw_rows):
                 return None
             self.reset()
-            self._rows = {r["clusterId"]: r for r in frame["rows"]}
+            self._rows = rows_by_id
             return self._surface(frame, None, "snapshot", ts)
         parts = self._collect(frame)
         if parts is None:
@@ -545,25 +590,38 @@ class ArbitrageSurfaceAssembler:
         if self._last_seq is not None and first["seq"] != self._last_seq + 1:
             self.awaiting_snapshot = True  # sequence gap
         if first["kind"] == "snapshot":
-            rows = [r for p in parts for r in p["rows"]]
-            ids = [r["clusterId"] for r in rows]
-            if len(rows) != first["limit"] or len(set(ids)) != len(ids):
+            limit = int(first["limit"])
+            total_rows = sum(len(p["rows"]) for p in parts)
+            if total_rows != limit:
                 self._corrupt()
                 return None
-            self._rows = dict(zip(ids, rows))
+            rows_by_id = {}
+            for p in parts:
+                for row in p["rows"]:
+                    rows_by_id[row["clusterId"]] = row
+            if len(rows_by_id) != limit:
+                self._corrupt()
+                return None
+            self._rows = rows_by_id
             self._last_seq, self.awaiting_snapshot = first["seq"], False
             return self._surface(first, first["seq"], "snapshot", ts)
         if self.awaiting_snapshot or self._last_seq is None:
             return None
-        upserts = [r for p in parts for r in p["upserts"]]
-        up_ids = [r["clusterId"] for r in upserts]
-        if len(set(up_ids)) != len(up_ids):
+        upserts_by_id: Dict[str, Dict[str, Any]] = {}
+        total_upserts = 0
+        for p in parts:
+            part_upserts = p["upserts"]
+            total_upserts += len(part_upserts)
+            for row in part_upserts:
+                upserts_by_id[row["clusterId"]] = row
+        if len(upserts_by_id) != total_upserts:
             self._corrupt()
             return None
         nxt = dict(self._rows)
-        for cluster_id in (c for p in parts for c in p["removes"]):
-            nxt.pop(cluster_id, None)
-        nxt.update(zip(up_ids, upserts))
+        for p in parts:
+            for cluster_id in p["removes"]:
+                nxt.pop(cluster_id, None)
+        nxt.update(upserts_by_id)
         if len(nxt) != first["limit"]:
             self._corrupt()
             return None

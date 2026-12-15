@@ -18,6 +18,8 @@ import {
   NotSupportedError,
   PredictefyError,
   ValidationError,
+  WalletApprovalRequiredError,
+  type PredictefyErrorInit,
 } from '../errors.js';
 import type { AccountOpenOrderRow } from '../account/types.js';
 import type {
@@ -33,6 +35,13 @@ import { reportOrderState, reportPlacedOrder, sdkVolumeAmount } from '../volume-
 import type { SdkVolumeReporter } from '../volume-reporter.js';
 import type { AccountBalance, AccountPosition, PolymarketVenueCredentials } from './types.js';
 import { equalCanonicalJson } from './canonical-json.js';
+import {
+  isEvmAddress,
+  missingErc1155Operators,
+  namesErc1155ApprovalGap,
+  normalizeErc1155OrderSide,
+  readErc1155OperatorApprovals,
+} from './erc1155-approval.js';
 import { LruCache } from './lru-cache.js';
 import {
   INTENT_DECIMAL_SCALE,
@@ -297,7 +306,9 @@ export interface PolymarketAccountAuth {
 }
 
 export interface PolymarketOpenOrdersFilter {
+  /** Polymarket market condition ID. */
   marketId?: string;
+  /** CLOB token ID. Requires `marketId`: Polymarket `GET /data/orders` rejects it alone (from 2026-12-14). */
   assetId?: string;
 }
 
@@ -394,6 +405,577 @@ function clobNetworkError(cause: unknown): NetworkError {
 }
 
 /** A failed signed POST may already be a live order. Only a definitive pre-send or 4xx is safe. */
+// ---------------------------------------------------------------------------------------------
+// Max-pUSD approval detection (Polymarket NEX Dec 29). Mirrors the detector in
+// packages/venues/src/polymarket-funding.ts (the SDK cannot depend on @predictefy/venues);
+// sdk/test/polymarket-nex-cutover.test.ts runs both over one corpus to keep them in parity.
+// Predictefy never silently broadens finite wallet approvals: callers get an explicit prompt
+// naming pUSD and only the spender(s) verified from the order's own exchange.
+// ---------------------------------------------------------------------------------------------
+
+export const POLYMARKET_MAX_PUSD_APPROVAL_ERROR_CODE =
+  'POLYMARKET_MAX_PUSD_APPROVAL_REQUIRED' as const;
+
+export const POLYMARKET_APPROVAL_CONTRACTS = {
+  chainId: 137,
+  pusd: '0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB',
+  ctfExchange: '0xE111180000d2663C0091e4f400237545B87B996B',
+  negRiskExchange: '0xe2222d279d744050d28e00520010520000310F59',
+  negRiskAdapter: '0xd91E80cF2E7be2e162c6513ceD06f1dD0dA35296',
+} as const;
+
+export type PolymarketApprovalExchange = 'ctf' | 'neg_risk';
+
+const UINT256_MAX_DECIMAL = (2n ** 256n - 1n).toString();
+const UINT256_MAX_HEX = '0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff';
+
+// Machine codes accepted from generic code fields. Each one names approval or allowance
+// explicitly, so a limit code such as "max_pusd" (an order-size cap) never reads as an
+// unlimited-approval requirement.
+const MAX_PUSD_STRUCTURED_CODES = new Set([
+  'max_pusd_approval',
+  'max-pusd-approval',
+  'max_pusd_allowance',
+  'max-pusd-allowance',
+  'max_pusd_approval_required',
+  'max-pusd-approval-required',
+  'polymarket_max_pusd_approval_required',
+  'max_allowance_required',
+  'max_approval_required',
+  'unlimited_pusd_approval',
+  'infinite_pusd_approval',
+  'max_uint256_approval',
+]);
+
+const MAX_PUSD_AMOUNT_TOKENS = new Set([
+  'max',
+  'max-pusd',
+  'max_pusd',
+  'maxpusd',
+  'unlimited',
+  'infinite',
+  'infinity',
+  'maxuint256',
+  'max_uint256',
+  'uint256.max',
+  'uint256_max',
+  UINT256_MAX_DECIMAL,
+  UINT256_MAX_HEX,
+]);
+
+// Free text must name all three parts in ONE sentence, in any order: unlimited evidence, pUSD,
+// and approval or allowance language. That matches "max-pUSD approval required" and
+// "pUSD allowance must be unlimited", but not "Max pUSD order size exceeded" (no approval words).
+// Text is lowercased and "-" / "_" become spaces before these run, so "max_pusd" reads "max pusd".
+// Words that alone prove an unlimited allowance. A bare "uint256" is only a type, so it is absent.
+const UNLIMITED_WORD_RE =
+  /\b(?:unlimited|infinite|maxuint256|max ?uint256|uint256 ?max)\b|type\(uint256\)\.max|uint256\.max|\b2 ?(?:\^|\*\*) ?256\b/;
+// "max" or "maximum" counts only when the sentence states no finite amount: "Maximum pUSD
+// allowance is 100" is a cap, not an unlimited requirement.
+const MAX_WORD_RE = /\bmax(?:imum)?(?=\b|p ?usd\b)/;
+// A standalone number; digits inside a word ("uint256") or a power ("2^256") do not count.
+const FINITE_AMOUNT_RE = /(?<![\w.^*])\d[\d,]*(?:\.\d+)?(?![\w^*])/;
+const PUSD_WORD_RE = /(?:\b|(?<=max))p ?usd\b/;
+const APPROVAL_WORD_RE = /\b(?:approv\w*|allowance)\b/;
+// Sentence breaks: ";", "!", "?", a newline, or a period that ends a sentence (not "uint256.max").
+const SENTENCE_SPLIT_RE = /[;!?\n]|\.(?=\s|$)/;
+// A clause that makes the approval a precondition ("cannot place order without unlimited pUSD
+// approval") states a requirement, not a refusal, so it is removed before NEGATION_RE runs
+// (Codex r4 P1). The match stops at a comma so it never swallows a separate clause. "without"
+// must be directly followed by the unlimited or max pUSD approval itself, so "Unlimited pUSD
+// approval is not permitted without verification" and "... without a maximum order size" keep
+// their refusal (Codex r5 and r6 P1). The phrase must name pUSD with no other word in between,
+// so "pUSD approval is not permitted without unlimited USDC approval" stays a refusal (Codex r7 P1).
+const REQUIREMENT_CLAUSE_RE =
+  /\b(?:cannot|can ?not|can['\u2019]?t|won['\u2019]?t|will not|unable to|never|(?:isn|aren|wasn|weren|doesn|don|didn|won|can|couldn|shouldn|wouldn|mustn|hasn|haven|hadn)['\u2019]t|(?:do|does|is|are|must|may) not)\b[^,]*?\bwithout (?=(?:an? |the )?(?:unlimited|infinite|max(?:imum)?)(?: ?uint256)? ?p ?usd (?:approv\w*|allowance)\b)/g;
+// A sentence that negates or refuses the unlimited approval ("Unlimited pUSD approval is not
+// permitted", "pUSD allowance cannot be unlimited", "Unlimited pUSD approval isn't required")
+// never asks for one (Codex r3 and r4 P1). Contractions come from a closed list of real English
+// negatives, so a word like "insufficient" never reads as one (Codex r5 P1).
+const NEGATION_RE =
+  /\b(?:not (?:permitted|allowed|required|needed|supported|accepted)|prohibited|forbidden|disallowed|denied|cannot|can ?not|must not|may not|do not|never|(?:isn|aren|wasn|weren|doesn|don|didn|won|can|couldn|shouldn|wouldn|mustn|hasn|haven|hadn)['\u2019]t|isnt|arent|doesnt|dont|wont|cant)\b/;
+
+// Removes each precondition clause, unless the text before "without" already names the unlimited
+// approval, as in "Unlimited pUSD approval is not permitted without ...": that is a refusal (Codex r6 P1).
+function stripRequirementClauses(sentence: string): string {
+  return sentence.replace(REQUIREMENT_CLAUSE_RE, (clause: string, offset: number) => {
+    const before = sentence.slice(0, offset + clause.lastIndexOf('without'));
+    const namesUnlimited = UNLIMITED_WORD_RE.test(before) || MAX_WORD_RE.test(before);
+    return namesUnlimited && APPROVAL_WORD_RE.test(before) ? clause : ' ';
+  });
+}
+
+function namesMaxPusdApproval(sentence: string): boolean {
+  if (!PUSD_WORD_RE.test(sentence) || !APPROVAL_WORD_RE.test(sentence)) return false;
+  if (NEGATION_RE.test(stripRequirementClauses(sentence))) return false;
+  if (UNLIMITED_WORD_RE.test(sentence)) return true;
+  return MAX_WORD_RE.test(sentence) && !FINITE_AMOUNT_RE.test(sentence);
+}
+
+export interface PolymarketMaxPusdApprovalPrompt {
+  code: typeof POLYMARKET_MAX_PUSD_APPROVAL_ERROR_CODE;
+  tokenAddress: typeof POLYMARKET_APPROVAL_CONTRACTS.pusd;
+  tokenSymbol: 'pUSD';
+  chainId: typeof POLYMARKET_APPROVAL_CONTRACTS.chainId;
+  spenders: readonly string[];
+  requiresExplicitWalletAuthorization: true;
+  prompt: string;
+}
+
+/** Spenders for a KNOWN order exchange. With no exchange the list is empty: Predictefy only
+ *  names a spender it verified from the order itself, never all contracts as a blind default. */
+export function polymarketApprovalSpenders(
+  exchange?: PolymarketApprovalExchange,
+): readonly string[] {
+  if (exchange === 'ctf') return [POLYMARKET_APPROVAL_CONTRACTS.ctfExchange];
+  if (exchange === 'neg_risk') {
+    return [
+      POLYMARKET_APPROVAL_CONTRACTS.negRiskExchange,
+      POLYMARKET_APPROVAL_CONTRACTS.negRiskAdapter,
+    ];
+  }
+  return [];
+}
+
+export function buildPolymarketMaxPusdApprovalPrompt(
+  options: { exchange?: PolymarketApprovalExchange } = {},
+): PolymarketMaxPusdApprovalPrompt {
+  const spenders = polymarketApprovalSpenders(options.exchange);
+  const target =
+    `Polymarket requires an explicit max-pUSD wallet approval for pUSD ` +
+    `(${POLYMARKET_APPROVAL_CONTRACTS.pusd}) on Polygon (chain ${POLYMARKET_APPROVAL_CONTRACTS.chainId})`;
+  return {
+    code: POLYMARKET_MAX_PUSD_APPROVAL_ERROR_CODE,
+    tokenAddress: POLYMARKET_APPROVAL_CONTRACTS.pusd,
+    tokenSymbol: 'pUSD',
+    chainId: POLYMARKET_APPROVAL_CONTRACTS.chainId,
+    spenders,
+    requiresExplicitWalletAuthorization: true,
+    prompt:
+      spenders.length > 0
+        ? `${target} for spender(s) ${spenders.join(', ')}. Predictefy never silently broadens ` +
+          `finite approvals; authorize the pUSD allowance directly in your wallet before retrying.`
+        : `${target}, but the order's exchange is unknown, so no spender is verified. Predictefy ` +
+          `never silently broadens finite approvals; confirm the spender for this order before ` +
+          `authorizing any pUSD allowance in your wallet.`,
+  };
+}
+
+/** True when an approval amount value explicitly requests an unlimited / max-pUSD allowance. */
+export function isPolymarketMaxPusdAmountRequest(value: unknown): boolean {
+  if (typeof value === 'bigint') return value >= 2n ** 256n - 1n;
+  if (typeof value !== 'string') return false;
+  const normalized = value.trim().toLowerCase();
+  if (!normalized) return false;
+  return MAX_PUSD_AMOUNT_TOKENS.has(normalized);
+}
+
+function asPlainRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function matchesMaxPusdText(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  const normalized = value.trim().toLowerCase();
+  if (!normalized) return false;
+  if (MAX_PUSD_STRUCTURED_CODES.has(normalized)) return true;
+  return normalized.replace(/[-_]/g, ' ').split(SENTENCE_SPLIT_RE).some(namesMaxPusdApproval);
+}
+
+function hasStructuredCode(field: unknown): boolean {
+  return typeof field === 'string' && MAX_PUSD_STRUCTURED_CODES.has(field.trim().toLowerCase());
+}
+
+function matchesMaxPusdRecord(record: Record<string, unknown>): boolean {
+  // Generic code fields must carry an approval code; a bare "max_pusd" there may be a size cap.
+  const codeFields = [record.code, record.errorCode, record.error_code, record.requirement];
+  if (codeFields.some(hasStructuredCode)) return true;
+  // Fields that are themselves about approval or allowance may also hold a bare max amount.
+  const approvalFields = [
+    record.approvalRequirement,
+    record.approval_requirement,
+    record.allowanceMode,
+    record.allowance_mode,
+    record.approvalMode,
+    record.approval_mode,
+    record.requiredAllowance,
+    record.required_allowance,
+  ];
+  if (approvalFields.some((f) => hasStructuredCode(f) || isPolymarketMaxPusdAmountRequest(f))) {
+    return true;
+  }
+  const textFields = [
+    record.errorMsg,
+    record.error_msg,
+    record.error,
+    record.message,
+    record.detail,
+    record.reason,
+  ];
+  return textFields.some(matchesMaxPusdText);
+}
+
+/**
+ * Inspect a Polymarket order rejection or API payload for a max-pUSD approval requirement.
+ * Returns an explicit wallet-authorization prompt when detected, or null for ordinary rejections
+ * (including standard "not enough balance / allowance" responses). Never throws on malformed input.
+ */
+export function detectPolymarketMaxPusdApprovalRequirement(
+  payload: unknown,
+  options: { exchange?: PolymarketApprovalExchange } = {},
+): PolymarketMaxPusdApprovalPrompt | null {
+  if (matchesMaxPusdText(payload)) {
+    return buildPolymarketMaxPusdApprovalPrompt(options);
+  }
+  const root = asPlainRecord(payload);
+  if (!root) return null;
+  if (matchesMaxPusdRecord(root)) {
+    return buildPolymarketMaxPusdApprovalPrompt(options);
+  }
+  const nestedCandidates = [asPlainRecord(root.data), asPlainRecord(root.error)];
+  for (const nested of nestedCandidates) {
+    if (nested && matchesMaxPusdRecord(nested)) {
+      return buildPolymarketMaxPusdApprovalPrompt(options);
+    }
+  }
+  return null;
+}
+
+export interface PolymarketMaxPusdApprovalRequiredErrorInit extends PredictefyErrorInit {
+  /** Prompt built from the order's own exchange, so its spenders are verified. */
+  prompt: PolymarketMaxPusdApprovalPrompt;
+}
+
+/** A direct Polymarket order needs an explicit max-pUSD wallet approval. Only raised on order
+ *  submission, where the signed order's exchange verifies the spender(s) it names. */
+export class PolymarketMaxPusdApprovalRequiredError extends WalletApprovalRequiredError {
+  constructor(init: PolymarketMaxPusdApprovalRequiredErrorInit) {
+    const { prompt, ...rest } = init;
+    super({ ...rest, message: rest.message || prompt.prompt, approval: prompt });
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Conditional-token (ERC-1155) SELL approval (Polymarket NEX Day-1). A SELL spends outcome
+// tokens, so the maker must call setApprovalForAll(operator, true) on Conditional Tokens first.
+// Mirrors packages/venues/src/polymarket/ctf-approval.ts; the generic parts live in
+// ./erc1155-approval.ts. Predictefy only detects and prompts: it never submits that approval.
+// ---------------------------------------------------------------------------------------------
+
+/** Conditional Tokens on Polygon, verified in docs/venue-capabilities.md. */
+export const POLYMARKET_CONDITIONAL_TOKENS = '0x4D97DCd97eC945f40cF65F87097ACe5EA0476045' as const;
+export const POLYMARKET_CTF_APPROVAL_ERROR_CODE = 'POLYMARKET_CTF_APPROVAL_REQUIRED' as const;
+
+export interface PolymarketCtfApprovalPrompt {
+  code: typeof POLYMARKET_CTF_APPROVAL_ERROR_CODE;
+  tokenAddress: typeof POLYMARKET_CONDITIONAL_TOKENS;
+  tokenSymbol: 'CTF';
+  tokenStandard: 'ERC-1155';
+  chainId: typeof POLYMARKET_APPROVAL_CONTRACTS.chainId;
+  approvalMethod: 'setApprovalForAll';
+  /** Operators that need `setApprovalForAll(operator, true)`, verified from the order's exchange. */
+  spenders: readonly string[];
+  requiresExplicitWalletAuthorization: true;
+  prompt: string;
+}
+
+export type PolymarketSellCtfApprovalReadiness =
+  | { status: 'not_applicable'; side: 'BUY' }
+  | { status: 'approved'; side: 'SELL'; spenders: readonly string[] }
+  | {
+      status: 'approval_required';
+      side: 'SELL';
+      missingSpenders: readonly string[];
+      prompt: PolymarketCtfApprovalPrompt;
+    }
+  | { status: 'invalid_input'; reason: 'side' | 'exchange' | 'owner' };
+
+/** The SELL operators are the same verified set as the pUSD spenders (docs/venue-capabilities.md). */
+export function buildPolymarketCtfApprovalPrompt(
+  options: { exchange?: PolymarketApprovalExchange } = {},
+): PolymarketCtfApprovalPrompt {
+  const spenders = polymarketApprovalSpenders(options.exchange);
+  const target =
+    `Polymarket SELL orders need an explicit conditional-token (ERC-1155) approval: ` +
+    `setApprovalForAll(operator, true) on Conditional Tokens (${POLYMARKET_CONDITIONAL_TOKENS}) ` +
+    `on Polygon (chain ${POLYMARKET_APPROVAL_CONTRACTS.chainId})`;
+  const safety =
+    'Predictefy never submits setApprovalForAll for you and never silently broadens wallet ' +
+    'approvals;';
+  return {
+    code: POLYMARKET_CTF_APPROVAL_ERROR_CODE,
+    tokenAddress: POLYMARKET_CONDITIONAL_TOKENS,
+    tokenSymbol: 'CTF',
+    tokenStandard: 'ERC-1155',
+    chainId: POLYMARKET_APPROVAL_CONTRACTS.chainId,
+    approvalMethod: 'setApprovalForAll',
+    spenders,
+    requiresExplicitWalletAuthorization: true,
+    prompt:
+      spenders.length > 0
+        ? `${target} for operator(s) ${spenders.join(', ')}. ${safety} authorize it directly ` +
+          `in your wallet before retrying the SELL order.`
+        : `${target}, but the order's exchange is unknown, so no operator is verified. ${safety} ` +
+          `confirm the operator for this order before authorizing any approval in your wallet.`,
+  };
+}
+
+/** Prompt for a SELL rejection that names a missing conditional-token approval; null for a BUY,
+ *  an unknown side, or any other rejection. Never throws on malformed input. */
+export function detectPolymarketCtfApprovalRequirement(
+  payload: unknown,
+  options: { side?: unknown; exchange?: PolymarketApprovalExchange } = {},
+): PolymarketCtfApprovalPrompt | null {
+  if (normalizeErc1155OrderSide(options.side) !== 'SELL') return null;
+  return namesErc1155ApprovalGap(payload, [POLYMARKET_CTF_APPROVAL_ERROR_CODE])
+    ? buildPolymarketCtfApprovalPrompt({ exchange: options.exchange })
+    : null;
+}
+
+/** Pure SELL readiness: every verified operator must be explicitly `true` in `approvals`. */
+export function evaluatePolymarketSellCtfApproval(input: {
+  side: unknown;
+  exchange: unknown;
+  approvals: unknown;
+}): PolymarketSellCtfApprovalReadiness {
+  const side = normalizeErc1155OrderSide(input.side);
+  if (side === null) return { status: 'invalid_input', reason: 'side' };
+  if (side === 'BUY') return { status: 'not_applicable', side };
+  if (input.exchange !== 'ctf' && input.exchange !== 'neg_risk') {
+    return { status: 'invalid_input', reason: 'exchange' };
+  }
+  const spenders = polymarketApprovalSpenders(input.exchange);
+  const missingSpenders = missingErc1155Operators(spenders, input.approvals);
+  if (missingSpenders.length === 0) return { status: 'approved', side, spenders };
+  const prompt = buildPolymarketCtfApprovalPrompt({ exchange: input.exchange });
+  return { status: 'approval_required', side, missingSpenders, prompt };
+}
+
+/** Reads SELL readiness through the caller's read-only `eth_call`; it never sends a transaction.
+ *  A failing or undecodable read counts as not approved. BUY orders make no reads. */
+export async function readPolymarketSellCtfApproval(input: {
+  side: unknown;
+  exchange: unknown;
+  owner: unknown;
+  ethCall: (tx: { to: string; data: string }) => Promise<unknown>;
+}): Promise<PolymarketSellCtfApprovalReadiness> {
+  const preflight = evaluatePolymarketSellCtfApproval({ ...input, approvals: {} });
+  if (preflight.status !== 'approval_required') return preflight;
+  if (!isEvmAddress(input.owner)) return { status: 'invalid_input', reason: 'owner' };
+  const operators = polymarketApprovalSpenders(input.exchange as PolymarketApprovalExchange);
+  const approvals = await readErc1155OperatorApprovals(
+    POLYMARKET_CONDITIONAL_TOKENS,
+    input.owner,
+    operators,
+    input.ethCall,
+  );
+  return evaluatePolymarketSellCtfApproval({ ...input, approvals });
+}
+
+export interface PolymarketCtfApprovalRequiredErrorInit extends PredictefyErrorInit {
+  /** Prompt built from the order's own exchange, so its operators are verified. */
+  prompt: PolymarketCtfApprovalPrompt;
+}
+
+/** A direct Polymarket SELL needs an explicit conditional-token operator approval first. */
+export class PolymarketCtfApprovalRequiredError extends WalletApprovalRequiredError {
+  constructor(init: PolymarketCtfApprovalRequiredErrorInit) {
+    const { prompt, ...rest } = init;
+    super({ ...rest, message: rest.message || prompt.prompt, approval: prompt });
+  }
+}
+
+/** Marks a CLOB call as an order submission, the only path that classifies approval text. The
+ *  side decides whether a conditional-token (SELL) approval can apply. */
+interface OrderSubmitContext {
+  exchange: PolymarketApprovalExchange;
+  side: unknown;
+}
+
+// Every field a CLOB answer may use for the placed order's identifier (matches execution).
+const PLACEMENT_ID_FIELDS = ['orderID', 'orderId', 'order_id', 'orderHash', 'order_hash', 'id'];
+
+function hasPlacementId(record: Record<string, unknown>): boolean {
+  return PLACEMENT_ID_FIELDS.some((field) => {
+    const id = record[field];
+    return (
+      (typeof id === 'string' && id.trim() !== '') ||
+      (typeof id === 'number' && Number.isFinite(id))
+    );
+  });
+}
+
+// Envelopes a CLOB answer (or a proxy) may wrap the order in, read up to this depth. Error
+// envelopes count because an error object can still echo a placed order (Codex r4 P1).
+const PLACEMENT_NESTED_FIELDS = ['data', 'payload', 'order', 'result', 'error', 'errors', 'detail'];
+const PLACEMENT_MAX_DEPTH = 4;
+
+/** True when a venue body claims the order exists: `success: true` at any level, or an order id
+ *  in a scope that no enclosing `success: false` refuses (a refusal often echoes the id it
+ *  refused). Walks the PLACEMENT_NESTED_FIELDS envelopes (an array holds one record per item) up
+ *  to 4 levels deep, like execution. */
+function claimsOrderPlaced(body: unknown): boolean {
+  const walk = (
+    scope: Record<string, unknown> | null,
+    depth: number,
+    refused: boolean,
+  ): boolean => {
+    if (!scope) return false;
+    if (scope.success === true) return true;
+    const scopeRefused = refused || scope.success === false;
+    if (!scopeRefused && hasPlacementId(scope)) return true;
+    if (depth >= PLACEMENT_MAX_DEPTH) return false;
+    return PLACEMENT_NESTED_FIELDS.some((field) => {
+      const value = scope[field];
+      const items = Array.isArray(value) ? value : [value];
+      return items.some((item) => walk(asRecord(item), depth + 1, scopeRefused));
+    });
+  };
+  return walk(asRecord(body), 0, false);
+}
+
+// Placement evidence in a body that is not valid JSON (for example a truncated response). The id
+// value needs no closing quote, so a body cut off inside `"orderID":"0xabc` still counts, and a
+// numeric id such as `"orderID":123` counts too (Codex r4 P1).
+const RAW_PLACEMENT_EVIDENCE_RE =
+  /"success"\s*:\s*true\b|"(?:orderID|orderId|order_id|orderHash|order_hash|id)"\s*:\s*(?:"[^"\s,}]+|\d+)/;
+
+// Codex r1 P1 #3: an approval refusal can still carry proof the order was placed or traded
+// (`success: false` next to `status: "matched"`, an echoed id, tx hashes or a filled amount). The
+// approval path must not trust `success: false` to excuse that proof: a retryable "approve, then
+// retry the SELL" prompt could sell twice. Mirrors execution's showsPolymarketPlacementOrFill.
+const PLACED_STATUSES = new Set([
+  'matched',
+  'live',
+  'placed',
+  'filled',
+  'partially_filled',
+  'delayed',
+  'unmatched',
+  'mined',
+  'confirmed',
+  'open',
+]);
+const TX_HASH_FIELDS = [
+  'transactionsHashes',
+  'transactionHashes',
+  'transactions_hashes',
+  'transaction_hashes',
+  'transactionHash',
+  'transaction_hash',
+];
+const FILL_AMOUNT_FIELDS = [
+  'takingAmount',
+  'makingAmount',
+  'taking_amount',
+  'making_amount',
+  'sizeMatched',
+  'size_matched',
+];
+// The same evidence in a body that is not valid JSON. A value cut off mid-string still counts.
+const RAW_FILL_EVIDENCE_RE =
+  /"status"\s*:\s*"\s*(?:matched|live|placed|filled|partially[ _-]?filled|delayed|unmatched|mined|confirmed|open)\b|"(?:transactions?_?hash(?:es)?|transactionsHashes)"\s*:\s*(?:\[\s*)?"[^"\s]|"(?:taking_?amount|making_?amount|size_?matched)"\s*:\s*"?\s*[+-]?[0.]*[1-9]/i;
+
+function hasTxHash(value: unknown): boolean {
+  const items = Array.isArray(value) ? value : [value];
+  return items.some((item) => typeof item === 'string' && item.trim() !== '');
+}
+
+/** Non-zero amount. A non-numeric, non-blank string also counts, so odd shapes fail closed. */
+function nonZeroAmount(value: unknown): boolean {
+  if (typeof value === 'number') return value !== 0 && !Number.isNaN(value);
+  return typeof value === 'string' && value.trim() !== '' && !/^[+-]?0*\.?0*$/.test(value.trim());
+}
+
+function scopeShowsPlacementOrFill(scope: Record<string, unknown>): boolean {
+  const status =
+    typeof scope.status === 'string' ? scope.status.trim().toLowerCase().replace(/[ -]/g, '_') : '';
+  return (
+    hasPlacementId(scope) ||
+    PLACED_STATUSES.has(status) ||
+    TX_HASH_FIELDS.some((field) => hasTxHash(scope[field])) ||
+    FILL_AMOUNT_FIELDS.some((field) => nonZeroAmount(scope[field]))
+  );
+}
+
+/** Strict guard for the approval path: true when the body claims a placed order, or when any
+ *  envelope level (even one marked `success: false`) carries an order id, a placed or filled
+ *  status, transaction hashes or a non-zero filled amount. Empty and zero values never count. */
+function showsPlacementOrFill(body: unknown): boolean {
+  if (typeof body === 'string') {
+    return RAW_PLACEMENT_EVIDENCE_RE.test(body) || RAW_FILL_EVIDENCE_RE.test(body);
+  }
+  if (claimsOrderPlaced(body)) return true;
+  const walk = (scope: Record<string, unknown> | null, depth: number): boolean => {
+    if (!scope) return false;
+    if (scopeShowsPlacementOrFill(scope)) return true;
+    if (depth >= PLACEMENT_MAX_DEPTH) return false;
+    return PLACEMENT_NESTED_FIELDS.some((field) => {
+      const value = scope[field];
+      const items = Array.isArray(value) ? value : [value];
+      return items.some((item) => walk(asRecord(item), depth + 1));
+    });
+  };
+  return walk(asRecord(body), 0);
+}
+
+const HTTP_TOO_EARLY = 425;
+// Static text on purpose: the upstream 425 body is never echoed (see errors.ts no-echo rule).
+const POLYMARKET_TOO_EARLY_MESSAGE =
+  'Polymarket CLOB returned HTTP 425 Too Early: matching is paused or close-only ' +
+  '(maintenance window). Retry after the window.';
+
+function tooEarlyError(placed: boolean): NetworkError {
+  return new NetworkError({
+    status: HTTP_TOO_EARLY,
+    code: 'VENUE_HTTP_ERROR',
+    message: POLYMARKET_TOO_EARLY_MESSAGE,
+    retryable: !placed,
+    exchange: 'polymarket',
+  });
+}
+
+// A 4xx order-submit answer that ALSO shows placement evidence. The order may be live, so
+// outcomeUnknown() turns it into a reconciliation-required error with the client order id.
+const placementEvidenceErrors = new WeakSet<NetworkError>();
+
+function maxPusdApprovalError(
+  status: number,
+  prompt: PolymarketMaxPusdApprovalPrompt,
+): PolymarketMaxPusdApprovalRequiredError {
+  return new PolymarketMaxPusdApprovalRequiredError({
+    status,
+    code: prompt.code,
+    message: prompt.prompt,
+    retryable: false,
+    exchange: 'polymarket',
+    prompt,
+  });
+}
+
+/** The wallet-approval error an order-submit rejection asks for, or null. A BUY can only need
+ *  the max-pUSD approval; a SELL can also need the conditional-token operator approval. */
+function orderApprovalError(
+  status: number,
+  body: unknown,
+  context: OrderSubmitContext,
+): WalletApprovalRequiredError | null {
+  const maxPusd = detectPolymarketMaxPusdApprovalRequirement(body, context);
+  if (maxPusd) return maxPusdApprovalError(status, maxPusd);
+  const prompt = detectPolymarketCtfApprovalRequirement(body, context);
+  if (!prompt) return null;
+  return new PolymarketCtfApprovalRequiredError({
+    status,
+    code: prompt.code,
+    message: prompt.prompt,
+    retryable: false,
+    exchange: 'polymarket',
+    prompt,
+  });
+}
+
 function outcomeUnknown(
   error: unknown,
   executionId: string,
@@ -401,6 +983,7 @@ function outcomeUnknown(
 ): DirectExecutionOutcomeUnknownError | null {
   const ambiguous =
     (error instanceof NetworkError && error.status === 0 && !definitiveOutcomeErrors.has(error)) ||
+    (error instanceof NetworkError && placementEvidenceErrors.has(error)) ||
     (error instanceof PredictefyError && error.status >= 500);
   if (!ambiguous) return null;
   const cause = error instanceof Error ? error.message : String(error);
@@ -1573,14 +2156,42 @@ export class PolymarketAccountClient {
       venue: 'polymarket',
       executionId: built.executionId,
     });
+    const exchange: PolymarketApprovalExchange =
+      String(asRecord(asRecord(built.unsigned)?.domain)?.verifyingContract ?? '').toLowerCase() ===
+      POLYMARKET_NEG_RISK_CTF_EXCHANGE.toLowerCase()
+        ? 'neg_risk'
+        : 'ctf';
+    const submitContext: OrderSubmitContext = {
+      exchange,
+      side: asRecord(asRecord(built.unsigned)?.order)?.side,
+    };
     let raw: unknown;
     try {
-      raw = await this.authedClobJson('POST', ORDER_PATH, credentials, payload);
+      raw = await this.authedClobJson('POST', ORDER_PATH, credentials, payload, submitContext);
     } catch (error) {
       throw outcomeUnknown(error, built.executionId, sentClientOrderId) ?? error;
     }
     const response = asRecord(raw);
     if (response?.success === false) {
+      // Same guard as the 4xx path: a refusal that also claims a placed order is contradictory,
+      // so it never prompts and the caller must reconcile first (Codex r4 P1).
+      if (claimsOrderPlaced(response)) {
+        throw outcomeUnknown(
+          invalidVenueResponse('Polymarket order rejection also claimed a placed order'),
+          built.executionId,
+          sentClientOrderId,
+        );
+      }
+      const approvalError = orderApprovalError(409, response, submitContext);
+      // Codex r1 P1 #3: an approval refusal with placement or fill evidence may have traded.
+      if (approvalError && showsPlacementOrFill(response)) {
+        throw outcomeUnknown(
+          invalidVenueResponse('Polymarket approval rejection also showed placement or fill'),
+          built.executionId,
+          sentClientOrderId,
+        );
+      }
+      if (approvalError) throw approvalError;
       throw new PredictefyError({
         status: 0,
         code: 'VENUE_ORDER_REJECTED',
@@ -1781,18 +2392,31 @@ export class PolymarketAccountClient {
 
   /**
    * Fetch every owner open order directly from the CLOB for one explicit account. Optional filters
-   * apply the venue's market and `asset_id` fields. L2 credentials never reach Predictefy.
+   * apply the venue's market and `asset_id` fields. `assetId` requires `marketId` (the Polymarket
+   * condition ID), else this throws before any credential lookup or network call. L2 credentials
+   * never reach Predictefy.
    */
   async fetchOpenOrders(
     account: PolymarketAccountAuth,
     filter: PolymarketOpenOrdersFilter = {},
   ): Promise<AccountOpenOrderRow[]> {
+    const market = typeof filter?.marketId === 'string' ? filter.marketId.trim() : '';
+    const asset = typeof filter?.assetId === 'string' ? filter.assetId.trim() : '';
+    // Polymarket answers HTTP 400 "asset_id requires market" from 2026-12-14, so fail closed here.
+    if (asset && !market) {
+      throw new ValidationError({
+        status: 400,
+        code: 'POLYMARKET_OPEN_ORDERS_ASSET_REQUIRES_MARKET',
+        message:
+          'Polymarket GET /data/orders requires marketId (the market condition ID) when filtering by assetId',
+        retryable: false,
+        exchange: 'polymarket',
+      });
+    }
     const credentials = await this.resolveCredentials(account);
     const timestamp = Math.floor(this.clock() / 1_000);
     // The official client signs only the endpoint path, not its pagination/filter query string.
     const headers = buildPolymarketL2Headers(credentials, timestamp, 'GET', OPEN_ORDERS_PATH);
-    const market = filter.marketId?.trim();
-    const asset = filter.assetId?.trim();
     const queryFilter = {
       ...(market ? { market } : {}),
       ...(asset ? { asset_id: asset } : {}),
@@ -1965,20 +2589,27 @@ export class PolymarketAccountClient {
     path: string,
     credentials: RequiredPolymarketL2Credentials,
     payload?: unknown,
+    orderSubmit?: OrderSubmitContext,
   ): Promise<unknown> {
     const body = payload === undefined ? '' : JSON.stringify(payload);
     const timestamp = Math.floor(this.clock() / 1_000);
     const headers = buildPolymarketL2Headers(credentials, timestamp, method, path, body);
-    return this.clobJson(method, path, {
-      headers,
-      ...(payload === undefined ? {} : { body }),
-    });
+    return this.clobJson(
+      method,
+      path,
+      {
+        headers,
+        ...(payload === undefined ? {} : { body }),
+      },
+      orderSubmit,
+    );
   }
 
   private async clobJson(
     method: 'GET' | 'POST' | 'DELETE',
     path: string,
     init: { headers: Record<string, string>; body?: string },
+    orderSubmit?: OrderSubmitContext,
   ): Promise<unknown> {
     let response: Response;
     try {
@@ -1994,23 +2625,83 @@ export class PolymarketAccountClient {
     }
 
     let raw: unknown;
+    let rawText = '';
+    // Only an order submission's 4xx can mean "approve max pUSD first" (or, on a SELL, "approve
+    // conditional tokens first"); cancels and reads never classify approval text, and a
+    // non-429 4xx proves the venue refused before placing.
+    const approvalCheck =
+      orderSubmit &&
+      response.status >= 400 &&
+      response.status < 500 &&
+      response.status !== 429 &&
+      response.status !== HTTP_TOO_EARLY
+        ? orderSubmit
+        : null;
     try {
-      const text = await response.text();
-      raw = text ? JSON.parse(text) : null;
+      rawText = await response.text();
+      raw = rawText ? JSON.parse(rawText) : null;
     } catch {
+      // A non-JSON 425 (for example plain text `Too Early`) keeps its maintenance classification
+      // unless the text shows placement or fill evidence, which stays an unknown outcome below.
+      if (response.status === HTTP_TOO_EARLY && !(orderSubmit && showsPlacementOrFill(rawText))) {
+        throw tooEarlyError(false);
+      }
+      // An unreadable order-submit body that still shows placement evidence is contradictory: it
+      // never prompts for approval and stays an unknown outcome, so the caller reconciles first.
+      const claimsPlaced = orderSubmit !== undefined && RAW_PLACEMENT_EVIDENCE_RE.test(rawText);
+      const textError =
+        approvalCheck && !claimsPlaced
+          ? orderApprovalError(response.status, rawText, approvalCheck)
+          : null;
+      // Codex r1 P1 #3: approval text beside placement or fill evidence stays an unknown outcome.
+      // A truncated 425 body with fill evidence has no approval text to classify, but it may still
+      // have matched, so it also stays an unknown outcome instead of a definitive refusal.
+      const contradicts =
+        (textError !== null || response.status === HTTP_TOO_EARLY) &&
+        orderSubmit !== undefined &&
+        showsPlacementOrFill(rawText);
+      if (textError && !contradicts) throw textError;
       const error = invalidVenueResponse('Polymarket CLOB returned unreadable JSON');
-      if (response.status >= 400 && response.status < 500) definitiveOutcomeErrors.add(error);
+      if (response.status >= 400 && response.status < 500 && !claimsPlaced && !contradicts) {
+        definitiveOutcomeErrors.add(error);
+      }
       throw error;
     }
     if (response.ok) return raw;
 
-    throw new NetworkError({
+    // A body that also claims the order was placed (success true, or an order id without
+    // success false) is contradictory: it never asks for approval, and the HTTP error is marked
+    // so the order submit reports an unknown outcome that the caller must reconcile.
+    let claimsPlaced = orderSubmit !== undefined && claimsOrderPlaced(raw);
+    // A 425 with placement or fill evidence may have matched: never retryable, reconcile first.
+    if (response.status === HTTP_TOO_EARLY && orderSubmit && showsPlacementOrFill(raw)) {
+      claimsPlaced = true;
+    }
+    if (approvalCheck && !claimsPlaced) {
+      const approvalError = orderApprovalError(response.status, raw, approvalCheck);
+      // Codex r1 P1 #3: an approval refusal with placement or fill evidence (even beside
+      // `success: false`) may have traded, so it stays an unknown outcome to reconcile.
+      if (approvalError && showsPlacementOrFill(raw)) claimsPlaced = true;
+      else if (approvalError) throw approvalError;
+    }
+
+    const error = new NetworkError({
       status: response.status,
       code: 'VENUE_HTTP_ERROR',
-      message: `Polymarket CLOB request failed with HTTP ${response.status}`,
-      retryable: response.status === 429 || response.status >= 500,
+      message:
+        response.status === HTTP_TOO_EARLY && !claimsPlaced
+          ? POLYMARKET_TOO_EARLY_MESSAGE
+          : `Polymarket CLOB request failed with HTTP ${response.status}`,
+      // 425 is a pre-match refusal (engine restarting or close-only): retrying after the window is
+      // safe. Nothing in the SDK retries it automatically, and it is never an unknown outcome.
+      retryable:
+        response.status === 429 ||
+        (response.status === HTTP_TOO_EARLY && !claimsPlaced) ||
+        response.status >= 500,
       exchange: 'polymarket',
     });
+    if (claimsPlaced) placementEvidenceErrors.add(error);
+    throw error;
   }
 
   private async gammaJson(path: string): Promise<unknown> {

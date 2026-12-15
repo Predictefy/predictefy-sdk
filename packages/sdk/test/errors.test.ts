@@ -109,6 +109,15 @@ describe('platform error funnel', () => {
     expect(err.retryable).toBe(true);
   });
 
+  it('bare 425 Too Early → retryable with a clear close-only message; explicit server flag still wins', () => {
+    const bare = mapApiError(425, undefined);
+    expect(bare.retryable).toBe(true);
+    expect(bare.message).toMatch(/425 Too Early.*close-only/s);
+    expect(mapApiError(425, { retryable: false }).retryable).toBe(false);
+    // A server-provided message is never replaced.
+    expect(mapApiError(425, { message: 'venue says wait' }).message).toBe('venue says wait');
+  });
+
   it('503 BILLING_UNAVAILABLE → PlatformUnavailableError, code verbatim', async () => {
     const { fn } = fakeFetch(
       apiError(503, 'BILLING_UNAVAILABLE', 'billing is not configured on this deployment', {

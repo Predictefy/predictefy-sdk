@@ -26,6 +26,8 @@ Verified sources (re-verify before adding venues or on venue fee announcements):
                members (the default class). The doc's own example: 100 @ $0.45 => $1.74.
   polymarket — https://docs.polymarket.com/trading/fees (read 2026-07-05):
                (re-read live 2026-10-14: the sports rate is 0.05, not 0.03)
+               (re-read live 2026-12-12: finance, tech and election politics are
+               0.05, not 0.04; a valid venue-published per-market rate wins)
                "fee = C x feeRate x p x (1 - p)", TAKERS ONLY, per-category rate;
                fees rounded to 5 decimals — we CEIL to 5dp so nearest-rounding can never
                charge more than we model.
@@ -71,9 +73,11 @@ Verified sources (re-verify before adding venues or on venue fee announcements):
                effective rate = topic_rate x p x (1-p) x discounts, published ceiling 1%;
                we charge the 1%-of-trade-value CEILING. The $0.25 per-order minimum is
                perOrderFee, not per fill.
-  polymarket_us — https://docs.polymarket.us/fees (effective 2026-07-01): the CFTC DCM's
-               own schedule, "Fee = Theta x C x p x (1-p)", taker Theta = 0.06, rounded to
-               the nearest CENT half-to-even (banker's).
+  polymarket_us: https://docs.polymarket.us/fees.md (re-read live 2026-12-12): the CFTC
+               DCM's own schedule, "Fee = Theta x C x p x (1-p)", rounded to the nearest
+               CENT half-to-even (banker's). App/Web taker Theta is 0.11 at Tier 1
+               (< $10,000 trailing 30d) down to 0.0695 at Tier 4; all API traders pay
+               0.0695. The caller tier is unknown, so the Tier 1 ceiling 0.11 applies.
   hyperliquid— https://hyperliquid.gitbook.io/hyperliquid-docs/trading/fees (re-read
                2026-07-06): HIP-4 OUTCOME tokens charge fees ONLY on close/settle, with
                max fee-paying volume 1 x sz, so the ceiling is 0.0007 x contracts,
@@ -86,6 +90,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from decimal import ROUND_HALF_EVEN, Decimal, Inexact, localcontext
 from typing import Literal, Optional
 
 #: How the fee on a fill was proven — mirrors `paper.fills.fee_model`.
@@ -120,7 +125,9 @@ FeeEvidence = Literal["verified", "estimated", "unverified"]
 EXACT_RATE_BASES = frozenset(
     {
         "general-nondirect",  # kalshi: published formula and published rounding
-        "taker",  # gemini and polymarket_us: published rate, published rounding
+        "taker",  # gemini: published rate, published rounding
+        # polymarket_us is not listed: its "taker-tier1-conservative" basis is a ceiling
+        # over the caller's unknown tier (2026-12-12), so it is an estimate.
         "exact",  # predictfun: the venue's own published expression
         "taker-shares-base-rate",  # 2026-10-18: pred's published base-rate buy fee
         "single-bet-free",  # sxbet: a published zero
@@ -157,23 +164,34 @@ Side = Literal["buy", "sell"]
 #: Polymarket per-category taker rates (official docs table, read 2026-07-05).
 #: 2026-10-14 (Polymarket sports fee): re-read live at https://docs.polymarket.com/trading/fees;
 #: sports is 0.05 (100 shares at 0.50 pay 1.25 USDC), matching the TypeScript twin in
-#: packages/arbitrage/src/fees.ts. Every other category was already right.
+#: packages/arbitrage/src/fees.ts.
+#: 2026-12-12 (P0 fee audit): re-read live. Finance, tech and election politics are 0.05,
+#: not 0.04, matching the TypeScript twin bit for bit.
 POLYMARKET_CATEGORY_RATES: dict[str, float] = {
     "crypto": 0.07,
     "sports": 0.05,
-    "finance": 0.04,
-    "politics": 0.04,
+    "finance": 0.05,
+    "politics": 0.05,
     "economics": 0.05,
     "culture": 0.05,
     "weather": 0.05,
     "other": 0.05,
     "general": 0.05,
     "mentions": 0.04,
-    "tech": 0.04,
+    "tech": 0.05,
     "geopolitics": 0,
 }
 #: Unknown category => the HIGHEST general rate: fee uncertainty must OVERSTATE cost.
 POLYMARKET_CONSERVATIVE_RATE = 0.07
+#: Upper bound for a venue-published Polymarket per-market rate; outside [0, this] the
+#: category table applies instead.
+POLYMARKET_MAX_PER_MARKET_RATE = 0.25
+
+#: polymarket_us App/Web Tier 1 taker Theta (docs.polymarket.us/fees.md, 2026-12-12), the
+#: highest published tier, so it never understates an unknown caller.
+POLYMARKET_US_TAKER_RATE = 0.11
+#: polymarket_us flat taker Theta for all API traders (same page). Documented only.
+POLYMARKET_US_API_TAKER_RATE = 0.0695
 
 KALSHI_GENERAL_RATE = 0.07
 #: Deliberate twin of execution's XO_MAX_FEE_RATE_BPS (on-chain getMaxFeeRate(), read
@@ -274,16 +292,6 @@ class TakerFeeResult:
     basis: str
 
 
-def _js_round(x: float) -> int:
-    """JavaScript's ``Math.round``: ties go to the LARGER value, not to even.
-
-    Python's built-in ``round`` is banker's rounding, which would silently disagree with
-    the TypeScript source on every exact half — the one place a fee port drifts quietly.
-    """
-    floor = math.floor(x)
-    return floor + 1 if x - floor >= 0.5 else floor
-
-
 def _ceil_to_centicent(x: float) -> float:
     return math.ceil(x * 10_000 - 1e-9) / 10_000
 
@@ -298,20 +306,28 @@ def _ceil_to_5dp(x: float) -> float:
     return 0.0 if r == 0 else r
 
 
-def _bankers_round_cent(x: float) -> float:
-    """Half-to-even to the cent — polymarket_us's published rule.
+#: Enough digits to hold Theta x C x p x (1 - p) exactly for any finite float inputs
+#: (1 - 5e-324 alone has 324 digits); the Inexact trap proves the product never rounded.
+_EXACT_PREC = 1000
 
-    Tie detection happens on the venue's DECIMAL grid: the raw float is first snapped to
-    integer MILLICENTS (killing <=1e-9-scale IEEE noise like 1.125*100 = 112.4999...98),
-    and a tie is exactly a ...5-millicent value. A raw epsilon window would misread
-    near-half values as ties and round genuine above-half fees DOWN (understatement).
+
+def _bankers_round_cent(rate: float, c: float, p: float) -> float:
+    """Half-to-even to the cent of the exact decimal `rate x c x p x (1 - p)`.
+
+    polymarket_us's published rule. Each float enters as the decimal it was written as
+    (its shortest round-trip `repr`, the same digits as JavaScript's `String`), the
+    product is exact, and it is rounded straight to cents in ONE step, matching the
+    TypeScript BigInt path bit-for-bit. An earlier version snapped to millicents first,
+    and that double rounding turned $0.665225 into a false $0.665 tie and charged $0.66
+    instead of $0.67 (Codex P1, understatement).
     """
-    millicents = _js_round(x * 1000)
-    cents = millicents // 10
-    rem = millicents - cents * 10
-    if rem == 5:
-        return (cents if cents % 2 == 0 else cents + 1) / 100
-    return _js_round(millicents / 10) / 100
+    with localcontext() as ctx:
+        ctx.prec = _EXACT_PREC
+        ctx.traps[Inexact] = True
+        dp = Decimal(repr(p))
+        fee = Decimal(repr(rate)) * Decimal(repr(c)) * dp * (1 - dp)
+        ctx.traps[Inexact] = False  # the one intended rounding: straight to the cent
+        return float(fee.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN))
 
 
 def _limitless_buy_pct(p: float) -> float:
@@ -370,6 +386,17 @@ def taker_fee(
         fee = _kalshi_net_fee(KALSHI_GENERAL_RATE * c * p * (1 - p), position_cost)
         return TakerFeeResult(fee, True, "general-nondirect")
     if slug == "polymarket":
+        # A valid venue-published per-market rate beats the category table (TS twin).
+        market_rate = per_market_rate
+        if (
+            isinstance(market_rate, (int, float))
+            and not isinstance(market_rate, bool)
+            and math.isfinite(market_rate)
+            and 0 <= market_rate <= POLYMARKET_MAX_PER_MARKET_RATE
+        ):
+            return TakerFeeResult(
+                _ceil_to_5dp(market_rate * c * p * (1 - p)), True, "venue_per_market_rate"
+            )
         normalized = (category or "").strip().lower()
         rate = (
             POLYMARKET_CATEGORY_RATES.get(normalized, POLYMARKET_CONSERVATIVE_RATE)
@@ -435,8 +462,14 @@ def taker_fee(
         # and unpublished). The $0.25 per-order minimum is perOrderFee, not per fill.
         return TakerFeeResult(0.01 * c * p, True, "ceiling")
     if slug == "polymarket_us":
-        # EXACT CFTC DCM schedule: Theta(taker) = 0.06, banker's cent rounding.
-        return TakerFeeResult(_bankers_round_cent(0.06 * c * p * (1 - p)), True, "taker")
+        # CFTC DCM schedule at the Tier 1 ceiling Theta = 0.11 (caller tier unknown), with
+        # the published banker's cent rounding. 2026-12-12: was the obsolete 0.06.
+        return TakerFeeResult(
+            # Theta x C x p x (1 - p) is multiplied in exact decimal so only one rounding happens.
+            _bankers_round_cent(POLYMARKET_US_TAKER_RATE, c, p),
+            True,
+            "taker-tier1-conservative",
+        )
     if slug == "hyperliquid":
         # HIP-4 outcome EXIT ceiling: worse base taker (spot 0.070%) x the $1/contract
         # max fee-paying volume. Opening pays ZERO, so the model is price-independent.

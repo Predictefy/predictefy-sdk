@@ -4,12 +4,14 @@
 //   await client.exchange('kalshi').fetchOrderBook({ outcomeId });
 //   await client.router.fetchMarkets({ query: 'fed' });
 // Every method is a thin typed call over the hosted REST API — zero venue logic here.
+import { keccak256, toUtf8Bytes } from 'ethers';
 import { HttpClient, sleepUntilAborted, type SuccessEnvelope } from './http.js';
 import { NetworkError, PredictefyError, ValidationError } from './errors.js';
 import { executionArtifactDigest, signClobOrder } from './signers.js';
 import { AccountClient } from './account/index.js';
 import { FundingClient } from './funding/index.js';
 import { SdkVolumeReporter } from './volume-reporter.js';
+import { resolveDefaultWebSocket } from './default-websocket.js';
 import { createVenueAccountsClient, type VenueAccountsClient } from './venue-accounts/index.js';
 import { signKalshiCallerRequest } from './venue-accounts/kalshi-caller-signed.js';
 import { signNovigCallerRequest } from './venue-accounts/novig-caller-signed.js';
@@ -222,6 +224,7 @@ import type {
   ExecBatchCancelResult,
   ExecCancelAllLimitlessOrdersParams,
   ExecCancelOpenOrdersParams,
+  ExecCancelOrdersByMarketParams,
   ExecDryRunBuild,
   ExecDryRunBuildResult,
   ExecDryRunGroupBuild,
@@ -356,8 +359,10 @@ export interface PredictefyOptions {
   /** Hosted WebSocket stream origin for watchFeedTicker (default the hosted stream
    *  service — a SEPARATE origin from baseUrl). */
   streamUrl?: string;
-  /** Injectable WebSocket constructor for watchFeedTicker (tests / runtimes without a
-   *  global WebSocket). Defaults to globalThis.WebSocket (Node 22+ / browsers). */
+  /** Injectable WebSocket constructor for the stream helpers (tests / runtimes without a
+   *  global WebSocket). It always wins. Otherwise Node < 24 uses the optional `ws` package
+   *  when installed (it negotiates permessage-deflate, which Node 20/22's global omits),
+   *  and every other runtime, or Node without `ws`, uses globalThis.WebSocket. */
   webSocket?: WebSocketCtor;
 }
 
@@ -706,6 +711,18 @@ function limitlessMarketSlug(unsigned: unknown): string | null {
 function limitlessOwner(unsigned: unknown): string | null {
   const value = (unsigned as { owner?: unknown } | null)?.owner;
   return typeof value === 'string' && value.trim() ? value.trim().toLowerCase() : null;
+}
+
+/** Default batch-cancel key suffix: 128 bits of a digest over the venue, the market scope and
+ *  the COMPLETE ordered execution id list, so batches [A] and [A, B] never share a key (a shared
+ *  key replays [A] and silently leaves B open; audit #7, 2026-12-12). JSON of string arrays is
+ *  canonical, and each id is length-delimited by its quotes. */
+function batchCancelKeyDigest(
+  venue: string,
+  scope: string | null,
+  executionIds: readonly string[],
+): string {
+  return keccak256(toUtf8Bytes(JSON.stringify([venue, scope, executionIds]))).slice(2, 34);
 }
 
 const HYPERLIQUID_OUTCOME_ASSET_BASE = 100_000_000;
@@ -1387,7 +1404,7 @@ export class ExecClient {
       for (const ids of groups.values()) {
         for (let index = 0; index < ids.length; index += 20) {
           const chunk = ids.slice(index, index + 20);
-          const buildKey = `cancel-all:${marketSlug}:${chunk[0]}`;
+          const buildKey = `cancel-all:${marketSlug}:${batchCancelKeyDigest(params.venue, marketSlug, chunk)}`;
           const built = await this.buildBatchCancel({
             venue: params.venue,
             executionIds: chunk,
@@ -1416,11 +1433,24 @@ export class ExecClient {
    * Reads your open orders page by page, sends batch-cancel requests of at most 20, and attaches
    * your `submit` fields to each request (Polymarket: owner and CLOB credentials). Client-direct
    * acknowledgments and orders with no venue order id are skipped; a venue without batch cancel
-   * answers 501. Retries are safe: each batch derives a stable idempotency key from its first
-   * execution id.
+   * answers 501. Retries are safe: each batch derives a stable idempotency key from its complete
+   * ordered execution id list. A missing or blank `marketId` throws before any request is sent;
+   * use {@link cancelOpenOrders} to sweep every market on purpose.
    */
-  async cancelOrdersByMarket(params: ExecCancelOpenOrdersParams): Promise<ExecBatchCancelResult> {
-    return this.cancelOpenOrders(params);
+  async cancelOrdersByMarket(
+    params: ExecCancelOrdersByMarketParams,
+  ): Promise<ExecBatchCancelResult> {
+    // Runtime guard for untyped callers: without a market filter the sweep covers the venue.
+    const marketId: unknown = params?.marketId;
+    if (typeof marketId !== 'string' || marketId.trim() === '') {
+      throw new ValidationError({
+        status: 400,
+        code: 'INVALID_MARKET_ID',
+        message: 'cancelOrdersByMarket requires a non-empty marketId',
+        retryable: false,
+      });
+    }
+    return this.cancelOpenOrders({ ...params, marketId });
   }
 
   /**
@@ -1461,10 +1491,15 @@ export class ExecClient {
       for (let index = 0; index < eligible.length; index += 20) {
         const chunk = eligible.slice(index, index + 20);
         batchIndex += 1;
-        const idempotencyKey = `${baseKey}:${batchIndex}:${chunk[0]!.executionId}`;
+        const executionIds = chunk.map((order) => order.executionId);
+        const idempotencyKey = `${baseKey}:${batchIndex}:${batchCancelKeyDigest(
+          params.venue,
+          params.marketId ?? null,
+          executionIds,
+        )}`;
         const built = await this.buildBatchCancel({
           venue: params.venue,
-          executionIds: chunk.map((order) => order.executionId),
+          executionIds,
           idempotencyKey,
         });
         batches.push(
@@ -3859,8 +3894,7 @@ export class Predictefy {
     onTicker?: (ticker: FeedTicker) => void,
     options: WatchStreamOptions = {},
   ): () => void {
-    const Ctor =
-      this.webSocketCtor ?? (globalThis as { WebSocket?: WebSocketCtor }).WebSocket ?? undefined;
+    const Ctor = this.webSocketCtor ?? resolveDefaultWebSocket();
     if (!Ctor) {
       throw new PredictefyError({
         status: 0,
@@ -3940,8 +3974,7 @@ export class Predictefy {
     subscribeFrame: Record<string, unknown> | Array<Record<string, unknown>>,
     options: WatchStreamOptions = {},
   ): StreamHandle {
-    const Ctor =
-      this.webSocketCtor ?? (globalThis as { WebSocket?: WebSocketCtor }).WebSocket ?? undefined;
+    const Ctor = this.webSocketCtor ?? resolveDefaultWebSocket();
     if (!Ctor) {
       throw new PredictefyError({
         status: 0,

@@ -135,15 +135,33 @@ describe('watch', () => {
     async (status) => {
       const controller = new AbortController();
       const { client, watch } = mockSdk();
-      const frame = {
-        venue: 'polymarket',
-        marketId: 'tok-1',
-        trade: { id: 't1' },
-        status: 'pending',
-        provenance: 'mempool',
-        seenAt: '2026-09-15T00:00:00Z',
-      };
-      const { close, open } = session(controller, [frame]);
+      const frames = [
+        {
+          venue: 'polymarket',
+          marketId: 'tok-1',
+          trade: { id: 't1' },
+          status: 'pending',
+          provenance: 'mempool',
+          seenAt: '2026-09-15T00:00:00Z',
+        },
+        {
+          venue: 'polymarket',
+          marketId: 'tok-1',
+          trade: { id: 't1' },
+          status: 'dropped',
+          dropReason: 'reverted',
+          provenance: 'mempool',
+        },
+        {
+          venue: 'polymarket',
+          marketId: 'tok-1',
+          trade: { id: 't1' },
+          status: 'confirmed',
+          blockNumber: 78_000_000,
+          provenance: 'mempool',
+        },
+      ];
+      const { close, open } = session(controller, frames);
       watch.watchTrades.mockImplementation(open);
       const { deps, stdout } = harness(client, { env: KEY, signal: controller.signal });
 
@@ -158,10 +176,120 @@ describe('watch', () => {
         expect.any(Function),
         expect.objectContaining({ onError: expect.any(Function), onClose: expect.any(Function) }),
       );
-      expect(stdout.join('')).toBe(`${JSON.stringify(frame)}\n`);
+      expect(stdout.join('')).toBe(frames.map((frame) => `${JSON.stringify(frame)}\n`).join(''));
       expect(close).toHaveBeenCalledTimes(1);
     },
   );
+
+  it('renders distinct human lines for pending, dropped, confirmed, and native trades', async () => {
+    const controller = new AbortController();
+    const { client, watch } = mockSdk();
+    const trade = { id: 't1', price: 0.4, shares: 10, type: 'Buy' };
+    const frames = [
+      {
+        venue: 'polymarket',
+        marketId: 'tok-1',
+        status: 'pending',
+        provenance: 'mempool',
+        seenAt: '2026-09-15T00:00:00Z',
+        trade,
+      },
+      {
+        venue: 'polymarket',
+        marketId: 'tok-1',
+        status: 'dropped',
+        dropReason: 'reverted',
+        provenance: 'mempool',
+        trade,
+      },
+      {
+        venue: 'polymarket',
+        marketId: 'tok-1',
+        status: 'dropped',
+        dropReason: 'timeout',
+        provenance: 'mempool',
+        trade,
+      },
+      {
+        venue: 'polymarket',
+        marketId: 'tok-1',
+        status: 'confirmed',
+        blockNumber: 78_000_000,
+        provenance: 'mempool',
+        trade,
+      },
+      {
+        venue: 'polymarket',
+        marketId: 'tok-1',
+        trade,
+      },
+    ];
+    const { close, open } = session(controller, frames);
+    watch.watchTrades.mockImplementation(open);
+    const { deps, stdout } = harness(client, { env: KEY, signal: controller.signal });
+
+    expect(
+      await runCli(['watch', 'trades', 'tok-1', '--venue', 'polymarket', '--status', 'all'], deps),
+    ).toBe(0);
+    expect(close).toHaveBeenCalledTimes(1);
+
+    const payload = JSON.stringify(trade);
+    const lines = stdout.join('').trimEnd().split('\n');
+    expect(lines).toEqual([
+      `polymarket tok-1 trade status=pending provenance=mempool seenAt=2026-09-15T00:00:00Z ${payload}`,
+      `polymarket tok-1 trade status=dropped dropReason=reverted provenance=mempool ${payload}`,
+      `polymarket tok-1 trade status=dropped dropReason=timeout provenance=mempool ${payload}`,
+      `polymarket tok-1 trade status=confirmed blockNumber=78000000 provenance=mempool ${payload}`,
+      `polymarket tok-1 trade ${payload}`,
+    ]);
+    expect(new Set(lines).size).toBe(lines.length);
+  });
+
+  it('sanitizes malformed or adversarial trade lifecycle metadata without breaking line framing', async () => {
+    const controller = new AbortController();
+    const { client, watch } = mockSdk();
+    const trade = { id: 't-edge' };
+    const frames = [
+      {
+        venue: 'polymarket',
+        marketId: 'tok-1',
+        status: '   ',
+        dropReason: null,
+        blockNumber: Number.POSITIVE_INFINITY,
+        provenance: 42,
+        seenAt: '',
+        trade,
+      },
+      {
+        venue: 'polymarket',
+        marketId: 'tok-1',
+        status: 'dropped',
+        dropReason: 'reverted\nforged line',
+        blockNumber: -5,
+        trade,
+      },
+      {
+        venue: 'polymarket',
+        marketId: 'tok-1',
+        status: 'confirmed',
+        blockNumber: 0,
+        trade,
+      },
+      null,
+    ];
+    watch.watchTrades.mockImplementation(session(controller, frames).open);
+    const { deps, stdout } = harness(client, { env: KEY, signal: controller.signal });
+
+    expect(await runCli(['watch', 'trades', 'tok-1', '--venue', 'polymarket'], deps)).toBe(0);
+    const payload = JSON.stringify(trade);
+    const lines = stdout.join('').trimEnd().split('\n');
+    expect(lines).toEqual([
+      `polymarket tok-1 trade ${payload}`,
+      `polymarket tok-1 trade status=dropped dropReason="reverted\\nforged line" ${payload}`,
+      `polymarket tok-1 trade status=confirmed blockNumber=0 ${payload}`,
+      'null',
+    ]);
+  });
 
   it('rejects an invalid trade status with Commander choices before subscribing', async () => {
     const { client, watch } = mockSdk();
@@ -259,16 +387,17 @@ describe('watch over a real SDK client', () => {
   class FakeSocket {
     static last: FakeSocket | undefined;
     readonly sent: string[] = [];
+    readyState = 1;
     closed = false;
-    private listeners: Record<string, ((event: { data?: unknown }) => void)[]> = {};
+    private listeners: Record<string, ((event?: { data?: unknown }) => void)[]> = {};
 
     constructor(readonly url: string) {
       FakeSocket.last = this;
     }
-    addEventListener(type: string, handler: (event: { data?: unknown }) => void): void {
+    addEventListener(type: string, handler: (event?: { data?: unknown }) => void): void {
       (this.listeners[type] ??= []).push(handler);
     }
-    removeEventListener(type: string, handler: (event: { data?: unknown }) => void): void {
+    removeEventListener(type: string, handler: (event?: { data?: unknown }) => void): void {
       this.listeners[type] = (this.listeners[type] ?? []).filter((entry) => entry !== handler);
     }
     send(payload: string): void {
@@ -325,6 +454,79 @@ describe('watch over a real SDK client', () => {
       marketId: 'tok-1',
     });
     expect(socket.closed).toBe(true);
+  });
+
+  it('renders distinct human lines for pending, reverted, and confirmed trade frames from the real SDK', async () => {
+    const controller = new AbortController();
+    const tradeData = {
+      id: 't1',
+      time: '2026-09-15T00:00:00Z',
+      timestamp: 1_789_430_400_000,
+      type: 'Buy',
+      usd: 4,
+      outcome: 'Yes',
+      shares: 10,
+      price: 0.4,
+      maker: 'polymarket',
+      transactionHash: '0xabc',
+    };
+    const stdout: string[] = [];
+    const run = runCli(['watch', 'trades', 'tok-1', '--venue', 'polymarket', '--status', 'all'], {
+      env: { PREDICTEFY_API_KEY: 'pk_test' },
+      webSocket: FakeSocket,
+      signal: controller.signal,
+      stdout: (text) => stdout.push(text),
+      stderr: () => undefined,
+    });
+
+    await new Promise((resolve) => setImmediate(resolve));
+    const socket = FakeSocket.last!;
+    socket.emit('open');
+    socket.emit('message', {
+      data: JSON.stringify({
+        type: 'trade',
+        venue: 'polymarket',
+        marketId: 'tok-1',
+        status: 'pending',
+        provenance: 'mempool',
+        seenAt: '2026-09-15T00:00:00Z',
+        data: tradeData,
+      }),
+    });
+    socket.emit('message', {
+      data: JSON.stringify({
+        type: 'trade',
+        venue: 'polymarket',
+        marketId: 'tok-1',
+        status: 'dropped',
+        dropReason: 'reverted',
+        provenance: 'mempool',
+        data: tradeData,
+      }),
+    });
+    socket.emit('message', {
+      data: JSON.stringify({
+        type: 'trade',
+        venue: 'polymarket',
+        marketId: 'tok-1',
+        status: 'confirmed',
+        blockNumber: 78_000_000,
+        provenance: 'mempool',
+        data: tradeData,
+      }),
+    });
+    controller.abort();
+
+    expect(await run).toBe(0);
+    const payload = JSON.stringify(tradeData);
+    const lines = stdout.join('').trimEnd().split('\n');
+    expect(lines).toEqual([
+      `polymarket tok-1 trade status=pending provenance=mempool seenAt=2026-09-15T00:00:00Z ${payload}`,
+      `polymarket tok-1 trade status=dropped dropReason=reverted provenance=mempool ${payload}`,
+      `polymarket tok-1 trade status=confirmed blockNumber=78000000 provenance=mempool ${payload}`,
+    ]);
+    expect(lines[0]).not.toBe(lines[1]);
+    expect(lines[1]).not.toBe(lines[2]);
   });
 
   // The hosted stream requires the key. Without one the server closed 4001 and the command

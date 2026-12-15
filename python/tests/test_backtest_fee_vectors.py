@@ -280,3 +280,68 @@ def test_a_fee_result_is_a_value_one_caller_cannot_corrupt_the_next() -> None:
     with pytest.raises(dataclasses.FrozenInstanceError):
         fee_for_order("opinion", 0.5, 1).total = 99.0  # type: ignore[misc]
     assert fee_for_fill("rain", 0.5, 100) == FillFee(0.0, "unverified", "cash", "unverified")
+
+
+# 2026-12-12 (P0 fee audit): the polymarket finance/tech/politics rates moved 0.04 -> 0.05
+# and polymarket_us moved to the Tier 1 ceiling 0.11. These rows pin the Python port to
+# the exact numbers packages/arbitrage/test/fees.test.ts pins for the TypeScript source.
+
+
+def test_polymarket_finance_tech_politics_charge_the_live_005_rate() -> None:
+    # The P0 leg: 0.05 x 1000 x 0.21 x 0.79 = $8.295 (0.04 said $6.636).
+    assert taker_fee("polymarket", 0.21, 1000, category="finance").fee == pytest.approx(
+        8.295, abs=FEE_TOLERANCE
+    )
+    for category in ("finance", "tech", "politics", "FINANCE", " Tech "):
+        assert taker_fee("polymarket", 0.5, 100, category=category) == TakerFeeResult(
+            1.25, True, category.strip().lower()
+        )
+
+
+def test_polymarket_prefers_a_valid_per_market_rate() -> None:
+    assert taker_fee(
+        "polymarket", 0.5, 100, category="finance", per_market_rate=0.03
+    ) == TakerFeeResult(0.75, True, "venue_per_market_rate")
+    assert taker_fee("polymarket", 0.5, 100, per_market_rate=0).fee == 0
+    for bad in (-0.01, 0.2500001, float("nan"), float("inf"), float("-inf"), True):
+        assert taker_fee(
+            "polymarket", 0.5, 100, category="finance", per_market_rate=bad
+        ) == TakerFeeResult(1.25, True, "finance"), bad
+    for category in ("constructor", "__proto__", "", "   "):
+        assert taker_fee("polymarket", 0.5, 100, category=category) == TakerFeeResult(
+            1.75, True, "unknown-category-conservative"
+        )
+
+
+def test_polymarket_us_charges_the_tier1_ceiling_with_bankers_rounding() -> None:
+    assert taker_fee("polymarket_us", 0.50, 100).fee == pytest.approx(2.75, abs=FEE_TOLERANCE)
+    assert taker_fee("polymarket_us", 0.50, 100).basis == "taker-tier1-conservative"
+    # Half-to-even ties at 0.11: 0.165 -> 0.16, 0.055 -> 0.06, 0.825 -> 0.82.
+    for contracts, want in ((6, 0.16), (2, 0.06), (30, 0.82), (75, 2.06)):
+        assert taker_fee("polymarket_us", 0.5, contracts).fee == pytest.approx(
+            want, abs=FEE_TOLERANCE
+        ), contracts
+    # A ceiling over the unknown tier is a bound, not the venue's exact arithmetic.
+    assert fee_for_fill("polymarket_us", 0.5, 100).evidence == "estimated"
+
+
+def test_polymarket_us_rounds_the_exact_decimal_straight_to_the_cent() -> None:
+    # Codex P1: raw 0.11 x 25 x 0.41 x 0.59 = $0.665225 is above the half cent, so $0.67.
+    # A millicent pre-round made it a false $0.665 tie and charged $0.66.
+    assert taker_fee("polymarket_us", 0.41, 25).fee == 0.67
+    # Reachable exact ties (multiples of 0.11) still go half-to-even: 60.5c -> $0.60,
+    # 71.5c -> $0.72. Sub-millicent distance from a tie is not a tie.
+    cases = (
+        (0.5, 22, 0.6),
+        (0.5, 26, 0.72),
+        (0.5, 6.0000001, 0.17),
+        (0.5, 5.9999999, 0.16),
+        # Adversarial boundaries, the same values the TypeScript test pins.
+        (0, 100, 0.0),
+        (1, 100, 0.0),
+        (1e-7, 1, 0.0),
+        (5e-324, 1e300, 0.0),
+        (0.5, 1e21, 2.75e19),
+    )
+    for price, contracts, want in cases:
+        assert taker_fee("polymarket_us", price, contracts).fee == want, (price, contracts)

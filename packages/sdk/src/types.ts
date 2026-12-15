@@ -1028,10 +1028,17 @@ export interface ExecCancelOpenOrdersParams {
   submit: Record<string, unknown>;
   /** Only cancel executions whose build recorded this catalog market id. */
   marketId?: string;
-  /** Base idempotency key; each batch derives `<base>:<index>:<firstExecutionId>`. */
+  /** Base idempotency key; each batch derives `<base>:<index>:<digest>`, where the digest covers
+   *  the venue, the market scope and the complete ordered execution id list of that batch. */
   idempotencyKey?: string;
   /** Open-order page size (1..100, default 100). The walk follows every next cursor. */
   limit?: number;
+}
+
+/** Input for `cancelOrdersByMarket`: the market scope is required and must be non-blank, so an
+ *  omitted id can never widen the sweep to every market at the venue. */
+export interface ExecCancelOrdersByMarketParams extends ExecCancelOpenOrdersParams {
+  marketId: string;
 }
 
 export interface ExecBatchCancelResult {
@@ -3021,7 +3028,8 @@ export type ArbitrageLegReason =
   | 'synthetic_book'
   | 'book_unavailable'
   | 'no_asks'
-  | 'insufficient_depth';
+  | 'insufficient_depth'
+  | 'below_min_order_value';
 
 /** One taker-buy leg priced from a live order book at the requested contract size. */
 export interface ArbitrageLeg {

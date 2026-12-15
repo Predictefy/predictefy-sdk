@@ -376,6 +376,7 @@ ArbitrageLegReason = Literal[
     "book_unavailable",
     "no_asks",
     "insufficient_depth",
+    "below_min_order_value",
 ]
 ArbitrageResolutionReason = Literal[
     "", "threshold_conflict", "stage_conflict", "source_conflict"

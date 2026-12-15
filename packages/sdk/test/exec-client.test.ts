@@ -7,6 +7,7 @@ import {
   NotSupportedError,
   PlatformUnavailableError,
   PredictefyError,
+  ValidationError,
 } from '../src/errors.js';
 import type { ExecDryRunBuild, ExecRefreshOrderStatusParams, ExecutionDTO } from '../src/types.js';
 import { apiError, fakeFetch, ok, parseUrl } from './helpers.js';
@@ -327,14 +328,11 @@ describe('exec client request shaping', () => {
     expect(JSON.parse(calls[1]!.body!)).toEqual({
       executionIds: [first.executionId, second.executionId],
     });
-    expect(calls[1]!.headers['idempotency-key']).toBe(
-      `cancel-all:will-x-happen:${first.executionId}`,
-    );
+    const buildKey = calls[1]!.headers['idempotency-key'];
+    expect(buildKey).toMatch(/^cancel-all:will-x-happen:[0-9a-f]{32}$/);
     expect(calls[2]!.url).toBe('https://exec.example.test/root/v1/exec/limitless/orders/submit');
     expect(JSON.parse(calls[2]!.body!)).toEqual({ executionId: built.executionId });
-    expect(calls[2]!.headers['idempotency-key']).toBe(
-      `cancel-all:will-x-happen:${first.executionId}:submit`,
-    );
+    expect(calls[2]!.headers['idempotency-key']).toBe(`${buildKey}:submit`);
   });
 
   it('cancelAllOrders groups mixed-wallet targets into one batch per owner', async () => {
@@ -377,13 +375,10 @@ describe('exec client request shaping', () => {
     expect(JSON.parse(calls[1]!.body!)).toEqual({
       executionIds: [firstA.executionId, secondA.executionId],
     });
-    expect(calls[1]!.headers['idempotency-key']).toBe(
-      `cancel-all:will-x-happen:${firstA.executionId}`,
-    );
+    expect(calls[1]!.headers['idempotency-key']).toMatch(/^cancel-all:will-x-happen:[0-9a-f]{32}$/);
     expect(JSON.parse(calls[3]!.body!)).toEqual({ executionIds: [firstB.executionId] });
-    expect(calls[3]!.headers['idempotency-key']).toBe(
-      `cancel-all:will-x-happen:${firstB.executionId}`,
-    );
+    expect(calls[3]!.headers['idempotency-key']).toMatch(/^cancel-all:will-x-happen:[0-9a-f]{32}$/);
+    expect(calls[3]!.headers['idempotency-key']).not.toBe(calls[1]!.headers['idempotency-key']);
   });
 
   it('cancelAllOrders cancels partly_filled resting remainders and skips terminal statuses', async () => {
@@ -683,8 +678,8 @@ describe('exec client open-order batch cancellation', () => {
     expect(secondBatch.executionIds).toEqual(['e21']);
     expect(firstBatch.executionIds).not.toContain('pm-alias');
     expect(firstBatch.executionIds).not.toContain('foreign-market');
-    expect(calls[1]!.headers['idempotency-key']).toBe('sweep:1:e1');
-    expect(calls[3]!.headers['idempotency-key']).toBe('sweep:2:e21');
+    expect(calls[1]!.headers['idempotency-key']).toMatch(/^sweep:1:[0-9a-f]{32}$/);
+    expect(calls[3]!.headers['idempotency-key']).toMatch(/^sweep:2:[0-9a-f]{32}$/);
     expect(JSON.parse(calls[2]!.body!)).toEqual({ executionId: 'b1', ...SUBMIT });
     expect(JSON.parse(calls[4]!.body!)).toEqual({ executionId: 'b2', ...SUBMIT });
     expect(result.batches.map((batch) => batch.executionId)).toEqual(['b1', 'b2']);
@@ -754,8 +749,51 @@ describe('exec client open-order batch cancellation', () => {
       idempotencyKey: 'pinned',
     });
 
-    expect(calls[1]!.headers['idempotency-key']).toBe('pinned:1:e1');
-    expect(calls[2]!.headers['idempotency-key']).toBe('pinned:1:e1');
+    expect(calls[1]!.headers['idempotency-key']).toMatch(/^pinned:1:[0-9a-f]{32}$/);
+    expect(calls[2]!.headers['idempotency-key']).toBe(calls[1]!.headers['idempotency-key']);
     expect(JSON.parse(calls[2]!.body!)).toEqual({ executionId: 'b1', ...SUBMIT });
+  });
+
+  // Audit #7 (2026-12-12): an omitted market id used to widen the sweep to every market.
+  it.each([
+    ['omitted', undefined],
+    ['empty', ''],
+    ['whitespace', '  \t '],
+    ['non-string', 42],
+    ['null', null],
+  ])('cancelOrdersByMarket refuses a %s marketId before any request', async (_label, marketId) => {
+    const { fn, calls } = fakeFetch();
+    const exec = client(fn).exec;
+    // Reflect.apply models an untyped JavaScript caller without a type cast.
+    const error: unknown = await Reflect.apply(exec.cancelOrdersByMarket, exec, [
+      { venue: 'polymarket', submit: SUBMIT, marketId },
+    ]).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ValidationError);
+    expect(error).toMatchObject({ code: 'INVALID_MARKET_ID', status: 400 });
+    expect(calls).toHaveLength(0);
+  });
+
+  // Audit #7: batches [A] and [A, B] shared `<base>:1:A`, so the server replayed [A] and left B open.
+  it('derives distinct default keys from the complete ordered batch and its scope', async () => {
+    const built: ExecutionDTO = { ...BUILT, executionId: 'b1', status: 'built' };
+    const sweep = async (ids: string[], marketId?: string) => {
+      const page = ids.map((id) => openOrder(id, `pm-${id}`, '42'));
+      const { fn, calls } = fakeFetch(ok(page), ok(built), ok({ ...built, status: 'canceled' }));
+      await client(fn).exec.cancelOpenOrders({
+        venue: 'polymarket',
+        submit: SUBMIT,
+        ...(marketId === undefined ? {} : { marketId }),
+      });
+      const body: { executionIds: string[] } = JSON.parse(calls[1]!.body!);
+      return { key: calls[1]!.headers['idempotency-key'], ids: body.executionIds };
+    };
+    const single = await sweep(['A']);
+    const pair = await sweep(['A', 'B']);
+    expect(pair.ids).toEqual(['A', 'B']);
+    expect(pair.key).not.toBe(single.key);
+    expect((await sweep(['B', 'A'])).key).not.toBe(pair.key);
+    expect((await sweep(['A', 'B'], '42')).key).not.toBe(pair.key);
+    // Stable for a retry of the same list, so replays stay safe.
+    expect((await sweep(['A', 'B'])).key).toBe(pair.key);
   });
 });

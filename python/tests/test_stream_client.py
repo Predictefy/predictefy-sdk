@@ -890,3 +890,168 @@ async def test_out_of_range_integer_frame_keeps_the_shared_socket(server: FakeSe
             server.last.push(book("polymarket", "m1", 0.42))
             assert (await nxt(books)).book.bids[0].price == 0.42
     assert len(server.conns) == 1
+
+
+# ---------- watch_arbitrage fast-path regressions ----------
+
+
+async def test_single_arbitrage_consumer_skips_row_deep_copy(
+    server: FakeServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from predictefy import _stream_buffers as buffers
+
+    copy_calls = 0
+    real_copy = buffers._copy_json
+
+    def spy_copy(value: Any) -> Any:
+        nonlocal copy_calls
+        copy_calls += 1
+        return real_copy(value)
+
+    monkeypatch.setattr(buffers, "_copy_json", spy_copy)
+    async with make(server) as stream:
+        async with stream.watch_arbitrage() as surfaces:
+            server.last.push(
+                arb(1, "snapshot", "2026-12-10T00:00:01Z", 2, {"i": 1, "n": 2}, rows=[r("a")])
+            )
+            server.last.push(
+                arb(1, "snapshot", "2026-12-10T00:00:01Z", 2, {"i": 2, "n": 2}, rows=[r("b")])
+            )
+            first = await nxt(surfaces)
+            assert isinstance(first, StreamArbitrageSurface)
+            assert [row["clusterId"] for row in first.rows] == ["a", "b"]
+            server.last.push(
+                arb(
+                    2,
+                    "delta",
+                    "2026-12-10T00:00:02Z",
+                    2,
+                    {"i": 1, "n": 1},
+                    upserts=[r("c")],
+                    removes=["a"],
+                )
+            )
+            second = await nxt(surfaces)
+            assert isinstance(second, StreamArbitrageSurface)
+            assert {row["clusterId"] for row in second.rows} == {"b", "c"}
+    assert copy_calls == 0
+
+
+async def test_arbitrage_isolation_when_sibling_joins_or_leaves_before_pop(
+    server: FakeServer,
+) -> None:
+    async with make(server) as stream:
+        row = {**r("a"), "evidence": [None, {"value": 1.5}]}
+        judge = {"model": "m1", "promptHash": "h1"}
+        left = await bounded(stream.watch_arbitrage().start())
+        server.last.push(
+            arb(
+                1,
+                "snapshot",
+                "2026-12-10T00:00:01Z",
+                1,
+                {"i": 1, "n": 1},
+                rows=[row],
+                judge=judge,
+            )
+        )
+        await until(lambda: server.last.inbox.empty())
+        # Sibling joins AFTER snapshot was buffered on left and BEFORE left pops.
+        right = await bounded(stream.watch_arbitrage().start())
+        first = await nxt(left)
+        assert first.rows[0] == row and first.judge == judge
+        first.rows[0]["evidence"][1]["value"] = "tampered"
+        assert first.judge is not None
+        first.judge["model"] = "tampered"
+        server.last.push(
+            arb(
+                2,
+                "delta",
+                "2026-12-10T00:00:02Z",
+                1,
+                {"i": 1, "n": 1},
+                upserts=[],
+                removes=[],
+                judge=judge,
+            )
+        )
+        await until(lambda: server.last.inbox.empty())
+        # Left pops and closes BEFORE right pops seq=2; both remain isolated.
+        left_second = await nxt(left)
+        left_second.rows[0]["evidence"][1]["value"] = "tampered-again"
+        await left.aclose()
+        right_second = await nxt(right)
+        assert right_second.rows[0] == row
+        assert right_second.judge == judge
+        await right.aclose()
+
+
+async def test_websockets_connect_passes_bounded_high_max_queue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import websockets.asyncio.client as ws_client
+    from predictefy import _stream_transport as transport
+
+    captured: Dict[str, Any] = {}
+
+    class DummyWs:
+        async def send(self, data: str) -> None:
+            pass
+
+        async def recv(self) -> str:
+            return ""
+
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            pass
+
+    async def fake_connect(url: str, **kwargs: Any) -> DummyWs:
+        captured["url"] = url
+        captured.update(kwargs)
+        return DummyWs()
+
+    monkeypatch.setattr(ws_client, "connect", fake_connect)
+    await transport.websockets_connect(
+        "wss://stream.predictefy.com/v1/stream",
+        20.0,
+        20.0,
+        open_timeout=10.0,
+    )
+    assert captured["max_queue"] == 2048
+    assert captured["max_size"] == 4 * 1024 * 1024
+    assert captured["logger"] is transport._SILENT_LOGGER
+
+
+async def test_real_websockets_multi_part_arbitrage_burst_over_loopback() -> None:
+    from websockets.asyncio.server import serve
+
+    parts = 40
+
+    async def handler(ws: Any) -> None:
+        await ws.recv()
+        await ws.send(json.dumps({"type": "auth", "status": "ok"}))
+        await ws.recv()
+        await ws.send(json.dumps({"type": "subscribed", "channel": "arbitrage"}))
+        for i in range(1, parts + 1):
+            await ws.send(
+                json.dumps(
+                    arb(
+                        1,
+                        "snapshot",
+                        "2026-12-10T00:00:01Z",
+                        parts,
+                        {"i": i, "n": parts},
+                        rows=[r(f"c{i}")],
+                    )
+                )
+            )
+        await ws.wait_closed()
+
+    async with serve(handler, "127.0.0.1", 0) as srv:
+        port = next(iter(srv.sockets)).getsockname()[1]
+        async with AsyncPredictefyStream(KEY, stream_url=f"ws://127.0.0.1:{port}/v1/stream") as s:
+            async with s.watch_arbitrage() as surfaces:
+                surface = await nxt(surfaces)
+                assert isinstance(surface, StreamArbitrageSurface)
+                assert surface.seq == 1 and len(surface.rows) == parts
+                assert surface.rows[0]["clusterId"] == "c1"
+                assert surface.rows[-1]["clusterId"] == f"c{parts}"

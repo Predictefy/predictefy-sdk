@@ -169,12 +169,45 @@ function closedMessage(event: { code?: number; reason?: string }): string {
 /** Human mode stays one compact line per frame so a terminal tail is readable. */
 function render(frame: unknown, raw: boolean): string {
   if (raw) return `${JSON.stringify(frame)}\n`;
+  if (typeof frame !== 'object' || frame === null) return `${JSON.stringify(frame)}\n`;
   const value = frame as Record<string, unknown>;
   const book = value.book as { bids?: unknown[]; asks?: unknown[] } | undefined;
   if (book) {
     return `${value.venue} ${value.marketId} ${value.type} bids=${book.bids?.length ?? 0} asks=${book.asks?.length ?? 0}\n`;
   }
-  if (value.trade) return `${value.venue} ${value.marketId} trade ${JSON.stringify(value.trade)}\n`;
+  if (value.trade) return renderTrade(value);
   if (value.frame) return `${JSON.stringify(value.frame)}\n`;
   return `${JSON.stringify(frame)}\n`;
+}
+
+function renderTrade(value: Record<string, unknown>): string {
+  const tags: string[] = [];
+  const status = nonEmptyString(value.status);
+  if (status) tags.push(`status=${formatTagValue(status)}`);
+  const dropReason = nonEmptyString(value.dropReason);
+  if (dropReason) tags.push(`dropReason=${formatTagValue(dropReason)}`);
+  const blockNumber = nonNegativeSafeInteger(value.blockNumber);
+  if (blockNumber !== undefined) tags.push(`blockNumber=${blockNumber}`);
+  const provenance = nonEmptyString(value.provenance);
+  if (provenance) tags.push(`provenance=${formatTagValue(provenance)}`);
+  const seenAt = nonEmptyString(value.seenAt);
+  if (seenAt) tags.push(`seenAt=${formatTagValue(seenAt)}`);
+  const meta = tags.length > 0 ? ` ${tags.join(' ')}` : '';
+  return `${value.venue} ${value.marketId} trade${meta} ${JSON.stringify(value.trade)}\n`;
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function nonNegativeSafeInteger(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function formatTagValue(value: string): string {
+  return JSON.stringify(value).slice(1, -1) !== value || /\s/.test(value)
+    ? JSON.stringify(value)
+    : value;
 }

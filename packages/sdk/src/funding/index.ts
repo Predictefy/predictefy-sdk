@@ -7,6 +7,13 @@ import {
   PredictefyError,
   ValidationError,
 } from '../errors.js';
+import {
+  POLYMARKET_APPROVAL_CONTRACTS,
+  PolymarketMaxPusdApprovalRequiredError,
+  buildPolymarketMaxPusdApprovalPrompt,
+  isPolymarketMaxPusdAmountRequest,
+  type PolymarketApprovalExchange,
+} from '../venue-accounts/polymarket.js';
 import { HttpClient } from '../http.js';
 import { resolveFetch } from '../venue-accounts/shared.js';
 import { sxbetApiVersion } from '../venue-accounts/sxbet-version.js';
@@ -49,6 +56,36 @@ import type {
 
 export * from './types.js';
 export { FUNDING_REGISTRY, fundingRegistryEntry } from './registry.js';
+export {
+  POLYMARKET_APPROVAL_CONTRACTS,
+  POLYMARKET_MAX_PUSD_APPROVAL_ERROR_CODE,
+  buildPolymarketMaxPusdApprovalPrompt,
+  detectPolymarketMaxPusdApprovalRequirement,
+  isPolymarketMaxPusdAmountRequest,
+  polymarketApprovalSpenders,
+  PolymarketMaxPusdApprovalRequiredError,
+  type PolymarketApprovalExchange,
+  type PolymarketMaxPusdApprovalPrompt,
+  type PolymarketMaxPusdApprovalRequiredErrorInit,
+} from '../venue-accounts/polymarket.js';
+// SELL orders need a conditional-token (ERC-1155) operator approval instead of pUSD.
+export {
+  POLYMARKET_CONDITIONAL_TOKENS,
+  POLYMARKET_CTF_APPROVAL_ERROR_CODE,
+  PolymarketCtfApprovalRequiredError,
+  buildPolymarketCtfApprovalPrompt,
+  detectPolymarketCtfApprovalRequirement,
+  evaluatePolymarketSellCtfApproval,
+  readPolymarketSellCtfApproval,
+  type PolymarketCtfApprovalPrompt,
+  type PolymarketCtfApprovalRequiredErrorInit,
+  type PolymarketSellCtfApprovalReadiness,
+} from '../venue-accounts/polymarket.js';
+export {
+  IS_APPROVED_FOR_ALL_SELECTOR,
+  decodeIsApprovedForAllResult,
+  encodeErc1155IsApprovedForAllCall,
+} from '../venue-accounts/erc1155-approval.js';
 
 const APPROVE_SELECTOR = '095ea7b3';
 const ADDRESS_PATTERN = /^0x[0-9a-fA-F]{40}$/;
@@ -208,6 +245,17 @@ function requireVenue(
       ? 'venue is required'
       : (fundingRegistryEntry(actual)?.notes ?? `unknown venue ${actual}`);
   throw unsupported(`${builder} is not supported for ${actual}: ${note}`);
+}
+
+/** Maps a known Polymarket spender to its exchange; any other address stays unverified. */
+function polymarketExchangeForSpender(spender: string): PolymarketApprovalExchange | undefined {
+  const lower = spender.toLowerCase();
+  if (lower === POLYMARKET_APPROVAL_CONTRACTS.ctfExchange.toLowerCase()) return 'ctf';
+  const negRisk = [
+    POLYMARKET_APPROVAL_CONTRACTS.negRiskExchange,
+    POLYMARKET_APPROVAL_CONTRACTS.negRiskAdapter,
+  ];
+  return negRisk.some((a) => a.toLowerCase() === lower) ? 'neg_risk' : undefined;
 }
 
 function addressWord(address: string, name: string): string {
@@ -374,6 +422,21 @@ export class FundingClient {
       throw validation(`${funding.approval.spender} approval requires marketSpender`);
     }
     const spender = dynamic ? params.marketSpender! : funding.approval.spender;
+    if (params.venue === 'polymarket' && isPolymarketMaxPusdAmountRequest(params.amount)) {
+      // Derive the exchange from the spender this approval was built for, so the prompt names
+      // only verified contracts; an unknown spender gets a prompt that recommends none.
+      const prompt = buildPolymarketMaxPusdApprovalPrompt({
+        exchange: polymarketExchangeForSpender(spender),
+      });
+      throw new PolymarketMaxPusdApprovalRequiredError({
+        status: 409,
+        code: prompt.code,
+        message: prompt.prompt,
+        retryable: false,
+        exchange: 'polymarket',
+        prompt,
+      });
+    }
     const units = parseUnits(params.amount, funding.collateral.decimals);
     const amountWord = units.toString(16).padStart(64, '0');
     return {
