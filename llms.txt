@@ -378,9 +378,10 @@ then bridge onward with `GET /v1/bridge/quote`.
 
 ## Credits
 
-Metered per action: 1 credit for metadata/search/price snapshot, 2 for trades or candles, 5 for an
-order-book snapshot, history query, cross-match lookup, or order submit/cancel, 10 for a
-cross-venue comparison, price-gap query, or smart-money analytics, and 15 for an arbitrage query.
+Metered per action: 1 credit for metadata/search/price snapshot, 2 for trades or reference-feed
+candles (`/api/feeds/*`), 5 for an order-book snapshot, market candles (`fetchOHLCV`) or other
+history query, cross-match lookup, or order submit/cancel, 10 for a cross-venue comparison,
+price-gap query, or smart-money analytics, and 15 for an arbitrage query.
 Bulk requests cost base × `ceil(items/100)`.
 Streaming costs 2 credits per connection-minute, prepaid; a minute holding a Polymarket
 pending-fills subscription costs 800 instead of the 2.

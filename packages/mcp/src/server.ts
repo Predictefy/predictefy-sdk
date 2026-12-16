@@ -56,6 +56,7 @@ import {
 } from './data-tools.js';
 import { registerPlatformTools } from './platform-tools.js';
 import { registerPaperTools } from './paper-tools.js';
+import { assertModesCompatible, parseCliArgs, parseReadOnlyEnv } from './read-only-mode.js';
 import {
   DEFAULT_API_MAX_OFFSET,
   LOCAL_FILTER_SENTENCE,
@@ -100,6 +101,10 @@ export interface PredictefyMcpOptions {
   /** 2026-09-14 launch hardening: trade tools default off. Explicit true enables them;
    *  otherwise MCP_ENABLE_TRADE=true/1 can opt in when this option is omitted. */
   enableTrade?: boolean;
+  /** 2026-12-15 (P1-2): opt-in read-only mode. True registers only the 48 read tools (market
+   *  data plus the get_account and get_usage reads): no trade, paper_*, webhook or billing tools. When omitted, MCP_READ_ONLY=true/1 can opt in.
+   *  Read-only mode with trade mode enabled refuses to start (read-only-mode.ts). */
+  readOnly?: boolean;
   /** Base URL of the ISOLATED execution service (MCP_EXEC_BASE_URL) — a SEPARATE origin from
    *  the reads API. Used by exec_prepare/exec_submit; exec_quote is a pure read and needs
    *  only the reads API. Defaults to the canonical hosted origin DEFAULT_EXEC_BASE_URL; the legacy
@@ -134,6 +139,8 @@ export function optionsFromEnv(env: NodeJS.ProcessEnv = process.env): Predictefy
   }
   // 2026-09-14: unknown or unset values must not opt an agent into trading.
   options.enableTrade = env.MCP_ENABLE_TRADE === 'true' || env.MCP_ENABLE_TRADE === '1';
+  // 2026-12-15 (P1-2): strict parse; an unrecognized value throws so the server refuses to start.
+  if (env.MCP_READ_ONLY !== undefined) options.readOnly = parseReadOnlyEnv(env.MCP_READ_ONLY);
   if (env.MCP_EXEC_BASE_URL !== undefined) options.execBaseUrl = env.MCP_EXEC_BASE_URL;
   // Optional operator host allowlist (comma-separated). Unset = any well-formed non-metadata host.
   if (env.MCP_EXEC_ALLOWED_HOSTS !== undefined) {
@@ -148,6 +155,17 @@ export function optionsFromEnv(env: NodeJS.ProcessEnv = process.env): Predictefy
     options.evmPrivateKey = evmPrivateKey;
     options.venueCredentialEnv = venueCredentialEnv(env);
   }
+  return options;
+}
+
+/** 2026-12-15 (P1-2): the `predictefy-mcp` bin's options: the env vars plus the CLI argv.
+ *  --read-only can only turn read-only mode on; it never turns an env opt-in off. */
+export function cliOptions(
+  argv: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+): PredictefyMcpOptions {
+  const options = optionsFromEnv(env);
+  if (parseCliArgs(argv).readOnly) options.readOnly = true;
   return options;
 }
 
@@ -253,6 +271,18 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
   const apiMaxOffset = resolveApiMaxOffset(
     options.apiMaxOffset ?? process.env.PREDICTEFY_API_MAX_OFFSET,
   );
+  // 2026-09-14 launch hardening: trade and collateral-artifact tools are opt-in.
+  const enableTrade =
+    options.enableTrade === undefined
+      ? process.env.MCP_ENABLE_TRADE === 'true' || process.env.MCP_ENABLE_TRADE === '1'
+      : options.enableTrade === true;
+  // 2026-12-15 (P1-2): resolved the same way as enableTrade, then checked before any tool
+  // registers, so a conflicting configuration never boots a partial server.
+  const readOnly =
+    options.readOnly === undefined
+      ? parseReadOnlyEnv(process.env.MCP_READ_ONLY)
+      : options.readOnly === true;
+  assertModesCompatible({ readOnly, enableTrade });
   // Ambient abort signal for the ACTIVE tool call (AsyncLocalStorage flows
   // through the SDK's awaits): a timed-out call must tear down its in-flight
   // fetch and any pending 429 retry sleep, never leave work running behind an
@@ -1558,21 +1588,18 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
   // Board #81: the Phase 3 feeds (neg-risk, logical, opposing-bids) and the futures-hedge calculator.
   registerPmScannerPhase3Tools(server, { run, api });
   registerDataTools(server, { run, api, apiMaxOffset });
-  registerPlatformTools(server, { run, api });
+  // 2026-12-15 (P1-2): read-only mode keeps get_usage but drops the webhook and billing tools.
+  registerPlatformTools(server, { run, api, accountManagement: !readOnly });
   // Paper trading joins them rather than the trade gate: a simulated order reaches no venue and
   // moves no money, so MCP_ENABLE_TRADE would gate nothing. Availability is the API's call — the
   // `trade` scope on the key plus the plan's open-order cap — and a refusal surfaces as a tool
-  // error naming the scope or the plan (paper-tools.ts).
-  registerPaperTools(server, { run, api });
+  // error naming the scope or the plan (paper-tools.ts). Read-only mode drops all nine.
+  if (!readOnly) registerPaperTools(server, { run, api });
 
-  // 2026-09-14 launch hardening: trade and collateral-artifact tools are opt-in.
   // Execution still requires a trade-scoped key and uses the isolated HTTP service.
   // prepare_funding and get_funding_artifacts share this gate because they return
   // caller-signable collateral transactions, even though they use the reads API.
-  const enableTrade =
-    options.enableTrade === undefined
-      ? process.env.MCP_ENABLE_TRADE === 'true' || process.env.MCP_ENABLE_TRADE === '1'
-      : options.enableTrade === true;
+  // enableTrade is resolved at the top of this function; read-only mode already refused it.
   if (enableTrade) {
     const execBaseUrl =
       options.execBaseUrl ?? process.env.MCP_EXEC_BASE_URL ?? DEFAULT_EXEC_BASE_URL;

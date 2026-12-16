@@ -45,6 +45,28 @@ ranking was captured. Each event can still show more recent market counts and vo
 
 ## Change history
 
+### 2026-12-16: TypeScript SDK, CLI, MCP and Python SDK beta release
+
+#### Breaking Changes
+
+- TypeScript SDK, CLI, MCP and Python SDK: none.
+
+#### Deprecations
+
+None.
+
+#### Other changes
+
+- MCP: an opt-in read-only mode (`--read-only`, `MCP_READ_ONLY=true`, or
+  `createMcpServer({ readOnly: true })`). It registers only the 48 read-only tools, leaving out
+  paper trading, webhooks, billing, and all trade tools. Misspelled flags are caught and refused.
+- MCP: npm search keywords and an updated package description that names live trading as off by
+  default.
+- MCP: a `com.predictefy/prediction-markets` identifier and an Official MCP Registry `server.json`
+  for auto-discovery by MCP clients.
+- MCP: the public SDK repository now includes a Claude Code plugin bundle so Claude Code can
+  discover and install the server.
+
 ### 2026-12-15: TypeScript SDK, CLI, MCP and Python SDK beta release
 
 #### Breaking Changes

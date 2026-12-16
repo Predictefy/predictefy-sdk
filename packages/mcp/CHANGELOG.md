@@ -5,6 +5,38 @@ Changes and Deprecations first, with a sunset date when one is set, or says None
 
 ## Unreleased
 
+## 1.0.0-beta.19 (2026-12-16)
+
+Requires `@predictefy/sdk` 1.0.0-beta.19.
+
+### Breaking Changes
+
+None. The default tool surface is unchanged.
+
+### Deprecations
+
+None.
+
+### Added
+
+- An opt-in read-only mode: the `--read-only` flag, `MCP_READ_ONLY=true` (or `1`), or
+  `createMcpServer({ readOnly: true })`. It registers only the 48 read-only tools: the market-data
+  reads plus the `get_account` and `get_usage` reads, which never change your account. It leaves
+  out all 10 trade tools, all 9 `paper_*` tools, `get_webhooks`, `manage_webhook` and
+  `create_billing_session`. The server refuses to start when read-only mode and trade mode are
+  both enabled, when `MCP_READ_ONLY` is set but empty or holds an unrecognized value, or when a
+  misspelled `--read-only` flag is passed. A flag counts as misspelled when it starts with `-`,
+  is not exactly `--read-only`, and, ignoring case, dashes, underscores and any `=value`, is
+  within two typos of `readonly` (a typo is one added, missing, wrong, or swapped adjacent
+  letter, so `--raed-only`, `--red-only`, `--read-onyl` and `--readonly` all refuse), contains
+  both `read` and `only`, or starts with `read`. Other unrecognized flags are still ignored.
+- npm search keywords for prediction-market, MCP and venue terms, and an updated package
+  description that names live trading as off by default.
+- The `mcpName` field `com.predictefy/prediction-markets` and an Official MCP Registry
+  `server.json` for auto-discovery by MCP clients.
+- The public SDK repository now includes a Claude Code plugin bundle (`.claude-plugin/plugin.json`,
+  `.mcp.json`, and an agent skill) so Claude Code can discover and install the server.
+
 ## 1.0.0-beta.18 (2026-12-15)
 
 Requires `@predictefy/sdk` 1.0.0-beta.18.

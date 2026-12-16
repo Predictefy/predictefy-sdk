@@ -189,7 +189,7 @@ Lexical SQL walks report the full matching total when counted; `total` is `null`
 Hot-catalog walks retain their snapshot and its capture time.
 Market cursors have a fixed TTL (time to live) from page one, subject to view retention limits.
 SQL views live in the serving process; another reads host returns the documented cursor expiry error.
-Restart from page one if the view expires or is evicted, or if the cursor reaches another reads host.
+Restart from page one if the cursor expires or is no longer available.
 Timestamp-only market cursors minted before frozen views expire.
 
 ```bash
@@ -534,7 +534,7 @@ predictefy traders wallet-trades <address> --venue polymarket --limit 50
 ```
 
 Trader identity is capability-qualified per venue. An unsupported venue and verb combination
-returns the server's honest error with exit 1. Scores are informational signals, not advice.
+returns the server's honest error with exit 1. Scores are informational signals from public trade history.
 
 ### Portfolio
 

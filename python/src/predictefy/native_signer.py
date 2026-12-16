@@ -1,0 +1,447 @@
+"""Opt-in Polymarket CLOB V2 order signer with a dark-flagged native backend (#118 Stage 2).
+
+Isolated from ``ExecClient``, which stays pre-signed-artifacts-only. ``PREDICTEFY_RUST_SIGNER_MODE``
+picks the backend: ``off`` (default) signs in Python, ``shadow`` signs natively first and then
+returns the Python result after comparing both, and ``active`` returns the native result. The
+native module ``predictefy_exec_core._native`` is optional and loaded lazily; it is never loaded
+in ``off``. Any native signing error fails closed: it never falls back to Python signing.
+
+Key hygiene: every call copies the key into a fresh ``bytearray`` that is wiped in ``finally``.
+Errors carry static codes only, and are raised outside every ``except`` block, so neither
+``__cause__`` nor ``__context__`` can carry an exception that saw key bytes (Codex P1 audit).
+"""
+
+from __future__ import annotations
+
+import importlib
+import logging
+import os
+import re
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from .errors import PredictefyError
+
+MODE_ENV = "PREDICTEFY_RUST_SIGNER_MODE"
+ABI_VERSION = 1
+RECORD_LEN = 192
+KEY_LEN = 32
+OUT_LEN = 97  # digest (32 B) then r || s || v (65 B)
+MAX_SAFE = 2**53 - 1
+SignerMode = Literal["off", "shadow", "active"]
+Backend = Literal["python", "python_fallback", "native"]
+#: Validated record fields keyed like the 192-byte layout (ints, and raw bytes for addresses).
+PackedRecordInput = dict[str, Any]
+#: python_signer(message, domain, key) -> (digest, signature) as lowercase 0x hex. ``message`` is
+#: the normalized EIP-712 Order (ints and 0x strings); ``key`` is wiped right after the call.
+PythonSigner = Callable[[dict[str, Any], dict[str, Any], bytearray], tuple[str, str]]
+
+_LOG = logging.getLogger(__name__)
+_MODES = ("off", "shadow", "active")
+_EXCHANGES = {
+    "0xe111180000d2663c0091e4f400237545b87b996b": 0,  # CTF Exchange
+    "0xe2222d279d744050d28e00520010520000310f59": 1,  # NegRisk CTF Exchange
+}
+_DOMAIN = {"name": "Polymarket CTF Exchange", "version": "2"}
+_UINT256 = ("salt", "tokenId", "makerAmount", "takerAmount", "timestamp")
+_ORDER_TYPES = {"maker": "address", "signer": "address", "side": "uint8", "signatureType": "uint8"}
+_ORDER_TYPES.update({f: "uint256" for f in _UINT256}, metadata="bytes32", builder="bytes32")
+_ORDER_FIELDS = (  # EIP-712 field order
+    *("salt", "maker", "signer", "tokenId", "makerAmount", "takerAmount", "side"),
+    *("signatureType", "timestamp", "metadata", "builder"),
+)
+_WIRE_ONLY = ("expiration", "postOnly")  # sent to the venue, never hashed or packed
+_DOMAIN_FIELDS = ("name", "version", "chainId", "verifyingContract")
+_DECIMAL = re.compile(r"\A[0-9]{1,78}\Z")  # ASCII only; 78 digits covers 2^256 - 1
+_DIGIT = re.compile(r"\A[0-9]\Z")  # side and signatureType, like parse_small in exec-core
+_ADDRESS = re.compile(r"\A0x[0-9a-fA-F]{40}\Z")
+_BYTES32 = re.compile(r"\A0x[0-9a-fA-F]{64}\Z")
+_HEX_OUT = (re.compile(r"\A0x[0-9a-f]{64}\Z"), re.compile(r"\A0x[0-9a-f]{130}\Z"))
+_SECP256K1_N = bytes.fromhex("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141")
+# RecordError codes (crates/exec-core/src/packed_record.rs) with a specific meaning here.
+_STATUS_CODES = {11: "INVALID_KEY", 12: "UNSUPPORTED_SIGNATURE_TYPE", 13: "SIGNER_MISMATCH"}
+
+
+class NativeSignerError(PredictefyError):
+    """Signing failed. Carries static fields only, never key bytes or raw input values."""
+
+    def __init__(
+        self, code: str, *, field: str | None = None, record_error_code: int | None = None,
+        mode: str | None = None, backend: str | None = None,
+    ) -> None:  # fmt: skip
+        where = f" ({field})" if field else ""
+        super().__init__(status=0, code=code, message=f"order signing failed: {code}{where}")
+        self.field, self.record_error_code = field, record_error_code
+        self.mode, self.backend = mode, backend
+
+
+@dataclass
+class NativeSignerMetrics:
+    matched: int = 0
+    mismatched: int = 0
+    native_error: int = 0
+    native_unavailable: int = 0
+    fallback: int = 0
+
+
+@dataclass(frozen=True)
+class SignedOrderResult:
+    digest: str
+    signature: str
+    backend: Backend
+    mode: SignerMode
+    shadow_matched: bool | None = None
+
+
+#: Process-wide counters used when a call passes no ``metrics``.
+METRICS = NativeSignerMetrics()
+
+
+# Keccak-256 (Ethereum padding 0x01, not NIST SHA3 0x06). Hashes public addresses only (EIP-55).
+def _rol(v: int, n: int) -> int:
+    return ((v << n) | (v >> (64 - n))) & 0xFFFFFFFFFFFFFFFF
+
+
+def _round_constants() -> list[int]:
+    out, r = [], 1
+    for _ in range(24):
+        rc = 0
+        for j in range(7):
+            r = ((r << 1) ^ ((r >> 7) * 0x71)) & 0xFF
+            if r & 2:
+                rc ^= 1 << ((1 << j) - 1)
+        out.append(rc)
+    return out
+
+
+_RC = _round_constants()
+
+
+def _keccak_f(a: list[int]) -> list[int]:
+    for rc in _RC:
+        c = [a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20] for x in range(5)]
+        d = [c[(x - 1) % 5] ^ _rol(c[(x + 1) % 5], 1) for x in range(5)]
+        a = [v ^ d[i % 5] for i, v in enumerate(a)]
+        x, y, cur = 1, 0, a[1]
+        for t in range(24):  # rho and pi
+            x, y = y, (2 * x + 3 * y) % 5
+            cur, a[x + 5 * y] = a[x + 5 * y], _rol(cur, ((t + 1) * (t + 2) // 2) % 64)
+        a = [a[i] ^ (~a[(i + 1) % 5 + i - i % 5] & a[(i + 2) % 5 + i - i % 5]) for i in range(25)]
+        a[0] ^= rc
+    return a
+
+
+def keccak256(data: bytes) -> bytes:
+    rate = 136
+    padded = bytearray(data) + b"\x01" + bytes(-(len(data) + 1) % rate)
+    padded[-1] |= 0x80
+    a = [0] * 25
+    for off in range(0, len(padded), rate):
+        for i in range(rate // 8):
+            a[i] ^= int.from_bytes(padded[off + 8 * i : off + 8 * i + 8], "little")
+        a = _keccak_f(a)
+    return b"".join(v.to_bytes(8, "little") for v in a[:4])
+
+
+def _checksum_ok(addr: str) -> bool:
+    body = addr[2:]
+    if body == body.lower() or body == body.upper():
+        return True  # single-case addresses carry no checksum
+    h = keccak256(body.lower().encode()).hex()
+    return all(c == (c.upper() if int(h[i], 16) >= 8 else c.lower()) for i, c in enumerate(body))
+
+
+# Strict boundary parsing. Every rejection raises INVALID_INPUT naming the field, never its value.
+def _bad(field: str) -> NativeSignerError:
+    return NativeSignerError("INVALID_INPUT", field=field)
+
+
+def _uint(v: object, field: str, limit: int, digits: re.Pattern[str] = _DECIMAL) -> int:
+    if type(v) is int and 0 <= v <= limit:
+        return v
+    if isinstance(v, str) and digits.match(v) and int(v) <= limit:
+        return int(v)
+    raise _bad(field)
+
+
+def _hex(v: object, field: str, shape: re.Pattern[str] = _ADDRESS) -> bytes:
+    if not (isinstance(v, str) and shape.match(v) and (shape is _BYTES32 or _checksum_ok(v))):
+        raise _bad(field)
+    return bytes.fromhex(v[2:])
+
+
+def _domain_id(domain: object) -> int:
+    if not isinstance(domain, Mapping) or set(domain) != set(_DOMAIN_FIELDS):
+        raise _bad("domain")
+    if any(type(domain[k]) is not str or domain[k] != v for k, v in _DOMAIN.items()):
+        raise _bad("domain")
+    if type(domain["chainId"]) is not int or domain["chainId"] != 137:
+        raise _bad("domain.chainId")
+    contract = _hex(domain["verifyingContract"], "domain.verifyingContract")
+    domain_id = _EXCHANGES.get("0x" + contract.hex())
+    if domain_id is None:
+        raise _bad("domain.verifyingContract")
+    return domain_id
+
+
+def _snapshot(value: object, field: str) -> dict[str, Any]:
+    """One plain-dict copy, so later reads cannot see a mid-call mutation (Codex Round 1 P1)."""
+    if not isinstance(value, Mapping):
+        raise _bad(field)
+    return dict(value)
+
+
+def polymarket_order_to_packed_record_input(
+    order: Mapping[str, Any], domain: Mapping[str, Any], lane_id: int = 0
+) -> PackedRecordInput:
+    """Validates a CLOB V2 order and domain; V1 and unknown fields fail closed."""
+    order, domain = _snapshot(order, "order"), _snapshot(domain, "domain")
+    if not set(_ORDER_FIELDS) <= set(order):
+        raise _bad("order")
+    if set(order) - set(_ORDER_FIELDS) - set(_WIRE_ONLY):
+        raise _bad("order")  # V1 nonce, feeRateBps, taker, or any unknown field
+    if type(lane_id) is not int or not 0 <= lane_id <= 255:
+        raise _bad("lane_id")
+    rec: PackedRecordInput = {"laneId": lane_id, "domainId": _domain_id(domain)}
+    rec["side"] = _uint(order["side"], "side", 1, _DIGIT)
+    rec["signatureType"] = _uint(order["signatureType"], "signatureType", 3, _DIGIT)
+    rec["salt"] = _uint(order["salt"], "salt", MAX_SAFE)
+    rec["timestampMs"] = _uint(order["timestamp"], "timestamp", MAX_SAFE)
+    rec["maker"], rec["signer"] = _hex(order["maker"], "maker"), _hex(order["signer"], "signer")
+    rec["tokenId"] = _uint(order["tokenId"], "tokenId", 2**256 - 1)
+    rec["makerAmount"] = _uint(order["makerAmount"], "makerAmount", 2**128 - 1)
+    rec["takerAmount"] = _uint(order["takerAmount"], "takerAmount", 2**128 - 1)
+    rec["metadata"] = _hex(order["metadata"], "metadata", _BYTES32)
+    rec["builder"] = _hex(order["builder"], "builder", _BYTES32)
+    same, sig_type = rec["maker"] == rec["signer"], rec["signatureType"]
+    if (sig_type == 0 and not same) or (sig_type in (1, 2) and same):
+        raise _bad("signer")  # an EOA signs for itself; Proxy and Safe sign for another maker
+    return rec
+
+
+def encode_packed_order_record(rec: PackedRecordInput) -> bytes:
+    """Packs a validated record into the 192-byte little-endian ABI v1 layout."""
+    head = bytes([1, 0, rec["laneId"], rec["side"], rec["signatureType"], rec["domainId"], 0, 0])
+    nums = rec["salt"].to_bytes(8, "little") + rec["timestampMs"].to_bytes(8, "little")
+    amounts = rec["makerAmount"].to_bytes(16, "little") + rec["takerAmount"].to_bytes(16, "little")
+    token = rec["tokenId"].to_bytes(32, "little")
+    parts = (head, nums, rec["maker"], rec["signer"], token, amounts, rec["metadata"], rec["builder"])
+    return b"".join(parts)
+
+
+def parse_rust_signer_mode(value: object) -> SignerMode:
+    if value is None or value == "":
+        return "off"
+    if isinstance(value, str) and value in _MODES:
+        return value  # type: ignore[return-value]
+    raise NativeSignerError("INVALID_SIGNER_MODE", field=MODE_ENV)
+
+
+def _import_native() -> Any:
+    return importlib.import_module("predictefy_exec_core._native")
+
+
+_NATIVE: list[Any] = []  # the one checked module, once loaded
+
+
+def load_native_signer_module() -> Any:
+    """The checked native module, or None when it is missing or its ABI does not match."""
+    if _NATIVE:
+        return _NATIVE[0]
+    try:
+        mod = _import_native()
+    except (ImportError, OSError):
+        return None
+    abi, length = getattr(mod, "ABI_VERSION", None), getattr(mod, "RECORD_LEN", None)
+    ok = type(abi) is int and abi == ABI_VERSION and type(length) is int and length == RECORD_LEN
+    if not (ok and callable(getattr(mod, "sign_order", None))):
+        return None
+    _NATIVE.append(mod)
+    return mod
+
+
+def _wipe(buf: bytearray) -> None:
+    buf[:] = bytes(len(buf))
+
+
+def _copy_key(secret_key: object, mode: str) -> bytearray:
+    """Copies a 32-byte 1-D C-contiguous 'B' buffer holding a valid secp256k1 scalar."""
+    key, ok = bytearray(KEY_LEN), False
+    if isinstance(secret_key, (bytes, bytearray, memoryview)):
+        try:
+            with memoryview(secret_key) as view:
+                ok = view.format == "B" and view.ndim == 1 and view.c_contiguous
+                ok = ok and view.nbytes == KEY_LEN
+                if ok:
+                    key[:] = view
+        except ValueError:  # a released memoryview
+            ok = False
+    if ok and any(key) and key < _SECP256K1_N:
+        return key
+    _wipe(key)
+    raise NativeSignerError("INVALID_KEY", field="secret_key", mode=mode)
+
+
+def _guarded(code: str, mode: str, fn: Callable[..., Any], *args: Any) -> Any:
+    """Calls fn; any exception becomes a static NativeSignerError raised outside the handler."""
+    try:
+        return fn(*args)
+    except Exception:  # noqa: BLE001, S110 - any callback error must be dropped
+        pass  # the original exception may hold key bytes; it is dropped with the except block
+    raise NativeSignerError(code, mode=mode, backend="python")
+
+
+def _eth_account() -> Any:
+    try:
+        return importlib.import_module("eth_account").Account
+    except ImportError:
+        return None  # optional: never a runtime dependency of this SDK
+
+
+def _derive_address(key: bytearray) -> str | None:
+    """Public address of key via eth_account, or None when eth_account is not installed."""
+    account = _eth_account()
+    return None if account is None else str(account.from_key(bytes(key)).address)
+
+
+def _eth_account_signer(
+    message: dict[str, Any], domain: dict[str, Any], key: bytearray
+) -> tuple[str, str]:
+    types = {"Order": [{"name": f, "type": _ORDER_TYPES[f]} for f in _ORDER_FIELDS]}
+    # eth_account takes immutable bytes, so this one copy of the key cannot be wiped.
+    signed = _eth_account().sign_typed_data(bytes(key), domain, types, message)
+    digest = getattr(signed, "message_hash", None) or signed.messageHash
+    return "0x" + bytes(digest).hex(), "0x" + bytes(signed.signature).hex()
+
+
+def _message(order: Mapping[str, Any], rec: PackedRecordInput) -> dict[str, Any]:
+    msg = {f: rec[f] for f in ("salt", "tokenId", "makerAmount", "takerAmount", "side")}
+    msg["signatureType"] = rec["signatureType"]
+    msg.update({f: order[f] for f in ("maker", "signer", "metadata", "builder")})
+    return dict(msg, timestamp=rec["timestampMs"])
+
+
+def _python_sign(
+    message: dict[str, Any], domain: dict[str, Any], key: bytearray,
+    python_signer: PythonSigner | None, mode: str, verify_signer: bool,
+) -> tuple[str, str]:  # fmt: skip
+    if python_signer is None and _eth_account() is None:
+        raise NativeSignerError("PYTHON_SIGNER_UNAVAILABLE", mode=mode, backend="python")
+    if verify_signer:  # an injected callback cannot vouch for its own key (Codex P1 audit)
+        address = _guarded("SIGNER_IDENTITY_UNVERIFIABLE", mode, _derive_address, key)
+        if address is None:
+            raise NativeSignerError("SIGNER_IDENTITY_UNVERIFIABLE", mode=mode, backend="python")
+        if address.lower() != message["signer"].lower():
+            raise NativeSignerError("SIGNER_MISMATCH", field="signer", mode=mode)
+    signer = python_signer or _eth_account_signer
+    out = _guarded("PYTHON_SIGNER_FAILED", mode, signer, dict(message), dict(domain), key)
+    ok = isinstance(out, tuple) and len(out) == 2 and all(isinstance(v, str) for v in out)
+    if not (ok and _HEX_OUT[0].match(out[0]) and _HEX_OUT[1].match(out[1])):
+        raise NativeSignerError("PYTHON_SIGNER_FAILED", mode=mode, backend="python")
+    return out[0], out[1]
+
+
+def _native_sign(
+    native: Any, record: bytes, key: bytearray, metrics: NativeSignerMetrics, mode: str
+) -> tuple[str, str]:
+    """Signs on fresh disjoint buffers. Every failure wipes them and raises (no fallback)."""
+    rec, out = bytearray(record), bytearray(OUT_LEN)
+    status: object = None
+    result: tuple[str, str] | None = None
+    try:
+        status = native.sign_order(rec, key, out)
+        if type(status) is int and status == 0:
+            result = "0x" + out[:32].hex(), "0x" + out[32:].hex()
+    except Exception:  # noqa: BLE001 - every native exception fails closed
+        status = None  # TypeError, ValueError or anything else fails closed below
+    finally:
+        _wipe(out)
+        _wipe(rec)
+    if result is not None:
+        return result
+    metrics.native_error += 1
+    if type(status) is not int:  # an exception, None, bool or any other non-int return
+        raise NativeSignerError("NATIVE_SIGN_FAILED", mode=mode, backend="native")
+    code = _STATUS_CODES.get(status, "NATIVE_SIGN_FAILED")
+    raise NativeSignerError(code, record_error_code=status, mode=mode, backend="native")
+
+
+def _mode(mode: str | None) -> SignerMode:
+    return parse_rust_signer_mode(os.environ.get(MODE_ENV) if mode is None else mode)
+
+
+def sign_packed_order(
+    record: bytes, secret_key: Any, *, mode: str | None = None,
+    metrics: NativeSignerMetrics | None = None,
+) -> SignedOrderResult:  # fmt: skip
+    """Signs a packed 192-byte record natively. Raw records have no Python fallback."""
+    m = _mode(mode)
+    if not isinstance(record, (bytes, bytearray)) or len(record) != RECORD_LEN:
+        raise _bad("record")
+    if record[4] == 3:
+        raise NativeSignerError("UNSUPPORTED_SIGNATURE_TYPE", field="signatureType", mode=m)
+    if m == "off":
+        raise NativeSignerError("NATIVE_DISABLED", field=MODE_ENV, mode=m)
+    native = load_native_signer_module()
+    if native is None:
+        raise NativeSignerError("NATIVE_UNAVAILABLE", mode=m, backend="native")
+    key = _copy_key(secret_key, m)
+    try:
+        digest, signature = _native_sign(native, bytes(record), key, metrics or METRICS, m)
+    finally:
+        _wipe(key)
+    return SignedOrderResult(digest, signature, "native", m)
+
+
+def sign_polymarket_order(
+    order: Mapping[str, Any], domain: Mapping[str, Any], secret_key: Any, *,
+    lane_id: int = 0, mode: str | None = None, python_signer: PythonSigner | None = None,
+    require_native: bool = False, metrics: NativeSignerMetrics | None = None,
+    on_shadow_event: Callable[[dict[str, Any]], None] | None = None,
+) -> SignedOrderResult:  # fmt: skip
+    """Signs a Polymarket CLOB V2 order: lowercase 0x digest and r || s || v signature."""
+    m, stats = _mode(mode), metrics or METRICS
+    if require_native and m == "off":  # off never loads native, so it cannot honor the demand
+        raise NativeSignerError("NATIVE_DISABLED", field=MODE_ENV, mode=m)
+    # Validation, packing, the identity check and both signers all read these snapshots only.
+    order, domain = _snapshot(order, "order"), _snapshot(domain, "domain")
+    rec = polymarket_order_to_packed_record_input(order, domain, lane_id)
+    if rec["signatureType"] == 3:  # Deposit Wallet needs an ERC-7739 wrap: fail closed
+        raise NativeSignerError("UNSUPPORTED_SIGNATURE_TYPE", field="signatureType", mode=m)
+    message, domain_msg = _message(order, rec), {f: domain[f] for f in _DOMAIN_FIELDS}
+    key = _copy_key(secret_key, m)
+    try:
+        if m == "off":
+            d, s = _python_sign(message, domain_msg, key, python_signer, m, True)
+            return SignedOrderResult(d, s, "python", m)
+        native = load_native_signer_module()
+        if native is None:  # pre-signing unavailability is the only fallback trigger
+            if require_native:
+                raise NativeSignerError("NATIVE_UNAVAILABLE", mode=m, backend="native")
+            if m == "shadow":
+                stats.native_unavailable += 1
+            else:
+                stats.fallback += 1
+            _LOG.warning("predictefy native signer unavailable; Python signer used (mode=%s)", m)
+            d, s = _python_sign(message, domain_msg, key, python_signer, m, True)
+            return SignedOrderResult(d, s, "python_fallback", m)
+        nd, ns = _native_sign(native, encode_packed_order_record(rec), key, stats, m)
+        if m == "active":
+            return SignedOrderResult(nd, ns, "native", m)
+        # Shadow: native signing succeeded, so Rust already proved the key matches order.signer.
+        d, s = _python_sign(message, domain_msg, key, python_signer, m, False)
+        if nd == d and ns == s:
+            stats.matched += 1
+            return SignedOrderResult(d, s, "python", m, shadow_matched=True)
+        stats.mismatched += 1
+        event = {"event": "shadow_mismatch", "digest_match": nd == d, "signature_match": ns == s}
+        _LOG.warning("predictefy native signer shadow mismatch: %s", event)
+        if on_shadow_event is not None:
+            try:  # a failing reporter must not discard the completed Python signature
+                on_shadow_event(event)
+            except Exception:  # noqa: BLE001, S110 - reporting is best effort
+                pass  # dropped with the except block, so nothing chains onto the result
+        return SignedOrderResult(d, s, "python", m, shadow_matched=False)
+    finally:
+        _wipe(key)

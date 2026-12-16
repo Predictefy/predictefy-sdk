@@ -392,6 +392,20 @@ from ._stream_types import (
 )
 from .stream import AsyncPredictefyStream, StreamTransport, StreamTransportClosed
 
+# 2026-12-15 (#118 Stage 2): opt-in order signer behind PREDICTEFY_RUST_SIGNER_MODE (default off).
+# Separate from ExecClient, which stays pre-signed-artifacts-only.
+from .native_signer import (
+    NativeSignerError,
+    NativeSignerMetrics,
+    SignedOrderResult,
+    encode_packed_order_record,
+    load_native_signer_module,
+    parse_rust_signer_mode,
+    polymarket_order_to_packed_record_input,
+    sign_packed_order,
+    sign_polymarket_order,
+)
+
 # Read from installed metadata so the dunder can never drift from pyproject again
 # (the 1.0.0b1 wheel shipped self-reporting 0.1.0). Fallback covers running from a
 # source checkout where the distribution is not installed.
@@ -771,4 +785,13 @@ __all__ = [
     "StreamTransport",
     "StreamTransportClosed",
     "StreamWatch",
+    "NativeSignerError",
+    "NativeSignerMetrics",
+    "SignedOrderResult",
+    "encode_packed_order_record",
+    "load_native_signer_module",
+    "parse_rust_signer_mode",
+    "polymarket_order_to_packed_record_input",
+    "sign_packed_order",
+    "sign_polymarket_order",
 ]

@@ -19,6 +19,9 @@ export interface PlatformToolDeps {
   run: ToolRunner;
   /** The hosted-API SDK client — the ONLY transport these tools use. */
   api: Predictefy;
+  /** 2026-12-15 (P1-2): false drops get_webhooks, manage_webhook and create_billing_session
+   *  (read-only mode). Omitted or true registers them, the default. */
+  accountManagement?: boolean;
 }
 
 /** Register the account usage, webhook + billing tools. */
@@ -53,6 +56,9 @@ export function registerPlatformTools(server: McpServer, deps: PlatformToolDeps)
         ),
       ),
   );
+
+  // 2026-12-15 (P1-2): read-only mode stops here, after the pure get_usage read.
+  if (deps.accountManagement === false) return;
 
   // ── get_webhooks ── pure reads over this account's endpoints + their deliveries. ─────
   server.registerTool(

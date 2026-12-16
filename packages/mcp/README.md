@@ -8,7 +8,7 @@ Polymarket US, Myriad, Gemini, Rain, PredictFun, SX Bet, Pascal, XO Market, PRED
 PredictStreet, Novig). Smarkets is implemented but not served on this deployment, with no agreement:
 every `/api/smarkets/…` read answers `404 EXCHANGE_NOT_AVAILABLE`, so it is not served here.
 
-> **Release status:** `@predictefy/mcp@1.0.0-beta.18` is published on npm. `npx -y @predictefy/mcp`
+> **Release status:** `@predictefy/mcp@1.0.0-beta.19` is published on npm. `npx -y @predictefy/mcp`
 > tracks `latest`, which moves while the beta line moves: pin an exact version in a client config.
 
 It is a thin client over the **hosted** Predictefy API via `@predictefy/sdk` — it holds no
@@ -71,6 +71,26 @@ claude mcp add predictefy -e PREDICTEFY_API_KEY=pk_your_key_here -- npx -y @pred
 
 - **Read-only (default):** use a `read`-scoped `PREDICTEFY_API_KEY` with `MCP_ENABLE_TRADE` unset
   or `false`.
+- **Read-only mode (opt-in):** add `--read-only` to the args, or set `MCP_READ_ONLY=true` (or
+  `1`). Only the 48 read-only tools register: the market-data reads plus `get_account` and
+  `get_usage`, which read your venue account and your Predictefy usage but never change them. All
+  10 trade tools, all 9 `paper_*` tools, `get_webhooks`, `manage_webhook` and
+  `create_billing_session` are left out. If trade mode is also enabled (`MCP_ENABLE_TRADE=true` or
+  `1`, or `enableTrade: true`), the server refuses to start. Programmatic callers pass
+  `createMcpServer({ readOnly: true })`.
+
+```json
+{
+  "mcpServers": {
+    "predictefy": {
+      "command": "npx",
+      "args": ["-y", "@predictefy/mcp", "--read-only"],
+      "env": { "PREDICTEFY_API_KEY": "pk_your_key_here", "MCP_ENABLE_TRADE": "false" }
+    }
+  }
+}
+```
+
 - **Paper trading:** use a `trade`-scoped `PREDICTEFY_API_KEY` with `MCP_ENABLE_TRADE` unset or
   `false` to use the 9 always-on paper tools without registering execution tools.
 - **Opt-in local-signed live trading:** set a `trade`-scoped `PREDICTEFY_API_KEY`,
@@ -106,6 +126,7 @@ claude mcp add predictefy -e PREDICTEFY_API_KEY=pk_your_key_here -- npx -y @pred
 | `PREDICTEFY_MCP_TIMEOUT_MS` | `15000`                       | Per-tool-call time budget (ms).                                                                                                                                                                                                                                                                  |
 | `PREDICTEFY_API_MAX_OFFSET` | `10000`                       | The API's direct-offset cap; `page.resumeOffset` stays within it. Must match the API's maximum offset setting when self-hosting. An integer from 1000 to 1000000; any other value refuses to start.                                                                                                  |
 | `MCP_ENABLE_TRADE`          | `false`                       | Trade and collateral-artifact tools default off. Only `true` or `1` registers the ten gated tools; unset, `false`, and other values keep them off.                                                                                                                                               |
+| `MCP_READ_ONLY` | `false` | Opt-in read-only mode, the same as the `--read-only` flag. `true` or `1` registers only the 48 read-only tools, which include the `get_account` and `get_usage` reads: no trade, `paper_*`, webhook or billing tools. `false`, `0` and unset leave it off. An empty or blank value refuses to start, as does any other value or combining it with `MCP_ENABLE_TRADE`. |
 | `MCP_EXEC_BASE_URL`         | —                             | Origin of the **isolated** execution service (hosted: `https://exec.predictefy.com`; required for `exec_prepare`/`exec_submit`). Validated fail-closed: well-formed `http(s)`, never a cloud-metadata / link-local address. Carries credentials — point it **only** at the trusted exec service. |
 | `MCP_EXEC_ALLOWED_HOSTS`    | — (any non-metadata host)     | Optional comma-separated host allowlist for `MCP_EXEC_BASE_URL` (stricter mode).                                                                                                                                                                                                                 |
 | `PREDICTEFY_EVM_PRIVATE_KEY` | unset | Optional env-only EVM private key for local in-process signing. Activates only when `MCP_ENABLE_TRADE=true` or `1`; when unset, `exec_prepare` and `exec_submit` stay in manual external-signature mode. Never accepted as a tool input or echoed in output. |

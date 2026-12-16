@@ -5,6 +5,22 @@ and Deprecations first, with a sunset date when one is set, or says None.
 
 ## Unreleased
 
+## 1.0.0b19 (2026-12-16)
+
+Released in lockstep with `@predictefy/sdk` 1.0.0-beta.19.
+
+### Breaking Changes
+
+None.
+
+### Deprecations
+
+None.
+
+### Changed
+
+- No public API changes. Version aligned with `@predictefy/sdk` 1.0.0-beta.19.
+
 ## 1.0.0b18 (2026-12-15)
 
 Released in lockstep with `@predictefy/sdk` 1.0.0-beta.18.

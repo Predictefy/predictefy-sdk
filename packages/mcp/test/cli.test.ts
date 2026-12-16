@@ -80,10 +80,25 @@ describe('bin wiring', () => {
     const manifest = JSON.parse(
       readFileSync(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8'),
     ) as {
+      description?: string;
+      mcpName?: string;
+      keywords?: string[];
       homepage?: string;
       repository?: { type?: string; url?: string; directory?: string };
       bugs?: { url?: string; email?: string };
     };
+    expect(manifest.description).toBe(
+      "Predictefy's MCP server for prediction market data: markets, order books and prices from 15+ venues, including Polymarket and Kalshi. Live trading is off by default.",
+    );
+    expect(manifest.mcpName).toBe('com.predictefy/prediction-markets');
+    expect(manifest.keywords).toEqual([
+      'mcp',
+      'mcp-server',
+      'model-context-protocol',
+      'prediction-markets',
+      'polymarket',
+      'kalshi',
+    ]);
     expect(manifest.homepage).toBe('https://predictefy.com');
     expect(manifest.repository).toEqual({
       type: 'git',

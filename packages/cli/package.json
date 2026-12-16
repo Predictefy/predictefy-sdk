@@ -1,7 +1,14 @@
 {
   "name": "@predictefy/cli",
-  "version": "1.0.0-beta.18",
+  "version": "1.0.0-beta.19",
   "description": "Official terminal and AI-agent client for the Predictefy unified prediction-market API.",
+  "keywords": [
+    "prediction-markets",
+    "polymarket",
+    "kalshi",
+    "api",
+    "cli"
+  ],
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

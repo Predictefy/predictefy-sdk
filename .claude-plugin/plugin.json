@@ -1,0 +1,21 @@
+{
+  "name": "predictefy",
+  "version": "1.0.0-beta.19",
+  "description": "Prediction-market data from Predictefy in Claude Code: the @predictefy/mcp server in read-only mode plus the Predictefy setup and integration skill.",
+  "author": {
+    "name": "Predictefy",
+    "email": "support@predictefy.com",
+    "url": "https://predictefy.com"
+  },
+  "homepage": "https://docs.predictefy.com/guides/mcp/",
+  "repository": "https://github.com/Predictefy/predictefy-sdk",
+  "license": "MIT",
+  "keywords": [
+    "prediction-markets",
+    "mcp",
+    "market-data",
+    "polymarket",
+    "kalshi",
+    "predictefy"
+  ]
+}

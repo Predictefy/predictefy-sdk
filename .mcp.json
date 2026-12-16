@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "predictefy": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@predictefy/mcp@1.0.0-beta.19",
+        "--read-only"
+      ],
+      "env": {
+        "PREDICTEFY_API_KEY": "${PREDICTEFY_API_KEY}",
+        "MCP_ENABLE_TRADE": "false"
+      }
+    }
+  }
+}

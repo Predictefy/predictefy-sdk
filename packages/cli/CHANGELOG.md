@@ -5,6 +5,23 @@ Changes and Deprecations first, with a sunset date when one is set, or says None
 
 ## Unreleased
 
+## 1.0.0-beta.19 (2026-12-16)
+
+Requires `@predictefy/sdk` 1.0.0-beta.19.
+
+### Breaking Changes
+
+None.
+
+### Deprecations
+
+None.
+
+### Changed
+
+- No command changes. Version aligned with `@predictefy/sdk` 1.0.0-beta.19, which adds
+  read-only mode to the MCP server, MCP Registry discovery, and a Claude Code plugin bundle.
+
 ## 1.0.0-beta.18 (2026-12-15)
 
 Requires `@predictefy/sdk` 1.0.0-beta.18.

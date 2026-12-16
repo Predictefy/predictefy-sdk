@@ -16,7 +16,7 @@ coverage is documented separately per SDK and venue.
 
 This Python client exposes Pascal, XO Market, and PRED as read integrations: catalog reads and
 order books on all three, plus a public trades tape on Pascal only. None has a hosted account or
-venue-history lane. Their execution lanes — like every other venue's — are reachable only through
+venue-history path. Their execution routes (like every other venue's) are reachable only through
 the separate execution service (`client.exec`, see below), and only where the deployment has
 armed them; `client.exec.list_venues()` is the honest answer for any given deployment.
 
@@ -317,7 +317,7 @@ oldest-to-newest; pass `nextCursor` back as `after`.
 
 ## Hosted Account Intelligence
 
-The singular `client.account` namespace reads only the hosted public account lanes. It
+The singular `client.account` namespace reads only the hosted public account endpoints. It
 never accepts venue credentials and never performs owner-authenticated venue calls:
 
 ```python
@@ -332,7 +332,7 @@ fills = client.account.fetch_fills("polymarket", "0xabc", limit=20, cursor=None)
 Account lists preserve `.meta` provenance/cache fields and `.next_cursor`. Balances are
 not cursor-paginated and expose the exact wire `totalCount` as `.total_count`. Snapshot
 resource dictionaries preserve their `totalCount` fields verbatim. Local venue-credential
-and owner-authenticated account lanes are intentionally deferred.
+and owner-authenticated account endpoints are intentionally deferred.
 
 On `429 Too Many Requests`, a GET is retried **once**, honoring the `Retry-After` header
 (bounded to 30s); if it is still rate-limited, a `RateLimitError` is raised. A 429 whose envelope
@@ -348,7 +348,7 @@ execution route needs an API key with the `trade` scope.
 > **This SDK never signs anything.** It never accepts, transports, or derives a private key,
 > mnemonic, or seed. `build_*` returns the venue-shaped **unsigned** artifact; you sign it with
 > your own wallet or tooling, and `submit_order` carries the resulting signature back. Where a
-> lane instead authenticates with your own venue API credentials, those are passed through for
+> venue instead authenticates with your own venue API credentials, those are passed through for
 > that single request exactly as the route contract defines, and are never persisted.
 
 ```python
@@ -356,7 +356,7 @@ from predictefy import Predictefy, PREDICTEFY_EXEC_BASE_URL
 
 client = Predictefy(api_key="pk_...", exec_base_url=PREDICTEFY_EXEC_BASE_URL)
 
-client.exec.list_venues()                      # lanes armed on this deployment
+client.exec.list_venues()                      # venues available for execution
 
 built = client.exec.build_order("polymarket", {
     "outcome": "42", "outcomeSide": "YES",
@@ -407,7 +407,7 @@ raises, because no decision arrived. A cancel or modify build returns **its own*
 accepted and relayed the artifact, not that it is resting or filled: confirm with `fetch_order`
 or `refresh_order_status`. `fetch_positions` discloses a fills-derived fallback as
 `result.meta["derivation"] == "fills"`, and `fetch_balance` raises `NotSupportedError` while no
-lane exposes a native balance reader.
+venue exposes a native balance reader.
 
 ## Conditional orders (TP/SL)
 
@@ -497,7 +497,7 @@ trigger vocabulary, OCO groups, hosted arming, and the error table.
 
 `place_paper_order` and its eight siblings simulate a strategy against the **real** venue books
 Predictefy already streams: the same order parameters as live execution, no venue call, and no
-money at risk. Live on every plan since 2026-09-11, and the only per-plan difference is how many
+real funds involved. Live on every plan since 2026-09-11, and the only per-plan difference is how many
 paper orders may rest at once (Free 10, Builder 50, Pro 200, Enterprise uncapped). A
 full allowance returns `409 PAPER_WORKING_ORDER_CAP` naming the cap and your plan. Every route
 needs an API key with the `trade` scope, which new keys do not carry by default.
@@ -573,7 +573,7 @@ completion time.
 `get_bridge_quote` takes **either** `toVenue` **or** an explicit `toChain` + `toToken` pair, never
 both. The explicit form is not restricted to Predictefy venues — it forwards to LI.FI unrestricted,
 so any supported chain and token is a valid destination, including a chain's native gas token
-through the zero-address sentinel:
+through the zero address (`0x0000000000000000000000000000000000000000`):
 
 ```python
 # Arbitrum USDC -> native POL on Polygon. Verified against production on 2026-08-18.
@@ -638,7 +638,7 @@ A row is written only when the content CHANGES, so the series is event-spaced ra
 sampled. This route is OFFSET-paged, not cursor-paged: walk it with `.page["hasMore"]` and a
 growing `offset`. The window defaults to the last 24 hours and a span over 90 days is rejected.
 
-## PM Scanner Phase 3
+## PM Scanner: Neg-Risk, Logical, Opposing Bids & Futures Hedge
 
 Three live feeds and one calculator extend the six `/v1/pm-scanner/*` feeds. All four are
 read-only: the SDK places no order and signs nothing.
@@ -659,7 +659,7 @@ for row in baskets["items"]:
 | `fetch_pm_scanner_opposing_bids(params=None, **filters)` | `GET /v1/pm-scanner/opposing-bids`  |
 | `evaluate_pm_scanner_futures_hedge(request)`             | `POST /v1/pm-scanner/futures-hedge` |
 
-Each feed returns the bare page object (`status`, `total`, `limit`, `offset`, `hasMore`, `items`)
+Each feed returns a page object (`status`, `total`, `limit`, `offset`, `hasMore`, `items`)
 with up to 500 rows per page. A row is labeled `arbitrage` only when it is executable, not
 indicative, and its worst case is positive at 6 decimal places. Every other row stays an
 `indicative price discrepancy` and lists machine-readable `reasons`. The SDK checks that rule on
@@ -684,7 +684,7 @@ and its error messages name the field without repeating your position values.
 
 ## Data feeds
 
-`client.feeds` reads Binance and Chainlink **reference** prices. They are a separate lane from
+`client.feeds` reads Binance and Chainlink **reference** prices. They are a separate source from
 prediction-market venues.
 
 ```python

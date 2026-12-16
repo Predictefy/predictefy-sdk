@@ -2,7 +2,21 @@
 // (launch plan D2). Read/data tools plus a guardrailed trade-tool surface (D7 — ten exec_*
 // tools) that is ON by default since; MCP_ENABLE_TRADE=false is the explicit opt-out
 // (CLAUDE.md hard rules 7/8/9).
-export { createMcpServer, optionsFromEnv, VERSION, type PredictefyMcpOptions } from './server.js';
+export {
+  cliOptions,
+  createMcpServer,
+  optionsFromEnv,
+  VERSION,
+  type PredictefyMcpOptions,
+} from './server.js';
+export {
+  READ_ONLY_FLAG,
+  READ_ONLY_EXCLUDED_ACCOUNT_TOOLS,
+  assertModesCompatible,
+  parseCliArgs,
+  parseReadOnlyEnv,
+  type CliArgs,
+} from './read-only-mode.js';
 export {
   PRODUCT_VENUES,
   VENUES,

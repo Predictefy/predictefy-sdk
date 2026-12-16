@@ -1,6 +1,8 @@
 // watchFeedTicker — the hosted Data Feeds streaming helper. Zero network: an
 // injected WebSocket fake fires 'open' synchronously and records sent frames. The
 // helper authenticates over the SAFE first-frame handshake (never a ?apiKey= URL).
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { inspect } from 'node:util';
 import { describe, it, expect } from '@jest/globals';
 import { Predictefy } from '../src/client.js';
@@ -200,5 +202,31 @@ describe('API key confinement', () => {
     const http = new HttpClient({ baseUrl: 'https://api.test', apiKey: KEY });
     expect(inspect(http, { depth: 10 })).not.toContain(KEY);
     expect(JSON.stringify(http)).not.toContain(KEY);
+  });
+});
+
+describe('publish metadata', () => {
+  it('package.json carries the npm discoverability keywords', () => {
+    const manifest = JSON.parse(
+      readFileSync(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8'),
+    ) as {
+      keywords?: string[];
+      homepage?: string;
+      repository?: { type?: string; url?: string; directory?: string };
+    };
+    expect(manifest.keywords).toEqual([
+      'prediction-markets',
+      'polymarket',
+      'kalshi',
+      'api',
+      'sdk',
+      'typescript',
+    ]);
+    expect(manifest.homepage).toBe('https://predictefy.com');
+    expect(manifest.repository).toEqual({
+      type: 'git',
+      url: 'git+https://github.com/Predictefy/predictefy-sdk.git',
+      directory: 'packages/sdk',
+    });
   });
 });

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Predictefy Unified Data and Execution API
-  version: 1.0.0-beta.18
+  version: 1.0.0-beta.19
   description: 'Read prediction-market data at `https://data.predictefy.com`. Set
     `{exchange}` to a venue ID such as `polymarket`. A venue is the exchange that
     lists the market. The API covers all 16 public venues plus `router` for operations
@@ -21885,17 +21885,17 @@ components:
             hasMore: false
             items: []
     PmScannerPhase3Unavailable:
-      description: 'Retryable: the Phase 3 scanner has no live snapshot, so the body
-        is an empty page with `status` `unavailable`. A platform outage answers the
-        standard error envelope instead.
+      description: 'Retryable: the cross-market scanner has no live snapshot, so the
+        body is an empty page with `status` `unavailable`. A platform outage returns
+        an error response with `error.code` set to `PLATFORM_UNAVAILABLE` instead.
 
 
         | HTTP status | `error.code` | When it occurs | What to do |
 
         | --- | --- | --- | --- |
 
-        | 503 | none (`status` is `unavailable`) | No live Phase 3 snapshot exists
-        or the last one expired. | Retry after the `Retry-After` delay. |
+        | 503 | none (`status` is `unavailable`) | No live cross-market scanner snapshot
+        exists or the last one expired. | Retry after the `Retry-After` delay. |
 
         | 503 | `PLATFORM_UNAVAILABLE` | Authentication or metering storage is unavailable.
         | Wait and retry when error.retryable is true. |'
@@ -39546,12 +39546,14 @@ components:
           type:
           - integer
           - 'null'
-          description: When the Phase 3 snapshot was generated, in epoch milliseconds.
+          description: When the cross-market scanner snapshot was generated, in epoch
+            milliseconds.
         snapshotExpiresAtMs:
           type:
           - integer
           - 'null'
-          description: When the Phase 3 snapshot stops being live, in epoch milliseconds.
+          description: When the cross-market scanner snapshot stops being live, in
+            epoch milliseconds.
         total:
           type: integer
           minimum: 0
@@ -39581,8 +39583,8 @@ components:
       - offset
       - hasMore
       - items
-      description: The empty page served with a 503 when no live Phase 3 snapshot
-        exists.
+      description: The empty page served with a 503 when no live cross-market scanner
+        snapshot exists.
       properties:
         status:
           type: string

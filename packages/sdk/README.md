@@ -53,8 +53,8 @@ To build autonomous agents with this SDK or the published agent skill, read the
 
 ## Quickstart
 
-> **Release status:** `@predictefy/sdk@1.0.0-beta.18` is published on npm. The current
-> Python SDK release is `predictefy==1.0.0b18` on PyPI.
+> **Release status:** `@predictefy/sdk@1.0.0-beta.19` is published on npm. The current
+> Python SDK release is `predictefy==1.0.0b19` on PyPI.
 
 ```ts
 import Predictefy from '@predictefy/sdk';
@@ -810,7 +810,7 @@ does not guarantee that a later submit succeeds or fills. See
 [Trading & execution](https://docs.predictefy.com/guides/trading/#precheck-market-executability)
 for the refusal-code inventory, route availability, spend caps, and limitations.
 
-When `execListVenues()` reports `cancelMany: true`, the Polymarket lane serves hosted batch
+When `execListVenues()` reports `cancelMany: true`, Polymarket serves hosted batch
 cancellation through the existing route pair: `client.exec.buildBatchCancel({ venue, executionIds })`
 (1 to 20 owned executions) then `client.exec.submitOrder({ venue, executionId, ...clobCredentials })`.
 The submit relays one venue id-list cancel; `submittedArtifact.results` carries one allowlisted
@@ -977,8 +977,8 @@ reporting a short window as a complete one.
 ## Paper trading
 
 `placePaperOrder` and its eight siblings simulate a strategy against the **real** venue books
-Predictefy already streams — the same order parameters as live execution, no venue call, and no
-money at risk. The family is live on every plan, and the only per-plan difference is how many
+Predictefy already streams: the same order parameters as live execution, no venue call, and no
+real funds involved. The family is live on every plan, and the only per-plan difference is how many
 paper orders may rest at once: a full allowance returns `409 PAPER_WORKING_ORDER_CAP` naming the
 cap and your plan. Every call needs an API key with the `trade` scope, which new keys do not
 carry by default.

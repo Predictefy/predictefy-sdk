@@ -5,6 +5,23 @@ Changes and Deprecations first, with a sunset date when one is set, or says None
 
 ## Unreleased
 
+## 1.0.0-beta.19 (2026-12-16)
+
+Released in lockstep with `@predictefy/cli`, `@predictefy/mcp` and `predictefy` 1.0.0b19.
+
+### Breaking Changes
+
+None.
+
+### Deprecations
+
+None.
+
+### Changed
+
+- No public API changes. Version aligned with `@predictefy/mcp` 1.0.0-beta.19, which adds
+  read-only mode, MCP Registry discovery, and a Claude Code plugin bundle.
+
 ## 1.0.0-beta.18 (2026-12-15)
 
 Released in lockstep with `@predictefy/cli`, `@predictefy/mcp` and `predictefy` 1.0.0b18.
