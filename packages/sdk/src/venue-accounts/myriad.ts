@@ -25,6 +25,7 @@ import type {
   MyriadVenueCredentials,
 } from './types.js';
 import { fetchVenueJson, resolveFetch } from './shared.js';
+import { plainDecimal } from './lossless-decimal.js';
 import { VenueVolumeSink, type VenueVolumeOptions } from './volume-sink.js';
 import { sdkVolumeAmount } from '../volume-observations.js';
 
@@ -400,12 +401,6 @@ function unsupported(verb: string, reason: string): NotSupportedError {
   });
 }
 
-function decimalString(value: number): string {
-  const text = String(value);
-  if (!/[eE]/.test(text)) return text;
-  return value.toFixed(18).replace(/0+$/, '').replace(/\.$/, '');
-}
-
 function uintString(value: number | string, label: string): string {
   if (!/^\d+$/.test(String(value))) throw validation(`${label} must be an unsigned integer`);
   const parsed = BigInt(value);
@@ -422,7 +417,7 @@ function amountUnits(amount: number, decimals: number): string {
   }
   let units: bigint;
   try {
-    units = parseUnits(decimalString(amount), decimals);
+    units = parseUnits(plainDecimal(amount), decimals);
   } catch {
     throw validation(`Myriad order amount has more than ${decimals} decimal places`);
   }
@@ -435,7 +430,7 @@ function priceUnits(price: number): string {
     throw validation('Myriad limit price must be between 0.01 and 1.00');
   }
   const cents = Math.round(price * 100);
-  if (Math.abs(price * 100 - cents) > 1e-9) {
+  if (cents / 100 !== price) {
     throw validation('Myriad limit price must use the documented 0.01 tick size');
   }
   return (BigInt(cents) * 10_000_000_000_000_000n).toString();
@@ -448,6 +443,9 @@ function checkedTrader(trader: string): string {
 
 /** Build the exact documented Myriad EIP-712 order without signing or I/O. */
 export function buildMyriadOrder(args: MyriadOrderBuildArgs): MyriadRawOrder {
+  if (args.side !== 'buy' && args.side !== 'sell') {
+    throw validation('Myriad order side must be buy or sell');
+  }
   if (args.outcomeId !== 0 && args.outcomeId !== 1) {
     throw validation('Myriad Order Book outcomeId must be 0 (YES) or 1 (NO)');
   }
@@ -469,6 +467,20 @@ export async function signMyriadOrder(
   privateKey: string,
   order: MyriadRawOrder,
 ): Promise<{ orderHash: string; signature: string }> {
+  if (
+    (order.side !== 0 && order.side !== 1) ||
+    (order.outcomeId !== 0 && order.outcomeId !== 1) ||
+    typeof order.amount !== 'string' ||
+    !/^\d+$/.test(order.amount) ||
+    BigInt(order.amount) <= 0n ||
+    typeof order.price !== 'string' ||
+    !/^\d+$/.test(order.price) ||
+    BigInt(order.price) <= 0n ||
+    BigInt(order.price) > 10n ** 18n ||
+    BigInt(order.price) % 10n ** 16n !== 0n
+  ) {
+    throw validation('Myriad requires a valid side, outcome, positive amount and on-tick price');
+  }
   let wallet: Wallet;
   try {
     wallet = new Wallet(privateKey);

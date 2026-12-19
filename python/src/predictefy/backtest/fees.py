@@ -91,6 +91,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from decimal import ROUND_HALF_EVEN, Decimal, Inexact, localcontext
+from numbers import Real
 from typing import Literal, Optional
 
 #: How the fee on a fill was proven — mirrors `paper.fills.fee_model`.
@@ -508,6 +509,22 @@ def per_order_fee(venue: str) -> Optional[PerOrderFee]:
     return None
 
 
+def is_finite_number(value: object) -> bool:
+    """JavaScript's `Number.isFinite`, so both ports refuse the same input: a real number,
+    never a bool, a string or None, and not NaN or infinite."""
+    if isinstance(value, bool) or not isinstance(value, Real):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:  # an int too large for a float is infinite to JavaScript
+        return False
+
+
+def _validate_venue(venue: str) -> None:
+    if not isinstance(venue, str) or not venue.strip():
+        raise ValueError("Expected a venue slug")
+
+
 def fee_for_fill(venue: str, price: float, shares: float, side: Side = "buy") -> FillFee:
     """The fee charged for `shares` contracts filled at `price` on `venue` (rule 4).
 
@@ -521,6 +538,14 @@ def fee_for_fill(venue: str, price: float, shares: float, side: Side = "buy") ->
     `side` defaults to 'buy', the answer this function gave before the argument existed.
     PRED and limitless use buy-only fee models.
     """
+    # Validate even when the venue or side has no published fee schedule.
+    _validate_venue(venue)
+    if side not in ("buy", "sell"):
+        raise ValueError("Expected a buy or sell side")
+    if not is_finite_number(price) or price < 0 or price > 1:
+        raise ValueError("Fill price must be finite and in [0, 1]")
+    if not is_finite_number(shares) or shares <= 0:
+        raise ValueError("Filled shares must be finite and positive")
     # limitless publishes a taker-BUY table only, valued in outcome tokens; its separate
     # sell curve is deliberately modelled nowhere in this codebase. Charging the buy curve
     # on a sell billed $3 against $1 of proceeds (Codex #1371 F2), so a sell is LABELLED
@@ -537,11 +562,17 @@ def fee_for_fill(venue: str, price: float, shares: float, side: Side = "buy") ->
     # A simulated fill carries no market category, venue-published rate, or book-kind
     # attestation, so venues whose model needs that evidence (pascal, predictstreet, xo,
     # myriad's CLOB tent) get no result here. An unproven fee is LABELLED, not guessed.
-    result = taker_fee(venue, price, shares)
+    try:
+        result = taker_fee(venue, price, shares)
+    except OverflowError as error:  # CPython cannot ceil an infinite intermediate
+        raise ValueError("Fill fee must be finite") from error
     if result is None:
         return UNPROVEN_FEE
+    if not math.isfinite(result.fee):
+        raise ValueError("Fill fee must be finite")
     return FillFee(
-        result.fee,
+        # Subtracting cost from a rounded balance can leave a tiny negative residue.
+        max(0.0, result.fee),
         kind,
         "outcome_token" if result.basis in TOKEN_DENOMINATED_BASES else "cash",
         fee_evidence_for(result.basis, price),
@@ -575,6 +606,7 @@ def order_fee_from(
     the fees of the fills it just produced, while `fee_for_order` prices an order nobody
     has sent yet. Neither may reimplement the combination rule.
     """
+    _validate_venue(venue)
     components = per_order_fee(venue)
     order_minimum = components.min_fee if components else 0.0
     fixed_fee = components.fixed if components else 0.0

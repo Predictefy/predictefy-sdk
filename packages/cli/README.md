@@ -6,13 +6,25 @@ Published on npm, on the `1.0.0-beta` line — check with `npm view @predictefy/
 
 ## Using an LLM or building an agent?
 
-Predictefy provides an MCP server exposing **56 default tools**: **47 read, intelligence, and platform
+Install the Predictefy Agent Skill for AI coding agents (Claude Code, Codex, Cursor, and other compatible tools):
+
+```bash
+npx skills add docs.predictefy.com
+```
+
+Predictefy provides an MCP server exposing **60 default tools**: **51 read, intelligence, and platform
 tools** across **16 served prediction-market venues** (tracking indicative price discrepancies), plus
-**9 paper tools**. Opting into **10 guardrailed execution tools** gives **66 tools** in total.
+**9 paper tools**. Opting into **10 guardrailed execution tools** gives **70 tools** in total.
 Connect chat clients with `npx -y @predictefy/mcp` using a free
 API key from [portal.predictefy.com/keys](https://portal.predictefy.com/keys). Alternatively, paste
-`https://docs.predictefy.com/llms.txt` into your LLM for instant context. To build autonomous agents
-using the CLI or SDKs, visit the [AI agents guide](https://docs.predictefy.com/guides/agents/).
+`https://docs.predictefy.com/llms.txt` into your LLM for instant context.
+
+Guides:
+
+- [Get real-time Polymarket data](https://docs.predictefy.com/guides/polymarket-realtime-data/)
+- [Download Polymarket and Kalshi historical data](https://docs.predictefy.com/guides/polymarket-kalshi-history/)
+- [MCP server for Polymarket and Kalshi](https://docs.predictefy.com/guides/mcp-polymarket-kalshi/)
+- [AI agents guide](https://docs.predictefy.com/guides/agents/)
 
 ## Install
 
@@ -53,7 +65,7 @@ Or initialize `~/.predictefy/config.toml`:
 predictefy config init
 ```
 
-Set `PREDICTEFY_HOME` to move the Predictefy config directory. The CLI reads `$PREDICTEFY_HOME/config.toml` when it is set. Environment authentication takes precedence over the config file.
+Set `PREDICTEFY_HOME` to move the Predictefy config directory. The CLI reads `$PREDICTEFY_HOME/config.toml` when it is set. The path must be absolute, so the CLI never reads a config from the current directory; an unexpanded `~/...` is a usage error (exit 2). Environment authentication takes precedence over the config file.
 
 API keys are never accepted as command arguments. `config show` always redacts the stored key:
 
@@ -708,6 +720,9 @@ set of verbs:
    `trade submit`, `trade cancel`, and `trade modify`.
 2. `PREDICTEFY_EXEC_BASE_URL`, the isolated execution origin. It has no default, and every command
    that talks to the execution service needs it, reads included: all of `exec *` and `trade status`.
+   It must be an `https://` URL (`http://` only for `localhost`, `127.0.0.1`, or `::1`) with no
+   credentials, query, or fragment, because it receives your API key and signed orders. Any other
+   value is a usage error (exit 2) before the CLI sends a request.
 3. `PREDICTEFY_EVM_PRIVATE_KEY`, for `trade buy`, `trade sell`, `trade submit`, `trade cancel`, and `trade modify`,
    **including an unsigned preview**. A preview is built for your account, so the CLI reads the key
    to derive its address and puts that address in the build body; nothing is signed and nothing is
@@ -798,7 +813,9 @@ verbs are unaffected.
 
 Additive venue-shaped build fields go through `--field <key=value>`, which is repeatable. It is the
 escape hatch for request-body keys the server, not the CLI, is authoritative over. A value parses as
-JSON when it can, so numbers, booleans, and objects survive; anything else stays a literal string:
+JSON when it can, so numbers, booleans, and objects survive; anything else stays a literal string.
+A bare number JSON cannot carry exactly, such as `1e999` or a token ID above 2^53, also stays a
+literal string. The same number nested inside an object or array is a usage error, so quote it:
 
 ```bash
 predictefy trade buy <marketId> YES <size> --venue <slug> --price <limitPrice> --field <key>=<value> --field <key>=<value>
@@ -871,7 +888,7 @@ tightly than its neighbour.
 
 ## Agent skill installation
 
-Install the cross-tool skill standard:
+To install the hosted Predictefy Agent Skill from `docs.predictefy.com`, use the `npx skills add` command shown at the top of this README. To install the local `predictefy-cli` skill manifest bundled with this CLI for the cross-tool skill standard:
 
 ```bash
 predictefy skill install --agents

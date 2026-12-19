@@ -718,7 +718,9 @@ describe('kalshi account reader', () => {
     await expect(accounts.kalshi.createOrder(params)).rejects.toMatchObject({
       status: 0,
       code: 'VENUE_NETWORK_ERROR',
-      message: 'Kalshi venue request failed',
+      // The SDK generated the client order id here, so the text names it and refuses a blind retry.
+      message: expect.stringContaining('Kalshi venue request failed'),
+      retryable: false,
     });
   });
 

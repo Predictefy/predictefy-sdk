@@ -8,6 +8,7 @@ import {
   PredictefyError,
   ValidationError,
   type HistoryReplayPage,
+  type HistoryReplayParams,
   type ReplayTradeRow,
 } from '../src/index.js';
 import { apiError, fakeFetch, jsonResponse, parseUrl } from './helpers.js';
@@ -214,6 +215,22 @@ describe('historyReplayPages', () => {
     }
   });
 
+  it('never charges for the same replay cursor again after a cycle', async () => {
+    const { fn, calls } = fakeFetch(ndjsonPage([], 'b'), ndjsonPage([], 'a'), ndjsonPage([], null));
+    const pages = client(fn).historyReplayPages({
+      venue: 'kalshi',
+      outcomeId: 'OUTCOME_ID',
+      kind: 'tob',
+      since: SINCE,
+      until: UNTIL,
+      cursor: 'a',
+    });
+    await pages.next();
+    await pages.next();
+    await expect(pages.next()).rejects.toMatchObject({ code: 'CURSOR_LOOP' });
+    expect(calls).toHaveLength(2);
+  });
+
   it('aborts loudly when the server echoes the cursor just used', async () => {
     const { fn } = fakeFetch(ndjsonPage([TOB_ROW], 'cur-2'), ndjsonPage([TOB_ROW], 'cur-2'));
     const walk = async (): Promise<void> => {
@@ -300,5 +317,118 @@ describe('historyReplay errors', () => {
     // The replay path shares the funnel, so it must share the hardening: these fields are
     // enumerable and would ship the key to anyone logging the error object whole.
     expect(JSON.stringify(err)).not.toContain(KEY);
+  });
+});
+
+describe('replay boundaries', () => {
+  const base = { venue: 'test', outcomeId: 'id', since: SINCE, until: UNTIL };
+  it('rejects impossible windows and oversized cursors before fetching', async () => {
+    const { fn, calls } = fakeFetch();
+    for (const since of [
+      'NaN',
+      '2026-02-29',
+      '2026-01-01T24:00Z',
+      253402300800000,
+      new Date(-62135596800001),
+      '2026-01-09',
+      '2025-01-01',
+    ]) {
+      await expect(client(fn).historyReplay({ ...base, kind: 'tob', since })).rejects.toThrow(
+        ValidationError,
+      );
+    }
+    await expect(
+      client(fn).historyReplay({ ...base, kind: 'tob', cursor: 'x'.repeat(4097) }),
+    ).rejects.toThrow(ValidationError);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('rejects invalid rows, surplus rows, bad cursors and data after the footer', async () => {
+    for (const response of [
+      ndjsonPage([TOB_ROW], null),
+      ...[
+        { ts: 0.1 },
+        { ts: null },
+        { ts: 253402300800000 },
+        { price: null },
+        { size: '2' },
+        { tradeId: ' ' },
+      ].map((patch) => ndjsonPage([{ ...TRADE_ROW, ...patch }], null)),
+      ndjsonBody(
+        JSON.stringify(TRADE_ROW).replace('0.42', '1e999') +
+          '\n{"k":"cursor","rows":1,"next":null}',
+      ),
+      ndjsonPage([TRADE_ROW, TRADE_ROW], null),
+      ndjsonPage([], ' padded'),
+      ndjsonPage([], 'c'.repeat(4097)),
+      ndjsonBody('{"k":"cursor","rows":0,"next":null}\n{}'),
+    ]) {
+      await expect(
+        client(fakeFetch(response).fn).historyReplay({ ...base, kind: 'trades', limit: 1 }),
+      ).rejects.toMatchObject({ code: 'INVALID_RESPONSE' });
+    }
+  });
+
+  it('checks nullable book and candle numbers and the requested grain', async () => {
+    const candle = {
+      k: 'candle',
+      ts: TOB_ROW.ts,
+      resolution: '1m',
+      open: 0,
+      low: 0,
+      high: 1,
+      close: 1,
+      volume: null,
+      source: 'official',
+      sourceType: 'true-candle',
+      quality: 'ok',
+      isTrueCandle: true,
+    };
+    const sdk = client(
+      fakeFetch(
+        ndjsonPage([{ ...TOB_ROW, bidSize: false }], null),
+        ndjsonPage([candle], null),
+        ndjsonPage([{ ...candle, high: null }], null),
+        ndjsonPage([candle], null),
+      ).fn,
+    );
+    await expect(sdk.historyReplay({ ...base, kind: 'tob' })).rejects.toThrow(NetworkError);
+    await expect(sdk.historyReplay({ ...base, kind: 'candles', resolution: '1h' })).rejects.toThrow(
+      NetworkError,
+    );
+    await expect(sdk.historyReplay({ ...base, kind: 'candles', resolution: '1m' })).rejects.toThrow(
+      NetworkError,
+    );
+    await expect(
+      sdk.historyReplay({ ...base, kind: 'candles', resolution: '1m' }),
+    ).resolves.toMatchObject({ rows: [candle] });
+  });
+
+  it('pins selectors and the continuation before handing each page to the caller', async () => {
+    const { fn, calls } = fakeFetch(ndjsonPage([TOB_ROW], 'second'), ndjsonPage([TOB_ROW], null));
+    const since = new Date(SINCE);
+    const request: HistoryReplayParams<'tob'> = { ...base, kind: 'tob', limit: 1, since };
+    const pages = client(fn).historyReplayPages(request);
+    const first = await pages.next();
+    if (first.done) throw new Error('missing first page');
+    first.value.next = null;
+    request.limit = Infinity;
+    since.setTime(NaN);
+    expect((await pages.next()).done).toBe(false);
+    const { params } = parseUrl(calls[1]!.url);
+    expect(params.get('cursor')).toBe('second');
+    expect(params.get('since')).toBe(SINCE);
+    expect(params.get('limit')).toBe('1');
+  });
+
+  it('bounds a walk even when every cursor is unique', async () => {
+    let requests = 0;
+    const pages = client(async () => ndjsonPage([], String(++requests))).historyReplayPages({
+      ...base,
+      kind: 'tob',
+    });
+    for (let i = 0; i < 10000; i++) await pages.next();
+    await expect(pages.next()).rejects.toMatchObject({ code: 'INVALID_RESPONSE' });
+    expect(requests).toBe(10000);
   });
 });

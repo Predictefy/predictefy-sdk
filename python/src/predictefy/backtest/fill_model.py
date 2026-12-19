@@ -31,7 +31,16 @@ import math
 from dataclasses import dataclass, field, replace
 from typing import Literal, Mapping, Optional, Sequence
 
-from .fees import FeeEvidence, FeeModel, OrderFee, Side, fee_for_fill, fill_fee_model, order_fee_from
+from .fees import (
+    FeeEvidence,
+    FeeModel,
+    OrderFee,
+    Side,
+    fee_for_fill,
+    fill_fee_model,
+    is_finite_number,
+    order_fee_from,
+)
 
 DEFAULT_PARTICIPATION_CAP = 0.25
 DEFAULT_STALENESS_MS = 30_000
@@ -98,7 +107,7 @@ def _validate_model_shares(size: float) -> None:
     # micro-share count reads as `<= 0`, so the model reported the order `filled` while
     # handing the negative remainder straight back to the caller (Opus L4 pass 5 F2).
     # Zero stays valid — a completed order is re-evaluated with it.
-    if not math.isfinite(size) or size < 0 or size > MAX_MODEL_SHARES:
+    if not is_finite_number(size) or size < 0 or size > MAX_MODEL_SHARES:
         raise FillModelInputError()
     # Below one micro-share the grid floor is zero, so the order would sit unfillable and
     # silent for ever. Refused here rather than rounded UP to a whole micro-share, which is
@@ -112,7 +121,7 @@ def _validate_prior_fees(fees: float) -> None:
     reach the same arithmetic (`_order_fee_for` adds them straight into the order's total).
     No current caller can supply a bad one, which is exactly why it went unnoticed.
     """
-    if not math.isfinite(fees) or fees < 0:
+    if not is_finite_number(fees) or fees < 0:
         raise FillModelInputError(_PRIOR_FEES_MESSAGE)
 
 
@@ -126,8 +135,56 @@ def _validate_level_size(size: float) -> None:
     negative size is still nonsense, not depth, and still raises. Order sizes stay a
     caller contract and still raise.
     """
-    if not math.isfinite(size) or size < 0:
+    if not is_finite_number(size) or size < 0:
         raise FillModelInputError(_LEVEL_SIZE_MESSAGE)
+
+
+def _validate_price(price: float) -> None:
+    if not is_finite_number(price) or price < 0 or price > 1:
+        raise FillModelInputError("Book prices must be finite and in [0, 1]")
+
+
+def _validate_levels(levels: Sequence[BookLevel]) -> None:
+    if not isinstance(levels, Sequence) or isinstance(levels, (str, bytes)):
+        raise FillModelInputError("Expected an array of book levels")
+    for level in levels:
+        _validate_level_size(getattr(level, "size", math.nan))
+        _validate_price(getattr(level, "price", math.nan))
+
+
+def _validate_matching_input(
+    order: SimOrder,
+    book: Book,
+    venue: str,
+    now_ms: int,
+    config: Optional[FillModelConfig],
+    prior_fills: Optional[PriorFills],
+) -> None:
+    """Refuse a malformed evaluation before any skip or arithmetic can hide it."""
+    if (
+        not isinstance(order, SimOrder)
+        or not isinstance(book, Book)
+        or not isinstance(venue, str)
+        or not venue.strip()
+    ):
+        raise FillModelInputError("Expected an order, book and venue slug")
+    if not is_finite_number(order.price) or order.price <= 0 or order.price > 1:
+        raise FillModelInputError("Order limit must be finite and in (0, 1]")
+    if (
+        order.side not in ("buy", "sell")
+        or order.tif not in ("GTC", "IOC", "FOK")
+        or not isinstance(order.resting, bool)
+    ):
+        raise FillModelInputError("Invalid order side, time in force or resting flag")
+    if not is_finite_number(now_ms) or not is_finite_number(book.ts_recv):
+        raise FillModelInputError("Book and evaluation timestamps must be finite")
+    if config is not None and not isinstance(config, FillModelConfig):
+        raise FillModelInputError("Expected a fill model configuration object")
+    if prior_fills is not None:
+        if not isinstance(prior_fills, PriorFills):
+            raise FillModelInputError("Expected prior fill totals")
+        if prior_fills.evidence not in ("verified", "estimated", "unverified"):
+            raise FillModelInputError("Invalid prior fee evidence")
 
 
 def _validate_config(cfg: FillModelConfig) -> None:
@@ -138,9 +195,9 @@ def _validate_config(cfg: FillModelConfig) -> None:
     pass 5 F5).
     """
     cap = cfg.participation_cap
-    if not math.isfinite(cap) or cap <= 0 or cap > 1:
+    if not is_finite_number(cap) or cap <= 0 or cap > 1:
         raise FillModelInputError(_PARTICIPATION_CAP_MESSAGE)
-    if not math.isfinite(cfg.staleness_ms) or cfg.staleness_ms < 0:
+    if not is_finite_number(cfg.staleness_ms) or cfg.staleness_ms < 0:
         raise FillModelInputError(_STALENESS_MESSAGE)
 
 
@@ -356,6 +413,7 @@ def apply_fill_model(
     Pure: no clock, no I/O, no venue calls. The caller supplies `now_ms` and carries
     `consumed` across the orders it evaluates against the SAME book.
     """
+    _validate_matching_input(order, book, venue, now_ms, config, prior_fills)
     # Rule 4's order-level charges are measured over the order's WHOLE filled quantity,
     # so an evaluation needs what earlier books already filled.
     prior = prior_fills or NO_PRIOR_FILLS
@@ -365,10 +423,8 @@ def apply_fill_model(
     _validate_model_shares(order.remaining + prior.size)
     _validate_prior_fees(prior.fees)
     # Validate both sides and duplicate levels before any staleness or matching skip.
-    for level in book.bids:
-        _validate_level_size(level.size)
-    for level in book.asks:
-        _validate_level_size(level.size)
+    _validate_levels(book.bids)
+    _validate_levels(book.asks)
     cfg = config or FillModelConfig()
     _validate_config(cfg)
     # `_clone_ledger` validates every lot as it copies — a caller's ledger is an input too.
@@ -407,12 +463,21 @@ def _clone_ledger(
     """Copy the caller's ledger, per-side maps included, so an evaluation never mutates
     what it was handed — the caller may still be holding it."""
     copy: dict[BookSide, dict[float, float]] = {}
-    for side, levels in (ledger or {}).items():
+    if ledger is None:
+        return copy
+    if not isinstance(ledger, Mapping):
+        raise FillModelInputError("Expected a consumption map")
+    for side, levels in ledger.items():
+        if side not in ("bid", "ask"):
+            raise FillModelInputError("Invalid consumed book side")
+        if not isinstance(levels, Mapping):
+            raise FillModelInputError("Expected a consumption map")
         lots: dict[float, float] = {}
         for price, size in levels.items():
             # Validated on the way past, on BOTH sides: the side this order does not
             # read is still handed back to the next one (F5).
-            if not math.isfinite(size) or size < 0:
+            _validate_price(price)
+            if not is_finite_number(size) or size < 0:
                 raise FillModelInputError(_CONSUMED_SIZE_MESSAGE)
             lots[price] = size
         copy[side] = lots

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import traceback
+from decimal import Decimal
 from itertools import chain, repeat
 from typing import Iterable, Iterator
 
@@ -436,3 +437,38 @@ def test_http_client_passes_follow_redirects_false(monkeypatch) -> None:
     monkeypatch.setattr(http_mod.httpx, "Client", spy)
     HttpClient(base_url="https://api.test", api_key="k", transport=httpx.MockTransport(lambda r: ok([])))
     assert seen.get("follow_redirects") is False
+
+
+# Parity with the TypeScript SDK: "nan"/"inf" on the wire can silently drop a caller's bound.
+@pytest.mark.parametrize(
+    "value",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        [1.0, float("nan")],
+        (float("inf"),),
+        Decimal("NaN"),
+        Decimal("Infinity"),
+        Decimal("-Infinity"),
+        Decimal("sNaN"),
+        [Decimal("1"), Decimal("NaN")],
+        (Decimal("sNaN"),),
+    ],
+)
+@pytest.mark.parametrize("streamed", [False, True])
+def test_non_finite_query_values_fail_before_any_request(value: object, streamed: bool) -> None:
+    sent: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return ok([])
+
+    http = HttpClient(base_url="https://api.test", transport=httpx.MockTransport(handler))
+    with pytest.raises(ValidationError) as raised:
+        if streamed:
+            list(http.stream_lines("GET", "/x", query={"minPrice": value}))
+        else:
+            http.request("GET", "/x", query={"minPrice": value})
+    assert raised.value.code == "INVALID_QUERY_PARAM" and "minPrice" in raised.value.message
+    assert sent == []

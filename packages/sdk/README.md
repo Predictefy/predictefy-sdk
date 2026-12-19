@@ -42,19 +42,30 @@ balance remains unsupported because no Prediction Markets balance/cash endpoint 
 
 ## Using an LLM or building an agent?
 
-Predictefy provides an MCP server exposing **66 tools**: **56 default tools**, being **47 read, intelligence, and platform
+Install the Predictefy Agent Skill for AI coding agents (Claude Code, Codex, Cursor, and other compatible tools):
+
+```bash
+npx skills add docs.predictefy.com
+```
+
+Predictefy provides an MCP server exposing **70 tools**: **60 default tools**, being **51 read, intelligence, and platform
 tools** across **16 available prediction-market venues** (treating price gaps as indicative price
 discrepancies) plus **9 paper tools** for simulated orders, and **10 guardrailed execution tools**
 that stay off until you opt in. Connect your client in one line with
 `npx -y @predictefy/mcp` (free API key from [portal.predictefy.com/keys](https://portal.predictefy.com/keys)).
 Without tool calling, paste `https://docs.predictefy.com/llms.txt` into your LLM as an integration brief.
-To build autonomous agents with this SDK or the published agent skill, read the
-[AI agents guide](https://docs.predictefy.com/guides/agents/).
+
+Guides:
+
+- [Get real-time Polymarket data](https://docs.predictefy.com/guides/polymarket-realtime-data/)
+- [Download Polymarket and Kalshi historical data](https://docs.predictefy.com/guides/polymarket-kalshi-history/)
+- [MCP server for Polymarket and Kalshi](https://docs.predictefy.com/guides/mcp-polymarket-kalshi/)
+- [AI agents guide](https://docs.predictefy.com/guides/agents/)
 
 ## Quickstart
 
-> **Release status:** `@predictefy/sdk@1.0.0-beta.19` is published on npm. The current
-> Python SDK release is `predictefy==1.0.0b19` on PyPI.
+> **Release status:** `@predictefy/sdk@1.0.0-beta.20` is published on npm. The current
+> Python SDK release is `predictefy==1.0.0b20` on PyPI.
 
 ```ts
 import Predictefy from '@predictefy/sdk';
@@ -577,6 +588,9 @@ LocalAccount; viem is not an SDK runtime dependency. `buildSignSubmit` forwards 
 unchanged, validates the returned EIP-712 envelope, then signs locally and sends the venue's
 credential fields once with submit.
 
+The signer must return a 65-byte hex ECDSA signature. For ordinary orders the SDK checks
+that the signature recovers to the declared signing address before submission.
+
 For XO, set `owner` to the ZeroDev smart account and pass its controlling EOA as the signer.
 The SDK derives the Kernel typed data from the order and wraps the EOA signature for XO's validator.
 
@@ -973,6 +987,11 @@ page at **20,000 rows**, and every page is metered as one history read. The rout
 above**: a Free or Builder key gets `403 PLAN_REQUIRED`. A page that arrives without its closing
 cursor line was truncated in transport, and throws `NetworkError` (`INVALID_RESPONSE`) rather than
 reporting a short window as a complete one.
+
+The SDK rejects malformed rows, pages above the requested limit, and cursors longer than
+4,096 characters. A walk stops after 10,000 pages to bound memory and metered requests.
+If the last page still has a `next` cursor, requesting another page throws `INVALID_RESPONSE`.
+Pass that cursor to a new walk with the same selectors to continue.
 
 ## Paper trading
 

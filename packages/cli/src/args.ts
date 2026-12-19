@@ -136,20 +136,48 @@ export function additiveFields(
 }
 
 function jsonScalar(raw: string): unknown {
+  let parsed: unknown;
   try {
-    return JSON.parse(raw);
+    parsed = JSON.parse(raw);
   } catch {
     return raw; // a bare string such as an address or slug
   }
+  // A bare number that JSON cannot carry exactly (1e999, a 77-digit token ID) stays the
+  // literal string, like any other non-JSON value, instead of becoming null or a rounded float.
+  if (typeof parsed === 'number' && !isLosslessNumber(parsed)) return raw;
+  if (hasLossyNumber(parsed)) {
+    throw new InvalidArgumentError(LOSSY_NUMBER_HINT);
+  }
+  return parsed;
 }
 
 /** Parse a JSON argument (filter criteria, market/event arrays) with an honest message. */
 export function jsonArgument(value: string, label: string): unknown {
+  let parsed: unknown;
   try {
-    return JSON.parse(value);
+    parsed = JSON.parse(value);
   } catch {
     throw new UsageError(`${label} must be valid JSON`);
   }
+  // JSON.parse turns 1e999 into Infinity, which the request body then sends as null: a
+  // filter bound would silently vanish. Refuse instead of sending a different request.
+  if (hasLossyNumber(parsed)) throw new UsageError(`${label}: ${LOSSY_NUMBER_HINT}`);
+  return parsed;
+}
+
+const LOSSY_NUMBER_HINT =
+  'numbers must be finite and integers within +/-2^53; quote larger IDs as JSON strings';
+
+/** True for a number that survives JSON.stringify unchanged in meaning. */
+function isLosslessNumber(value: number): boolean {
+  return Number.isFinite(value) && (!Number.isInteger(value) || Number.isSafeInteger(value));
+}
+
+/** Walk parsed JSON (plain objects and arrays only) for a number that would not round-trip. */
+function hasLossyNumber(value: unknown): boolean {
+  if (typeof value === 'number') return !isLosslessNumber(value);
+  if (value === null || typeof value !== 'object') return false;
+  return Object.values(value).some(hasLossyNumber);
 }
 
 export function addPageOptions(command: Command): void {

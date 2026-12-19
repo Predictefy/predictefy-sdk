@@ -301,7 +301,10 @@ function outcomePriceChange(
 ): number | undefined {
   const o = market[outcome];
   if (!isPlainObject(o)) return undefined;
-  return typeof o[field] === 'number' ? o[field] : undefined;
+  // #12/#18: NaN fails both range comparisons, so withinRange would MATCH it, and Infinity
+  // matches every open-ended bound. A non-finite change is unknown, exactly like an absent one.
+  const change = o[field];
+  return typeof change === 'number' && Number.isFinite(change) ? change : undefined;
 }
 
 // ── in-place scans (no per-item intermediate arrays; non-string entries are skipped) ──

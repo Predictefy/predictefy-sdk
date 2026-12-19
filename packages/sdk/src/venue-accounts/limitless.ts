@@ -23,7 +23,7 @@ import type {
   LimitlessRawOrder,
   LimitlessVenueCredentials,
 } from './types.js';
-import { fetchVenueJson, resolveFetch } from './shared.js';
+import { fetchVenueJson, orderWrite, resolveFetch } from './shared.js';
 import { VenueVolumeSink, type VenueVolumeOptions } from './volume-sink.js';
 import { sdkVolumeAmount } from '../volume-observations.js';
 
@@ -184,7 +184,7 @@ function shareAtoms(amount: number): bigint {
   }
   const scaled = amount * TOKEN_ATOM;
   const rounded = Math.round(scaled);
-  if (Math.abs(scaled - rounded) > 1e-6) {
+  if (!Number.isSafeInteger(rounded) || rounded / TOKEN_ATOM !== amount) {
     throw validation('Limitless order amount must use at most 6 decimal places');
   }
   return BigInt(rounded);
@@ -197,7 +197,7 @@ function priceAtoms(price: number): bigint {
   }
   const scaled = price * TOKEN_ATOM;
   const rounded = Math.round(scaled);
-  if (Math.abs(scaled - rounded) > 1e-9) {
+  if (rounded / TOKEN_ATOM !== price) {
     throw validation('Limitless limit price must use at most 6 decimal places');
   }
   return BigInt(rounded);
@@ -253,7 +253,7 @@ function orderMessage(order: LimitlessRawOrder): Record<string, unknown> {
 /**
  * Build the exact Limitless CTF EOA order (maker == signer, signatureType 0) without signing or I/O.
  * BUY: makerAmount = USDC in (price×shares), takerAmount = shares out. SELL: the mirror. The USDC leg
- * is ceil'd to the atom so a buy never underpays and a sell never underasks (the price bound holds).
+ * rounds down for buys and up for sells so the signed ratio stays within the limit.
  */
 export function buildLimitlessOrder(args: LimitlessOrderBuildArgs): LimitlessRawOrder {
   const owner = checkedAddress(args.owner, 'trader');
@@ -274,8 +274,8 @@ export function buildLimitlessOrder(args: LimitlessOrderBuildArgs): LimitlessRaw
   }
 
   const shares = shareAtoms(args.amount);
-  const usdc = (priceAtoms(args.price) * shares + (ATOM_BIG - 1n)) / ATOM_BIG; // ceil to the atom
   const isBuy = args.side === 'buy';
+  const usdc = (priceAtoms(args.price) * shares + (isBuy ? 0n : ATOM_BIG - 1n)) / ATOM_BIG;
   return {
     salt: args.salt,
     maker: owner,
@@ -297,6 +297,15 @@ export async function signLimitlessOrder(
   privateKey: string,
   order: LimitlessRawOrder,
 ): Promise<{ orderHash: string; signature: string }> {
+  if (
+    (order.side !== 0 && order.side !== 1) ||
+    !Number.isSafeInteger(order.makerAmount) ||
+    order.makerAmount <= 0 ||
+    !Number.isSafeInteger(order.takerAmount) ||
+    order.takerAmount <= 0
+  ) {
+    throw validation('Limitless requires a valid side and positive integer amounts');
+  }
   let wallet: Wallet;
   try {
     wallet = new Wallet(normalizePrivateKey(privateKey));
@@ -384,17 +393,14 @@ export class LimitlessAccountClient {
       marketSlug: slug,
       ownerId: profile.id,
     };
-    const raw = await fetchVenueJson<LimitlessPlaceResponse>(
-      this.fetchImpl,
-      `${this.baseUrl}/orders`,
-      {
-        method: 'POST',
-        headers: this.tradingHeaders(credentials),
-        body: JSON.stringify(body),
-        // Never replay a signed order to another origin.
-        redirect: 'error',
-      },
-    );
+    const write = fetchVenueJson<LimitlessPlaceResponse>(this.fetchImpl, `${this.baseUrl}/orders`, {
+      method: 'POST',
+      headers: this.tradingHeaders(credentials),
+      body: JSON.stringify(body),
+      // Never replay a signed order to another origin.
+      redirect: 'error',
+    });
+    const raw = await orderWrite(write, `check your orders on market ${slug}`);
     const confirmed = this.confirmPlaced(raw, order, signed.signature);
     // 2026-12-02: one placed observation after the venue accepts; never changes this result.
     this.volume.placed({

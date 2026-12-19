@@ -71,6 +71,31 @@ export function guardReadToolSchemas(server: McpServer): void {
     );
 }
 
+function hasRegisterTool(
+  value: unknown,
+): value is { registerTool: (name: string, ...rest: never[]) => unknown } {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof Reflect.get(value, 'registerTool') === 'function'
+  );
+}
+
+/** 2026-12-15 (P2 #129 hosted remote): register only the tools the filter accepts. It patches
+ *  registerTool on the server instance before any tool registers, like guardReadToolSchemas, so
+ *  a rejected tool is never registered at all and no tool module is edited. */
+export function restrictToolRegistrations(
+  server: McpServer,
+  accept: (name: string) => boolean,
+): void {
+  const target: unknown = server;
+  if (!hasRegisterTool(target)) {
+    throw new TypeError('McpServer missing registerTool');
+  }
+  const register = target.registerTool.bind(server);
+  target.registerTool = (name, ...rest) => (accept(name) ? register(name, ...rest) : undefined);
+}
+
 /** Pure reads — nothing changes, so a host may call them speculatively. */
 export const READ_ONLY: ToolAnnotations = {
   readOnlyHint: true,

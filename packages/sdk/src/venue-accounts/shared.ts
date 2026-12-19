@@ -1,3 +1,4 @@
+import { DECIMAL_TEXT_RE } from '../account/normalize-shared.js';
 import { mapApiError, NetworkError, PredictefyError } from '../errors.js';
 
 export const EVM_ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
@@ -7,7 +8,8 @@ export function resolveFetch(fetchImpl: typeof fetch | undefined): typeof fetch 
 }
 
 export function finiteNumber(value: unknown): number | null {
-  if (typeof value === 'string' && value.trim() === '') return null;
+  // #12/#18: base-10 decimals only, so '0x10' or '0b1' never reads as a number.
+  if (typeof value === 'string' && !DECIMAL_TEXT_RE.test(value.trim())) return null;
   const n = typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : NaN;
   return Number.isFinite(n) ? n : null;
 }
@@ -83,6 +85,24 @@ export async function fetchVenueJson<T>(
       venueErrorMessage(body === undefined ? raw : body) ??
       `venue request failed with HTTP ${res.status}`,
   });
+}
+
+/** Await an order-create call. With no answer or a 5xx the order may be live, so the SDK must not
+ *  call a retry safe. 4xx refusals, including 429, keep their own retryability. */
+export async function orderWrite<T>(write: Promise<T>, reconcile: string): Promise<T> {
+  try {
+    return await write;
+  } catch (error) {
+    const unknown = error instanceof PredictefyError && (error.status === 0 || error.status >= 500);
+    if (unknown && error.retryable) {
+      // Kept on the same error object so its class, code and status stay unchanged for callers.
+      Object.assign(error, {
+        retryable: false,
+        message: `${error.message}. The order may have reached the venue: ${reconcile} before sending it again.`,
+      });
+    }
+    throw error;
+  }
 }
 
 const MAX_VENUE_ERROR_LENGTH = 300;

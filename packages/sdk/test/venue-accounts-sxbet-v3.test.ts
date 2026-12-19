@@ -201,6 +201,16 @@ describe('sxbet v3 order signing', () => {
     ).rejects.toBeInstanceOf(ValidationError);
   });
 
+  it.each([
+    { totalBetSize: '0' },
+    { percentageOdds: '0' },
+    { percentageOdds: '100000000000000000000' },
+  ])('refuses invalid raw order units %p', async (fields) => {
+    await expect(
+      signSxbetV3Order(PRIVATE_KEY, { ...order, ...fields }, DOMAIN),
+    ).rejects.toBeInstanceOf(ValidationError);
+  });
+
   it('refuses a negative expiry', async () => {
     await expect(
       signSxbetV3Order(PRIVATE_KEY, { ...order, expiry: -1 }, DOMAIN),
@@ -209,6 +219,61 @@ describe('sxbet v3 order signing', () => {
 });
 
 describe('sxbet v3 order placement', () => {
+  it.each<['buy' | 'sell', number, boolean, string]>([
+    ['buy', 0, true, '70000000000000000000'],
+    ['buy', 1, false, '70000000000000000000'],
+    ['sell', 0, false, '30000000000000000000'],
+    ['sell', 1, true, '30000000000000000000'],
+  ])('prices a %s of outcome %i in the signed outcome', async (side, index, direction, odds) => {
+    const { calls, client } = capture((call) => {
+      if (call.url.endsWith('/metadata/obv3')) return json(metadataV3());
+      return json({
+        status: 'success',
+        data: { orders: [{ orderId: ORDER_ID, status: 'PENDING' }] },
+      });
+    });
+    const outcomeId = `${MARKET_HASH}#${index}`;
+    for (const type of ['limit', 'market'] as const) {
+      const order = await client.createOrder({ ...LIMIT, side, type, outcomeId, price: 0.7 });
+      expect(order).toMatchObject({ side, outcomeId, price: 0.7 });
+      expect(JSON.parse(calls.at(-1)!.body!).orders[0]).toMatchObject({
+        percentageOdds: odds,
+        isMakerBettingOutcomeOne: direction,
+      });
+    }
+  });
+
+  it('rejects malformed orders and invalid sizes before fetching metadata', async () => {
+    const { calls, client } = capture(() => json(metadataV3()));
+    for (const params of [
+      null,
+      Array(2),
+      { ...LIMIT, side: 'SELL' },
+      { ...LIMIT, marketId: ' ' },
+      { ...LIMIT, outcomeId: '' },
+      ...[null, '10', NaN, Infinity, -1, 0, Number.MIN_VALUE, Number.MAX_VALUE].map((amount) => ({
+        ...LIMIT,
+        amount,
+      })),
+    ]) {
+      await expect(client.createOrder(params as SxbetCreateOrderParams)).rejects.toBeInstanceOf(
+        ValidationError,
+      );
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each([null, '0.7', NaN, Infinity, -1, 0, Number.MIN_VALUE, 1.234567890123456e-8])(
+    'rejects an invalid or unrepresentable immediate price %p before I/O',
+    async (price) => {
+      const { calls, client } = capture(() => json(metadataV3()));
+      await expect(
+        client.createOrder({ ...LIMIT, type: 'market', price: price as number }),
+      ).rejects.toBeInstanceOf(ValidationError);
+      expect(calls).toHaveLength(0);
+    },
+  );
+
   it('posts ONE order to /orders-v3 with GTC and waitForOutcome', async () => {
     const { calls, client } = capture((call) => {
       if (call.url.endsWith('/metadata/obv3')) return json(metadataV3());

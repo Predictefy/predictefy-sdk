@@ -2,17 +2,14 @@ import type { AccountFillRow, AccountOpenOrderRow, AccountPositionRow } from './
 import {
   asRecord,
   decimalField,
+  identifier,
   lowerStringField,
+  timestampField,
   recordArray,
   stringField,
 } from './normalize-shared.js';
 
 const TOKEN_SCALE = 1_000_000;
-
-function stringValue(value: unknown): string | null {
-  if (typeof value === 'string' && value.length > 0) return value;
-  return typeof value === 'number' && Number.isFinite(value) ? String(value) : null;
-}
 
 function scaledValue(value: unknown): number | null {
   const record = { value };
@@ -28,8 +25,8 @@ function marketId(raw: Record<string, unknown>): string | null {
     stringField(raw, 'slug') ??
     (market
       ? (stringField(market, 'slug') ??
-        stringValue(market.conditionId) ??
-        stringValue(market.condition_id) ??
+        identifier(market.conditionId) ??
+        identifier(market.condition_id) ??
         stringField(market, 'address'))
       : null)
   );
@@ -46,7 +43,7 @@ function outcome(raw: Record<string, unknown>): { index: 0 | 1; side: 'yes' | 'n
 function positionTokenId(raw: Record<string, unknown>, index: number): string | null {
   const market = asRecord(raw.market);
   const ids = market?.position_ids;
-  return Array.isArray(ids) ? stringValue(ids[index]) : null;
+  return Array.isArray(ids) ? identifier(ids[index]) : null;
 }
 
 function positionStatus(raw: Record<string, unknown>): AccountPositionRow['status'] {
@@ -62,8 +59,9 @@ export function normalizeLimitlessOpenOrders(
   accountId: string,
   slug: string,
 ): AccountOpenOrderRow[] {
+  if (typeof slug !== 'string' || !slug.trim()) return [];
   return recordArray(raw, 'orders').flatMap((order) => {
-    const orderId = stringValue(order.id);
+    const orderId = identifier(order.id);
     if (!orderId) return [];
     const side = lowerStringField(order, 'side');
     return [
@@ -113,7 +111,7 @@ export function normalizeLimitlessFills(raw: unknown[], accountId: string): Acco
         price: decimalField(trade, 'outcomeTokenPrice'),
         size: scaledValue(trade.outcomeTokenAmount),
         fee: null,
-        filledAt: stringField(trade, 'blockTimestamp'),
+        filledAt: timestampField(trade, 'blockTimestamp'),
         txHash: stringField(trade, 'transactionHash'),
         raw: trade,
       },

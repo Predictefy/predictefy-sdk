@@ -326,6 +326,8 @@ class Backtest:
             or size < MODEL_SHARE_STEP
             or size > MAX_MODEL_SHARES
             or not 0 < price <= 1
+            # The fill model refuses an unknown time in force, which would abort the run.
+            or tif not in ("GTC", "IOC", "FOK")
         ):
             # Refuse nonsense loudly in the run log rather than silently dropping it.
             # A non-finite size is nonsense the FEE MODEL also refuses to price, so it

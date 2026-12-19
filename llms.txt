@@ -363,6 +363,8 @@ route returns provider-native data or an unsigned artifact, and the caller signs
   Solana additionally require `toAddress` — without it LI.FI defaults the recipient to the EVM
   `fromAddress` and rejects the quote.
 - `POST /v1/bridge/session` — the Glide-backed venues, Hyperliquid and SX Bet.
+  These always deliver to `fromAddress`: a different recipient or any slippage limit on their quote
+  or session is a 400.
 
 Gas is a two-chain problem: the approval and order that follow a bridge need native gas on both the
 source and destination chains. Quote native gas to the destination chain first, then bridge the
@@ -430,7 +432,7 @@ errors (`UnauthorizedError`, `InsufficientCreditsError`, `NotSupportedError`,
 `RateLimitedError`, `PlatformUnavailableError`), and keeps execution behind an explicit
 `execBaseUrl`. The Python client (`pip install predictefy`) needs Python 3.10+. Its REST client is synchronous,
 `AsyncPredictefyStream` adds async WebSocket streams, and it has three runtime dependencies (`httpx`, `websockets`, `orjson`),
-with snake_case method names (`client.polymarket.fetch_markets(…)`). The MCP server (`npx -y @predictefy/mcp`) exposes 56 tools by default: 47 read/intelligence/platform tools plus 9 paper tools for simulated orders. The 10 execution/collateral tools are off by default; set `MCP_ENABLE_TRADE=true` or `1` to enable them (66 tools in total). Unset or `MCP_ENABLE_TRADE=false` disables those tools. No tool both builds and submits an order.
+with snake_case method names (`client.polymarket.fetch_markets(…)`). The MCP server (`npx -y @predictefy/mcp`) exposes 60 tools by default: 51 read/intelligence/platform tools plus 9 paper tools for simulated orders. The 10 execution/collateral tools are off by default; set `MCP_ENABLE_TRADE=true` or `1` to enable them (70 tools in total). Unset or `MCP_ENABLE_TRADE=false` disables those tools. No tool both builds and submits an order.
 
 The REST API needs none of these packages — the HTTP endpoints work with only an API key.
 
@@ -458,7 +460,7 @@ Predictefy's contract is capability-honest. Preserve that when you summarize:
 - [API reference](https://docs.predictefy.com/api/): the complete endpoint contract, generated from the OpenAPI spec.
 - [TypeScript SDK](https://docs.predictefy.com/guides/sdk/): typed client surface and error classes.
 - [Python SDK](https://docs.predictefy.com/guides/python-sdk/): synchronous client and CLI.
-- [MCP server](https://docs.predictefy.com/guides/mcp/): the 56 default tools (47 read/intelligence/platform plus 9 paper tools), 10 execution/collateral tools (66 tools in total), and their guardrails.
+- [MCP server](https://docs.predictefy.com/guides/mcp/): the 60 default tools (51 read/intelligence/platform plus 9 paper tools), 10 execution/collateral tools (70 tools in total), and their guardrails.
 - [Trading & execution](https://docs.predictefy.com/guides/trading/): signing flow, per-venue status, spend caps.
 - [Accounts & funding](https://docs.predictefy.com/guides/accounts/): account reads, credential boundary, bridge helpers.
 - [Historical data](https://docs.predictefy.com/guides/history/): OHLCV parameters, candle provenance, coverage depth.
@@ -472,6 +474,9 @@ Predictefy's contract is capability-honest. Preserve that when you summarize:
 - [Pricing, credits & billing](https://docs.predictefy.com/guides/credits/): plans, action costs, overage.
 - [Architecture and normalization](https://docs.predictefy.com/guides/architecture/): unified schema, matching, history, metering, errors.
 - [Compare integration options](https://docs.predictefy.com/guides/comparison/): Predictefy, client-side wrappers and direct venue APIs.
+- [Get real-time Polymarket data](https://docs.predictefy.com/guides/polymarket-realtime-data/): Polymarket WebSocket books, `data.timestamp` vs `ts`, confirmed trades (`wallet: null`), and Pro+ mempool pending fills.
+- [Download Polymarket and Kalshi history](https://docs.predictefy.com/guides/polymarket-kalshi-history/): OHLCV candles, recorded order-book events, NDJSON replay, and plan windows.
+- [MCP server for Polymarket and Kalshi](https://docs.predictefy.com/guides/mcp-polymarket-kalshi/): `@predictefy/mcp` setup, `--read-only` / `MCP_READ_ONLY=true`, and `npx skills add docs.predictefy.com`.
 
 ## Optional
 

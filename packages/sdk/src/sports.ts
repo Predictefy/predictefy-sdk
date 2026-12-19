@@ -78,6 +78,8 @@ export interface SportsCell {
   asOf: string | null;
   stale: boolean;
   source: 'live' | 'catalog';
+  /** The venue's parent event slug. Set only for the venues the repo projects it for, and omitted when unknown. */
+  eventSlug?: string | null;
   /** 2026-11-01: the cell's sport and venue claim. */
   launchStatus: SportsLaunchStatus;
 }

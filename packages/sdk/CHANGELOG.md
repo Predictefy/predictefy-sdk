@@ -5,6 +5,35 @@ Changes and Deprecations first, with a sunset date when one is set, or says None
 
 ## Unreleased
 
+## 1.0.0-beta.20 (2026-12-19)
+
+Released in lockstep with `@predictefy/cli`, `@predictefy/mcp` and `predictefy` 1.0.0b20.
+
+### Breaking Changes
+
+None.
+
+### Deprecations
+
+None.
+
+### Added
+
+- README documents agent skill installation with `npx skills add docs.predictefy.com` and links the
+  three new guides: real-time Polymarket data, Polymarket and Kalshi history, and the MCP server
+  for Polymarket and Kalshi.
+
+### Fixed
+
+- A request body holding `NaN`, `Infinity` or an invalid `Date` now fails with `ValidationError`
+  code `INVALID_BODY_PARAM` before anything is sent. Before, it was sent as `null`, which could
+  silently drop a price, size or bound.
+- `serveConditional` now rejects a `pollMs` or `maxPages` it cannot honour with
+  `INVALID_POLL_OPTION`. Before, a `NaN` or zero `pollMs` polled without pause, and a `NaN` or
+  zero `maxPages` never polled, so no trigger fired.
+- `historyReplay` pages over 64 MiB and Polymarket bridge withdrawal responses over 256 KiB now
+  fail with `NetworkError` code `RESPONSE_TOO_LARGE` instead of being buffered without limit.
+
 ## 1.0.0-beta.19 (2026-12-16)
 
 Released in lockstep with `@predictefy/cli`, `@predictefy/mcp` and `predictefy` 1.0.0b19.

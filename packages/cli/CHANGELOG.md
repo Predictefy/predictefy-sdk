@@ -5,6 +5,39 @@ Changes and Deprecations first, with a sunset date when one is set, or says None
 
 ## Unreleased
 
+## 1.0.0-beta.20 (2026-12-19)
+
+Requires `@predictefy/sdk` 1.0.0-beta.20.
+
+### Breaking Changes
+
+- `PREDICTEFY_HOME` must be an absolute path. A relative value (or a blank home directory) is now
+  a usage error instead of a config read from the current directory.
+- `PREDICTEFY_EXEC_BASE_URL` must be an `https://` URL (`http://` only on loopback) without
+  credentials, query, or fragment. Other values are a usage error before any request.
+
+### Deprecations
+
+None.
+
+### Changed
+
+- README documents agent skill installation with `npx skills add docs.predictefy.com` and links the
+  three new guides: real-time Polymarket data, Polymarket and Kalshi history, and the MCP server
+  for Polymarket and Kalshi.
+
+### Fixed
+
+- `--field` keeps a bare `1e999` or an integer above 2^53 as its literal string, and rejects such a
+  number nested in an object or array, instead of sending `null` or a rounded value.
+- JSON arguments (`markets filter`, `events filter`, `--ask-levels`) reject non-finite numbers and
+  integers above 2^53 instead of sending them as `null` or rounded values.
+- `[trading] enabled` stays off when the key or the `[trading]` table repeats, or when an `enabled`
+  line is not a plain boolean.
+- `config show` redacts every `api_key` assignment, including quoted key names, multi-line strings,
+  and lines with trailing text.
+- `skill install` refuses a relative home directory instead of writing into the current directory.
+
 ## 1.0.0-beta.19 (2026-12-16)
 
 Requires `@predictefy/sdk` 1.0.0-beta.19.

@@ -1,6 +1,6 @@
 {
   "name": "@predictefy/mcp",
-  "version": "1.0.0-beta.19",
+  "version": "1.0.0-beta.20",
   "description": "Predictefy's MCP server for prediction market data: markets, order books and prices from 15+ venues, including Polymarket and Kalshi. Live trading is off by default.",
   "mcpName": "com.predictefy/prediction-markets",
   "keywords": [

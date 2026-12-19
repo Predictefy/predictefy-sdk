@@ -3581,7 +3581,7 @@ export interface WatchArbitrageOptions extends WatchStreamOptions, WatchArbitrag
     maxRetries?: number;
     initialBackoffMs?: number;
     maxBackoffMs?: number;
-    /** Maximum silence after socket open or the last received frame. */
+    /** Maximum wait after socket open, a new snapshot or delta part, or an applied update. */
     heartbeatTimeoutMs?: number;
   };
   /** Subscription-content freshness policy, independent of reconnect heartbeat. */

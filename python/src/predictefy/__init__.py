@@ -395,13 +395,16 @@ from .stream import AsyncPredictefyStream, StreamTransport, StreamTransportClose
 # 2026-12-15 (#118 Stage 2): opt-in order signer behind PREDICTEFY_RUST_SIGNER_MODE (default off).
 # Separate from ExecClient, which stays pre-signed-artifacts-only.
 from .native_signer import (
+    KalshiPythonSigner,
     NativeSignerError,
     NativeSignerMetrics,
+    SignedKalshiHeadersResult,
     SignedOrderResult,
     encode_packed_order_record,
     load_native_signer_module,
     parse_rust_signer_mode,
     polymarket_order_to_packed_record_input,
+    sign_kalshi_request,
     sign_packed_order,
     sign_polymarket_order,
 )
@@ -785,13 +788,16 @@ __all__ = [
     "StreamTransport",
     "StreamTransportClosed",
     "StreamWatch",
+    "KalshiPythonSigner",
     "NativeSignerError",
     "NativeSignerMetrics",
+    "SignedKalshiHeadersResult",
     "SignedOrderResult",
     "encode_packed_order_record",
     "load_native_signer_module",
     "parse_rust_signer_mode",
     "polymarket_order_to_packed_record_input",
+    "sign_kalshi_request",
     "sign_packed_order",
     "sign_polymarket_order",
 ]

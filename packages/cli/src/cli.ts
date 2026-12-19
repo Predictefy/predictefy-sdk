@@ -24,7 +24,14 @@ import {
   type TraderWindow,
   type WebhookDelivery,
 } from '@predictefy/sdk';
-import { configPath, initConfig, loadApiKey, loadTradingEnabled, showConfig } from './config.js';
+import {
+  configPath,
+  execBaseUrl,
+  initConfig,
+  loadApiKey,
+  loadTradingEnabled,
+  showConfig,
+} from './config.js';
 import { formatHuman, formatTable } from './output.js';
 import { EnvelopeCapture, type CapturedResponse } from './runtime.js';
 import { installSkill, type SkillInstallOptions } from './skill.js';
@@ -221,7 +228,8 @@ export async function runCli(argv: string[], dependencies: CliDependencies = {})
   const client = lazy(async () =>
     makeClient({
       apiKey: (await key()) ?? '',
-      execBaseUrl: env.PREDICTEFY_EXEC_BASE_URL?.trim() || undefined,
+      // Validated before the SDK exists: this origin receives the API key and signed orders.
+      execBaseUrl: execBaseUrl(env),
       fetch: capture.fetch,
       userAgent,
       ...(dependencies.webSocket ? { webSocket: dependencies.webSocket } : {}),

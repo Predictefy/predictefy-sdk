@@ -68,12 +68,7 @@ class SportsSelectionRef(TypedDict):
     team: Optional[SportsTeamRef]
 
 
-class SportsCell(TypedDict):
-    """A venue quote; catalog and stale cells never win best.
-
-    ``feeUnknown`` always has ``net: null``; ``asOf`` is the quote clock.
-    """
-
+class _RequiredSportsCell(TypedDict):
     venue: str
     marketId: str
     outcomeId: str
@@ -89,6 +84,16 @@ class SportsCell(TypedDict):
     source: Literal["live", "catalog"]
     # 2026-11-01 (card 585, ruling 18:31:25Z): the cell's sport and venue claim.
     launchStatus: SportsLaunchStatus
+
+
+class SportsCell(_RequiredSportsCell, total=False):
+    """A venue quote; catalog and stale cells never win best.
+
+    ``feeUnknown`` always has ``net: null``; ``asOf`` is the quote clock.
+    """
+
+    # WHY (2026-12-16, #2607): total=False keeps eventSlug NotRequired on Python 3.10 too.
+    eventSlug: Optional[str]
 
 
 class SportsSelectionRow(TypedDict):

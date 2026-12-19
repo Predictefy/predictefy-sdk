@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Predictefy Unified Data and Execution API",
-    "version": "1.0.0-beta.19",
+    "version": "1.0.0-beta.20",
     "description": "Read prediction-market data at `https://data.predictefy.com`. Set `{exchange}` to a venue ID such as `polymarket`. A venue is the exchange that lists the market. The API covers all 16 public venues plus `router` for operations that combine venues. Send your Predictefy API key in the `Authorization: Bearer` header.\nSend trading requests to `https://exec.predictefy.com` with a key that has `trade` permission. Check [venue coverage](/reference/venues/) for data and `GET /v1/exec/venues` for trading.\n`asOf` tells you when data was observed. `provenance` tells you where it came from. Market responses include freshness timestamps (`asOf`), data source labels (`provenance`), and venue capabilities (`capabilities`). The event schemas declare optional `asOf` and `provenance`. The order-book schemas declare optional `asOf`, `provenance`, and `sourceMetadata`. `null` means the venue or system affirmatively knows an applicable value is absent. Field omission means the field is not applicable to that venue or record class.\nFor live updates over WebSocket, see the [WebSocket API reference](/reference/streaming/)."
   },
   "servers": [
@@ -13735,7 +13735,7 @@
           "Funding & Bridges"
         ],
         "summary": "Get a bridge quote",
-        "description": "Get a quote for moving funds across networks. Set `toVenue` for a venue destination, or send both `toChain` and `toToken` for a custom destination. Use one form per request. Add `toAddress` for destinations such as Solana that use a different address format.\nGlide quotes USDC transfers to SX Bet on SX and to Hyperliquid on Hypercore. Custom destinations use LI.FI. For a network's own gas token, use the all-zero token address. Venues funded with fiat currency do not accept bridge quotes.\nThe `data` object comes from the quote provider and may include a transaction for your wallet to review and sign. No available route returns `422 BRIDGE_NO_ROUTE`. A service outage returns 503.",
+        "description": "Get a quote for moving funds across networks. Set `toVenue` for a venue destination, or send both `toChain` and `toToken` for a custom destination. Use one form per request. Add `toAddress` for destinations such as Solana that use a different address format.\nGlide quotes USDC transfers to SX Bet on SX and to Hyperliquid on Hypercore. Custom destinations use LI.FI. For a network's own gas token, use the all-zero token address. Venues funded with fiat currency do not accept bridge quotes.\nThe `data` object comes from the quote provider and may include a transaction for your wallet to review and sign. No available route returns `422 BRIDGE_NO_ROUTE`. A service outage returns 503.\nGlide always delivers to `fromAddress` and takes no price limit. For SX Bet and Hyperliquid, a different recipient (`toAddress`, `recipient`) or any slippage or price-change limit returns `400 VALIDATION_ERROR`. LI.FI quotes take the recipient as `toAddress` and the limit as `slippage`. Any parameter not listed here, or sent more than once, returns 400, except a recipient spelling that matches the effective recipient. `fromAmount` must be greater than zero.",
         "parameters": [
           {
             "name": "fromChain",
@@ -13816,7 +13816,7 @@
             "schema": {
               "type": "string"
             },
-            "description": "Largest price change you will accept, expressed as a fraction. For example, 0.005 allows 0.5%."
+            "description": "LI.FI routes only. Largest price change you will accept, as a fraction from 0 to 1. For example, 0.005 allows 0.5%. Glide routes (SX Bet, Hyperliquid) reject it."
           }
         ],
         "responses": {
@@ -13910,7 +13910,7 @@
           "Funding & Bridges"
         ],
         "summary": "Create a Glide bridge session",
-        "description": "Create a session using a payment option from a Glide quote. The response includes the session ID, expiration, amounts, fees, and instructions for paying from your wallet.\nWhen `paymentAction` is `signAndSendTransaction`, review, sign, and broadcast `unsignedTransaction`. Use `signTypedData` when the response directs you to pay using a signature. Report the payment transaction hash, then check the session for progress. For Hyperliquid, funds arrive in the spot balance, and supported outcome markets spend directly from that spot balance.",
+        "description": "Create a session using a payment option from a Glide quote. The response includes the session ID, expiration, amounts, fees, and instructions for paying from your wallet.\nWhen `paymentAction` is `signAndSendTransaction`, review, sign, and broadcast `unsignedTransaction`. Use `signTypedData` when the response directs you to pay using a signature. Report the payment transaction hash, then check the session for progress. For Hyperliquid, funds arrive in the spot balance, and supported outcome markets spend directly from that spot balance.\nFunds are always delivered to `fromAddress`, and Glide takes no price limit. A different recipient, a `transfer` object, or any slippage or price-change limit returns `400 VALIDATION_ERROR`. So does any query parameter, repeated value, or unknown body field.",
         "requestBody": {
           "required": true,
           "content": {
@@ -16427,7 +16427,7 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden",
-            "description": "SCOPE_MISSING: API key lacks the route's required scope (RBAC v1)"
+            "description": "SCOPE_MISSING: API key lacks the route's required scope (RBAC v1). ORG_KEY_NOT_ALLOWED: organization keys cannot use billing routes."
           },
           "404": {
             "$ref": "#/components/responses/NotFound",
@@ -16569,7 +16569,7 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden",
-            "description": "SCOPE_MISSING: API key lacks the route's required scope (RBAC v1). EDGE_AUTH_REQUIRED: trialCampaign was set without the server credential."
+            "description": "SCOPE_MISSING: API key lacks the route's required scope (RBAC v1). EDGE_AUTH_REQUIRED: trialCampaign was set without the server credential. ORG_KEY_NOT_ALLOWED: organization keys cannot use billing routes."
           },
           "404": {
             "$ref": "#/components/responses/BillingPlanNotFound",
@@ -16662,7 +16662,7 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden",
-            "description": "SCOPE_MISSING"
+            "description": "SCOPE_MISSING. ORG_KEY_NOT_ALLOWED: organization keys cannot use billing routes."
           },
           "409": {
             "$ref": "#/components/responses/BillingCustomerRequired",
@@ -25359,6 +25359,18 @@
           "default": 0
         }
       },
+      "HistoryDownloadsOffset": {
+        "name": "offset",
+        "in": "query",
+        "required": false,
+        "description": "Rows to skip (0 to 100000).",
+        "schema": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000,
+          "default": 0
+        }
+      },
       "PmScannerFixtureId": {
         "name": "fixtureId",
         "in": "query",
@@ -28693,6 +28705,13 @@
           },
           "marketId": {
             "type": "string"
+          },
+          "eventSlug": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Venue parent event slug when projected for the venue; omitted when unknown."
           },
           "outcomeId": {
             "type": "string"
@@ -41188,6 +41207,7 @@
               "PACK_NOT_FOUND",
               "BILLING_UNAVAILABLE",
               "BILLING_CUSTOMER_REQUIRED",
+              "ORG_KEY_NOT_ALLOWED",
               "PLAN_NOT_FOUND",
               "SUBSCRIPTION_EXISTS",
               "GUEST_CHECKOUT_NOT_FOUND",
@@ -45661,6 +45681,150 @@
           "rows": {
             "type": "integer",
             "description": "Row lines in this page, excluding this line."
+          }
+        }
+      },
+      "HistoryDownloadCatalogEntry": {
+        "type": "object",
+        "required": [
+          "dataset",
+          "venue",
+          "date",
+          "filename",
+          "bytes",
+          "rowCount",
+          "sha256",
+          "exportedAt"
+        ],
+        "properties": {
+          "dataset": {
+            "type": "string",
+            "enum": [
+              "trades",
+              "candles",
+              "tob",
+              "points"
+            ]
+          },
+          "venue": {
+            "type": "string"
+          },
+          "date": {
+            "type": "string",
+            "format": "date"
+          },
+          "filename": {
+            "type": "string"
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "rowCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "exportedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "HistoryDownloadsListResponse": {
+        "type": "object",
+        "required": [
+          "bucket",
+          "total",
+          "limit",
+          "offset",
+          "items"
+        ],
+        "properties": {
+          "bucket": {
+            "type": "string"
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 500
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100000
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HistoryDownloadCatalogEntry"
+            }
+          }
+        }
+      },
+      "HistoryDownloadSignedResponse": {
+        "type": "object",
+        "required": [
+          "dataset",
+          "venue",
+          "date",
+          "filename",
+          "bytes",
+          "rowCount",
+          "sha256",
+          "expiresAt",
+          "expiresInSeconds",
+          "downloadUrl"
+        ],
+        "properties": {
+          "dataset": {
+            "type": "string",
+            "enum": [
+              "trades",
+              "candles",
+              "tob",
+              "points"
+            ]
+          },
+          "venue": {
+            "type": "string"
+          },
+          "date": {
+            "type": "string",
+            "format": "date"
+          },
+          "filename": {
+            "type": "string"
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "rowCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expiresInSeconds": {
+            "type": "integer",
+            "minimum": 60,
+            "maximum": 3600
+          },
+          "downloadUrl": {
+            "type": "string",
+            "format": "uri"
           }
         }
       },

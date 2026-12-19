@@ -163,6 +163,27 @@ describe('SX Bet venue-direct trading', () => {
     else process.env.SXBET_API_VERSION = originalSxbetApiVersion;
   });
 
+  it.each([{ side: null }, { type: 'MARKET' }])(
+    'rejects ambiguous order direction or duration (%j)',
+    async (override) => {
+      const { calls, client } = capture(successHandler);
+      await expect(
+        client.createOrder({ ...LIMIT, ...override } as SxbetCreateOrderParams),
+      ).rejects.toMatchObject({ code: 'BAD_REQUEST' });
+      expect(calls).toHaveLength(0);
+    },
+  );
+
+  it('signs a sell limit as a complementary bid on the opposite outcome', async () => {
+    const { calls, client } = capture(successHandler);
+    const order = await client.createOrder({ ...LIMIT, side: 'sell', price: 0.7 });
+    expect(signedOrder(calls[1]!)).toMatchObject({
+      isMakerBettingOutcomeOne: false,
+      percentageOdds: '30000000000000000000',
+    });
+    expect(order).toMatchObject({ side: 'sell', outcomeId: LIMIT.outcomeId, price: 0.7 });
+  });
+
   it('posts maker limits with metadata values, fixed expiry, hash verification, and one cached GET', async () => {
     const { calls, client } = capture(successHandler, { apiKey: 'heartbeat-only-key' });
 
@@ -387,6 +408,28 @@ describe('SX Bet venue-direct trading', () => {
       takerSig: expect.stringMatching(/^0x[0-9a-f]{130}$/i),
     });
     expect(fill.headers.get('x-api-key')).toBeNull();
+  });
+
+  it('preserves the sell price while signing complementary V2 taker odds', async () => {
+    const { calls, client } = capture((call) =>
+      call.url.endsWith('/metadata')
+        ? json(metadata())
+        : json({
+            status: 'success',
+            data: {
+              fillHash: FILL_HASH,
+              isPartialFill: false,
+              totalFilled: '1000000',
+              averageOdds: '30000000000000000000',
+            },
+          }),
+    );
+    const order = await client.createOrder({ ...MARKET, side: 'sell', price: 0.7 });
+    expect(JSON.parse(calls[1]!.body!)).toMatchObject({
+      isTakerBettingOutcomeOne: false,
+      desiredOdds: '30000000000000000000',
+    });
+    expect(order.price).toBe(0.7);
   });
 
   it("maps the caller's 0.79 taker floor exactly to desiredOdds", async () => {

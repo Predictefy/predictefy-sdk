@@ -69,6 +69,26 @@ describe('Limitless fixed order vectors', () => {
     expect(LIMITLESS_V3_SIMPLE_EXCHANGE).toBe(EXCHANGE);
   });
 
+  it('rounds fractional collateral atoms within both limits and rejects zero bids', async () => {
+    const args = {
+      owner: OWNER,
+      tokenId: TOKEN_YES,
+      amount: 1.000001,
+      price: 0.57,
+      feeRateBps: 100,
+      salt: SALT,
+      expiration: 0,
+    };
+    const buy = buildLimitlessOrder({ ...args, side: 'buy' });
+    expect(buy.makerAmount).toBe(570000);
+    expect(buildLimitlessOrder({ ...args, side: 'sell' }).takerAmount).toBe(570001);
+    expect(() => buildLimitlessOrder({ ...args, side: 'buy', amount: 0.000001 })).toThrow();
+    expect(() =>
+      buildLimitlessOrder({ ...args, side: 'buy', price: 0.5699999999999998 }),
+    ).toThrow();
+    await expect(signLimitlessOrder(PRIVATE_KEY, { ...buy, makerAmount: 0 })).rejects.toThrow();
+  });
+
   it('mirrors the sell leg so the limit price bound holds in both directions', () => {
     const sell = buildLimitlessOrder({
       owner: OWNER,

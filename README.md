@@ -155,6 +155,14 @@ predictefy venues
 
 ### AI Agents & MCP Server (`@predictefy/mcp`)
 
+Install the Predictefy skill for your agent with `npx skills add docs.predictefy.com`.
+
+Guides:
+
+- [Get real-time Polymarket data](https://docs.predictefy.com/guides/polymarket-realtime-data/)
+- [Download Polymarket and Kalshi history](https://docs.predictefy.com/guides/polymarket-kalshi-history/)
+- [MCP server for Polymarket and Kalshi](https://docs.predictefy.com/guides/mcp-polymarket-kalshi/)
+
 Predictefy ships an official, guardrailed Model Context Protocol (MCP) server with **56 default tools** (47 read, intelligence, cross-venue matching, and scanner tools across all 16 venues + 9 paper-trading simulation tools). Live execution tools (**+10 tools**, 66 total) stay disabled unless `MCP_ENABLE_TRADE=true` is explicitly enabled.
 
 **Claude Code one-liner:**

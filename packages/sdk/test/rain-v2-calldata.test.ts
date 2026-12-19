@@ -55,6 +55,31 @@ function limitOrder(side: 'buy' | 'sell', postOnly?: boolean) {
 }
 
 describe('Rain limit calldata matches the verified V2 interface', () => {
+  it.each([{ side: null }, { type: 'MARKET' }])(
+    'rejects an ambiguous order before encoding (%j)',
+    (override) => {
+      expect(() =>
+        buildRainOrderTransaction({
+          ...limitOrder('buy'),
+          ...override,
+        } as Parameters<typeof buildRainOrderTransaction>[0]),
+      ).toThrow(ValidationError);
+    },
+  );
+
+  it('rejects a positive sell price that would encode as zero', () => {
+    expect(() =>
+      buildRainOrderTransaction({ ...limitOrder('sell'), price: Number.MIN_VALUE }),
+    ).toThrow(ValidationError);
+  });
+
+  it.each([Number.MIN_VALUE, 1.234567890123456e-8])(
+    'rejects sub-atom price precision %p',
+    (price) => {
+      expect(() => buildRainOrderTransaction({ ...limitOrder('sell'), price })).toThrow();
+    },
+  );
+
   it('encodes placeBuyOrder with optionSide and postOnly', () => {
     const data = buildRainOrderTransaction(limitOrder('buy')).data;
 
@@ -166,6 +191,12 @@ describe('Rain cancel calldata matches the verified V2 interface', () => {
     expect([...decoded.optionSide]).toEqual([1n]);
     expect([...decoded.price]).toEqual([420_000_000_000_000_000n]);
     expect([...decoded.orderID]).toEqual([99n]);
+  });
+
+  it('never converts a missing cancellation side into a sell cancellation', () => {
+    expect(() => buildRainCancelTransaction({ ...cancelRef, side: undefined as never })).toThrow(
+      ValidationError,
+    );
   });
 
   it('routes a sell cancel to cancelSellOrders', () => {

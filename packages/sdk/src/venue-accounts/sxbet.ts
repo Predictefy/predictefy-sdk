@@ -3,6 +3,7 @@ import { NetworkError, NotSupportedError, PredictefyError, ValidationError } fro
 import {
   SXBET_DEPRECATED_EXPIRY,
   SXBET_MAINNET_CHAIN_ID,
+  SXBET_ODDS_SCALE,
   SXBET_TESTNET_CHAIN_ID,
   checkOddsLadderValid,
   generateSxbetCancelSalt,
@@ -44,6 +45,7 @@ import {
 import { sxbetSdkConfig, type SxbetApiVersion, type SxbetSdkConfig } from './sxbet-version.js';
 import type { SxbetCreateOrderParams, SxbetOrder, SxbetVenueCredentials } from './types.js';
 import { EVM_ADDRESS_RE, fetchVenueJson, resolveFetch } from './shared.js';
+import { plainDecimal } from './lossless-decimal.js';
 import { VenueVolumeSink, type VenueVolumeOptions } from './volume-sink.js';
 import { sdkVolumeAmount } from '../volume-observations.js';
 
@@ -403,18 +405,12 @@ function invalidResponse(message: string): NetworkError {
   });
 }
 
-function decimalString(value: number): string {
-  const text = String(value);
-  if (!/[eE]/.test(text)) return text;
-  return value.toFixed(20).replace(/0+$/, '').replace(/\.$/, '');
-}
-
 function amountUnits(amount: number): bigint {
   if (!Number.isFinite(amount) || amount <= 0) {
     throw validation('SX Bet order amount must be greater than 0');
   }
   try {
-    const units = parseUnits(decimalString(amount), BASE_TOKEN_DECIMALS);
+    const units = parseUnits(plainDecimal(amount), BASE_TOKEN_DECIMALS);
     if (units <= 0n) throw validation("SX Bet order amount is below the token's minimum unit");
     return units;
   } catch (error) {
@@ -428,7 +424,7 @@ function probabilityUnits(price: number): bigint {
     throw validation('SX Bet price must be between 0 and 1 exclusive');
   }
   try {
-    return parseUnits(decimalString(price), 20);
+    return parseUnits(plainDecimal(price), 20);
   } catch {
     throw validation('SX Bet price has more than 20 decimal places');
   }
@@ -603,9 +599,20 @@ export class SxbetAccountClient {
       if (markets.size > MAX_MAKER_MARKETS) throw venueError('TOO_MANY_DIFFERENT_MARKETS');
       throw validation('SX Bet createOrder accepts exactly one order');
     }
+    if (!params || typeof params.marketId !== 'string' || typeof params.outcomeId !== 'string') {
+      throw validation('SX Bet requires a valid marketId and outcomeId');
+    }
+    if (params.side !== 'buy' && params.side !== 'sell') {
+      throw validation('SX Bet order side must be buy or sell');
+    }
+    if (params.type !== 'market' && params.type !== 'limit') {
+      throw validation('SX Bet order type must be market or limit');
+    }
     const market = parseMarket(params);
     const amount = amountUnits(params.amount);
-    const price = probabilityUnits(params.price);
+    const requested = probabilityUnits(params.price);
+    // A sell bets on the opposite outcome. Complement in atoms to preserve the exact limit.
+    const price = params.side === 'sell' ? SXBET_ODDS_SCALE - requested : requested;
     this.requireWallet();
     if (this.config.version === 'v3') {
       // V3 collapses maker-post and taker-fill into one endpoint; timeInForce decides.
@@ -1397,7 +1404,7 @@ export class SxbetAccountClient {
       outcomeId: params.outcomeId,
       side: params.side,
       type: 'market',
-      price: Number(formatUnits(desiredOdds, 20)),
+      price: params.price,
       amount: params.amount,
       // Match acceptance is not on-chain finality, so normalized filled stays zero.
       status: 'pending',

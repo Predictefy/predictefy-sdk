@@ -8,6 +8,7 @@ import {
   centsField,
   decimalField,
   lowerStringField,
+  timestampField,
   recordArray,
   stringField,
 } from './normalize-shared.js';
@@ -80,7 +81,7 @@ function normalizeMarketPosition(
     unrealizedPnl: null,
     realizedPnl: realizedPnl(raw),
     status: 'unknown',
-    asOf: stringField(raw, 'last_updated_ts'),
+    asOf: timestampField(raw, 'last_updated_ts'),
     raw,
   };
 }
@@ -149,8 +150,8 @@ export function normalizeKalshiOpenOrders(
         filledSize: decimalField(order, 'fill_count_fp'),
         remainingSize: decimalField(order, 'remaining_count_fp'),
         status: nativeStatus ?? 'unknown',
-        createdAt: stringField(order, 'created_time'),
-        updatedAt: stringField(order, 'last_update_time'),
+        createdAt: timestampField(order, 'created_time'),
+        updatedAt: timestampField(order, 'last_update_time'),
         raw: order,
       },
     ];
@@ -179,7 +180,7 @@ export function normalizeKalshiFills(
         size: decimalField(fill, 'count_fp'),
         // The rendered scrape names fee_cost but does not pin its monetary unit.
         fee: null,
-        filledAt: stringField(fill, 'created_time'),
+        filledAt: timestampField(fill, 'created_time'),
         txHash: null,
         raw: fill,
       },

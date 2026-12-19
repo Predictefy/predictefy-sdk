@@ -7,6 +7,7 @@ import {
   UnauthorizedError,
   ValidationError,
 } from '../errors.js';
+import { INTENT_DECIMAL_SCALE, parseIntentDecimal } from './lossless-decimal.js';
 import { resolveFetch } from './shared.js';
 import { VenueVolumeSink, type VenueVolumeOptions } from './volume-sink.js';
 import { sdkVolumeAmount } from '../volume-observations.js';
@@ -87,12 +88,23 @@ function validation(message: string): ValidationError {
 }
 
 function orderPrice(params: SmarketsCreateOrderParams): number {
+  if (params.side !== 'buy' && params.side !== 'sell') {
+    throw validation('Smarkets order side must be buy or sell');
+  }
+  if (params.type !== 'market' && params.type !== 'limit') {
+    throw validation('Smarkets order type must be market or limit');
+  }
   if (params.type === 'market') {
     return params.side === 'buy' ? MARKET_BUY_PRICE : MARKET_SELL_PRICE;
   }
   if (params.price === undefined) throw validation('Smarkets limit orders require a price');
-  const price = toVenueUnits(params.price);
-  if (!Number.isInteger(price) || price < 1 || price >= UNIT_SCALE) {
+  const price = Number.isFinite(params.price) ? toVenueUnits(params.price) : Number.NaN;
+  if (
+    !Number.isInteger(price) ||
+    price < 1 ||
+    price >= UNIT_SCALE ||
+    fromVenueUnits(price) !== params.price
+  ) {
     throw validation('Smarkets limit order price must be between 0.0001 and 0.9999');
   }
   return price;
@@ -113,7 +125,14 @@ function riskToQuantity(
   const riskFactor = sideRiskFactor(side, price);
   // Buy uses d=price and sell uses d=10,000-price. Because q=floor(amount*1e8/d),
   // q <= amount*1e8/d; multiplying by positive d/1e8 proves both realized risks <= amount.
-  return Math.floor((amount * QUANTITY_RISK_SCALE) / riskFactor);
+  const units = parseIntentDecimal(amount)?.units;
+  if (!units) throw validation('Smarkets risk amount cannot be represented exactly');
+  const quantity = Number(
+    (units * BigInt(QUANTITY_RISK_SCALE)) / (INTENT_DECIMAL_SCALE * BigInt(riskFactor)),
+  );
+  if (!Number.isSafeInteger(quantity))
+    throw validation('Smarkets order quantity exceeds safe integer range');
+  return quantity;
 }
 
 function quantityToRisk(

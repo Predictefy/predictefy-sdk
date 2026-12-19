@@ -90,6 +90,24 @@ function successfulTradingFetch(
 }
 
 describe('Myriad fixed order vectors', () => {
+  it('rejects near ticks, invalid sides and zero raw amounts', async () => {
+    const args = {
+      trader: TRADER,
+      marketId: 42,
+      outcomeId: 1,
+      side: 'sell',
+      amount: 1.25,
+      amountDecimals: 18,
+      price: 0.57,
+      nonce: '7',
+    } as const;
+    expect(() => buildMyriadOrder({ ...args, price: 0.5700000000000001 })).toThrow();
+    expect(() => buildMyriadOrder({ ...args, side: null as never })).toThrow();
+    await expect(
+      signMyriadOrder(PRIVATE_KEY, { ...buildMyriadOrder(args), amount: '0' }),
+    ).rejects.toThrow();
+  });
+
   it('builds the documented raw order and signs the BNB EIP-712 domain deterministically', async () => {
     const order = buildMyriadOrder({
       trader: TRADER,
@@ -121,6 +139,21 @@ describe('Myriad fixed order vectors', () => {
     });
     expect(MYRIAD_BNB_CHAIN_ID).toBe(56);
     expect(MYRIAD_EXCHANGE_ADDRESS).toBe('0xa0b6f8ef8EdB64f395018D1933f2273Ce9f0f16A');
+  });
+
+  it('never encodes a missing side as a sell order', () => {
+    expect(() =>
+      buildMyriadOrder({
+        trader: TRADER,
+        marketId: 42,
+        outcomeId: 1,
+        side: undefined as never,
+        amount: 1.25,
+        amountDecimals: 18,
+        price: 0.57,
+        nonce: '7',
+      }),
+    ).toThrow(/side/);
   });
 
   it('enforces the token minimum unit instead of assuming one fixed decimal count', () => {

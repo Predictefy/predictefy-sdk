@@ -534,3 +534,35 @@ describe('exec.buildSignSubmit', () => {
     expect(calls).toHaveLength(1);
   });
 });
+
+describe('order signature boundaries', () => {
+  it('refuses malformed bytes and a valid signature from a different key', async () => {
+    const other = privateKeyToAccount(`0x${'22'.repeat(32)}`);
+    for (const signature of [
+      ' ',
+      PRIVATE_KEY,
+      '0x1234',
+      `0x${'00'.repeat(64)}1b`,
+      await other.signTypedData(viemArgs),
+    ]) {
+      await expect(
+        signClobOrder(UNSIGNED, { signTypedData: () => signature }, INTENT),
+      ).rejects.toMatchObject({ code: 'INVALID_CLOB_UNSIGNED_PAYLOAD' });
+    }
+  });
+  it('refuses malformed signing intent and modified domain fields before invoking the signer', async () => {
+    const signer = { signTypedData: jest.fn(account.signTypedData) };
+    for (const payload of [
+      { ...UNSIGNED, domain: { ...UNSIGNED.domain, salt: ZERO_BYTES32 } },
+      { ...UNSIGNED, domain: { ...UNSIGNED.domain, chainId: [UNSIGNED.domain.chainId] } },
+      { ...UNSIGNED, types: { ...UNSIGNED.types, EIP712Domain: [] } },
+      { ...UNSIGNED, message: { ...UNSIGNED.message, signatureType: '03' } },
+      { ...UNSIGNED, message: { ...UNSIGNED.message, side: [0] } },
+    ])
+      await expect(signClobOrder(payload, signer, INTENT)).rejects.toThrow(ValidationError);
+    await expect(
+      signClobOrder(UNSIGNED, signer, { ...INTENT, venue: ' ' + INTENT.venue }),
+    ).rejects.toThrow(ValidationError);
+    expect(signer.signTypedData).not.toHaveBeenCalled();
+  });
+});

@@ -26,7 +26,7 @@ import type {
 } from '../types.js';
 import type { PredictfunVenueCredentials } from './types.js';
 import { equalCanonicalJson } from './canonical-json.js';
-import { parseIntentDecimal } from './lossless-decimal.js';
+import { parseIntentDecimal, respectsLimit } from './lossless-decimal.js';
 import { buildQuery, resolveFetch } from './shared.js';
 import { VenueVolumeSink, type VenueVolumeOptions } from './volume-sink.js';
 import { sdkVolumeAmount } from '../volume-observations.js';
@@ -796,11 +796,15 @@ function predictfunIntentAmounts(
   ) {
     throw invalidServerOrder('does not match original order intent for price, size, or amounts');
   }
-  return {
+  const amounts = {
     makerAmount: (isBuy ? collateral : quantity).toString(),
     takerAmount: (isBuy ? quantity : collateral).toString(),
     pricePerShare: pricePerShare.toString(),
   };
+  if (!respectsLimit(isBuy, priceWei, amounts)) {
+    throw invalidServerOrder('does not match original order intent for price, size, or amounts');
+  }
+  return amounts;
 }
 
 /** Bind every locally derivable artifact field to the caller's original plain-order intent. */

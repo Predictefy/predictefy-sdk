@@ -46,6 +46,7 @@ import { LruCache } from './lru-cache.js';
 import {
   INTENT_DECIMAL_SCALE,
   parseIntentDecimal,
+  respectsLimit,
   type IntentDecimal,
 } from './lossless-decimal.js';
 import {
@@ -1347,6 +1348,9 @@ async function assertPolymarketOrderIntent(
   let marketId: string | undefined;
   let requestedOutcomeSide: 'YES' | 'NO' | undefined;
   if (params.asset !== undefined) {
+    if (params.outcome !== undefined || params.outcomeSide !== undefined) {
+      throw invalidServerOrder('does not match original order intent for asset selection');
+    }
     if (parsed.order.tokenId !== intentUint(params.asset, 'asset')) {
       throw invalidServerOrder('does not match original order intent for asset/token id');
     }
@@ -1364,7 +1368,7 @@ async function assertPolymarketOrderIntent(
   }
 
   const expectedSide = params.isBuy ? '0' : '1';
-  if (parsed.order.side !== expectedSide) {
+  if (typeof params.isBuy !== 'boolean' || parsed.order.side !== expectedSide) {
     throw invalidServerOrder('does not match original order intent for side');
   }
 
@@ -1397,7 +1401,10 @@ async function assertPolymarketOrderIntent(
       return amounts ? [`${amounts.makerAmount}:${amounts.takerAmount}`] : [];
     }),
   );
-  if (!possibleAmounts.has(`${parsed.order.makerAmount}:${parsed.order.takerAmount}`)) {
+  if (
+    !respectsLimit(params.isBuy, price.units, parsed.order) ||
+    !possibleAmounts.has(`${parsed.order.makerAmount}:${parsed.order.takerAmount}`)
+  ) {
     throw invalidServerOrder('does not match original order intent for price, size, or amounts');
   }
 
@@ -1496,6 +1503,9 @@ function parsePolymarketServerOrder(unsigned: unknown): ParsedPolymarketServerOr
     builder: requiredBytes32(rawOrder.builder, 'order.builder'),
     expiration: requiredUint(rawOrder.expiration, 'order.expiration'),
   };
+  if (BigInt(order.makerAmount) === 0n || BigInt(order.takerAmount) === 0n) {
+    throw invalidServerOrder('has zero makerAmount or takerAmount');
+  }
   if (BigInt(order.salt) > BigInt(Number.MAX_SAFE_INTEGER)) {
     throw invalidServerOrder('salt exceeds the safe-integer wire range');
   }

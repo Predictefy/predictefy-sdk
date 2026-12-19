@@ -289,6 +289,29 @@ describe('Smarkets venue-direct trading', () => {
     expect(realizedLiability).toBeCloseTo(4.99999995, 8);
   });
 
+  it.each([{ side: 'BUY' }, { type: null }, { amount: Number.MAX_VALUE }, { price: [0.5] }])(
+    'rejects ambiguous order input before logging in (%j)',
+    async (override) => {
+      const { fn, calls } = fakeFetch();
+      const client = createVenueAccountsClient({
+        fetchImpl: fn,
+        venueCredentials: { smarkets: credentials },
+      }).smarkets;
+      await expect(
+        client.createOrder({
+          marketId: '128939',
+          outcomeId: '123456',
+          side: 'buy',
+          type: 'limit',
+          amount: 5,
+          price: 0.5,
+          ...override,
+        } as Parameters<typeof client.createOrder>[0]),
+      ).rejects.toBeInstanceOf(ValidationError);
+      expect(calls).toHaveLength(0);
+    },
+  );
+
   it.each(['buy', 'sell'] as const)(
     'rejects a below-minimum %s risk contribution before logging in',
     async (side) => {
@@ -322,6 +345,8 @@ describe('Smarkets venue-direct trading', () => {
   it.each([
     { side: 'buy', price: 0 },
     { side: 'sell', price: 1 },
+    { side: 'buy', price: 0.55559 },
+    { side: 'sell', price: 0.55551 },
     { side: 'buy', price: Number.NaN },
   ] as const)('rejects an invalid $side limit price before logging in', async ({ side, price }) => {
     const { fn, calls } = fakeFetch();

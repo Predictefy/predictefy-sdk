@@ -3,6 +3,7 @@ import {
   asRecord,
   decimalField,
   lowerStringField,
+  timestampField,
   recordArray,
   stringField,
 } from './normalize-shared.js';
@@ -13,7 +14,7 @@ const QUANTITY_SCALE = 10_000;
 function scaledInteger(raw: Record<string, unknown>, ...keys: string[]): number | null {
   for (const key of keys) {
     const value = raw[key];
-    if (typeof value === 'number' && Number.isInteger(value)) return value / QUANTITY_SCALE;
+    if (typeof value === 'number' && Number.isSafeInteger(value)) return value / QUANTITY_SCALE;
   }
   return null;
 }
@@ -90,13 +91,15 @@ export function normalizeSmarketsOpenOrders(
         side: rawSide === 'buy' ? 'back' : rawSide === 'sell' ? 'lay' : null,
         orderType: smarketsOrderType(order),
         limitPrice:
-          typeof price === 'number' && Number.isInteger(price) ? price / BASIS_POINT_SCALE : null,
+          typeof price === 'number' && Number.isSafeInteger(price)
+            ? price / BASIS_POINT_SCALE
+            : null,
         originalSize: scaledInteger(order, 'quantity_user_currency', 'quantity'),
         filledSize: scaledInteger(order, 'quantity_filled_user_currency', 'quantity_filled'),
         remainingSize: scaledInteger(order, 'quantity_unfilled_user_currency', 'quantity_unfilled'),
         status: lowerStringField(order, 'state') ?? 'unknown',
-        createdAt: stringField(order, 'created_datetime'),
-        updatedAt: stringField(order, 'last_modified_datetime'),
+        createdAt: timestampField(order, 'created_datetime'),
+        updatedAt: timestampField(order, 'last_modified_datetime'),
         raw: order,
       },
     ];
@@ -122,9 +125,9 @@ export function normalizeSmarketsFills(
         accountId,
         fillId:
           typeof seq === 'number' &&
-          Number.isInteger(seq) &&
+          Number.isSafeInteger(seq) &&
           typeof subseq === 'number' &&
-          Number.isInteger(subseq)
+          Number.isSafeInteger(subseq)
             ? `${seq}:${subseq}`
             : null,
         orderId: stringField(activity, 'order_id'),
@@ -133,10 +136,12 @@ export function normalizeSmarketsFills(
         outcomeId: stringField(activity, 'contract_id'),
         side: rawSide === 'buy' || rawSide === 'sell' ? rawSide : null,
         price:
-          typeof price === 'number' && Number.isInteger(price) ? price / BASIS_POINT_SCALE : null,
+          typeof price === 'number' && Number.isSafeInteger(price)
+            ? price / BASIS_POINT_SCALE
+            : null,
         size: scaledInteger(activity, 'quantity_user_currency', 'quantity'),
         fee: decimalField(activity, 'commission'),
-        filledAt: stringField(activity, 'timestamp'),
+        filledAt: timestampField(activity, 'timestamp'),
         txHash: null,
         raw: activity,
       },

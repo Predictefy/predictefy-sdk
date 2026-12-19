@@ -22,7 +22,7 @@ import {
   normalizePolymarketBalances,
   normalizePolymarketPositions,
 } from './normalize-polymarket.js';
-import { asRecord, stringField } from './normalize-shared.js';
+import { asRecord, decimalField, stringField } from './normalize-shared.js';
 import {
   normalizeSmarketsBalance,
   normalizeSmarketsFills,
@@ -139,6 +139,10 @@ const LOCAL_FILL_UNITS: Readonly<
   },
 };
 
+function validCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
 const TX_HASH = /^0x[a-fA-F0-9]{64}$/;
 const CURRENCY_CODE = /^[A-Z]{3}$/;
 
@@ -241,7 +245,7 @@ export class AccountClient {
         rows: env.data,
         nextCursor: env.nextCursor ?? null,
         meta: env.meta,
-        ...(typeof env.totalCount === 'number' ? { totalCount: env.totalCount } : {}),
+        ...(validCount(env.totalCount) ? { totalCount: env.totalCount } : {}),
       };
     });
   }
@@ -379,32 +383,26 @@ export class AccountClient {
     const limit = pagination?.limit;
     const offset = pagination?.offset;
     const count = pagination?.count;
-    const total = raw.total;
-    let nextCursor: string | null = null;
-
-    if (
-      typeof limit === 'number' &&
-      Number.isInteger(limit) &&
-      typeof offset === 'number' &&
-      Number.isInteger(offset) &&
-      typeof count === 'number' &&
-      Number.isInteger(count) &&
-      count > 0 &&
-      count === limit
-    ) {
-      nextCursor = String(offset + count);
-    } else if (typeof total === 'number' && Number.isInteger(total)) {
-      // Advance by the venue page, even if defensive normalization drops a malformed row.
-      const pageRows = Array.isArray(raw.positions) ? raw.positions.length : rows.length;
-      const nextOffset = requestedOffset + pageRows;
-      nextCursor = nextOffset < total ? String(nextOffset) : null;
-    }
+    const total = validCount(raw.total) ? raw.total : undefined;
+    // Advance by the venue page, even if defensive normalization drops a malformed row.
+    const page = raw.positions ?? raw.orders;
+    const pageRows = Array.isArray(page) ? page.length : 0;
+    const nextOffset = requestedOffset + pageRows;
+    const fullPage = offset === requestedOffset && count === pageRows && limit === pageRows;
+    const more = total === undefined ? fullPage : nextOffset < total;
+    const nextCursor =
+      pageRows > 0 &&
+      Number.isSafeInteger(nextOffset) &&
+      more &&
+      (offset === undefined || offset === requestedOffset)
+        ? String(nextOffset)
+        : null;
 
     return {
       rows,
       nextCursor,
       meta: { asOf: null, provenance: OWNER_PROVENANCE, cached: false },
-      ...(typeof total === 'number' && Number.isInteger(total) ? { totalCount: total } : {}),
+      ...(total !== undefined ? { totalCount: total } : {}),
     };
   }
 
@@ -460,7 +458,7 @@ export class AccountClient {
     }
     if (venue === 'kalshi') {
       const raw = await this.accounts.kalshi.fetchBalance(this.kalshiParams(params));
-      if (typeof raw.balance !== 'number' || !Number.isInteger(raw.balance)) {
+      if (typeof raw.balance !== 'number' || !Number.isSafeInteger(raw.balance)) {
         throw new NetworkError({
           status: 0,
           code: 'VENUE_INVALID_RESPONSE',
@@ -474,15 +472,12 @@ export class AccountClient {
     }
     const raw = await this.accounts.smarkets.fetchBalance();
     const account = this.requireRecord(raw, 'account', 'smarkets');
-    const validCurrency = typeof account.currency === 'string' && account.currency.length > 0;
+    const validCurrency = stringField(account, 'currency') !== null;
     const validBalance =
-      typeof account.balance === 'string' &&
-      account.balance.trim().length > 0 &&
-      Number.isFinite(Number(account.balance));
+      typeof account.balance === 'string' && decimalField(account, 'balance') !== null;
     const validAvailable =
       typeof account.available_balance === 'string' &&
-      account.available_balance.trim().length > 0 &&
-      Number.isFinite(Number(account.available_balance));
+      decimalField(account, 'available_balance') !== null;
     if (!validCurrency || !validBalance || !validAvailable) {
       throw new NetworkError({
         status: 0,

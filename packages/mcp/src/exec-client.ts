@@ -9,6 +9,8 @@
 // fetch (tests fake it — no real network). Zero logging (never log keys, signatures, or
 // venue creds).
 
+import { redactSecret, remainingToolTimeMs, withTimeout } from './guardrails.js';
+
 /** One exec call: a venue, a client-chosen idempotency key, and the venue-shaped body. */
 export interface ExecCallInput {
   /** The venue slug (path segment). */
@@ -77,6 +79,13 @@ export interface ExecClient {
   getBalance(query: ExecAccountReadQuery): Promise<unknown>;
 }
 
+interface SubmitErrorDetails {
+  executionId: string;
+  venueRef: string | null;
+  status: string;
+  error: string | null;
+}
+
 /** A shaped execution-service error. `.message` is `${code}: ${message}` so the MCP's
  *  shared run() funnel surfaces the server's honest code+message verbatim (redacted) —
  *  spend-cap / scope / validation / relay failures are NEVER swallowed. */
@@ -85,12 +94,14 @@ export class ExecHttpError extends Error {
   readonly status: number;
   readonly retryable: boolean;
   readonly requestId: string | null;
+  readonly details?: SubmitErrorDetails;
   constructor(args: {
     code: string;
     message: string;
     status: number;
     retryable: boolean;
     requestId?: string | null;
+    details?: SubmitErrorDetails;
   }) {
     super(`${args.code}: ${args.message}`);
     this.name = 'ExecHttpError';
@@ -98,6 +109,7 @@ export class ExecHttpError extends Error {
     this.status = args.status;
     this.retryable = args.retryable;
     this.requestId = args.requestId ?? null;
+    this.details = args.details;
   }
 }
 
@@ -189,12 +201,15 @@ export function validateExecBaseUrl(rawUrl: string, allowedHosts?: ReadonlySet<s
   try {
     url = new URL(rawUrl);
   } catch {
-    throw new Error(`MCP_EXEC_BASE_URL is not a valid URL: ${rawUrl}`);
+    throw new Error('MCP_EXEC_BASE_URL is not a valid URL');
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
     throw new Error(
       `MCP_EXEC_BASE_URL must be an http(s) URL — refusing protocol "${url.protocol}"`,
     );
+  }
+  if (url.username || url.password || /[?#]/.test(rawUrl)) {
+    throw new Error('MCP_EXEC_BASE_URL must have no credentials, query or fragment');
   }
   const host = url.hostname.toLowerCase();
   // Strip surrounding [ ] (Node keeps them on IPv6 hostnames) before the address checks.
@@ -218,6 +233,61 @@ export function validateExecBaseUrl(rawUrl: string, allowedHosts?: ReadonlySet<s
   return rawUrl;
 }
 
+/** 2026-12-16 (board #12): a refusal raised BEFORE the wire, so a malformed call never
+ *  carries the Bearer key, a signed artifact, or venue credentials anywhere. */
+function invalidRequest(message: string): ExecHttpError {
+  return new ExecHttpError({ code: 'EXEC_INVALID_REQUEST', message, status: 0, retryable: false });
+}
+
+/** A venue, executionId, idempotency key, or cursor must carry text. A blank one became an
+ *  empty path segment (`/v1/exec//orders/build`), an empty `Idempotency-Key` header, or
+ *  `cursor=`. Padded non-blank values pass through untouched; callers own trimming. */
+function requireText(value: unknown, field: string): string {
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw invalidRequest(`${field} must be a non-blank string`);
+  }
+  return value;
+}
+
+/** A venue or executionId becomes one URL path segment. encodeURIComponent leaves `.`
+ *  and `..` unchanged, so the URL resolver collapsed `/orders/../cancel` to `/cancel` and
+ *  `/v1/exec/..` to `/v1` (cross-lab review R1 P1, board #12). Dot segments (also when
+ *  padded) and ASCII control characters (NUL included) are refused before a URL is built. */
+function requireSegmentText(value: unknown, field: string): string {
+  const text = requireText(value, field);
+  const bare = text.trim();
+  if (bare === '.' || bare === '..' || /[\x00-\x1f\x7f]/.test(text)) {
+    throw invalidRequest(`${field} must be a single path segment (no dot segment or control char)`);
+  }
+  return text;
+}
+
+/** A venue names a route, so it must also carry no `/` or `\` at all. */
+function requireVenue(value: unknown): string {
+  const text = requireSegmentText(value, 'venue');
+  if (/[/\\]/.test(text)) throw invalidRequest('venue must not contain a slash');
+  return text;
+}
+
+/** An executionId is an opaque service id: a `/` in it is path-encoded (`ex/1` -> `ex%2F1`,
+ *  the exec-client.test.ts contract), never refused. It must not be whitespace-padded,
+ *  because a padded id would name a different order than the one the caller saw. */
+function requireExecutionId(value: unknown): string {
+  const text = requireSegmentText(value, 'executionId');
+  if (text !== text.trim()) throw invalidRequest('executionId must not be whitespace-padded');
+  return text;
+}
+
+/** A list page size must be a positive safe integer; NaN, Infinity, 0, negatives and
+ *  fractions were serialized verbatim (`limit=NaN`) for the service to guess at. */
+function requireLimit(value: number | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw invalidRequest('limit must be a positive integer');
+  }
+  return value;
+}
+
 export interface HttpExecClientOptions {
   /** The execution service origin (MCP_EXEC_BASE_URL). Validated fail-closed at construction. */
   baseUrl: string;
@@ -234,6 +304,87 @@ export interface HttpExecClientOptions {
   userAgent?: string;
 }
 
+// Allow room for complete order pages before the smaller MCP output budget is applied.
+const MAX_EXEC_BYTES = 1024 * 1024;
+
+async function readExecJson(response: Response, signal: AbortSignal): Promise<unknown> {
+  const reader = response.body?.getReader();
+  if (!reader) return undefined;
+  const cancel = () => {
+    void reader.cancel().catch(() => {});
+  };
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    let bytes = 0;
+    let text = '';
+    while (!signal.aborted) {
+      const { done, value } = await reader.read();
+      if (done) return JSON.parse(text + decoder.decode());
+      bytes += value.byteLength;
+      if (bytes > MAX_EXEC_BYTES) break;
+      text += decoder.decode(value, { stream: true });
+    }
+    cancel();
+  } catch {
+    cancel();
+  } finally {
+    signal.removeEventListener('abort', cancel);
+    reader.releaseLock();
+  }
+  return undefined;
+}
+
+interface ExecRequest {
+  idempotencyKey?: string;
+  body?: unknown;
+  submit?: { venue: string; executionId: string };
+}
+
+const SUBMITTED_STATUSES = new Set(['submitted', 'acked', 'partly_filled', 'filled', 'canceled']);
+
+function validateSubmitReceipt(
+  data: unknown,
+  expected: NonNullable<ExecRequest['submit']>,
+  httpStatus: number,
+  apiKey?: string,
+): void {
+  const receipt =
+    data && typeof data === 'object' && !Array.isArray(data)
+      ? (data as Record<string, unknown>)
+      : undefined;
+  let details: SubmitErrorDetails | undefined;
+  if (receipt?.executionId === expected.executionId && receipt.venue === expected.venue) {
+    const { status, error, venueRef } = receipt;
+    // The signed lane records verification and uses error for its client broadcast note.
+    if (status === 'signed' && (error == null || typeof error === 'string')) return;
+    const submitted = typeof status === 'string' && SUBMITTED_STATUSES.has(status);
+    if (submitted && error == null) return;
+    if (submitted || status === 'failed' || status === 'expired') {
+      details = {
+        status,
+        executionId: redactSecret(expected.executionId, apiKey),
+        venueRef: typeof venueRef === 'string' ? redactSecret(venueRef, apiKey) : null,
+        error: typeof error === 'string' ? redactSecret(error, apiKey) : null,
+      };
+    }
+  }
+  // MCP callers see only the message. Include the same limited fields as the HTTP client.
+  const reason =
+    details?.status === 'failed' || details?.status === 'expired'
+      ? 'stored execution ' + details.status
+      : 'unconfirmed submit';
+  throw new ExecHttpError({
+    code: 'EXEC_INVALID_RESPONSE',
+    message:
+      `${reason} (HTTP ${httpStatus}), check order status before retrying` +
+      (details ? ` ${JSON.stringify(details)}` : ''),
+    status: httpStatus,
+    retryable: false,
+    details,
+  });
+}
+
 /** Build an ExecClient over the documented HTTP contract. Fail-closed: a malformed or
  *  metadata/link-local base URL THROWS here, so a misconfigured trade deployment never boots
  *  a client that could ship credentials to the wrong host. */
@@ -246,7 +397,7 @@ export function createHttpExecClient(opts: HttpExecClientOptions): ExecClient {
   async function request(
     method: 'GET' | 'POST',
     path: string,
-    init: { idempotencyKey?: string; body?: unknown } = {},
+    init: ExecRequest = {},
   ): Promise<ExecListEnvelope> {
     const headers: Record<string, string> = { accept: 'application/json' };
     if (opts.userAgent) headers['user-agent'] = opts.userAgent;
@@ -259,34 +410,34 @@ export function createHttpExecClient(opts: HttpExecClientOptions): ExecClient {
     // scope. A read-only key is rejected server-side (403 SCOPE_MISSING) — the MCP forwards.
     if (opts.apiKey) headers.authorization = `Bearer ${opts.apiKey}`;
 
-    let res: Response;
-    try {
-      res = await opts.fetch(`${baseUrl}${path}`, {
+    const controller = new AbortController();
+    const timeout = remainingToolTimeMs();
+    const exchange = async () => {
+      const res = await opts.fetch(`${baseUrl}${path}`, {
         method,
         headers,
+        signal: controller.signal,
         // Only the configured origin passed validateExecBaseUrl.
         redirect: 'error',
         ...(method === 'POST' ? { body: JSON.stringify(init.body ?? {}) } : {}),
       });
-    } catch (err) {
-      const cause = err instanceof Error ? err.message : String(err);
-      throw new ExecHttpError({
-        code: 'EXEC_NETWORK',
-        message: `execution request failed: ${cause}`,
-        status: 0,
-        retryable: true,
-      });
-    }
-
+      return { res, parsed: await readExecJson(res, controller.signal) };
+    };
+    let res: Response;
     let parsed: unknown;
     try {
-      parsed = await res.json();
+      if (!(timeout > 0)) throw new Error('deadline expired');
+      ({ res, parsed } = await withTimeout(exchange(), timeout, controller));
     } catch {
-      const body = res.body;
-      if (body && !res.bodyUsed && !body.locked) {
-        void body.cancel().catch(() => {});
-      }
-      parsed = undefined;
+      // Transport exceptions can include authorization headers. Never echo them.
+      throw new ExecHttpError({
+        code: 'EXEC_NETWORK',
+        message: init.submit
+          ? 'execution request failed: check order status before retrying'
+          : 'execution request failed: transport unavailable',
+        status: 0,
+        retryable: !init.submit,
+      });
     }
     const env = parsed as
       | {
@@ -304,7 +455,8 @@ export function createHttpExecClient(opts: HttpExecClientOptions): ExecClient {
         }
       | undefined;
 
-    if (res.ok && env?.success === true) {
+    if (res.ok && env?.success === true && env.data != null && env.error == null) {
+      if (init.submit) validateSubmitReceipt(env.data, init.submit, res.status, opts.apiKey);
       const envelope: ExecListEnvelope = { data: env.data };
       if (env.meta !== undefined) envelope.meta = env.meta;
       if (env.page !== undefined) envelope.page = env.page;
@@ -316,38 +468,53 @@ export function createHttpExecClient(opts: HttpExecClientOptions): ExecClient {
     // honestly, never a generic "failed". Spend-cap/scope/validation/relay errors flow through.
     if (env?.success === false && env.error) {
       throw new ExecHttpError({
-        code: typeof env.error.code === 'string' ? env.error.code : `HTTP_${res.status}`,
+        code:
+          typeof env.error.code === 'string'
+            ? redactSecret(env.error.code, opts.apiKey)
+            : `HTTP_${res.status}`,
         message:
           typeof env.error.message === 'string'
-            ? env.error.message
+            ? redactSecret(env.error.message, opts.apiKey)
             : `execution error (HTTP ${res.status})`,
         status: res.status,
-        retryable: env.error.retryable === true,
-        requestId: typeof env.error.requestId === 'string' ? env.error.requestId : null,
+        retryable: !init.submit && env.error.retryable === true,
+        requestId:
+          typeof env.error.requestId === 'string'
+            ? redactSecret(env.error.requestId, opts.apiKey)
+            : null,
       });
     }
     throw new ExecHttpError({
       code: 'EXEC_INVALID_RESPONSE',
-      message: `unexpected execution-service response (HTTP ${res.status})`,
+      message: init.submit
+        ? `unconfirmed submit (HTTP ${res.status}), check order status before retrying`
+        : `unexpected execution-service response (HTTP ${res.status})`,
       status: res.status,
       retryable: false,
     });
   }
 
   /** The `data` half of a round trip — the shape the order verbs return. */
-  const data = async (
-    method: 'GET' | 'POST',
-    path: string,
-    init?: { idempotencyKey?: string; body?: unknown },
-  ): Promise<unknown> => (await request(method, path, init)).data;
+  const data = async (method: 'GET' | 'POST', path: string, init?: ExecRequest): Promise<unknown> =>
+    (await request(method, path, init)).data;
 
   /** `/v1/exec/:venue` — the venue is ALWAYS path-encoded (never concatenated raw). */
   const venuePath = (venue: string, suffix: string): string =>
-    `/v1/exec/${encodeURIComponent(venue)}${suffix}`;
+    `/v1/exec/${encodeURIComponent(requireVenue(venue))}${suffix}`;
 
   /** `/v1/exec/:venue/orders/:executionId` + a verb suffix. */
   const orderPath = (input: { venue: string; executionId: string }, suffix = ''): string =>
-    venuePath(input.venue, `/orders/${encodeURIComponent(input.executionId)}${suffix}`);
+    venuePath(
+      input.venue,
+      `/orders/${encodeURIComponent(requireExecutionId(input.executionId))}${suffix}`,
+    );
+
+  /** A mutating POST: the path is validated first, then the caller's replay key. */
+  const mutate = (path: string, input: ExecCallInput): Promise<unknown> =>
+    data('POST', path, {
+      idempotencyKey: requireText(input.idempotencyKey, 'idempotencyKey'),
+      body: input.body,
+    });
 
   /** Build `?key=value` from the defined entries only — an absent filter must not become
    *  the literal string "undefined" at the wire. */
@@ -359,31 +526,44 @@ export function createHttpExecClient(opts: HttpExecClientOptions): ExecClient {
     return search.size > 0 ? `?${search.toString()}` : '';
   };
 
+  /** The validated cursor and limit of a list read; an absent one stays absent. */
+  const paging = (q: ExecVenueQuery): { cursor?: string; limit?: number } => ({
+    cursor: q.cursor === undefined ? undefined : requireText(q.cursor, 'cursor'),
+    limit: requireLimit(q.limit),
+  });
+
   return {
-    build: (input) => data('POST', venuePath(input.venue, '/orders/build'), input),
-    submit: (input) => data('POST', venuePath(input.venue, '/orders/submit'), input),
+    // Each verb is async, so a refusal arrives as a rejection exactly like a wire error.
+    build: async (input) => mutate(venuePath(input.venue, '/orders/build'), input),
+    submit: async (input) => {
+      const path = venuePath(input.venue, '/orders/submit');
+      const idempotencyKey = requireText(input.idempotencyKey, 'idempotencyKey');
+      const executionId = requireExecutionId(
+        (input.body as { executionId?: unknown } | null)?.executionId,
+      );
+      return data('POST', path, {
+        idempotencyKey,
+        body: input.body,
+        submit: { venue: input.venue, executionId },
+      });
+    },
     // cancel/modify BUILD unsigned intents — the response is an artifact to sign, never a
     // completed action (hard rule 7: this server holds no key and signs nothing).
-    cancel: (input) => data('POST', orderPath(input, '/cancel'), input),
-    modify: (input) => data('POST', orderPath(input, '/modify'), input),
-    refresh: (input) => data('POST', orderPath(input, '/refresh'), input),
+    cancel: async (input) => mutate(orderPath(input, '/cancel'), input),
+    modify: async (input) => mutate(orderPath(input, '/modify'), input),
+    refresh: async (input) => mutate(orderPath(input, '/refresh'), input),
     listVenues: () => data('GET', '/v1/exec/venues'),
-    getOrder: (input) => data('GET', orderPath(input)),
-    listOrders: (q) =>
-      request(
-        'GET',
-        venuePath(q.venue, '/orders') +
-          query({ status: q.status, cursor: q.cursor, limit: q.limit }),
-      ),
-    listTrades: (q) =>
-      request('GET', venuePath(q.venue, '/trades') + query({ cursor: q.cursor, limit: q.limit })),
-    listPositions: (q) =>
+    getOrder: async (input) => data('GET', orderPath(input)),
+    listOrders: async (q) =>
+      request('GET', venuePath(q.venue, '/orders') + query({ status: q.status, ...paging(q) })),
+    listTrades: async (q) => request('GET', venuePath(q.venue, '/trades') + query(paging(q))),
+    listPositions: async (q) =>
       request(
         q.credentials === undefined ? 'GET' : 'POST',
         venuePath(q.venue, '/positions'),
         q.credentials === undefined ? undefined : { body: q.credentials },
       ),
-    getBalance: (q) =>
+    getBalance: async (q) =>
       data(
         q.credentials === undefined ? 'GET' : 'POST',
         venuePath(q.venue, '/balance'),

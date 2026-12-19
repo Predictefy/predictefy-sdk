@@ -315,6 +315,8 @@ describe('CLI flag parsing', () => {
   it.each([
     '--read-onyl',
     '--read-onlyy',
+    ' --read-only',
+    '\t--read-only=false',
     '--read-onl',
     '--read-on',
     '--read',

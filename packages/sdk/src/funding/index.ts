@@ -1,4 +1,5 @@
 import { Interface } from 'ethers';
+import { readBoundedText } from '../bounded-body.js';
 import {
   FundingUnavailableError,
   mapApiError,
@@ -119,6 +120,8 @@ const ETHEREUM_USDC = '0xA0b86991c6218b36c1d19d4a2e9eb0ce3606eB48';
 const SX_ORBIT_PARENT_ERC20_GATEWAY = '0xB4968C66BECc8fb4f73b50354301c1aDb2Abaa91';
 const SX_ORBIT_PARENT_GATEWAY_ROUTER = '0x5F00446D785421d65B50c192D7129e3C3906438A';
 const POLYMARKET_WITHDRAW_URL = 'https://bridge.polymarket.com/withdraw' as const;
+// #12: the answer is three addresses and a note, so anything past this is not that answer.
+const WITHDRAW_RESPONSE_MAX_BYTES = 256 * 1024;
 
 /** This fallback stays experimental until a live-verified SX fee-data golden vector exists. */
 export const SX_ORBIT_DEPOSIT_EXPERIMENTAL = true as const;
@@ -619,9 +622,10 @@ export class FundingClient {
         retryable: true,
       });
     }
+    const text = await readBoundedText(response, WITHDRAW_RESPONSE_MAX_BYTES);
     let body: unknown;
     try {
-      body = await response.json();
+      body = JSON.parse(text ?? '');
     } catch {
       body = undefined;
     }

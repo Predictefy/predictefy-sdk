@@ -24,6 +24,23 @@ Thin by design: **three runtime dependencies** (`httpx` for REST, `websockets` f
 stream client, `orjson` for fast stream JSON parsing), Python 3.10+. REST calls are synchronous; streaming is `asyncio`. All venue
 logic lives server-side; this SDK is a typed wrapper over the hosted REST and stream APIs.
 
+## Using an LLM or building an agent?
+
+Install the Predictefy Agent Skill for AI coding agents (Claude Code, Codex, Cursor, and other compatible tools):
+
+```bash
+npx skills add docs.predictefy.com
+```
+
+For prompt-based context without tool calls, paste `https://docs.predictefy.com/llms.txt` into your LLM.
+
+Guides:
+
+- [Get real-time Polymarket data](https://docs.predictefy.com/guides/polymarket-realtime-data/)
+- [Download Polymarket and Kalshi historical data](https://docs.predictefy.com/guides/polymarket-kalshi-history/)
+- [MCP server for Polymarket and Kalshi](https://docs.predictefy.com/guides/mcp-polymarket-kalshi/)
+- [AI agents guide](https://docs.predictefy.com/guides/agents/)
+
 ## Install
 
 > **Release status:** the package is published on PyPI as a beta. Pin an exact version while

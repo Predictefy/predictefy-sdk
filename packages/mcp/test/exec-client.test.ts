@@ -7,9 +7,199 @@
 // (never swallowed). Uses fake fetch for unit tests and loopback HTTP for redirects.
 import { describe, it, expect, jest } from '@jest/globals';
 import { createHttpExecClient, ExecHttpError, validateExecBaseUrl } from '../src/exec-client.js';
-import { fakeFetch, jsonResponse, withRedirectServers } from './helpers.js';
+import { DEFAULT_TIMEOUT_MS } from '../src/guardrails.js';
+import { apiError, fakeFetch, jsonResponse, ok, withRedirectServers } from './helpers.js';
 
 const BASE = 'http://exec.internal:8080';
+
+describe('execution response bounds', () => {
+  const input = { venue: 'xo', idempotencyKey: 'key-1', body: { executionId: 'ex-1' } };
+  const receipt = { executionId: 'ex-1', venue: 'xo', status: 'acked' };
+
+  it('returns a signed Rain receipt with its client broadcast note intact', async () => {
+    const data = {
+      executionId: 'ex-1',
+      venue: 'rain',
+      status: 'signed',
+      venueRef: '0xabc',
+      error: 'signed + verified; broadcast remains client-owned and is not claimed by this server',
+    };
+    const { fn } = fakeFetch(ok(data));
+    const client = createHttpExecClient({ baseUrl: BASE, fetch: fn });
+    await expect(client.submit({ ...input, venue: data.venue })).resolves.toEqual(data);
+  });
+
+  it.each([
+    { status: 'failed', error: 'order rejected at the venue', venueRef: null },
+    { status: 'expired', error: 'order expired at the venue', venueRef: 'order-2' },
+    {
+      status: 'submitted',
+      error: 'venue may have accepted the order; confirmation was not observed',
+      venueRef: 'order-3',
+    },
+  ])('preserves the matched $status receipt for reconciliation', async (row) => {
+    const { fn, calls } = fakeFetch(ok({ ...receipt, ...row }));
+    const client = createHttpExecClient({ baseUrl: BASE, fetch: fn });
+    await expect(client.submit(input)).rejects.toMatchObject({
+      code: 'EXEC_INVALID_RESPONSE',
+      status: 200,
+      retryable: false,
+      details: { executionId: receipt.executionId, ...row },
+      message: expect.stringContaining(row.error),
+    });
+    expect(calls).toHaveLength(1);
+  });
+
+  it.each([{ executionId: 'ex-2' }, { venue: 'rain' }])(
+    'withholds details for a receipt with a mismatched identity %p',
+    async (change) => {
+      const { fn } = fakeFetch(
+        ok({ ...receipt, ...change, status: 'failed', error: 'other order' }),
+      );
+      const client = createHttpExecClient({ baseUrl: BASE, fetch: fn });
+      await expect(client.submit(input)).rejects.toMatchObject({
+        code: 'EXEC_INVALID_RESPONSE',
+        details: undefined,
+        message: expect.not.stringContaining('other order'),
+      });
+    },
+  );
+
+  it('redacts the API key and excludes artifacts from reconciliation details', async () => {
+    const apiKey = 'pk_test_transport';
+    const { fn } = fakeFetch(
+      ok({
+        ...receipt,
+        status: 'submitted',
+        error: 'pending ' + apiKey,
+        venueRef: apiKey,
+        submittedArtifact: { signature: 'private' },
+      }),
+    );
+    const client = createHttpExecClient({ baseUrl: BASE, apiKey, fetch: fn });
+    const err = await client.submit(input).catch((error: ExecHttpError) => error);
+    expect(err).toBeInstanceOf(ExecHttpError);
+    expect(JSON.stringify(err)).not.toMatch(/pk_test_transport|private/);
+    expect(String(err)).not.toMatch(/pk_test_transport|private/);
+    expect(err).toMatchObject({ details: { error: 'pending [redacted]', venueRef: '[redacted]' } });
+  });
+
+  it.each([
+    { success: true },
+    { success: true, data: null },
+    { success: true, data: [] },
+    { success: true, data: {} },
+    { success: true, data: receipt, error: { code: 'FAILED' } },
+    ...[
+      { executionId: ' ' },
+      { executionId: 'ex-2' },
+      { venue: 'pred' },
+      { status: 'built' },
+      { status: 'failed' },
+      { status: 'unknown' },
+      { status: 'signed', error: { message: 'malformed' } },
+      { status: 'signed', executionId: 'ex-2' },
+      { status: 'signed', venue: 'rain' },
+      { error: 'unconfirmed' },
+    ].map((change) => ({ success: true, data: { ...receipt, ...change } })),
+  ])('does not confirm an ambiguous submit %p', async (envelope) => {
+    const { fn, calls } = fakeFetch(jsonResponse(envelope));
+    const client = createHttpExecClient({ baseUrl: BASE, fetch: fn });
+    await expect(client.submit(input)).rejects.toMatchObject({
+      code: 'EXEC_INVALID_RESPONSE',
+      retryable: false,
+      status: 200,
+    });
+    expect(calls).toHaveLength(1);
+  });
+
+  it.each([
+    new Error('connection lost'),
+    apiError(503, 'UPSTREAM', 'confirmation missing', { retryable: true }),
+    jsonResponse({ success: true, data: receipt }, { status: 502 }),
+  ])('never advises blind retry after submit failure %#', async (failure) => {
+    const { fn, calls } = fakeFetch(failure, ok(receipt));
+    const client = createHttpExecClient({ baseUrl: BASE, fetch: fn });
+    await expect(client.submit(input)).rejects.toMatchObject({ retryable: false });
+    expect(calls).toHaveLength(1);
+  });
+
+  it.each([null, {}, { executionId: ' ' }, { executionId: 123 }])(
+    'requires a submit executionId before sending %p',
+    async (body) => {
+      const { fn, calls } = fakeFetch(ok(receipt));
+      const client = createHttpExecClient({ baseUrl: BASE, fetch: fn });
+      await expect(client.submit({ ...input, body })).rejects.toMatchObject({
+        code: 'EXEC_INVALID_REQUEST',
+      });
+      expect(calls).toHaveLength(0);
+    },
+  );
+
+  it('redacts echoed authorization from execution errors', async () => {
+    const apiKey = 'pk_test_transport';
+    const { fn } = fakeFetch(
+      apiError(502, 'FAILED', 'invalid Bearer ' + apiKey, { requestId: apiKey }),
+    );
+    const client = createHttpExecClient({ baseUrl: BASE, apiKey, fetch: fn });
+    await expect(client.submit(input)).rejects.toMatchObject({
+      message: 'FAILED: invalid Bearer [redacted]',
+      requestId: '[redacted]',
+    });
+  });
+
+  it('keeps the API key out of transport exceptions', async () => {
+    const apiKey = 'pk_test_transport';
+    const { fn } = fakeFetch(new Error('invalid header Bearer ' + apiKey));
+    const client = createHttpExecClient({ baseUrl: BASE, apiKey, fetch: fn });
+    await expect(client.submit(input)).rejects.not.toThrow(apiKey);
+  });
+
+  it('bounds streamed bytes even without a length header', async () => {
+    const { fn } = fakeFetch(ok({ ...receipt, padding: 'x'.repeat(1024 * 1024) }));
+    const client = createHttpExecClient({ baseUrl: BASE, fetch: fn });
+    await expect(client.submit(input).then(() => 'accepted')).rejects.toMatchObject({
+      code: 'EXEC_INVALID_RESPONSE',
+      retryable: false,
+    });
+  });
+
+  it.each(['headers', 'body'])('aborts a stalled submit during %s', async (phase) => {
+    jest.useFakeTimers();
+    try {
+      const cancel = jest.fn<() => void>();
+      const { fn, calls } = fakeFetch(
+        phase === 'headers' ? 'hang' : new Response(new ReadableStream({ cancel })),
+      );
+      const client = createHttpExecClient({ baseUrl: BASE, fetch: fn });
+      const result = client.submit(input).catch((err: unknown) => err);
+      await jest.advanceTimersByTimeAsync(DEFAULT_TIMEOUT_MS);
+      expect(calls[0]?.signal?.aborted).toBe(true);
+      expect(await result).toMatchObject({ retryable: false });
+      expect(calls).toHaveLength(1);
+      if (phase === 'body') expect(cancel).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it.each(['?key=test', '#fragment', '?', '#'])(
+    'rejects base URL suffix %p that hides the order path',
+    (suffix) => {
+      expect(() => validateExecBaseUrl(BASE + suffix)).toThrow(/MCP_EXEC_BASE_URL/);
+    },
+  );
+
+  it('rejects credentials embedded in an execution URL', () => {
+    expect(() => validateExecBaseUrl('https://user:pass@exec.internal')).toThrow(
+      /MCP_EXEC_BASE_URL/,
+    );
+  });
+
+  it('does not echo malformed URL credentials', () => {
+    expect(() => validateExecBaseUrl('invalid?token=test-only')).not.toThrow(/test-only/);
+  });
+});
 
 describe('createHttpExecClient credentialed transport', () => {
   it('rejects a 302 without contacting the target or exposing the bearer key', async () => {
@@ -47,7 +237,9 @@ describe('createHttpExecClient credentialed transport', () => {
   it('cancels an unread error body when JSON reading fails', async () => {
     const cancel = jest.fn<() => Promise<void>>().mockRejectedValue(new Error('cancel failed'));
     const response = new Response(new ReadableStream({ cancel }), { status: 502 });
-    jest.spyOn(response, 'json').mockRejectedValue(new Error('read failed'));
+    const reader = response.body!.getReader();
+    jest.spyOn(reader, 'read').mockRejectedValue(new Error('read failed'));
+    jest.spyOn(response.body!, 'getReader').mockReturnValue(reader);
     const { fn } = fakeFetch(response);
     const client = createHttpExecClient({ baseUrl: BASE, fetch: fn });
 
@@ -196,7 +388,7 @@ describe('createHttpExecClient — submit', () => {
     const { fn, calls } = fakeFetch(
       jsonResponse({
         success: true,
-        data: { executionId: 'ex-1', status: 'submitted', fills: [] },
+        data: { executionId: 'ex-1', venue: 'polymarket', status: 'submitted', fills: [] },
       }),
     );
     const exec = createHttpExecClient({ baseUrl: BASE, apiKey: 'pk_exec', fetch: fn });
@@ -246,9 +438,7 @@ describe('createHttpExecClient — error surfacing', () => {
   it("wraps a transport failure as ExecHttpError (retryable) — doesn't leak", async () => {
     const { fn } = fakeFetch(new Error('ECONNREFUSED'));
     const exec = createHttpExecClient({ baseUrl: BASE, apiKey: 'pk_exec', fetch: fn });
-    const err = await exec
-      .submit({ venue: 'polymarket', idempotencyKey: 'k', body: {} })
-      .catch((e) => e);
+    const err = await exec.listVenues().catch((e) => e);
     expect(err).toBeInstanceOf(ExecHttpError);
     expect((err as ExecHttpError).code).toBe('EXEC_NETWORK');
     expect((err as ExecHttpError).retryable).toBe(true);

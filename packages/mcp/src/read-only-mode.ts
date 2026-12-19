@@ -71,8 +71,10 @@ const READ_ONLY_KEY = 'readonly';
  *  or starts with "read" or "noread" (--read, --read-on). Unrelated flags such as --stdio, -v and
  *  --verbose stay ignored. */
 function isNearMissFlag(arg: string): boolean {
-  if (!arg.startsWith('-') || arg === READ_ONLY_FLAG) return false;
-  const key = arg
+  // A padded flag is a near miss. Only the exact spelling enables read-only mode.
+  const flag = arg.trimStart();
+  if (!flag.startsWith('-') || arg === READ_ONLY_FLAG) return false;
+  const key = flag
     .toLowerCase()
     .replace(/^--?/, '')
     .replace(/[=].*$/, '')

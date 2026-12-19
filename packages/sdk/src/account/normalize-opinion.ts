@@ -1,6 +1,14 @@
+import { isEpochMs } from '../timestamp.js';
 import type { OpinionOrderData } from '../venue-accounts/opinion.js';
 import type { AccountOpenOrderRow } from './types.js';
-import { decimalField, lowerStringField, stringField } from './normalize-shared.js';
+import {
+  asRecord,
+  finiteNumberOrNull,
+  decimalField,
+  identifier,
+  lowerStringField,
+  stringField,
+} from './normalize-shared.js';
 
 const OPINION_ORDER_STATUSES: Readonly<Record<number, string>> = {
   1: 'pending',
@@ -10,26 +18,13 @@ const OPINION_ORDER_STATUSES: Readonly<Record<number, string>> = {
   5: 'failed',
 };
 
-function identifier(value: unknown): string | null {
-  if (typeof value === 'string' && value.length > 0) return value;
-  return typeof value === 'number' && Number.isFinite(value) ? String(value) : null;
-}
-
-// Inclusive epoch-ms bounds for 0001-01-01T00:00:00.000Z..9999-12-31T23:59:59.999Z, the
-// four-digit UTC years Postgres accepts. Compared before Date so .5 fractions cannot truncate in.
-const MIN_UTC_MS = -62_135_596_800_000;
-const MAX_UTC_MS = 253_402_300_799_999;
-
-function timestamp(value: unknown): string | null {
-  if (typeof value !== 'number' || !(value >= MIN_UTC_MS && value <= MAX_UTC_MS)) return null;
-  return new Date(value).toISOString();
-}
-
 function status(raw: OpinionOrderData): string {
   const label = lowerStringField(raw, 'statusEnum');
   if (label) return label;
   const code = raw.status;
-  return typeof code === 'number' ? (OPINION_ORDER_STATUSES[code] ?? String(code)) : 'unknown';
+  return typeof code === 'number' && Number.isSafeInteger(code)
+    ? (OPINION_ORDER_STATUSES[code] ?? String(code))
+    : 'unknown';
 }
 
 /** Normalize one owner-scoped Opinion order without inventing an unavailable token id. */
@@ -37,6 +32,7 @@ export function normalizeOpinionOrder(
   raw: OpinionOrderData,
   accountId = 'owner',
 ): AccountOpenOrderRow | null {
+  if (!asRecord(raw)) return null;
   const orderId = stringField(raw, 'orderId');
   const marketId = identifier(raw.marketId);
   if (!orderId || !marketId) return null;
@@ -58,9 +54,12 @@ export function normalizeOpinionOrder(
     limitPrice: decimalField(raw, 'price'),
     originalSize,
     filledSize,
-    remainingSize: originalSize !== null && filledSize !== null ? originalSize - filledSize : null,
+    remainingSize:
+      originalSize !== null && filledSize !== null
+        ? finiteNumberOrNull(originalSize - filledSize)
+        : null,
     status: status(raw),
-    createdAt: timestamp(raw.createdAt),
+    createdAt: isEpochMs(raw.createdAt) ? new Date(raw.createdAt).toISOString() : null,
     updatedAt: null,
     raw,
   };

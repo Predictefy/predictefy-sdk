@@ -22,6 +22,7 @@ import { equalCanonicalJson } from './canonical-json.js';
 import {
   INTENT_DECIMAL_SCALE,
   parseIntentDecimal,
+  respectsLimit,
   type IntentDecimal,
 } from './lossless-decimal.js';
 import { buildQuery, resolveFetch } from './shared.js';
@@ -866,6 +867,7 @@ async function assertOpinionOrderIntent(
     }
     const amounts = opinionIntentAmounts(params.isBuy, size, price);
     if (
+      !respectsLimit(params.isBuy, price.units, parsed.order) ||
       parsed.order.makerAmount !== amounts.makerAmount ||
       parsed.order.takerAmount !== amounts.takerAmount
     ) {

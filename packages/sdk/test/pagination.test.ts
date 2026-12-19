@@ -218,6 +218,31 @@ describe('iterateMarkets', () => {
     expect(calls).toHaveLength(2); // never re-fetches the repeated cursor
   });
 
+  it('never revisits the starting market cursor after a multi-page cycle', async () => {
+    const { fn, calls } = fakeFetch(
+      pageResponse(['m1'], 'b'),
+      pageResponse(['m2'], 'a'),
+      pageResponse(['m1']),
+    );
+    const iterator = new Predictefy({ fetch: fn }).router.iterateMarkets({ cursor: 'a' });
+    await iterator.next();
+    await iterator.next();
+    await expect(iterator.next()).rejects.toMatchObject({ code: 'CURSOR_LOOP' });
+    expect(calls).toHaveLength(2);
+  });
+
+  it('bounds a single next call across cycling empty arbitrage pages', async () => {
+    const { fn, calls } = fakeFetch(
+      ok([], { nextCursor: 'a' }),
+      ok([], { nextCursor: 'b' }),
+      ok([], { nextCursor: 'a' }),
+      ok([]),
+    );
+    const iterator = new Predictefy({ fetch: fn }).router.iterateArbitrage();
+    await expect(iterator.next()).rejects.toMatchObject({ code: 'CURSOR_LOOP' });
+    expect(calls).toHaveLength(3);
+  });
+
   it('resumes from an explicit starting cursor in params', async () => {
     const { fn, calls } = fakeFetch(pageResponse(['m3', 'm4']));
     const client = new Predictefy({ apiKey: 'pk_test', fetch: fn });

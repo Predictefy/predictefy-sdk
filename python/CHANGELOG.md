@@ -5,6 +5,46 @@ and Deprecations first, with a sunset date when one is set, or says None.
 
 ## Unreleased
 
+## 1.0.0b20 (2026-12-19)
+
+Released in lockstep with `@predictefy/sdk` 1.0.0-beta.20.
+
+### Breaking Changes
+
+- The backtest fill model and fees now refuse malformed input that earlier releases accepted or
+  ignored: prices that are not finite or are outside [0, 1] (order limits outside (0, 1]), and
+  non-numeric quantities and clocks. They also refuse an unknown side, time in force or evidence
+  value, and a venue that is blank or not a string. A replay with such a book price raises
+  `FillModelInputError` once an order is working.
+
+### Deprecations
+
+None.
+
+### Added
+
+- Opt-in native Kalshi RSA-PSS request signer (`sign_kalshi_request`, `SignedKalshiHeadersResult`,
+  `KalshiPythonSigner`), off by default (`PREDICTEFY_RUST_SIGNER_MODE=off`). To enable it, install
+  `predictefy-exec-core` and set `PREDICTEFY_RUST_SIGNER_MODE=shadow` (signs natively to compare
+  with Python, returning Python's headers) or `PREDICTEFY_RUST_SIGNER_MODE=active` (returns the
+  native headers). Native signing errors fail closed without falling back to Python signing, and
+  key buffers are wiped after each call.
+- README documents agent skill installation with `npx skills add docs.predictefy.com` and links the
+  three new guides: real-time Polymarket data, Polymarket and Kalshi history, and the MCP server
+  for Polymarket and Kalshi.
+
+### Changed
+
+- A backtest order with an unknown time in force is rejected as `invalid_order` (it used to work
+  like `GTC`).
+
+### Fixed
+
+- A NaN or Infinity query value now raises `ValidationError` (`INVALID_QUERY_PARAM`) before any
+  request is sent, matching the TypeScript SDK.
+- `sign_polymarket_order` now rejects a zero `makerAmount`, `takerAmount` or `maker` address with
+  `INVALID_INPUT`.
+
 ## 1.0.0b19 (2026-12-16)
 
 Released in lockstep with `@predictefy/sdk` 1.0.0-beta.19.

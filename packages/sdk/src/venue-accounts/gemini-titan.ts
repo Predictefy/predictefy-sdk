@@ -1,6 +1,11 @@
 import { createHmac } from 'node:crypto';
-import { NotSupportedError, PredictefyError } from '../errors.js';
-import { fetchVenueJson, resolveFetch } from './shared.js';
+import {
+  DirectExecutionOutcomeUnknownError,
+  NotSupportedError,
+  PredictefyError,
+} from '../errors.js';
+import { fetchVenueJson, orderWrite, resolveFetch } from './shared.js';
+import { plainDecimal as geminiPlainDecimal } from './lossless-decimal.js';
 import { VenueVolumeSink, type VenueVolumeOptions } from './volume-sink.js';
 import { sdkVolumeAmount } from '../volume-observations.js';
 import type { GeminiTitanVenueCredentials } from './types.js';
@@ -276,6 +281,22 @@ function normalizeOrder(raw: GeminiRawOrder): GeminiTitanOrder {
   };
 }
 
+/** A placement answered 2xx without a usable receipt: the order may be live. */
+function placementUnknown(): DirectExecutionOutcomeUnknownError {
+  return new DirectExecutionOutcomeUnknownError({
+    status: 0,
+    code: 'DIRECT_EXECUTION_OUTCOME_UNKNOWN',
+    message:
+      'Gemini Titan returned no valid order receipt. The order may have reached the venue: ' +
+      'check open orders and history before sending it again.',
+    retryable: false,
+    exchange: 'gemini',
+    // Gemini has neither a hosted execution record nor a client order id to reconcile by.
+    executionId: '',
+    clientOrderId: '',
+  });
+}
+
 function invalidOrder(message: string): PredictefyError {
   return new PredictefyError({
     status: 0,
@@ -286,20 +307,7 @@ function invalidOrder(message: string): PredictefyError {
   });
 }
 
-/**
- * Exact plain decimal of a number's shortest round-trip digits. `String()` already gives
- * those digits; only its scientific form (below 1e-6 or at 1e21 and above) is expanded.
- */
-export function geminiPlainDecimal(value: number): string {
-  const text = String(value);
-  const match = /^(\d)(?:\.(\d+))?e([+-]\d+)$/.exec(text);
-  if (!match) return text;
-  const digits = `${match[1]}${match[2] ?? ''}`;
-  const exponent = Number(match[3]);
-  return exponent < 0
-    ? `0.${'0'.repeat(-exponent - 1)}${digits}`
-    : digits.padEnd(exponent + 1, '0');
-}
+export { geminiPlainDecimal };
 
 /** Prices and stop prices are finite numbers strictly inside (0, 1); anything else fails closed. */
 function priceDecimal(value: unknown, label: string): string {
@@ -382,29 +390,40 @@ function isReceiptPrice(value: unknown): boolean {
   );
 }
 
+/** A receipt quantity is a plain-decimal string that stays finite once parsed. */
+function isReceiptQuantity(value: unknown): boolean {
+  return (
+    typeof value === 'string' && /^\d+(?:\.\d+)?$/.test(value) && Number.isFinite(Number(value))
+  );
+}
+
 /**
- * Narrow an untrusted batch entry to the raw-order fields `normalizeOrder` reads. The receipt
+ * Narrow an untrusted placement receipt (single or batch entry) to the raw-order fields `normalizeOrder` reads. The receipt
  * must match its submitted body on symbol, outcome, side, and order type, so an order id is
  * never attributed to another request. An omitted orderType keeps the submitted one.
  */
 function parseRawOrder(value: unknown, sent: Record<string, unknown>): GeminiRawOrder {
   const row = asRecord(value, 'batch order');
-  const strings: readonly string[] = ['symbol', 'quantity', 'filledQuantity', 'createdAt'];
   const { side, outcome } = row;
   if (
     !Number.isSafeInteger(row.orderId) ||
+    Number(row.orderId) <= 0 ||
     row.symbol !== sent.symbol ||
     (side !== 'buy' && side !== 'sell') ||
     side !== sent.side ||
     (outcome !== 'yes' && outcome !== 'no') ||
     outcome !== sent.outcome ||
     typeof row.status !== 'string' ||
-    strings.some((key) => typeof row[key] !== 'string') ||
+    !isReceiptQuantity(row.quantity) ||
+    Number(row.quantity) <= 0 ||
+    !isReceiptQuantity(row.filledQuantity) ||
+    typeof row.createdAt !== 'string' ||
+    !Number.isFinite(Date.parse(row.createdAt)) ||
     (row.orderType !== undefined && row.orderType !== sent.orderType) ||
     !isReceiptPrice(row.price) ||
     (sent.orderType === 'stop-limit'
-      ? row.stopPrice !== undefined && !isReceiptPrice(row.stopPrice)
-      : row.stopPrice !== undefined)
+      ? row.stopPrice != null && !isReceiptPrice(row.stopPrice)
+      : row.stopPrice != null)
   ) {
     throw malformedTerms('batch order');
   }
@@ -418,7 +437,7 @@ function parseRawOrder(value: unknown, sent: Record<string, unknown>): GeminiRaw
     quantity: String(row.quantity),
     filledQuantity: String(row.filledQuantity),
     price: String(row.price),
-    ...(row.stopPrice !== undefined ? { stopPrice: String(row.stopPrice) } : {}),
+    ...(row.stopPrice != null ? { stopPrice: String(row.stopPrice) } : {}),
     createdAt: String(row.createdAt),
   };
 }
@@ -538,7 +557,16 @@ export class GeminiTitanAccountClient {
 
   /** Build, sign, and submit a normalized order directly to Gemini Titan. */
   async createOrder(params: GeminiTitanCreateOrderParams): Promise<GeminiTitanOrder> {
-    const order = normalizeOrder(await this.post<GeminiRawOrder>(ORDER_PATH, orderBody(params)));
+    const body = orderBody(params);
+    const write = this.post<unknown>(ORDER_PATH, body);
+    const raw = await orderWrite(write, 'check open orders and history');
+    let receipt: GeminiRawOrder;
+    try {
+      receipt = parseRawOrder(raw, body);
+    } catch {
+      throw placementUnknown();
+    }
+    const order = normalizeOrder(receipt);
     this.reportPlaced(params, order);
     return order;
   }
@@ -552,7 +580,8 @@ export class GeminiTitanAccountClient {
   ): Promise<GeminiTitanBatchCreateResponse> {
     const items = batchItems(orders, 'orders');
     const bodies = items.map(orderBody);
-    const raw = asRecord(await this.post<unknown>(BATCH_ORDER_PATH, { orders: bodies }), 'batch');
+    const write = this.post<unknown>(BATCH_ORDER_PATH, { orders: bodies });
+    const raw = asRecord(await orderWrite(write, 'check open orders and history'), 'batch');
     // Results come back in request order, one per entry; any other count is untrustworthy.
     if (!Array.isArray(raw.results) || raw.results.length !== bodies.length) {
       throw malformedTerms('batch order');

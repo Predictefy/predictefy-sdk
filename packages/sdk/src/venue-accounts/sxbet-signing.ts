@@ -43,6 +43,23 @@ function validation(message: string): ValidationError {
   });
 }
 
+export function assertSxbetBet(amount: string, odds: string, outcomeOne: boolean): void {
+  if (
+    typeof amount !== 'string' ||
+    !/^\d+$/.test(amount) ||
+    BigInt(amount) <= 0n ||
+    typeof odds !== 'string' ||
+    !/^\d+$/.test(odds) ||
+    BigInt(odds) <= 0n ||
+    BigInt(odds) >= SXBET_ODDS_SCALE ||
+    typeof outcomeOne !== 'boolean'
+  ) {
+    throw validation(
+      'SX Bet requires a positive stake, odds inside (0, 10^20) and a boolean outcome',
+    );
+  }
+}
+
 /** Random uint256 transported as a DECIMAL string (orders and fills). */
 export function generateSxbetSalt(): string {
   return BigInt(hexlify(randomBytes(32))).toString();
@@ -108,6 +125,7 @@ export async function signSxbetOrder(
   privateKey: string,
   order: SxbetRawOrder,
 ): Promise<{ orderHash: string; signature: string }> {
+  assertSxbetBet(order.totalBetSize, order.percentageOdds, order.isMakerBettingOutcomeOne);
   if (order.expiry !== SXBET_DEPRECATED_EXPIRY) {
     throw validation(`SX Bet order expiry must be the constant ${SXBET_DEPRECATED_EXPIRY}`);
   }
@@ -197,6 +215,7 @@ export async function signSxbetFill(
   signature: string;
   taker: string;
 }> {
+  assertSxbetBet(args.stakeWei, args.desiredOdds, args.isTakerBettingOutcomeOne);
   if (!Number.isInteger(args.oddsSlippage) || args.oddsSlippage < 0 || args.oddsSlippage > 100) {
     throw validation('SX Bet oddsSlippage must be an integer between 0 and 100');
   }

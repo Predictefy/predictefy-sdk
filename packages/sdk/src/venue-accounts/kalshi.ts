@@ -1,5 +1,6 @@
 import { constants, createSign, randomUUID } from 'node:crypto';
 import {
+  DirectExecutionOutcomeUnknownError,
   mapApiError,
   NetworkError,
   PredictefyError,
@@ -31,7 +32,7 @@ import {
 import type { SdkVolumeObservedFill } from '../volume-observations.js';
 import type { SdkVolumeReporter } from '../volume-reporter.js';
 import { lowerStringField, recordArray, stringField } from '../account/normalize-shared.js';
-import { buildQuery, fetchVenueJson, resolveFetch } from './shared.js';
+import { buildQuery, fetchVenueJson, orderWrite, resolveFetch } from './shared.js';
 
 const DEFAULT_KALSHI_BASE_URL = 'https://external-api.kalshi.com';
 const KALSHI_API_PREFIX = '/trade-api/v2';
@@ -130,11 +131,17 @@ function fixedCount(value: number, label: string): string {
   positiveFinite(value, label);
   const result = value.toFixed(2);
   if (Number(result) <= 0) throw validation(`Kalshi ${label} must be at least 0.01`);
+  if (value > Number.MAX_SAFE_INTEGER || Number(result) !== value) {
+    throw validation(`Kalshi ${label} must use at most two decimal places and fit the safe range`);
+  }
   return result;
 }
 
 function fixedPrice(value: number): string {
   positiveFinite(value, 'price');
+  if (value >= 1 || Number(value.toFixed(6)) !== value) {
+    throw validation('Kalshi price must be below 1 with at most six decimal places');
+  }
   const [whole, decimals = ''] = value.toFixed(6).split('.');
   const fixedDecimals = decimals.replace(/0+$/, '').padEnd(4, '0');
   return `${whole}.${fixedDecimals}`;
@@ -178,6 +185,31 @@ function mapOrderFields(raw: KalshiBatchOrderEntry, clientOrderId?: string): Kal
 
 function mapOrder(raw: KalshiOrderV2Response, clientOrderId?: string): KalshiOrderV2 {
   return { ...mapOrderFields(raw, clientOrderId), orderId: raw.order_id, tsMs: raw.ts_ms };
+}
+
+/**
+ * A 2xx create or amend counts only when it names the venue order. Without that id the order may
+ * still be live, so report an unknown outcome and keep the client order id for reconciliation.
+ */
+function orderReceipt(
+  raw: unknown,
+  clientOrderId: string,
+  reconcile: string,
+): KalshiOrderV2Response {
+  const id = (raw as { order_id?: unknown } | null | undefined)?.order_id;
+  if (typeof id === 'string' && id.trim()) return raw as KalshiOrderV2Response;
+  throw new DirectExecutionOutcomeUnknownError({
+    status: 0,
+    code: 'DIRECT_EXECUTION_OUTCOME_UNKNOWN',
+    message:
+      `Kalshi accepted the request but returned no readable order receipt. It must not be ` +
+      `retried blindly: ${reconcile} first.`,
+    retryable: false,
+    exchange: 'kalshi',
+    // Kalshi venue-direct writes have no hosted execution record.
+    executionId: '',
+    clientOrderId,
+  });
 }
 
 /** Read the post-amend state from the venue counts; a missing count stays unknown. */
@@ -448,7 +480,8 @@ export class KalshiAccountClient {
    * locally and never transits Predictefy servers.
    */
   fetchOpenOrders(params: KalshiQueryParams = {}): Promise<KalshiPortfolioResponse> {
-    return this.get('/portfolio/orders', { status: 'open', ...params });
+    // Kalshi matches status exactly (resting, canceled, executed); any other value returns none.
+    return this.get('/portfolio/orders', { status: 'resting', ...params });
   }
 
   /**
@@ -473,8 +506,13 @@ export class KalshiAccountClient {
   /** Place a V2 order directly at Kalshi with the user's key signed in-process. */
   async createOrder(params: KalshiCreateOrderParams): Promise<KalshiOrderV2> {
     const { body, clientOrderId } = this.prepareCreateOrder(params);
-    const raw = await this.write<KalshiOrderV2Response>('/portfolio/events/orders', 'POST', body);
-    const order = mapOrder(raw, clientOrderId);
+    const write = this.write<KalshiOrderV2Response>('/portfolio/events/orders', 'POST', body);
+    // A caller-chosen id makes a retry safe (Kalshi deduplicates it). A generated one is lost.
+    const raw = await (params.clientOrderId
+      ? write
+      : orderWrite(write, `look up client order id ${clientOrderId}`));
+    const receipt = orderReceipt(raw, clientOrderId, `look up client order id ${clientOrderId}`);
+    const order = mapOrder(receipt, clientOrderId);
     // 2026-11-08: one placed observation after the venue accepts; never changes this result.
     reportPlacedOrder(this.volumeReporter, {
       venueId: 'kalshi',
@@ -605,11 +643,14 @@ export class KalshiAccountClient {
       'Kalshi batch orders need distinct clientOrderId values so per-item results stay attributable',
     );
 
-    const raw = await this.write<KalshiBatchResponse<KalshiBatchOrderEntry>>(
+    const write = this.write<KalshiBatchResponse<KalshiBatchOrderEntry>>(
       '/portfolio/events/orders/batched',
       'POST',
       { orders: prepared.map((item) => item.body) },
     );
+    const raw = await (orders.every((order) => order.clientOrderId)
+      ? write
+      : orderWrite(write, `look up client order ids ${clientOrderIds.join(', ')}`));
     const redact = this.redactor();
     const { matched, unmatched } = correlateEntries(
       batchEntries(raw),
@@ -769,13 +810,15 @@ export class KalshiAccountClient {
       'POST',
       body,
     );
-    const order = mapOrder(raw, params.updatedClientOrderId ?? params.clientOrderId);
+    const amendedId = params.updatedClientOrderId ?? params.clientOrderId;
+    const receipt = orderReceipt(raw, amendedId ?? '', `look up order id ${orderId}`);
+    const order = mapOrder(receipt, amendedId);
     // 2026-11-09: report the observed state after the venue accepts the amendment.
     reportOrderState(this.volumeReporter, {
       venueId: 'kalshi',
       accountAlias: this.volumeAccountAlias ?? '',
       orderId: order.orderId || orderId,
-      orderState: amendedOrderState(raw),
+      orderState: amendedOrderState(receipt),
       instrumentId: params.marketId,
       outcomeId: params.outcomeId,
       protocolVersion: 'v2',

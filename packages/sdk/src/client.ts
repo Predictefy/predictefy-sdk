@@ -5,6 +5,7 @@
 //   await client.router.fetchMarkets({ query: 'fed' });
 // Every method is a thin typed call over the hosted REST API — zero venue logic here.
 import { keccak256, toUtf8Bytes } from 'ethers';
+import { recordCursor } from './cursor.js';
 import { HttpClient, sleepUntilAborted, type SuccessEnvelope } from './http.js';
 import { NetworkError, PredictefyError, ValidationError } from './errors.js';
 import { executionArtifactDigest, signClobOrder } from './signers.js';
@@ -637,6 +638,8 @@ function sportsQuery(params: object): Record<string, unknown> {
 }
 
 const SPORTS_CATALOG_MAX_LIMIT = 200;
+/** The longest delay setTimeout honours. */
+const MAX_TIMER_MS = 2_147_483_647;
 
 // WHY: The catalog routes cap limit at 1..200, so a bad value fails here instead of costing a call.
 function sportsCatalogQuery(params: { limit?: number }, method: string): Record<string, unknown> {
@@ -1375,6 +1378,7 @@ export class ExecClient {
       });
     }
     const cancelled: ExecutionDTO[] = [];
+    const seen = new Set<string>();
     let cursor: string | undefined;
     do {
       const page = await this.fetchOpenOrders({
@@ -1423,6 +1427,7 @@ export class ExecClient {
           );
         }
       }
+      recordCursor(seen, page.nextCursor);
       cursor = page.nextCursor;
     } while (cursor);
     return cancelled;
@@ -1463,6 +1468,7 @@ export class ExecClient {
     const skipped: string[] = [];
     const baseKey = params.idempotencyKey ?? 'cancel-open';
     let batchIndex = 0;
+    const seen = new Set<string>();
     let cursor: string | undefined;
     do {
       const page = await this.fetchOpenOrders({
@@ -1513,6 +1519,7 @@ export class ExecClient {
           }),
         );
       }
+      recordCursor(seen, page.nextCursor);
       cursor = page.nextCursor;
     } while (cursor);
     return { batches, skipped };
@@ -1916,6 +1923,7 @@ export class ExecClient {
    *  propagates and ends the loop. An abort stops the batch AT ONCE: no callback runs after it. */
   async serveConditional(options: ServeConditionalOptions): Promise<void> {
     const { onTriggered, onError, pollMs = 2000, maxPages = 20, signal } = options;
+    assertPollOptions(pollMs, maxPages);
     const served = new Set<string>();
     // Read the flag through a call so each check sees the CURRENT value: a narrowed
     // `signal.aborted` would be frozen at its first observed value across the awaits.
@@ -1923,10 +1931,12 @@ export class ExecClient {
     // Carried BETWEEN polls: `maxPages` is a safety bound, not a horizon, so a walk it cut
     // short continues from here on the next tick. Without that, a trigger deeper than
     // maxPages pages would sit behind a full bound of already-served ids forever.
+    const seen = new Set<string>();
     let resume: string | undefined;
     while (!stopped()) {
       // Each poll walks the window, newest page first (or onward from where the bound stopped
       // the last one), so an older trigger is reached instead of starved behind served ids.
+      if (resume === undefined) seen.clear();
       let cursor = resume;
       resume = undefined;
       for (let pages = 0; pages < maxPages; pages++) {
@@ -1969,6 +1979,13 @@ export class ExecClient {
         // a page whose continuation cursor is still good, and stopping there would restart at
         // page one every poll and never reach the client order behind it.
         if (page.nextCursor === undefined) break; // window exhausted
+        if (stopped()) return;
+        try {
+          recordCursor(seen, page.nextCursor);
+        } catch (error) {
+          await onError?.(error);
+          break;
+        }
         cursor = page.nextCursor;
         // Out of pages with the window unfinished: hand this cursor to the next poll. A
         // FAILED page leaves it unset instead, so a bad cursor cannot pin the loop deep in
@@ -1979,6 +1996,22 @@ export class ExecClient {
       await sleepUntilAborted(pollMs, signal);
     }
   }
+}
+
+/** #12: a timer turns NaN, zero or an over-long delay into 1 ms, so the loop would hammer the
+ *  API. A NaN or zero `maxPages` would never fetch, so no trigger would ever fire. */
+function assertPollOptions(pollMs: number, maxPages: number): void {
+  const pollOk = Number.isFinite(pollMs) && pollMs >= 1 && pollMs <= MAX_TIMER_MS;
+  const pagesOk = maxPages === Infinity || (Number.isInteger(maxPages) && maxPages >= 1);
+  if (pollOk && pagesOk) return;
+  throw new ValidationError({
+    status: 400,
+    code: 'INVALID_POLL_OPTION',
+    message: pollOk
+      ? 'serveConditional maxPages must be a positive whole number'
+      : `serveConditional pollMs must be a number of milliseconds in 1..${MAX_TIMER_MS}`,
+    retryable: false,
+  });
 }
 
 /** All normalized verbs for one exchange (`router` is served narrowed — see RouterClient). */
@@ -2030,21 +2063,13 @@ export class ExchangeClient {
     // and the expiry error states the actual lifetime it had.
     // The computed path accepts up to 86,400,000 ms; 0 disables its per-hop expiry.
     const base = params.snapshotTTL === undefined ? { ...params, snapshotTTL: 0 } : params;
+    const seen = new Set<string>();
     let cursor = base.cursor;
     for (;;) {
+      recordCursor(seen, cursor);
       const page = await this.fetchMarkets(cursor === undefined ? base : { ...base, cursor });
       yield* page;
       if (page.nextCursor === undefined || page.length === 0) return;
-      // A server/proxy echoing the cursor just used would loop forever — abort
-      // LOUDLY (silent truncation would hide the server regression).
-      if (page.nextCursor === cursor) {
-        throw new PredictefyError({
-          status: 0,
-          code: 'CURSOR_LOOP',
-          message: 'server returned the same nextCursor twice; aborting iteration',
-          retryable: false,
-        });
-      }
       cursor = page.nextCursor;
     }
   }
@@ -2572,19 +2597,13 @@ export class ExchangeClient {
       limit: params.limit ?? (params.stake === undefined ? 500 : 100),
       snapshotTTL: params.snapshotTTL ?? 0,
     };
+    const seen = new Set<string>();
     let cursor = base.cursor;
     for (;;) {
+      recordCursor(seen, cursor);
       const page = await this.fetchArbitrage(cursor === undefined ? base : { ...base, cursor });
       yield* page;
       if (page.nextCursor === undefined) return;
-      if (page.nextCursor === cursor) {
-        throw new PredictefyError({
-          status: 0,
-          code: 'CURSOR_LOOP',
-          message: 'server returned the same nextCursor twice; aborting iteration',
-          retryable: false,
-        });
-      }
       cursor = page.nextCursor;
     }
   }
@@ -2891,6 +2910,7 @@ function parseAnyBookFrame(event: { data?: unknown } | undefined): OrderBookUpda
   } catch {
     return null; // ignore non-JSON frames
   }
+  if (msg === null) return null;
   const m = msg as { type?: string; venue?: string; marketId?: string; data?: OrderBook };
   if (m.type !== 'snapshot' && m.type !== 'update') return null; // acks/errors are not books
   if (typeof m.venue !== 'string' || typeof m.marketId !== 'string' || !m.data) return null;
@@ -2912,6 +2932,7 @@ function parseTradeFrame(
   } catch {
     return null; // ignore non-JSON frames
   }
+  if (msg === null) return null;
   const m = msg as {
     type?: string;
     venue?: string;
@@ -2958,6 +2979,7 @@ function parsePriceFrame(
   } catch {
     return null; // ignore non-JSON frames
   }
+  if (msg === null) return null;
   const m = msg as {
     type?: string;
     venue?: string;
@@ -3008,6 +3030,7 @@ function parseArbitrageFrame(event: { data?: unknown } | undefined): ParsedArbit
   } catch {
     return null; // ignore non-JSON frames
   }
+  if (msg === null) return null;
   const m = msg as { type?: string; data?: unknown };
   if (m.type !== 'arbitrage') return null; // acks/errors/books are not arb frames
   if (typeof m.data !== 'object' || m.data === null || Array.isArray(m.data)) return null;
@@ -3064,6 +3087,7 @@ function parseStreamErrorFrame(event: { data?: unknown } | undefined): StreamErr
   } catch {
     return null;
   }
+  if (msg === null) return null;
   const m = msg as Partial<StreamErrorFrame>;
   if (m.type !== 'error' || !streamString(m.code) || typeof m.message !== 'string') return null;
   return {
@@ -3925,6 +3949,7 @@ export class Predictefy {
       } catch {
         return; // ignore non-JSON frames
       }
+      if (msg === null) return;
       const m = msg as { type?: string; feed?: string; symbol?: string; data?: FeedTicker };
       if (m.type === 'feedTicker' && m.feed === feed && m.symbol === symbol && m.data) {
         onTicker?.(m.data);
@@ -4401,6 +4426,7 @@ export class Predictefy {
       left.part.n === right.part.n;
 
     const collectLogicalFrame = (
+      connection: ArbitrageConnection,
       frame: StreamArbitrageV2Frame,
     ): StreamArbitrageV2Frame[] | undefined => {
       if (lastSeq !== undefined && frame.seq <= lastSeq) return undefined;
@@ -4423,12 +4449,16 @@ export class Predictefy {
       }
 
       const existing = pendingLogical.parts.get(frame.part.i);
-      if (existing !== undefined && JSON.stringify(existing) !== JSON.stringify(frame)) {
-        pendingLogical = undefined;
+      if (existing !== undefined) {
+        if (JSON.stringify(existing) !== JSON.stringify(frame)) pendingLogical = undefined;
         return undefined;
       }
       pendingLogical.parts.set(frame.part.i, frame);
-      if (pendingLogical.parts.size !== pendingLogical.n) return undefined;
+      if (pendingLogical.parts.size !== pendingLogical.n) {
+        // New parts keep a slow transfer alive. Only an applied update restores retries.
+        armHeartbeat(connection);
+        return undefined;
+      }
 
       const parts = Array.from({ length: pendingLogical.n }, (_, index) =>
         pendingLogical?.parts.get(index + 1),
@@ -4440,6 +4470,9 @@ export class Predictefy {
     };
 
     const emitSurface = (source: StreamArbitrageV2Frame, rows: ArbitrageAssessment[]): void => {
+      if (!current || disposed) return;
+      observeUpdate(current, source.publishedAt);
+      if (disposed) return;
       onUpdate?.({
         rows,
         seq: source.seq,
@@ -4530,6 +4563,7 @@ export class Predictefy {
     const retireConnection = (connection: ArbitrageConnection): boolean => {
       if (current !== connection) return false;
       clearHeartbeatTimer();
+      pendingLogical = undefined;
       connection.handle.dispose();
       connection.handle.ws.removeEventListener?.('message', connection.onMessage);
       current = undefined;
@@ -4603,7 +4637,10 @@ export class Predictefy {
       unrefTimer(timer);
     };
 
-    const observePublishedAt = (publishedAt: string): void => {
+    const observeUpdate = (connection: ArbitrageConnection, publishedAt: string): void => {
+      // Auth, subscription acks and unfinished parts can arrive without a usable feed.
+      reconnectAttempts = 0;
+      armHeartbeat(connection);
       const publishedAtMs = Date.parse(publishedAt);
       if (!Number.isFinite(publishedAtMs)) return;
       if (latestPublishedAtMs !== undefined && publishedAtMs <= latestPublishedAtMs) return;
@@ -4633,14 +4670,12 @@ export class Predictefy {
         options,
       );
       const onMessage = (event?: { data?: unknown }): void => {
-        // Every received frame proves transport liveness and restores the retry budget.
         if (disposed || current !== connection) return;
-        reconnectAttempts = 0;
-        armHeartbeat(connection);
         const parsed = parseArbitrageFrame(event);
         if (parsed) {
-          observePublishedAt(parsed.frame.publishedAt);
           if (parsed.version === 'legacy') {
+            observeUpdate(connection, parsed.frame.publishedAt);
+            if (disposed) return;
             pendingLogical = undefined;
             lastSeq = undefined;
             awaitingSnapshot = false;
@@ -4652,7 +4687,7 @@ export class Predictefy {
               frame: parsed.frame,
             });
           } else {
-            const parts = collectLogicalFrame(parsed.frame);
+            const parts = collectLogicalFrame(connection, parsed.frame);
             if (parts) applyLogicalFrame(parts);
           }
           return;

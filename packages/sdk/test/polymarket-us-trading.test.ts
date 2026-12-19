@@ -108,6 +108,15 @@ describe('Polymarket US order cache', () => {
     credentials: { keyId: KEY_ID, secretKey: SECRET_KEY_32 },
   };
 
+  it('never converts an invalid long order side into a short sale', async () => {
+    const { fn, calls } = recordingFetch(() => json({ id: ORDER_ID }));
+    const client = new PolymarketUsAccountClient({ ...clientOptions, fetchImpl: fn });
+    await expect(
+      client.createOrder({ ...orderParams, side: 'BUY' as never }),
+    ).rejects.toBeInstanceOf(ValidationError);
+    expect(calls).toHaveLength(0);
+  });
+
   it('uses the order quantity when the venue lookup returns blank leavesQuantity', async () => {
     const { fn } = recordingFetch((url, method) => {
       if (url === `${API}/v1/order/${ORDER_ID}` && method === 'GET') {
@@ -231,6 +240,28 @@ describe('Polymarket US order cache', () => {
 });
 
 describe('Polymarket US venue-direct trading', () => {
+  it.each<[string, 'buy' | 'sell', number, string]>([
+    ['long', 'buy', 0.5509, '0.550'],
+    ['long', 'sell', 0.5501, '0.551'],
+    ['short', 'buy', 0.5509, '0.450'],
+    ['short', 'sell', 0.5501, '0.449'],
+  ])('rounds a %s %s within the caller limit', async (outcome, side, price, value) => {
+    const { fn, calls } = recordingFetch(() => json({ id: ORDER_ID }));
+    const accounts = createVenueAccountsClient({
+      fetchImpl: fn,
+      venueCredentials: { polymarketUs: { keyId: KEY_ID, secretKey: SECRET_KEY_32 } },
+    });
+    await accounts.polymarketUs.createOrder({
+      marketId: 'm',
+      outcomeId: `m:${outcome}`,
+      side,
+      type: 'limit',
+      amount: 1,
+      price,
+    });
+    expect(JSON.parse(calls[0]!.body!).price.value).toBe(value);
+  });
+
   it('signs locally, creates a long limit order with quantity-as-contracts, and cancels venue-only', async () => {
     const { fn, calls } = recordingFetch((url, method) => {
       if (url === `${API}/v1/orders` && method === 'POST') return json({ id: ORDER_ID });

@@ -1,5 +1,6 @@
 import { access, mkdir, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
+import { UsageError } from './args.js';
 import { skillManifest } from './skill-manifest.js';
 
 export interface SkillInstallOptions {
@@ -13,6 +14,9 @@ export async function installSkill(
   home: string,
   options: SkillInstallOptions,
 ): Promise<{ targets: string[]; manifest: string; dryRun: boolean }> {
+  // A blank or relative home would write the skill into the current directory. UsageError
+  // exits 2, matching configPath.
+  if (!isAbsolute(home)) throw new UsageError('the home directory must be absolute');
   let claude = options.claude ?? false;
   let agents = options.agents ?? false;
   if (!claude && !agents) {

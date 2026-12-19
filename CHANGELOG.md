@@ -45,6 +45,39 @@ ranking was captured. Each event can still show more recent market counts and vo
 
 ## Change history
 
+### 2026-12-19: TypeScript SDK, CLI, MCP and Python SDK beta release
+
+#### Breaking Changes
+
+- TypeScript SDK and MCP: none.
+- CLI: `PREDICTEFY_HOME` must be an absolute path, and `PREDICTEFY_EXEC_BASE_URL` must be an
+  `https://` URL (`http://` only on loopback) without credentials, query, or fragment.
+- Python SDK: the backtest fill model and fees now refuse non-finite or out-of-range prices,
+  non-numeric quantities and clocks, unknown side/time-in-force/evidence values, and blank venues.
+
+#### Deprecations
+
+None.
+
+#### Other changes
+
+- MCP: a hosted remote server is live at `https://mcp.predictefy.com/mcp` with 46 read tools and
+  per-request `Authorization: Bearer <API key>` authentication.
+- MCP: hardened and documented `--read-only` / `MCP_READ_ONLY=true` mode (48 read-only tools),
+  added `createMcpServer({ toolFilter })`, and tightened execution response bounds, receipt
+  validation, secret redaction, and local signer checks.
+- All packages: READMEs add `npx skills add docs.predictefy.com` agent skill installation and link
+  the three new guides covering real-time Polymarket data, Polymarket and Kalshi history, and the
+  MCP server for Polymarket and Kalshi.
+- Python SDK: adds an opt-in native Kalshi RSA-PSS request signer (`sign_kalshi_request`,
+  `SignedKalshiHeadersResult`, `KalshiPythonSigner`), off by default via
+  `PREDICTEFY_RUST_SIGNER_MODE` (defaults to `off`).
+- TypeScript SDK, CLI and Python SDK: reject non-finite numeric inputs before sending requests (in
+  the CLI, bare `--field` values such as `1e999` or integers above 2^53 remain literal strings,
+  while nested values and JSON arguments are rejected), cap oversized replay and withdrawal
+  responses in the TypeScript SDK, and harden CLI secret redaction and `[trading] enabled` config
+  parsing.
+
 ### 2026-12-16: TypeScript SDK, CLI, MCP and Python SDK beta release
 
 #### Breaking Changes

@@ -12,12 +12,13 @@ import json
 import math
 import time
 from datetime import datetime, timezone
+from decimal import Decimal
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Iterator, Mapping, NoReturn, Optional
 
 import httpx
 
-from .errors import NetworkError, map_api_error, redact_secret, sanitize_error_detail
+from .errors import NetworkError, ValidationError, map_api_error, redact_secret, sanitize_error_detail
 
 DEFAULT_RETRY_AFTER_MS = 1_000  # the platform's rate window is one second
 MAX_RETRY_AFTER_MS = 30_000  # never stall a caller longer than this
@@ -95,15 +96,31 @@ def _declared_not_retryable(envelope: Optional[dict[str, Any]]) -> bool:
     return isinstance(error, Mapping) and error.get("retryable") is False
 
 
+def _is_non_finite(value: Any) -> bool:
+    """True for a NaN or infinite float or Decimal."""
+    if isinstance(value, Decimal):
+        return not value.is_finite()  # math.isfinite raises ValueError on sNaN
+    return isinstance(value, float) and not math.isfinite(value)
+
+
 def _build_query(query: Optional[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
     """Serialize params: skip None, datetime → ISO, everything else passes through
-    (httpx renders bool → 'true'/'false')."""
+    (httpx renders bool → 'true'/'false'). NaN and Infinity are refused, as in the TS SDK: a
+    route can read "nan" as unset and silently drop the caller's bound."""
     if not query:
         return None
     out: dict[str, Any] = {}
     for key, value in query.items():
         if value is None:
             continue
+        items = value if isinstance(value, (list, tuple)) else (value,)
+        if any(_is_non_finite(item) for item in items):
+            raise ValidationError(
+                status=400,
+                code="INVALID_QUERY_PARAM",
+                message=f"query parameter {key} must be a finite number",
+                retryable=False,
+            )
         out[key] = value.isoformat() if isinstance(value, datetime) else value
     return out or None
 

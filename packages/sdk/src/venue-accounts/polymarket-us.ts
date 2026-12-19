@@ -88,14 +88,6 @@ function isLongIntent(intent: PolymarketUsOrderIntent): boolean {
   return intent === 'ORDER_INTENT_BUY_LONG' || intent === 'ORDER_INTENT_SELL_LONG';
 }
 
-/** Round to the tick size (default 0.001), re-rounding to kill float drift. Does not bound-check. */
-function roundToTickSize(price: number, tickSize: number = POLYMARKET_US_TICK_SIZE): number {
-  const ticks = Math.round(price / tickSize);
-  const rounded = ticks * tickSize;
-  const scale = 10 ** POLYMARKET_US_PRICE_DECIMALS;
-  return Math.round(rounded * scale) / scale;
-}
-
 /** Reject (never clamp) prices outside the venue's [0.01, 0.99] long-side band. */
 function validatePriceBounds(price: number): void {
   if (!Number.isFinite(price)) {
@@ -108,29 +100,36 @@ function validatePriceBounds(price: number): void {
   }
 }
 
-/** Convert a user-facing side price to the long-side price the API expects (short => 1 - price). */
-function toLongSidePrice(intent: PolymarketUsOrderIntent, userPrice: number): number {
-  validatePriceBounds(userPrice);
-  if (isLongIntent(intent)) return userPrice;
-  const longPrice = 1 - userPrice;
+// Round once in integer thousandths on the long book. A short buy is a long ask.
+function limitAmount(
+  intent: PolymarketUsOrderIntent,
+  price: number,
+  tickSize = POLYMARKET_US_TICK_SIZE,
+): WireAmount {
+  validatePriceBounds(price);
+  const scale = 10 ** POLYMARKET_US_PRICE_DECIMALS;
+  const step = Math.round(tickSize * scale);
+  if (!Number.isSafeInteger(step) || step <= 0 || step >= scale || step / scale !== tickSize) {
+    throw validation('Polymarket US tick size must be a positive multiple of 0.001 below 1');
+  }
+  const long = isLongIntent(intent);
+  const buy = intent === 'ORDER_INTENT_BUY_LONG' || intent === 'ORDER_INTENT_BUY_SHORT';
+  let units = Math.round(((long ? price : 1 - price) * scale) / step) * step;
+  // Compare in the caller's outcome so an exact tick survives binary float drift.
+  const quoted = (long ? units : scale - units) / scale;
+  if (buy ? quoted > price : quoted < price) units += buy === long ? -step : step;
+  const longPrice = units / scale;
   validatePriceBounds(longPrice);
-  return longPrice;
+  return { value: longPrice.toFixed(POLYMARKET_US_PRICE_DECIMALS), currency: 'USD' };
 }
 
-/** Inverse of toLongSidePrice: recover the user-facing side price from a long-side price. */
+/** Recover the user-facing side price from a long-side price. */
 function fromLongSidePrice(intent: PolymarketUsOrderIntent, longPrice: number): number {
   validatePriceBounds(longPrice);
   if (isLongIntent(intent)) return longPrice;
   const userPrice = 1 - longPrice;
   validatePriceBounds(userPrice);
   return userPrice;
-}
-
-/** Build a validated USD Amount from a long-side price, formatted to the venue's 3-decimal tick. */
-function toAmount(longPrice: number, tickSize: number = POLYMARKET_US_TICK_SIZE): WireAmount {
-  const rounded = roundToTickSize(longPrice, tickSize);
-  validatePriceBounds(rounded);
-  return { value: rounded.toFixed(POLYMARKET_US_PRICE_DECIMALS), currency: 'USD' };
 }
 
 function priceFromAmount(amount: { value?: string } | undefined): number {
@@ -246,10 +245,7 @@ export class PolymarketUsAccountClient {
     const { slug, intent } = this.resolveIntent(params);
     const quantity = this.checkedQuantity(params.amount);
 
-    // Round to tick, bound-check, then convert to the long-side price the API quotes.
-    const rounded = roundToTickSize(params.price, params.tickSize);
-    validatePriceBounds(rounded);
-    const priceAmount = toAmount(toLongSidePrice(intent, rounded), params.tickSize);
+    const priceAmount = limitAmount(intent, params.price, params.tickSize);
 
     const body = {
       marketSlug: slug,
@@ -419,6 +415,9 @@ export class PolymarketUsAccountClient {
   } {
     const slug = params.marketId;
     if (!slug) throw validation('Polymarket US marketId (market slug) is required');
+    if (params.side !== 'buy' && params.side !== 'sell') {
+      throw validation('Polymarket US order side must be buy or sell');
+    }
     let isShort: boolean;
     if (params.outcomeId === `${slug}:long`) isShort = false;
     else if (params.outcomeId === `${slug}:short`) isShort = true;

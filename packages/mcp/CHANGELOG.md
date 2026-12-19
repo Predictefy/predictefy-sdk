@@ -5,6 +5,35 @@ Changes and Deprecations first, with a sunset date when one is set, or says None
 
 ## Unreleased
 
+## 1.0.0-beta.20 (2026-12-19)
+
+Requires `@predictefy/sdk` 1.0.0-beta.20.
+
+### Breaking Changes
+
+None. The default tool surface is unchanged.
+
+### Deprecations
+
+None.
+
+### Added
+
+- A hosted remote MCP server is live at `https://mcp.predictefy.com/mcp`. It serves MCP over
+  stateless Streamable HTTP at `POST /mcp` and requires a per-request
+  `Authorization: Bearer <API key>`. It exposes 46 read tools: the read-only set without `run_sql`
+  and `get_funding`.
+- `createMcpServer({ toolFilter })`: an optional filter that registers only the tools it accepts.
+  Without it, every tool of the selected mode registers as before.
+- README documents agent skill installation with `npx skills add docs.predictefy.com`, read-only
+  mode (`--read-only` / `MCP_READ_ONLY=true`), the hosted endpoint, and links to the AI-search
+  guides.
+
+### Fixed
+
+- Hardened `--read-only` / `MCP_READ_ONLY=true` mode, execution client response bounds and signed
+  receipt validation, secret redaction, and local signer checks.
+
 ## 1.0.0-beta.19 (2026-12-16)
 
 Requires `@predictefy/sdk` 1.0.0-beta.19.

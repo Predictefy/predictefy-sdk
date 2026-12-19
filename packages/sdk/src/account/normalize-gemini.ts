@@ -2,16 +2,12 @@ import type { AccountFillRow, AccountOpenOrderRow, AccountPositionRow } from './
 import {
   asRecord,
   decimalField,
+  identifier,
   lowerStringField,
+  timestampField,
   recordArray,
   stringField,
 } from './normalize-shared.js';
-
-function identifier(raw: Record<string, unknown>, key: string): string | null {
-  const value = raw[key];
-  if (typeof value === 'string' && value.length > 0) return value;
-  return typeof value === 'number' && Number.isSafeInteger(value) ? String(value) : null;
-}
 
 function marketId(symbol: string): string {
   return `gemi-${symbol}`;
@@ -41,7 +37,7 @@ export function normalizeGeminiOpenOrders(
   accountId: string,
 ): AccountOpenOrderRow[] {
   return recordArray(raw, 'orders').flatMap((order) => {
-    const orderId = identifier(order, 'orderId');
+    const orderId = identifier(order.orderId);
     const symbol = stringField(order, 'symbol');
     if (!orderId || !symbol) return [];
     const side = lowerStringField(order, 'side');
@@ -61,8 +57,8 @@ export function normalizeGeminiOpenOrders(
         filledSize: decimalField(order, 'filledQuantity'),
         remainingSize: decimalField(order, 'remainingQuantity'),
         status: lowerStringField(order, 'status') ?? 'unknown',
-        createdAt: stringField(order, 'createdAt'),
-        updatedAt: stringField(order, 'updatedAt'),
+        createdAt: timestampField(order, 'createdAt'),
+        updatedAt: timestampField(order, 'updatedAt'),
         raw: order,
       },
     ];
@@ -85,7 +81,7 @@ export function normalizeGeminiFills(
         accountId,
         // Order history aggregates fills, so a fill identifier and exact fill time are unavailable.
         fillId: null,
-        orderId: identifier(order, 'orderId'),
+        orderId: identifier(order.orderId),
         marketId: marketId(symbol),
         canonicalMarketId: canonicalMarketId(symbol),
         outcomeId: outcomeId(order, symbol),
@@ -114,7 +110,7 @@ export function normalizeGeminiPositions(
       {
         venue: 'gemini',
         accountId,
-        positionId: identifier(position, 'instrumentId'),
+        positionId: identifier(position.instrumentId),
         marketId: marketId(symbol),
         canonicalMarketId: canonicalMarketId(symbol),
         outcomeId: outcomeId(position, symbol),
@@ -144,7 +140,7 @@ export function normalizeGeminiSettledPositions(
       {
         venue: 'gemini',
         accountId,
-        positionId: identifier(position, 'instrumentId'),
+        positionId: identifier(position.instrumentId),
         marketId: marketId(symbol),
         canonicalMarketId: canonicalMarketId(symbol),
         outcomeId: outcomeId(position, symbol),
@@ -156,7 +152,7 @@ export function normalizeGeminiSettledPositions(
         // netProfit includes settlement payout; realizedPnl alone covers only prior sells.
         realizedPnl: decimalField(position, 'netProfit'),
         status: 'resolved',
-        asOf: stringField(position, 'settledAt'),
+        asOf: timestampField(position, 'settledAt'),
         raw: position,
       },
     ];

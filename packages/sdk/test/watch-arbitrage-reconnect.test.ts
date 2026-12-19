@@ -95,6 +95,21 @@ const arbitrageFrame = (publishedAt: string) => ({
   ts: Date.parse(publishedAt),
 });
 
+function snapshotPart(i: number) {
+  const frame = arbitrageFrame('2026-12-17T00:00:00Z');
+  return {
+    ...frame,
+    data: {
+      ...frame.data,
+      kind: 'snapshot',
+      seq: 1,
+      limit: 3,
+      part: { i, n: 3 },
+      rows: [{ clusterId: String(i) }],
+    },
+  };
+}
+
 function socketAt(index: number): FakeWebSocket {
   const socket = FakeWebSocket.instances[index];
   if (!socket) throw new Error(`expected socket ${index} to exist`);
@@ -176,6 +191,98 @@ describe('watchArbitrage reconnect state machine', () => {
 
     expect(FakeWebSocket.instances).toHaveLength(2);
     expectAuthenticatedAndSubscribed(socketAt(1));
+  });
+
+  it('exhausts retries when every replacement authenticates but never delivers data', () => {
+    const errors: StreamErrorFrame[] = [];
+    const client = new Predictefy({ apiKey: 'pk_live_x', webSocket: Ctor });
+    const close = client.watchArbitrage(undefined, {
+      onError: (error) => errors.push(error),
+      reconnect: { maxRetries: 1, initialBackoffMs: 20, heartbeatTimeoutMs: 100 },
+    });
+    socketAt(0).emitClose({ code: 1006 });
+    jest.advanceTimersByTime(10);
+    const replacement = socketAt(1);
+    jest.advanceTimersByTime(80);
+    replacement.emit({ type: 'auth', status: 'ok' });
+    replacement.emit({ type: 'subscribed', channel: 'arbitrage' });
+    jest.advanceTimersByTime(20);
+    expect(errors.map((error) => error.code)).toEqual(['STREAM_RECONNECT_EXHAUSTED']);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    close();
+  });
+
+  it('keeps a slow snapshot alive and restores retries after assembly', () => {
+    const client = new Predictefy({ apiKey: 'pk_live_x', webSocket: Ctor });
+    const onUpdate = jest.fn();
+    const close = client.watchArbitrage(onUpdate, {
+      reconnect: { maxRetries: 1, initialBackoffMs: 20, heartbeatTimeoutMs: 100 },
+    });
+    socketAt(0).emitClose({ code: 1006 });
+    jest.advanceTimersByTime(10);
+    const replacement = socketAt(1);
+    for (const i of [1, 3, 2]) {
+      jest.advanceTimersByTime(80);
+      expect(replacement.closed).toBe(false);
+      expect(onUpdate).not.toHaveBeenCalled();
+      replacement.emit(snapshotPart(i));
+    }
+    expect(onUpdate).toHaveBeenCalledTimes(1);
+    replacement.emitClose({ code: 1006 });
+    jest.advanceTimersByTime(10);
+    expectAuthenticatedAndSubscribed(socketAt(2));
+    close();
+  });
+
+  it('times out duplicate parts without restoring retries for partial progress', () => {
+    const errors: StreamErrorFrame[] = [];
+    const client = new Predictefy({ apiKey: 'pk_live_x', webSocket: Ctor });
+    const close = client.watchArbitrage(undefined, {
+      onError: (error) => errors.push(error),
+      reconnect: { maxRetries: 1, initialBackoffMs: 20, heartbeatTimeoutMs: 100 },
+    });
+    socketAt(0).emitClose({ code: 1006 });
+    jest.advanceTimersByTime(10);
+    const replacement = socketAt(1);
+    replacement.emit(snapshotPart(1));
+    jest.advanceTimersByTime(80);
+    replacement.emit(snapshotPart(2));
+    for (let i = 0; i < 2; i++) {
+      jest.advanceTimersByTime(40);
+      replacement.emit(snapshotPart(2));
+    }
+    expect(replacement.closed).toBe(false);
+    jest.advanceTimersByTime(20);
+    expect(replacement.closed).toBe(true);
+    expect(errors.map((error) => error.code)).toEqual(['STREAM_RECONNECT_EXHAUSTED']);
+    close();
+  });
+
+  it('restores the retry budget once a replacement delivers a snapshot', () => {
+    const client = new Predictefy({ apiKey: 'pk_live_x', webSocket: Ctor });
+    const close = client.watchArbitrage(undefined, {
+      reconnect: { maxRetries: 1, initialBackoffMs: 20 },
+    });
+    socketAt(0).emitClose({ code: 1006 });
+    jest.advanceTimersByTime(10);
+    socketAt(1).emit(arbitrageFrame(new Date().toISOString()));
+    socketAt(1).emitClose({ code: 1006 });
+    jest.advanceTimersByTime(10);
+    expectAuthenticatedAndSubscribed(socketAt(2));
+    close();
+  });
+
+  it('ignores JSON null on every stream without throwing from the socket listener', () => {
+    const client = new Predictefy({ apiKey: 'pk_live_x', webSocket: Ctor });
+    const closes = [
+      client.watchFeedTicker({ feed: 'binance', symbol: 'BTC/USDT' }),
+      client.watchOrderBook({ venue: 'polymarket', marketId: 'abc' }),
+      client.watchTrades({ venue: 'sxbet', marketId: 'abc' }),
+      client.watchPrices({ venue: 'rain', marketId: 'abc', marketAddress: '0xabc' }),
+      client.watchArbitrage(),
+    ];
+    for (const socket of FakeWebSocket.instances) expect(() => socket.emit(null)).not.toThrow();
+    for (const close of closes) close();
   });
 
   it('stops after maxRetries and reports one terminal reconnect error', () => {

@@ -686,6 +686,28 @@ describe('exec client open-order batch cancellation', () => {
     expect(result.skipped.sort()).toEqual(['client-direct', 'no-venue-ref']);
   });
 
+  it.each(['limitless', 'polymarket'] as const)(
+    'cancels the fetched %s orders before rejecting an echoed cursor',
+    async (venue) => {
+      const order = { ...openOrder('e1', 'ref', '42'), unsigned: { marketSlug: 'slug' } };
+      const { fn, calls } = fakeFetch(
+        ok([], { nextCursor: 'a' }),
+        ok([order], { nextCursor: 'a' }),
+        ok(BUILT),
+        ok({ ...BUILT, status: 'canceled' }),
+      );
+      const exec = client(fn).exec;
+      const result =
+        venue === 'limitless'
+          ? exec.cancelAllOrders({ venue, marketSlug: 'slug' })
+          : exec.cancelOpenOrders({ venue, submit: SUBMIT });
+      await expect(result).rejects.toMatchObject({ code: 'CURSOR_LOOP' });
+      expect(calls.map((call) => call.method)).toEqual(['GET', 'GET', 'POST', 'POST']);
+      expect(JSON.parse(calls[2]!.body!)).toMatchObject({ executionIds: ['e1'] });
+      expect(JSON.parse(calls[3]!.body!)).toMatchObject({ executionId: BUILT.executionId });
+    },
+  );
+
   it('cancelOpenOrders follows every next cursor and covers every market', async () => {
     const firstPage = [openOrder('e1', 'pm-1', '42'), openOrder('e2', 'pm-2', '43')];
     const secondPage = [openOrder('e3', 'pm-3', '44')];

@@ -273,6 +273,32 @@ describe('conditional order client', () => {
     expect(JSON.parse(calls[0]!.body!)).toEqual({});
   });
 
+  it('delivers triggers before reporting a cursor cycle across ticks and restarting', async () => {
+    const controller = new AbortController();
+    const events: unknown[] = [];
+    const cursors: (string | null)[] = [];
+    const fn: typeof fetch = async (input) => {
+      cursors.push(parseUrl(String(input)).params.get('cursor'));
+      if (cursors.length === 4) controller.abort();
+      return ok(cursors.length === 3 ? [triggered] : [], {
+        meta: { nextCursor: cursors.length === 2 ? 'b' : 'a' },
+      });
+    };
+    await client(fn).exec.serveConditional({
+      onTriggered: (order) => {
+        events.push({ id: order.id });
+      },
+      onError: (error) => {
+        events.push(error);
+      },
+      pollMs: 1,
+      maxPages: 1,
+      signal: controller.signal,
+    });
+    expect(cursors).toEqual([null, 'a', 'b', null]);
+    expect(events).toMatchObject([{ id: CONDITIONAL_ID }, { code: 'CURSOR_LOOP' }]);
+  });
+
   it('serveConditional polls triggered orders, fires each id once, and stops on abort', async () => {
     const controller = new AbortController();
     const second: ConditionalOrder = { ...triggered, id: SECOND_CONDITIONAL_ID };

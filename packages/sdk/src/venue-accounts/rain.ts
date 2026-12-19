@@ -16,6 +16,7 @@ import type {
   RainVenueCredentials,
 } from './types.js';
 import { resolveFetch } from './shared.js';
+import { plainDecimal } from './lossless-decimal.js';
 import { VenueVolumeSink, type VenueVolumeOptions } from './volume-sink.js';
 import { sdkVolumeAmount } from '../volume-observations.js';
 
@@ -164,17 +165,11 @@ function checkedAddress(value: string, label: string): string {
   return getAddress(value);
 }
 
-function decimalString(value: number): string {
-  const text = String(value);
-  if (!/[eE]/.test(text)) return text;
-  return value.toFixed(18).replace(/0+$/, '').replace(/\.$/, '');
-}
-
 function positiveUnits(value: number, decimals: number, label: string): bigint {
   if (!Number.isFinite(value) || value <= 0) throw validation(`${label} must be greater than 0`);
   let units: bigint;
   try {
-    units = parseUnits(decimalString(value), decimals);
+    units = parseUnits(plainDecimal(value), decimals);
   } catch {
     throw validation(`${label} has more than ${decimals} decimal places`);
   }
@@ -186,7 +181,7 @@ function priceUnits(price: number | undefined): bigint {
   if (price == null || !Number.isFinite(price) || price <= 0 || price >= 1) {
     throw validation('Rain limit orders require a price satisfying 0 < price < 1');
   }
-  return parseUnits(decimalString(price), 18);
+  return positiveUnits(price, 18, 'Rain limit price');
 }
 
 function slippageRequired(message: string): ValidationError {
@@ -274,8 +269,18 @@ function marketMinOut(protection: Partial<RainMarketProtection>): bigint {
   return floor;
 }
 
+function validateOrderDirection(params: RainOrderBuildParams | RainCreateOrderParams): void {
+  if (params.side !== 'buy' && params.side !== 'sell') {
+    throw validation('Rain order side must be buy or sell');
+  }
+  if (params.type !== 'market' && params.type !== 'limit') {
+    throw validation('Rain order type must be market or limit');
+  }
+}
+
 /** Encode Rain V2's verified market/limit calldata without importing the venue SDK. */
 export function buildRainOrderTransaction(params: RainOrderBuildParams): RainRawTransaction {
+  validateOrderDirection(params);
   const to = checkedAddress(params.contractAddress, 'Rain market contract');
   const option = marketOption(params.choiceIndex);
   const optionSide = marketOptionSide(params.optionSide);
@@ -342,6 +347,9 @@ export function buildRainApprovalTransaction(
  * an option array) this SDK used to encode.
  */
 export function buildRainCancelTransaction(ref: RainCancelBuildParams): RainRawTransaction {
+  if (ref.side !== 'buy' && ref.side !== 'sell') {
+    throw validation('Rain order side must be buy or sell');
+  }
   if (ref.rainOrderId <= 0n) throw validation('Rain cancellation requires an on-chain order ID');
   const method = ref.side === 'buy' ? 'cancelBuyOrders' : 'cancelSellOrders';
   return {
@@ -408,16 +416,11 @@ export class RainAccountClient {
 
   /** Resolve, approve, locally sign, and broadcast a normalized Rain order. */
   async createOrder(params: RainCreateOrderParams): Promise<RainOrder> {
+    validateOrderDirection(params);
     const choiceIndex = this.choiceIndex(params);
     const wallet = this.requireWallet();
     const market = await this.resolveMarket(params.marketId);
     await this.assertArbitrum();
-    const amount = positiveUnits(params.amount, market.decimals, 'Rain order amount');
-
-    if (params.side === 'buy') {
-      await this.ensureApproval(wallet, market, amount);
-    }
-
     const raw = buildRainOrderTransaction(
       params.type === 'market'
         ? {
@@ -442,6 +445,11 @@ export class RainAccountClient {
             postOnly: params.postOnly,
           },
     );
+    // Validate the full order before a buy can spend gas on an approval.
+    if (params.side === 'buy') {
+      const amount = positiveUnits(params.amount, market.decimals, 'Rain order amount');
+      await this.ensureApproval(wallet, market, amount);
+    }
     const txHash = await this.send(wallet, raw);
     const receipt = await this.waitForReceipt(txHash);
     const price1e18 = params.type === 'limit' ? priceUnits(params.price) : 0n;

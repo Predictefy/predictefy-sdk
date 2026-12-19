@@ -472,6 +472,17 @@ describe('kalshi batch create', () => {
     await expect(
       accounts.kalshi.batchCreateOrders([limitOrder(), limitOrder({ amount: 0 })]),
     ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+    for (const override of [
+      { price: 0.1234569 },
+      { price: 1e-9 },
+      { price: 1 },
+      { amount: 1.009 },
+      { amount: Number.MAX_VALUE },
+    ]) {
+      await expect(accounts.kalshi.batchCreateOrders([limitOrder(override)])).rejects.toMatchObject(
+        { code: 'VALIDATION_ERROR' },
+      );
+    }
     // Untyped callers get validation errors, never a raw TypeError.
     await expect(
       accounts.kalshi.batchCreateOrders(limitOrder() as unknown as KalshiCreateOrderParams[]),

@@ -70,6 +70,7 @@ import {
   marketSortValues,
   offsetArg,
   rejectUnsupported,
+  restrictToolRegistrations,
 } from './tool-shared.js';
 
 /** Read from package.json so the handshake can never drift from the published version. */
@@ -105,6 +106,10 @@ export interface PredictefyMcpOptions {
    *  data plus the get_account and get_usage reads): no trade, paper_*, webhook or billing tools. When omitted, MCP_READ_ONLY=true/1 can opt in.
    *  Read-only mode with trade mode enabled refuses to start (read-only-mode.ts). */
   readOnly?: boolean;
+  /** 2026-12-15 (P2 #129 hosted remote): optional registration filter. A tool whose name it
+   *  rejects is never registered. The hosted remote server uses it for its fixed allowlist
+   *  (remote-tools.ts). Omitted, every tool of the selected mode registers as before. */
+  toolFilter?: (name: string) => boolean;
   /** Base URL of the ISOLATED execution service (MCP_EXEC_BASE_URL) — a SEPARATE origin from
    *  the reads API. Used by exec_prepare/exec_submit; exec_quote is a pure read and needs
    *  only the reads API. Defaults to the canonical hosted origin DEFAULT_EXEC_BASE_URL; the legacy
@@ -316,6 +321,9 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
   // registers. Every readOnly tool gets a strict schema that names an undeclared argument and
   // lists the accepted ones; write tools keep their schemas.
   guardReadToolSchemas(server);
+  // 2026-12-15 (P2 #129 hosted remote): applied before any tool registers, so a filtered tool
+  // never exists on this server.
+  if (options.toolFilter) restrictToolRegistrations(server, options.toolFilter);
 
   /** Resolve a REQUIRED venue arg (venue-scoped verbs — no router). */
   function venueClient(venue: string): ExchangeClient {

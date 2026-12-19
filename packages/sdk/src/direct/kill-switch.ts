@@ -1,6 +1,8 @@
 // Pure kill-switch evaluator. Order placement is allowed only when every input is readable and
 // clean; null, corrupt, or unreadable state blocks. Cancel intents are never blocked, so a
 // broken switch cannot trap open orders. No I/O, no venue knowledge.
+// IDs must be canonical: a padded, blank, or invisible-character ID is rejected instead of
+// compared, because an exact-match miss (" venue-a" vs "venue-a") would bypass a halt.
 
 export const DEFAULT_MAX_FEED_STALE_MS = 10_000;
 
@@ -50,7 +52,14 @@ const SCOPES: ReadonlySet<string> = new Set(['global', 'venue', 'account', 'mark
 const block = (code: KillCode): KillDecision => ({ allow: false, code });
 const isObj = (v: unknown): v is Record<string, unknown> =>
   v !== null && typeof v === 'object' && !Array.isArray(v);
-const nonBlank = (v: unknown): v is string => typeof v === 'string' && v.trim() !== '';
+// Control (Cc) and format (Cf) characters such as U+200B or U+FEFF are invisible and
+// survive trim(), so they would also turn a halted ID into a silent non-match.
+const INVISIBLE = /[\p{Cc}\p{Cf}]/u;
+const canonicalId = (v: unknown): v is string =>
+  typeof v === 'string' && v !== '' && v === v.trim() && !INVISIBLE.test(v);
+// Case-insensitive key match only widens a halt (fail closed): "Venue-A" cannot dodge "venue-a".
+const sameKey = (a: string, b: unknown): boolean =>
+  typeof b === 'string' && a.toLowerCase() === b.toLowerCase();
 
 export function evaluateKillSwitch(
   state: unknown,
@@ -58,12 +67,14 @@ export function evaluateKillSwitch(
   opts: { maxFeedStaleMs?: number } = {},
 ): KillDecision {
   try {
-    if (!isObj(request) || !nonBlank(request.accountId) || !nonBlank(request.venue)) {
+    if (!isObj(request) || !canonicalId(request.accountId) || !canonicalId(request.venue)) {
       return block('bad_request');
     }
     if (request.intent === 'cancel') return { allow: true, code: 'cancel_exempt' };
     if (request.intent !== 'place') return block('bad_request');
-    if (request.marketId !== undefined && !nonBlank(request.marketId)) return block('bad_request');
+    if (request.marketId !== undefined && !canonicalId(request.marketId)) {
+      return block('bad_request');
+    }
 
     const maxStale = opts.maxFeedStaleMs ?? DEFAULT_MAX_FEED_STALE_MS;
     if (typeof maxStale !== 'number' || !Number.isFinite(maxStale) || maxStale <= 0) {
@@ -100,12 +111,13 @@ export function evaluateKillSwitch(
         return block('state_corrupt');
       }
       const scope = entry.scope as HaltScope;
-      if (scope !== 'global' && !nonBlank(entry.key)) return block('state_corrupt');
+      // A padded halt key ("venue-a ") would never match a canonical request, so it is corrupt.
+      if (scope !== 'global' && !canonicalId(entry.key)) return block('state_corrupt');
       // A market halt cannot be ruled out without a marketId, so it blocks (fail closed).
       const matches =
         scope === 'global' ||
         (scope === 'market' && targets.market === undefined) ||
-        entry.key === targets[scope];
+        sameKey(entry.key as string, targets[scope]);
       if (entry.halted && matches) hit ??= `halted_${scope}`;
     }
     if (hit) return block(hit);

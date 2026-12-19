@@ -135,6 +135,9 @@ const RESUME_NOTE = 'page.resumeOffset continues after the last row shown';
 const CURSOR_WITHHELD_NOTE =
   'The byte budget dropped rows, so the server cursor is withheld: following it would skip ' +
   'them. Lower the limit or narrow the query, then repeat the page.';
+/** 2026-12-16 (board #12): the documented refetch ceiling. A caller may lower it, never
+ *  raise it, so an option of Infinity can no longer loop while rows keep growing. */
+const MAX_REFETCHES = 2;
 /** 2026-10-29: headroom kept between a refetch abort and the tool deadline. */
 const REFETCH_MARGIN_MS = 2_000;
 
@@ -149,6 +152,18 @@ export function refetchSignal(): AbortSignal | undefined {
 const toolDeadlineStorage = new AsyncLocalStorage<number>();
 export function runWithToolDeadline<T>(deadline: number, work: () => T): T {
   return toolDeadlineStorage.run(deadline, work);
+}
+
+export function remainingToolTimeMs(): number {
+  const deadline = toolDeadlineStorage.getStore();
+  return deadline === undefined ? DEFAULT_TIMEOUT_MS : deadline - Date.now();
+}
+
+// A timeout races the tool promise but cannot stop a signer or an injected client.
+export function assertToolDeadline(): void {
+  if (!(remainingToolTimeMs() > 0)) {
+    throw new Error('Tool timed out before local signing or submission could finish.');
+  }
 }
 
 /** The API page object, or an empty one for envelope shapes without a page. */
@@ -329,7 +344,11 @@ export async function fetchPageWithinBudget(
   tool?: string,
   options: PageBudgetOptions = {},
 ): Promise<string> {
-  const maxRefetches = options.maxRefetches ?? 2;
+  // NaN means "no usable ceiling", so it fails closed to zero refetches.
+  const askedRefetches = options.maxRefetches ?? MAX_REFETCHES;
+  const maxRefetches = Number.isNaN(askedRefetches)
+    ? 0
+    : Math.min(Math.max(Math.floor(askedRefetches), 0), MAX_REFETCHES);
   const deadline = toolDeadlineStorage.getStore();
   let requests = 0;
   // Count the request when it is ISSUED, then add whatever a walk reports beyond its first page.
@@ -337,7 +356,10 @@ export async function fetchPageWithinBudget(
     requests += 1;
     const result = await fetchPage(limit);
     if (options.requestsOf !== undefined) {
-      requests += Math.max(0, options.requestsOf(result) - 1);
+      // Board #12: an upstream page count can be NaN, Infinity or fractional; such a count
+      // adds nothing rather than turning limitReduced.requests into null or a fraction.
+      const reported = options.requestsOf(result);
+      if (Number.isFinite(reported)) requests += Math.max(0, Math.floor(reported) - 1);
     }
     return result;
   };

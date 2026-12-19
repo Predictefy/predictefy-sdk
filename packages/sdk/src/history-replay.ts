@@ -19,6 +19,9 @@ import {
   sanitizeErrorDetail,
   ValidationError,
 } from './errors.js';
+import { readBoundedText } from './bounded-body.js';
+import { isEpochMs, isoTimeMs } from './timestamp.js';
+import { recordCursor } from './cursor.js';
 import { DEFAULT_USER_AGENT, isRedirectError, parseRetryAfter } from './http.js';
 import type {
   CoverageMechanism,
@@ -29,6 +32,11 @@ import type {
 } from './types.js';
 
 const REPLAY_PATH = '/v1/history/replay';
+// #12: far above a full 20,000-row page; the same ceiling as a large JSON response.
+const REPLAY_MAX_BYTES = 64 * 1024 * 1024;
+// Bound both the metered requests and the cursor set retained during one walk.
+const MAX_REPLAY_PAGES = 10_000;
+const MAX_CURSOR_LENGTH = 4096;
 
 /** Rows-per-page ceiling the route enforces. A bigger `limit` is a 400, never a clamp. */
 export const REPLAY_MAX_PAGE_ROWS = 20_000;
@@ -154,8 +162,8 @@ export async function historyReplay<K extends ReplayKind>(
   http: HistoryReplayTransport,
   params: HistoryReplayParams<K>,
 ): Promise<HistoryReplayPage<ReplayRowFor<K>>> {
-  assertLimit(params.limit);
-  return decodePage<K>(await fetchPage(http, params, params.cursor));
+  const request = replayRequest(params);
+  return decodePage(await fetchPage(http, request, request.cursor), request);
 }
 
 /** GET /v1/history/replay — every page of the window, following each page's `next` until
@@ -165,24 +173,18 @@ export async function* historyReplayPages<K extends ReplayKind>(
   http: HistoryReplayTransport,
   params: HistoryReplayParams<K>,
 ): AsyncGenerator<HistoryReplayPage<ReplayRowFor<K>>, void, undefined> {
-  assertLimit(params.limit);
-  let cursor = params.cursor;
-  for (;;) {
-    const page = decodePage<K>(await fetchPage(http, params, cursor));
+  const request = replayRequest(params);
+  const seen = new Set<string>();
+  let cursor = request.cursor;
+  for (let i = 0; i < MAX_REPLAY_PAGES; i++) {
+    recordCursor(seen, cursor);
+    const page = decodePage(await fetchPage(http, request, cursor), request);
+    const next = page.next;
     yield page;
-    if (page.next === null) return; // the window is finished
-    // A server/proxy echoing the cursor just used would loop forever — abort LOUDLY
-    // (silent truncation would hide the server regression).
-    if (page.next === cursor) {
-      throw new PredictefyError({
-        status: 0,
-        code: 'CURSOR_LOOP',
-        message: 'server returned the same replay cursor twice; aborting iteration',
-        retryable: false,
-      });
-    }
-    cursor = page.next;
+    if (next === null) return;
+    cursor = next;
   }
+  throw invalidResponse('replay page limit exceeded; resume with the last next cursor');
 }
 
 /** Reject an out-of-range `limit` here rather than spending a request on a certain 400. */
@@ -198,6 +200,54 @@ function assertLimit(limit: number | undefined): void {
       retryable: false,
     });
   }
+}
+
+/** #12/#18: refuse a blank or padded selector and a non-finite or invalid window bound here.
+ *  The route would 400 a blank or padded id (or, worse, resolve a padded one to nothing), an
+ *  empty cursor reads as "start over", and String(NaN) or an invalid Date has no honest form. */
+function replayRequest<K extends ReplayKind>(
+  params: HistoryReplayParams<K>,
+): HistoryReplayParams<K> {
+  assertLimit(params.limit);
+  const ids: Array<[string, unknown]> = [
+    ['venue', params.venue],
+    ['outcomeId', params.outcomeId],
+  ];
+  if (params.marketId !== undefined) ids.push(['marketId', params.marketId]);
+  if (params.cursor !== undefined) ids.push(['cursor', params.cursor]);
+  for (const [name, value] of ids) {
+    if (typeof value !== 'string' || value === '' || value.trim() !== value) {
+      throw invalidParam(`${name} must be a non-empty string without surrounding whitespace`);
+    }
+  }
+  if (params.cursor !== undefined && params.cursor.length > MAX_CURSOR_LENGTH) {
+    throw invalidParam('cursor exceeds replay length limit');
+  }
+  const since = timestampMs(params.since);
+  const until = timestampMs(params.until);
+  if (since === null || until === null || until < since || until - since > 31 * 86_400_000) {
+    throw invalidParam('replay requires valid ordered timestamps at most 31 days apart');
+  }
+  // Snapshot mutable Dates and selectors before the first await.
+  return { ...params, since: timeParam(params.since), until: timeParam(params.until) };
+}
+
+function timestampMs(value: unknown): number | null {
+  if (value instanceof Date) value = value.getTime();
+  if (typeof value === 'string') {
+    if (!/^-?\d+$/.test(value)) return isoTimeMs(value, false);
+    value = Number(value);
+  }
+  return isEpochMs(value) ? value : null;
+}
+
+function invalidParam(message: string): ValidationError {
+  return new ValidationError({
+    status: 400,
+    code: 'INVALID_REPLAY_PARAM',
+    message,
+    retryable: false,
+  });
 }
 
 /** Serialize the route's query. Every selector rides along on cursor pages too — a page
@@ -258,13 +308,8 @@ async function fetchPage(
     });
   }
 
-  let body = '';
-  try {
-    body = await res.text();
-  } catch {
-    // A body that died mid-read is a truncated page, which decodePage refuses below.
-    body = '';
-  }
+  // A body that died mid-read is a truncated page, which decodePage refuses below.
+  const body = (await readBoundedText(res, REPLAY_MAX_BYTES)) ?? '';
   if (!res.ok) throw replayError(res, body, http.apiKey);
   return body;
 }
@@ -293,24 +338,81 @@ function replayError(res: Response, body: string, apiKey: string | undefined): P
 /** Decode one NDJSON page: rows, then the cursor line that closes it. Tolerant of the
  *  route's trailing newline, of CRLF, and of blank lines — NDJSON has no blank rows, and a
  *  trailing newline must never look like one. */
-function decodePage<K extends ReplayKind>(body: string): HistoryReplayPage<ReplayRowFor<K>> {
+function decodePage<K extends ReplayKind>(
+  body: string,
+  params: HistoryReplayParams<K>,
+): HistoryReplayPage<ReplayRowFor<K>> {
   const rows: ReplayRowFor<K>[] = [];
-  for (const line of body.split('\n')) {
-    const trimmed = line.trim();
+  const limit = params.limit ?? REPLAY_MAX_PAGE_ROWS;
+  let next: string | null | undefined;
+  // A newline flood must not allocate one array entry per byte via split().
+  for (let start = 0; start < body.length; ) {
+    const newline = body.indexOf('\n', start);
+    const end = newline === -1 ? body.length : newline;
+    const trimmed = body.slice(start, end).trim();
+    start = end + 1;
     if (trimmed === '') continue;
+    if (next !== undefined) throw invalidResponse('unexpected data after replay cursor');
     const parsed = parseLine(trimmed);
-    if (parsed.k !== 'cursor') {
-      // The route serves ONE kind per page and never mixes them, so the rows of a
-      // `kind: K` page are K's rows.
-      rows.push(parsed as unknown as ReplayRowFor<K>);
+    if (parsed.k === 'cursor') {
+      next = cursorNext(parsed, rows.length);
       continue;
     }
-    // The cursor line terminates the page; anything after it is not a row.
-    return { rows, next: cursorNext(parsed, rows.length), rowCount: rows.length };
+    if (rows.length >= limit) throw invalidResponse('replay page exceeded its row limit');
+    if (!isReplayRow(parsed, params)) throw invalidResponse('invalid replay row');
+    rows.push(parsed);
   }
+  if (next !== undefined) return { rows, next, rowCount: rows.length };
   // A body that ends without a cursor line was truncated in transport. Treating it as the
   // end of the window is how a backtest quietly loses a day of data and still prints a number.
   throw invalidResponse('replay page ended without a cursor line (truncated body)');
+}
+
+function nonblank(value: unknown): boolean {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function nullableNumber(value: unknown): boolean {
+  return value === null || Number.isFinite(value);
+}
+
+function isReplayRow<K extends ReplayKind>(
+  row: Record<string, unknown>,
+  params: HistoryReplayParams<K>,
+): row is Record<string, unknown> & ReplayRowFor<K> {
+  if (!isEpochMs(row.ts)) return false;
+  switch (params.kind) {
+    case 'tob':
+      return (
+        row.k === 'tob' &&
+        [row.bid, row.ask, row.bidSize, row.askSize, row.mid, row.last].every(nullableNumber) &&
+        (row.mechanism === null || nonblank(row.mechanism))
+      );
+    case 'trades':
+      return (
+        row.k === 'trade' &&
+        nonblank(row.tradeId) &&
+        Number.isFinite(row.price) &&
+        nullableNumber(row.size) &&
+        (row.side === null || nonblank(row.side)) &&
+        nonblank(row.source) &&
+        nonblank(row.quality)
+      );
+    case 'candles':
+      return (
+        row.k === 'candle' &&
+        params.resolution !== undefined &&
+        row.resolution === params.resolution &&
+        [row.open, row.high, row.low, row.close].every(Number.isFinite) &&
+        nullableNumber(row.volume) &&
+        nonblank(row.source) &&
+        nonblank(row.sourceType) &&
+        nonblank(row.quality) &&
+        typeof row.isTrueCandle === 'boolean'
+      );
+    default:
+      return false;
+  }
 }
 
 /** One NDJSON line. Anything that is not a JSON object is a broken contract. */
@@ -349,6 +451,14 @@ function cursorNext(line: Record<string, unknown>, delivered: number): string | 
   const next = line.next;
   if (next !== null && typeof next !== 'string') {
     throw invalidResponse('replay cursor line carries a non-string next (truncated body)');
+  }
+  // #12/#18: a blank cursor is neither "finished" (null) nor a resumable page, and sending it
+  // back would restart the window, so it is a broken footer rather than more data.
+  if (
+    typeof next === 'string' &&
+    (next.length > MAX_CURSOR_LENGTH || !next || next.trim() !== next)
+  ) {
+    throw invalidResponse('replay cursor line carries an invalid next (truncated body)');
   }
   return next;
 }

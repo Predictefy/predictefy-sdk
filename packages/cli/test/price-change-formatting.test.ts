@@ -219,3 +219,31 @@ describe('CLI market and screen output commands', () => {
     expect(text).toContain('Coverage');
   });
 });
+
+describe('human credential redaction', () => {
+  it('masks sensitive fields before truncating a cell in a table or record', () => {
+    const key = 'opaque-' + 's'.repeat(60);
+    const row = { apiKey: key, details: [{ private_key: key, tokenId: 'public-id' }] };
+    for (const text of [
+      formatHuman(row),
+      formatHuman([row]),
+      formatMarket({ ...row, outcomes: [] }),
+      formatTable(['Authorization'], [[key]]),
+    ]) {
+      expect(text).not.toContain('opaque-');
+      expect(text).toContain('[redacted]');
+    }
+    expect(formatHuman(row)).toContain('public-id');
+    expect(row.apiKey).toBe(key);
+  });
+
+  it('never prints a truncated configured key echoed in a response value', async () => {
+    const { client, top } = mockSdk();
+    const key = 'pk_live_' + 's'.repeat(32);
+    top.fetchVenueMetrics.mockResolvedValueOnce([{ message: 'echo ' + key }]);
+    const { deps, stdout } = harness(client, { env: { PREDICTEFY_API_KEY: key } });
+    expect(await runCli(['venues', 'metrics'], deps)).toBe(0);
+    expect(stdout.join('')).not.toContain('pk_live_');
+    expect(stdout.join('')).toContain('[redacted]');
+  });
+});

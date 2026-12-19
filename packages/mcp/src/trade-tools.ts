@@ -32,7 +32,8 @@ import {
 } from './guardrails.js';
 import { ExecHttpError, type ExecClient, type ExecListEnvelope } from './exec-client.js';
 import { MUTATING, READ_ONLY, TOP_CURSOR_SENTENCE, rejectUnsupported } from './tool-shared.js';
-import { prepareExtras, submitLocally, type LocalSigning } from './local-signer.js';
+import { prepareExtras, submitExtras, submitLocally, type LocalSigning } from './local-signer.js';
+import { parseQuoteFill, quoteNotionalUsd } from './quote-preview.js';
 
 const VENUE_LIST = PRODUCT_VENUES.join(', ');
 
@@ -147,8 +148,11 @@ export function registerTradeTools(server: McpServer, deps: TradeToolDeps): void
           outcomeId: args.outcomeId,
           limit: MAX_LIST_LIMIT,
         });
-        const quote = await exchange.getExecutionPriceDetailed(book, args.side, args.size);
-        const notionalUsd = quote.price * quote.filledAmount;
+        // Board #12: a malformed price response is an error, never a $0 or NaN notional.
+        const quote = parseQuoteFill(
+          await exchange.getExecutionPriceDetailed(book, args.side, args.size),
+        );
+        const notionalUsd = quoteNotionalUsd(quote);
         return capPayload(
           {
             venue: args.venue,
@@ -234,7 +238,9 @@ export function registerTradeTools(server: McpServer, deps: TradeToolDeps): void
         '`confirm: true` to actually submit. Requires the `trade` scope + an Idempotency-Key; the ' +
         'server re-checks spend caps and validates that the signature matches the order built at ' +
         'exec_prepare (no bait-and-switch). The signature is produced by YOUR wallet over the ' +
-        'exec_prepare `unsigned` artifact — never by this server.',
+        'exec_prepare `unsigned` artifact. The execution service never signs it. If the status ' +
+        'is `signed`, this tool returns recorded:true and submitted:false. The client must ' +
+        'broadcast the transaction.',
       inputSchema: {
         venue: venueRequired,
         idempotencyKey: z
@@ -336,7 +342,7 @@ export function registerTradeTools(server: McpServer, deps: TradeToolDeps): void
 
         const exec = requireExec(deps.exec);
         const data = await exec.submit({ venue: args.venue, idempotencyKey, body });
-        return capPayload(data, { submitted: true });
+        return capPayload(data, submitExtras(data));
       }),
   );
 
@@ -514,8 +520,9 @@ export function registerTradeTools(server: McpServer, deps: TradeToolDeps): void
         'BUILD an UNSIGNED cancel intent for an existing execution. This does NOT cancel ' +
         'anything by itself: it returns an unsigned artifact + executionId, exactly like ' +
         'exec_prepare. Sign the returned `unsigned` artifact with YOUR OWN wallet, then relay it ' +
-        'with exec_submit — that is the call that actually cancels. The server holds no signing ' +
-        'key. A cancel can legitimately come back already-filled; check exec_orders afterwards.',
+        'with exec_submit. If the status is `signed`, broadcast the transaction yourself. ' +
+        'The execution service holds no signing key. Check exec_orders afterwards because ' +
+        'the order may have filled before cancellation.',
       inputSchema: {
         venue: venueRequired,
         executionId: z.string().describe('The executionId to cancel (from exec_prepare/submit).'),

@@ -5,13 +5,12 @@ import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { executionArtifactDigest, type ExecutionDTO } from '@predictefy/sdk';
+import { executionArtifactDigest, makeHyperliquidSigner, type ExecutionDTO } from '@predictefy/sdk';
 import { runCli } from '../src/index.js';
 import { execVenue, harness, mockSdk } from './helpers.js';
 
 const PRIVATE_KEY = '0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d';
 const SMART_ACCOUNT = '0x1111111111111111111111111111111111111111';
-const RAW_ECDSA_SIG = `0x${'ab'.repeat(64)}1b`;
 const homes: string[] = [];
 
 afterEach(async () => {
@@ -28,14 +27,11 @@ async function tradingHome(enabled = true): Promise<string> {
 /** A local EVM signer: callable for Hyperliquid L1, signTypedData for EIP-712 CLOB. */
 function signerFactory() {
   const signer = Object.assign(
-    jest.fn(async () => ({ signed: true })) as unknown as {
-      (unsigned: unknown): Promise<unknown>;
-      owner: string;
-      signTypedData: jest.Mock<(payload: unknown) => Promise<string>>;
-    },
+    jest.fn(async () => ({ signed: true })),
     {
       owner: SMART_ACCOUNT,
-      signTypedData: jest.fn<(payload: unknown) => Promise<string>>(async () => RAW_ECDSA_SIG),
+      // XO requires a recoverable signature from the smart account's signing key.
+      signTypedData: jest.fn(makeHyperliquidSigner({ privateKey: PRIVATE_KEY }).signTypedData),
     },
   );
   return { signer, factory: jest.fn(() => signer) };
@@ -53,7 +49,7 @@ async function tradingEnv() {
 /** A server-built XO order envelope, matching XO's pinned exchange domain and its deployed
  *  13-field struct exactly. The chain, exchange, field list, signer address, side and value
  *  routing must ALL line up or the SDK refuses before a signature exists — these tests run
- *  the REAL signClobOrder against a mocked signTypedData. */
+ *  the REAL signClobOrder and signTypedData. */
 const XO_ARTIFACT = {
   venue: 'xo',
   domain: {
@@ -239,6 +235,7 @@ describe('build -> sign -> submit', () => {
 
     expect(await runCli(submitArgs(execution), deps)).toBe(0);
 
+    expect(signer.signTypedData).toHaveBeenCalledTimes(1);
     expect(signer.signTypedData).toHaveBeenCalledWith(
       expect.objectContaining({
         primaryType: 'Kernel',
@@ -251,10 +248,13 @@ describe('build -> sign -> submit', () => {
         message: { hash: expect.stringMatching(/^0x[0-9a-f]{64}$/) },
       }),
     );
+    const result = signer.signTypedData.mock.results[0];
+    if (result?.type !== 'return') throw new Error('Expected signTypedData to return a signature');
+    const rawSignature = await result.value;
     expect(exec.submitOrder).toHaveBeenCalledWith({
       venue: 'xo',
       executionId: 'exec-9',
-      signature: `0x01845adb2c711129d4f3966735ed98a9f09fc4ce57${RAW_ECDSA_SIG.slice(2)}`,
+      signature: `0x01845adb2c711129d4f3966735ed98a9f09fc4ce57${rawSignature.slice(2)}`,
       owner: SMART_ACCOUNT,
     });
   });

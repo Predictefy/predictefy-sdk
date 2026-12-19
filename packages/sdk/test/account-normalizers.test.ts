@@ -18,6 +18,17 @@ import {
   normalizeSmarketsOpenOrders,
 } from '../src/account/normalize-smarkets.js';
 
+import {
+  normalizeLimitlessFills,
+  normalizeLimitlessOpenOrders,
+} from '../src/account/normalize-limitless.js';
+import { normalizeOpinionOrder, normalizeOpinionOrders } from '../src/account/normalize-opinion.js';
+import {
+  normalizePolymarketBalances,
+  normalizePolymarketPositions,
+} from '../src/account/normalize-polymarket.js';
+import { normalizePredictfunOrder } from '../src/account/normalize-predictfun.js';
+
 describe('Gemini owner-account normalizers', () => {
   const metadata = { eventTicker: 'FEDJAN26' };
 
@@ -336,5 +347,96 @@ describe('Smarkets owner-account normalizers', () => {
         raw: fill,
       }),
     ]);
+  });
+});
+
+describe('account wire boundaries', () => {
+  it('keeps zero and signed PnL but drops non-finite amounts, blank ids and malformed rows', () => {
+    const balances = JSON.parse(
+      '[null,{"currency":" "},{"currency":"USD","total":1e999,"available":0,"locked":"3"}]',
+    );
+    expect(normalizePolymarketBalances(balances, 'owner')).toEqual([
+      expect.objectContaining({ total: null, available: 0, locked: null }),
+    ]);
+    const positions = JSON.parse(
+      '[null,{"marketId":" "},{"marketId":"m","outcomeId":" ","outcomeLabel":4,"size":1e999,"entryPrice":-1e999,"currentPrice":false,"realizedPnl":-2,"unrealizedPnl":1e999}]',
+    );
+    positions.length = 5;
+    expect(normalizePolymarketPositions(positions, 'owner')).toEqual([
+      expect.objectContaining({
+        positionId: null,
+        outcomeId: null,
+        side: null,
+        size: null,
+        avgEntryPrice: null,
+        markPrice: null,
+        realizedPnl: -2,
+        unrealizedPnl: null,
+      }),
+    ]);
+  });
+
+  it('checks arithmetic results and bounds integer strings before conversion', () => {
+    expect(
+      normalizeOpinionOrder({
+        orderId: 'o',
+        marketId: 1,
+        orderShares: '1.7e308',
+        filledShares: '-1.7e308',
+        createdAt: 0.5,
+        status: NaN,
+      }),
+    ).toMatchObject({ remainingSize: null, createdAt: null, status: 'unknown' });
+    const huge = '9'.repeat(400);
+    const order = {
+      id: 'o',
+      marketId: 1,
+      strategy: 'limit',
+      amount: huge,
+      order: { side: 0, makerAmount: huge, takerAmount: '1' },
+    };
+    expect(normalizePredictfunOrder(order)).toMatchObject({ limitPrice: null, originalSize: null });
+    expect(normalizePredictfunOrder({ ...order, marketId: ' ' })).toBeNull();
+    expect(normalizeOpinionOrders(JSON.parse('[null,{"orderId":"o","marketId":" "}]'))).toEqual([]);
+    expect(normalizeGeminiOpenOrders({ orders: [{ orderId: ' ', symbol: 'm' }] }, 'owner')).toEqual(
+      [],
+    );
+    expect(normalizeLimitlessOpenOrders({ orders: [{ id: ' ' }] }, 'owner', 'm')).toEqual([]);
+    expect(normalizeKalshiBalance({ balance: Number.MAX_VALUE }, 'owner')).toEqual([]);
+  });
+
+  it('preserves real timestamps with offsets and rejects impossible instants', () => {
+    const good = '2024-02-29T23:59:59.123456+01:30';
+    const bad = '2026-02-29T10:00:00Z';
+    expect(
+      normalizeGeminiOpenOrders(
+        { orders: [{ symbol: 'm', orderId: 1, createdAt: bad, updatedAt: good }] },
+        'owner',
+      )[0],
+    ).toMatchObject({ createdAt: null, updatedAt: good });
+    expect(
+      normalizeKalshiFills({ fills: [{ ticker: 'm', created_time: 'NaN' }] }, 'owner')[0]?.filledAt,
+    ).toBeNull();
+    expect(
+      normalizeLimitlessFills(
+        [{ marketId: 'm', outcomeIndex: 0, blockTimestamp: '0001-01-01T00:00:00+01:00' }],
+        'owner',
+      )[0]?.filledAt,
+    ).toBeNull();
+    expect(
+      normalizeSmarketsOpenOrders(
+        {
+          orders: [
+            {
+              id: 'o',
+              market_id: 'm',
+              price: Number.MAX_VALUE,
+              created_datetime: '2026-01-01T24:00:00Z',
+            },
+          ],
+        },
+        'owner',
+      )[0],
+    ).toMatchObject({ createdAt: null, limitPrice: null });
   });
 });

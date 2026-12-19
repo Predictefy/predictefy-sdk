@@ -179,6 +179,23 @@ function stringValue(value: unknown): string | null {
   return typeof value === 'string' && value.trim() ? value.trim() : null;
 }
 
+/** The first reply item, only when it states a known answer: 'success' accepts and 'error' refuses.
+ *  Any other 2xx (unreadable body, empty list, 'pending') may mean the venue acted on the permit. */
+function answeredItem(raw: unknown): Record<string, unknown> | null {
+  const item = asRecord(Array.isArray(raw) ? raw[0] : raw);
+  return item && (item.status === 'success' || item.status === 'error') ? item : null;
+}
+
+function unreadableReply(): NetworkError {
+  return new NetworkError({
+    status: 0,
+    code: 'VENUE_INVALID_RESPONSE',
+    message: 'Pascal returned an unreadable or unrecognized reply',
+    retryable: false,
+    exchange: 'pascal',
+  });
+}
+
 const UINT64_MAX = (1n << 64n) - 1n;
 
 function exactKeys(
@@ -362,11 +379,17 @@ function encodeExpectedPlace(
   if (requestedPrice <= 0n || requestedPrice >= 1_000_000n) {
     throw invalidServerOrder('expected price must be in (0, 1)');
   }
+  if ((expected.side !== 'YES' && expected.side !== 'NO') || typeof expected.isBuy !== 'boolean') {
+    throw invalidServerOrder('invalid outcome or order side');
+  }
   const nativePrice = expected.side === 'YES' ? requestedPrice : 1_000_000n - requestedPrice;
   const nativeSide = (expected.side === 'YES') === expected.isBuy ? 'BID' : 'ASK';
   if (request.side !== nativeSide) throw invalidServerOrder('side does not match intent');
   if (micros(request.price, 'request.price') !== nativePrice) {
     throw invalidServerOrder('price does not match intent');
+  }
+  if (!Number.isSafeInteger(expected.size) || expected.size <= 0) {
+    throw invalidServerOrder('expected size must be a positive safe integer');
   }
   const size = u64(expected.size, 'expected size');
   if (u64(request.size, 'request.size') !== size)
@@ -817,11 +840,13 @@ export class PascalAccountClient {
       throw outcomeUnknown(err, built.executionId, sentClientOrderId, 'order') ?? err;
     }
 
-    const items = Array.isArray(raw) ? raw : [raw];
-    const firstItem = asRecord(items[0]);
-    if (!firstItem || firstItem.status !== 'success') {
+    const firstItem = answeredItem(raw);
+    if (!firstItem) {
+      throw outcomeUnknown(unreadableReply(), built.executionId, sentClientOrderId, 'order');
+    }
+    if (firstItem.status !== 'success') {
       const err =
-        (firstItem?.error as { message?: string } | undefined)?.message ??
+        (firstItem.error as { message?: string } | undefined)?.message ??
         'Pascal order placement rejected';
       throw new PredictefyError({
         status: 0,
@@ -930,11 +955,14 @@ export class PascalAccountClient {
       );
     }
 
-    const items = Array.isArray(raw) ? raw : [raw];
-    const firstItem = asRecord(items[0]);
-    if (!firstItem || firstItem.status !== 'success') {
+    const firstItem = answeredItem(raw);
+    if (!firstItem) {
+      const id = String(cancelParams.clientOrderId);
+      throw outcomeUnknown(unreadableReply(), built.executionId, id, 'cancel');
+    }
+    if (firstItem.status !== 'success') {
       const err =
-        (firstItem?.error as { message?: string } | undefined)?.message ?? 'Pascal cancel rejected';
+        (firstItem.error as { message?: string } | undefined)?.message ?? 'Pascal cancel rejected';
       throw new PredictefyError({
         status: 0,
         code: 'VENUE_CANCEL_REJECTED',

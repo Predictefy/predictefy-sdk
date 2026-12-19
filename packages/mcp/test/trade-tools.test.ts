@@ -410,6 +410,55 @@ describe('exec_submit — DRY-RUN default, trade scope, no one-shot spend', () =
     expect(body.apiKey).toBe('ck'); // venue creds forwarded to the relay
   });
 
+  it('records a signed Predict.fun cancel and tells the client to broadcast it', async () => {
+    const data = {
+      venue: 'predictfun',
+      executionId: 'cancel-1',
+      venueRef: '0xabc',
+      status: 'signed',
+      error:
+        'signed + verified; on-chain broadcast is client-side (BSC receipt observation is a D8 follow-up)',
+    };
+    rig = await connect([ok(data)], { enableTrade: true });
+    const { json, isError } = await callTool(rig.client, 'exec_submit', {
+      venue: data.venue,
+      executionId: data.executionId,
+      idempotencyKey: 'cancel-key',
+      signature: '0xsig',
+      confirm: true,
+    });
+    expect(isError).toBe(false);
+    expect(json).toMatchObject({
+      submitted: false,
+      recorded: true,
+      instruction: expect.stringMatching(/client must broadcast/i),
+      data,
+    });
+    expect(rig.calls).toHaveLength(1);
+  });
+
+  it('shows reconciliation references in the MCP error for uncertain submissions', async () => {
+    const data = {
+      venue: 'polymarket',
+      executionId: 'exec-31',
+      venueRef: 'order-42',
+      status: 'submitted',
+      error: 'confirmation was not observed',
+    };
+    rig = await connect([ok(data)], { enableTrade: true });
+    const { text, isError } = await callTool(rig.client, 'exec_submit', {
+      venue: data.venue,
+      executionId: data.executionId,
+      idempotencyKey: 'order-key',
+      signature: '0xsig',
+      confirm: true,
+    });
+    expect(isError).toBe(true);
+    expect(text).toContain(data.executionId);
+    expect(text).toContain(data.venueRef);
+    expect(text).toContain(data.error);
+  });
+
   it('credentials cannot shadow the validated executionId/signature', async () => {
     const { client, calls } = fakeExec();
     rig = await connect([], { enableTrade: true, execClient: client });

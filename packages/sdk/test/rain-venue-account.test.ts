@@ -233,6 +233,14 @@ describe('Rain client-side trading', () => {
       clock: () => 1_700_000_000_000,
     });
 
+    await expect(
+      accounts.rain.createOrder({
+        ...MARKET_BUY,
+        protection: { ...MARKET_PROTECTION, minOut: 0n },
+      }),
+    ).rejects.toMatchObject({ code: 'RAIN_SLIPPAGE_REQUIRED' });
+    expect(calls.some((call) => call.body?.includes('eth_sendRawTransaction'))).toBe(false);
+
     const order = await accounts.rain.createOrder(MARKET_BUY);
 
     expect(calls.some((call) => call.url === `${RAIN_API}/pools/pool/market-123`)).toBe(true);

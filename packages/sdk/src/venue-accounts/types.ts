@@ -574,10 +574,9 @@ export interface SxbetCreateOrderParams {
   /** Human decimal base-token amount. Maker: max risk. Taker: stake. */
   amount: number;
   /**
-   * Implied probability 0..1. For `type:'limit'`, this is the maker odds you offer.
-   * For `type:'market'`, this is your own worst acceptable taker odds (`desiredOdds`):
-   * a floor, not an exact match, so better odds can also fill. Do not pass the opposite
-   * outcome's maker odds.
+   * Worst acceptable price for the selected outcome, strictly between 0 and 1.
+   * A buy sets a ceiling and a sell sets a floor. The SDK converts a sell to the
+   * opposite bet at the complementary probability for both makers and takers.
    */
   price: number;
   /**

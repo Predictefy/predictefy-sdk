@@ -3,6 +3,9 @@
 // rogue artifacts and gated venues, env-only credentials, and secret redaction on all output.
 import { describe, it, expect, afterEach } from '@jest/globals';
 import { connect, callTool, type Rig } from './helpers.js';
+import { executionArtifactDigest, type ExecutionDTO } from '@predictefy/sdk';
+import { runWithToolDeadline } from '../src/guardrails.js';
+import { createLocalSigning, isLocalSigningVenue, submitLocally } from '../src/local-signer.js';
 import { optionsFromEnv } from '../src/server.js';
 import type { ExecCallInput, ExecClient } from '../src/exec-client.js';
 
@@ -34,7 +37,12 @@ const dto = (over: Record<string, unknown> = {}) => ({
   submittedArtifact: null, venueRef: null, notionalUsd: 4.2, feeEstimate: null, error: null, ...over,
 }); // prettier-ignore
 
-function fakeExec(built: object, gating?: object, onSubmit?: (i: ExecCallInput) => unknown) {
+const armed = { armed: true, geoRestricted: false, artifactBounds: true };
+function fakeExec(
+  built: object,
+  gating: object | null = armed,
+  onSubmit?: (i: ExecCallInput) => unknown,
+) {
   const calls: string[] = [];
   const bodies: Record<string, unknown>[] = [];
   const verbs: Record<string, (input: ExecCallInput) => unknown> = {
@@ -132,6 +140,130 @@ describe('opt-in local signing', () => {
     expect(calls).not.toContain('submit');
   });
 
+  it('keeps invalid private key text out of startup errors', () => {
+    const invalid = 'invalid-key-for-unit-test';
+    expect(() => createLocalSigning(invalid)).toThrow(/valid EVM private key/);
+    expect(() => createLocalSigning(invalid)).not.toThrow(invalid);
+  });
+
+  it.each(['constructor', 'toString', '__proto__', ' XO ', null])(
+    'only recognizes registered signing venues (%p)',
+    (venue) => {
+      expect(isLocalSigningVenue(venue)).toBe(false);
+    },
+  );
+
+  it('refuses conflicting capability rows', async () => {
+    const built = dto() as ExecutionDTO;
+    const { client } = fakeExec(built);
+    const rows = [
+      { venue: 'xo', submit: true, gating: armed },
+      { venue: 'xo', submit: false },
+    ];
+    const input = {
+      venue: 'xo',
+      executionId: 'exec-1',
+      artifactDigest: executionArtifactDigest(built),
+      side: 'buy' as const,
+    };
+    await expect(
+      createLocalSigning(KEY)
+        .signPersisted(
+          { ...client, listVenues: async () => rows, getOrder: client.getOrder },
+          input,
+        )
+        .then(() => 'signed'),
+    ).rejects.toThrow(/submit/);
+  });
+
+  it.each([
+    null,
+    {},
+    { ...armed, armed: false },
+    { ...armed, geoRestricted: 'false' },
+    { ...armed, artifactBounds: 1 },
+  ])('requires explicit venue authorization before fetching the order (%p)', async (gating) => {
+    const { client, calls } = fakeExec(dto(), gating);
+    const { submit } = await arm(client);
+    const res = await submit({});
+    expect(res.isError).toBe(true);
+    expect(calls).toEqual(['build', 'listVenues']);
+  });
+
+  it.each([
+    { executionId: 'exec-2' },
+    { venue: 'opinion' },
+    { dryRun: 'false' },
+    { error: 'build failed' },
+    ...[null, -0, -1, NaN, Infinity, Number.MAX_VALUE, '4.2'].map((notionalUsd) => ({
+      notionalUsd,
+    })),
+  ])(
+    'refuses inconsistent persisted order fields %p even with the returned digest',
+    async (fields) => {
+      const { client, calls } = fakeExec(dto(fields));
+      const { submit } = await arm(client);
+      const res = await submit({});
+      expect(res.isError).toBe(true);
+      expect(calls).not.toContain('submit');
+    },
+  );
+
+  it.each([{ chainId: 1 }, { verifyingContract: SMART }])(
+    'rejects an unpinned domain %p',
+    async (change) => {
+      const unsigned = { ...XO_ORDER, domain: { ...XO_ORDER.domain, ...change } };
+      const { client, calls } = fakeExec(dto({ unsigned }));
+      const { submit } = await arm(client);
+      expect((await submit({})).isError).toBe(true);
+      expect(calls).not.toContain('submit');
+    },
+  );
+
+  it('does not interpret a missing side as sell on the exported signer', async () => {
+    const unsigned = { ...XO_ORDER, message: { ...(XO_ORDER.message as object), side: 1 } };
+    const built = dto({ unsigned }) as ExecutionDTO;
+    const { client } = fakeExec(built);
+    const input = {
+      venue: 'xo',
+      executionId: 'exec-1',
+      artifactDigest: executionArtifactDigest(built),
+    };
+    const result = await createLocalSigning(KEY)
+      .signPersisted(client, input)
+      .then(
+        () => 'signed',
+        (e: Error) => e.message,
+      );
+    expect(result).toMatch(/side .*required/);
+  });
+
+  it.each(['build', 'signature'])('stops after a late %s', async (stage) => {
+    const built = dto() as ExecutionDTO;
+    const { client, calls } = fakeExec(built);
+    const local = createLocalSigning(KEY);
+    const input = {
+      venue: 'xo',
+      executionId: 'exec-1',
+      artifactDigest: executionArtifactDigest(built),
+      side: 'buy' as const,
+      confirm: true,
+      idempotencyKey: 'k',
+    };
+    const expired = Date.now() - 1;
+    if (stage === 'build') {
+      await expect(
+        runWithToolDeadline(expired, () => local.signPersisted(client, input).then(() => 'signed')),
+      ).rejects.toThrow(/timed out/);
+    } else {
+      const late = { ...local, signPersisted: async () => ({ executionId: 'exec-1' }) };
+      await expect(
+        runWithToolDeadline(expired, () => submitLocally(late, () => client, input)),
+      ).rejects.toThrow(/timed out/);
+    }
+    expect(calls).not.toContain('submit');
+  });
+
   it('signs the persisted build, merges env credentials, and redacts secrets on success', async () => {
     const { client, bodies } = fakeExec(dto(), undefined, (i) => ({ echo: i.body, k: KEY.toUpperCase() })); // prettier-ignore
     const { submit } = await arm(client);
@@ -143,6 +275,19 @@ describe('opt-in local signing', () => {
     expect(res.json).toMatchObject({ submitted: true, signedLocally: true });
     expect(res.text).not.toContain(CRED);
     expect(res.text.toLowerCase()).not.toContain(KEY.slice(2));
+  });
+
+  it('does not claim a signed receipt was submitted after local signing', async () => {
+    const data = { status: 'signed', executionId: 'exec-1', venueRef: '0xabc', error: null };
+    const { submit } = await arm(fakeExec(dto(), undefined, () => data).client);
+    const res = await submit({});
+    expect(res.json).toMatchObject({
+      submitted: false,
+      recorded: true,
+      signedLocally: true,
+      data,
+      instruction: expect.stringMatching(/client must broadcast/i),
+    });
   });
 
   it('redacts secrets from error text', async () => {

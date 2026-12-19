@@ -4,7 +4,13 @@
 // which is authoritative). Uses the global fetch (global since
 // Node 18; the package floor is 20.19+ for transitive require(esm)),
 // injectable for tests — zero dependencies, zero logging.
-import { mapApiError, NetworkError, redactSecret, sanitizeErrorDetail } from './errors.js';
+import {
+  mapApiError,
+  NetworkError,
+  redactSecret,
+  sanitizeErrorDetail,
+  ValidationError,
+} from './errors.js';
 import type { ErrorDetail, Page, ResponseMeta } from './types.js';
 import { SDK_VERSION } from './version.js';
 
@@ -183,9 +189,71 @@ function buildQuery(query: object | undefined): string {
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries(query)) {
     if (value === undefined || value === null) continue;
+    // #12/#18: NaN, Infinity and an invalid Date have no honest wire form. String() would send
+    // "NaN" (a route that reads it as "unset" silently drops the caller's bound) and an invalid
+    // Date would throw a raw RangeError, so both fail here as a typed error before any request.
+    const invalidNumber = typeof value === 'number' && !Number.isFinite(value);
+    if (invalidNumber || (value instanceof Date && Number.isNaN(value.getTime()))) {
+      throw new ValidationError({
+        status: 400,
+        code: 'INVALID_QUERY_PARAM',
+        message: `query parameter ${key} must be a finite number or a valid Date`,
+        retryable: false,
+      });
+    }
     search.set(key, value instanceof Date ? value.toISOString() : String(value));
   }
   return search.toString();
+}
+
+/** #12: JSON.stringify writes NaN, Infinity and an invalid Date as null, which a route can read
+ *  as "not set" and so drop the caller's price, size or bound. Refuse them before any request. */
+function encodeBody(body: unknown): string {
+  return JSON.stringify(body, function (this: Record<string, unknown>, key, value: unknown) {
+    // `value` has already been through toJSON (an invalid Date is null there), so read the raw.
+    const raw = this[key];
+    if (
+      (typeof raw === 'number' && !Number.isFinite(raw)) ||
+      (raw instanceof Date && Number.isNaN(raw.getTime()))
+    ) {
+      throw new ValidationError({
+        status: 400,
+        code: 'INVALID_BODY_PARAM',
+        message: `body field ${key} must be a finite number or a valid Date`,
+        retryable: false,
+      });
+    }
+    return value;
+  });
+}
+
+/** #12/#18: refuse a request path whose segments a URL parser would rewrite or that names no
+ *  resource. Every id is encodeURIComponent'd into its path, but that leaves `.` and `..` intact,
+ *  and fetch resolves `/orders/../cancel` to a SIBLING route that carries the same Bearer key.
+ *  An empty, blank or padded segment (an id of '', '  ' or ' x') instead hits a list route or an
+ *  unmatched one. Each segment is checked decoded, as the URL parser sees it (`%2e` is a dot). */
+function assertSafePath(path: string): void {
+  const segments = path.split('/');
+  // A path is absolute ('/v1/...'), so the first segment is the empty string before that slash.
+  const bad =
+    segments[0] !== '' ||
+    segments.slice(1).some((segment) => {
+      let decoded: string;
+      try {
+        decoded = decodeURIComponent(segment);
+      } catch {
+        return true; // a malformed escape is not a segment any route matches
+      }
+      return decoded === '.' || decoded === '..' || decoded.trim() !== decoded || decoded === '';
+    });
+  if (bad) {
+    throw new ValidationError({
+      status: 400,
+      code: 'INVALID_PATH_SEGMENT',
+      message: 'request path has an empty, blank, padded or dot (. or ..) segment; check the ids',
+      retryable: false,
+    });
+  }
 }
 
 export class HttpClient {
@@ -242,6 +310,7 @@ export class HttpClient {
     // DELETE may have reached the server before its connection dropped, so a replay could
     // double a write or a credit debit. Those opt in explicitly per request.
     const retryOnTransportFailure = opts.retryOnTransportFailure ?? method === 'GET';
+    assertSafePath(path);
     const qs = buildQuery(opts.query);
     const url = `${this.baseUrl}${path}${qs ? `?${qs}` : ''}`;
     const headers: Record<string, string> = { accept: 'application/json', ...opts.headers };
@@ -259,7 +328,7 @@ export class HttpClient {
     if (opts.signal) init.signal = opts.signal;
     if (opts.body !== undefined) {
       headers['content-type'] ??= 'application/json';
-      init.body = JSON.stringify(opts.body);
+      init.body = encodeBody(opts.body);
     }
 
     for (let attempt = 0; ; attempt++) {

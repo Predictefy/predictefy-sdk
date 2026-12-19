@@ -13,6 +13,7 @@ Errors carry static codes only, and are raised outside every ``except`` block, s
 
 from __future__ import annotations
 
+import base64
 import importlib
 import logging
 import os
@@ -36,6 +37,27 @@ PackedRecordInput = dict[str, Any]
 #: python_signer(message, domain, key) -> (digest, signature) as lowercase 0x hex. ``message`` is
 #: the normalized EIP-712 Order (ints and 0x strings); ``key`` is wiped right after the call.
 PythonSigner = Callable[[dict[str, Any], dict[str, Any], bytearray], tuple[str, str]]
+#: Kalshi Python signer: (pem_buf, key_id, timestamp_ms, method, path) -> KALSHI-ACCESS-* headers.
+KalshiPythonSigner = Callable[[bytearray, str, int, str, str], Mapping[str, str]]
+
+KALSHI_ACCESS_KEY_HEADER = "KALSHI-ACCESS-KEY"
+KALSHI_ACCESS_TIMESTAMP_HEADER = "KALSHI-ACCESS-TIMESTAMP"
+KALSHI_ACCESS_SIGNATURE_HEADER = "KALSHI-ACCESS-SIGNATURE"
+_KALSHI_HEADER_NAMES = (
+    KALSHI_ACCESS_KEY_HEADER,
+    KALSHI_ACCESS_TIMESTAMP_HEADER,
+    KALSHI_ACCESS_SIGNATURE_HEADER,
+)
+_KALSHI_MAX_PEM_BYTES = 64 * 1024
+_KALSHI_MAX_KEY_ID_LEN = 256
+_KALSHI_MIN_RSA_BITS = 2048
+_KALSHI_MAX_RSA_BITS = 4096
+_KALSHI_MIN_SIG_BYTES = _KALSHI_MIN_RSA_BITS // 8  # 256 (RSA-2048)
+_KALSHI_MAX_SIG_BYTES = _KALSHI_MAX_RSA_BITS // 8  # 512 (RSA-4096)
+_KALSHI_KEY_ID_RE = re.compile(r"\A[\x21-\x7e]{1,256}\Z")
+_KALSHI_METHOD_RE = re.compile(r"\A[A-Z]+\Z")
+_KALSHI_PATH_RE = re.compile(r"\A/[\x21-\x7e]*\Z")
+_STANDARD_B64_RE = re.compile(r"\A(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?\Z")
 
 _LOG = logging.getLogger(__name__)
 _MODES = ("off", "shadow", "active")
@@ -89,6 +111,14 @@ class NativeSignerMetrics:
 class SignedOrderResult:
     digest: str
     signature: str
+    backend: Backend
+    mode: SignerMode
+    shadow_matched: bool | None = None
+
+
+@dataclass(frozen=True)
+class SignedKalshiHeadersResult:
+    headers: dict[str, str]
     backend: Backend
     mode: SignerMode
     shadow_matched: bool | None = None
@@ -165,6 +195,14 @@ def _uint(v: object, field: str, limit: int, digits: re.Pattern[str] = _DECIMAL)
     raise _bad(field)
 
 
+def _leg(v: object, field: str) -> int:
+    """An order amount. exec-core refuses to sign an empty leg, so both backends must."""
+    amount = _uint(v, field, 2**128 - 1)
+    if amount == 0:
+        raise _bad(field)
+    return amount
+
+
 def _hex(v: object, field: str, shape: re.Pattern[str] = _ADDRESS) -> bytes:
     if not (isinstance(v, str) and shape.match(v) and (shape is _BYTES32 or _checksum_ok(v))):
         raise _bad(field)
@@ -210,10 +248,12 @@ def polymarket_order_to_packed_record_input(
     rec["timestampMs"] = _uint(order["timestamp"], "timestamp", MAX_SAFE)
     rec["maker"], rec["signer"] = _hex(order["maker"], "maker"), _hex(order["signer"], "signer")
     rec["tokenId"] = _uint(order["tokenId"], "tokenId", 2**256 - 1)
-    rec["makerAmount"] = _uint(order["makerAmount"], "makerAmount", 2**128 - 1)
-    rec["takerAmount"] = _uint(order["takerAmount"], "takerAmount", 2**128 - 1)
+    rec["makerAmount"] = _leg(order["makerAmount"], "makerAmount")
+    rec["takerAmount"] = _leg(order["takerAmount"], "takerAmount")
     rec["metadata"] = _hex(order["metadata"], "metadata", _BYTES32)
     rec["builder"] = _hex(order["builder"], "builder", _BYTES32)
+    if not any(rec["maker"]):  # exec-core refuses the zero funding wallet
+        raise _bad("maker")
     same, sig_type = rec["maker"] == rec["signer"], rec["signatureType"]
     if (sig_type == 0 and not same) or (sig_type in (1, 2) and same):
         raise _bad("signer")  # an EOA signs for itself; Proxy and Safe sign for another maker
@@ -445,3 +485,316 @@ def sign_polymarket_order(
         return SignedOrderResult(d, s, "python", m, shadow_matched=False)
     finally:
         _wipe(key)
+
+
+# Kalshi RSA-PSS SHA-256 request signing (mirrors crates/exec-core-py sign_kalshi_request).
+def _validate_kalshi_params(key_id: object, timestamp_ms: object, method: object, path: object) -> str:
+    if (
+        type(key_id) is not str
+        or not (1 <= len(key_id) <= _KALSHI_MAX_KEY_ID_LEN)
+        or not _KALSHI_KEY_ID_RE.match(key_id)
+    ):
+        raise _bad("key_id")
+    if type(timestamp_ms) is not int or not (1 <= timestamp_ms <= MAX_SAFE):
+        raise _bad("timestamp_ms")
+    if type(method) is not str or not _KALSHI_METHOD_RE.match(method):
+        raise _bad("method")
+    if type(path) is not str or not _KALSHI_PATH_RE.match(path):
+        raise _bad("path")
+    if ".." in path.split("?", 1)[0].split("/"):
+        raise _bad("path")
+    return str(timestamp_ms)
+
+
+def _copy_kalshi_pem(pem: object, mode: str) -> bytearray:
+    """Copies UTF-8 PEM (str, bytes, bytearray, or 1-D C-contiguous memoryview) into a bytearray."""
+    buf: bytearray | None = None
+    ok = False
+    if type(pem) is str:
+        if 1 <= len(pem) <= _KALSHI_MAX_PEM_BYTES:
+            try:
+                encoded = pem.encode("utf-8", errors="strict")
+                if 1 <= len(encoded) <= _KALSHI_MAX_PEM_BYTES:
+                    buf = bytearray(encoded)
+                    ok = True
+            except UnicodeEncodeError:
+                ok = False
+    elif isinstance(pem, (bytes, bytearray, memoryview)):
+        try:
+            with memoryview(pem) as view:
+                if (
+                    view.format == "B"
+                    and view.ndim == 1
+                    and view.c_contiguous
+                    and 1 <= view.nbytes <= _KALSHI_MAX_PEM_BYTES
+                ):
+                    buf = bytearray(view.nbytes)
+                    buf[:] = view
+                    ok = True
+        except (ValueError, TypeError):
+            ok = False
+    if ok and buf is not None:
+        utf8_ok = False
+        try:
+            buf.decode("utf-8", errors="strict")
+            utf8_ok = True
+        except UnicodeDecodeError:
+            utf8_ok = False
+        if utf8_ok:
+            return buf
+    if buf is not None:
+        _wipe(buf)
+    raise NativeSignerError("INVALID_INPUT", field="pem", mode=mode)
+
+
+def _load_kalshi_native_module() -> Any:
+    """Checked native module exposing sign_kalshi_request with matching ABI, or None."""
+    mod = _NATIVE[0] if _NATIVE else None
+    if mod is None:
+        try:
+            mod = _import_native()
+        except (ImportError, OSError):
+            return None
+    abi = getattr(mod, "ABI_VERSION", None)
+    if type(abi) is int and abi == ABI_VERSION and callable(getattr(mod, "sign_kalshi_request", None)):
+        return mod
+    return None
+
+
+def _decode_standard_b64(value: object) -> bytes | None:
+    if type(value) is not str or not value or not _STANDARD_B64_RE.match(value):
+        return None
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except ValueError:
+        return None
+    if not raw or base64.b64encode(raw).decode("ascii") != value:
+        return None
+    return raw
+
+
+def _validate_kalshi_headers(
+    raw: object, expected_key_id: str, expected_timestamp: str
+) -> tuple[dict[str, str], bytes] | None:
+    if not isinstance(raw, Mapping) or set(raw.keys()) != set(_KALSHI_HEADER_NAMES):
+        return None
+    access_key = raw[KALSHI_ACCESS_KEY_HEADER]
+    timestamp = raw[KALSHI_ACCESS_TIMESTAMP_HEADER]
+    signature = raw[KALSHI_ACCESS_SIGNATURE_HEADER]
+    if type(access_key) is not str or type(timestamp) is not str or type(signature) is not str:
+        return None
+    if access_key != expected_key_id or timestamp != expected_timestamp:
+        return None
+    sig_bytes = _decode_standard_b64(signature)
+    if sig_bytes is None or not (_KALSHI_MIN_SIG_BYTES <= len(sig_bytes) <= _KALSHI_MAX_SIG_BYTES):
+        return None
+    return (
+        {
+            KALSHI_ACCESS_KEY_HEADER: access_key,
+            KALSHI_ACCESS_TIMESTAMP_HEADER: timestamp,
+            KALSHI_ACCESS_SIGNATURE_HEADER: signature,
+        },
+        sig_bytes,
+    )
+
+
+def _kalshi_message(timestamp_str: str, method: str, path: str) -> bytes:
+    return f"{timestamp_str}{method}{path.split('?', 1)[0]}".encode("ascii")
+
+
+def _kalshi_crypto() -> Any:
+    """Optional cryptography primitives, or None when cryptography is not installed."""
+    try:
+        hashes = importlib.import_module("cryptography.hazmat.primitives.hashes")
+        padding = importlib.import_module("cryptography.hazmat.primitives.asymmetric.padding")
+        rsa = importlib.import_module("cryptography.hazmat.primitives.asymmetric.rsa")
+        ser = importlib.import_module("cryptography.hazmat.primitives.serialization")
+    except ImportError:
+        return None
+    return hashes, padding, rsa, ser
+
+
+def _load_rsa_private_key(crypto: Any, pem_buf: bytearray) -> Any:
+    _hashes, _padding, rsa, ser = crypto
+    raw = bytes(pem_buf)
+    if b"\\n" in raw and b"\n" not in raw:
+        raw = raw.replace(b"\\n", b"\n")
+    key = ser.load_pem_private_key(raw, password=None)
+    if (
+        not isinstance(key, rsa.RSAPrivateKey)
+        or not (_KALSHI_MIN_RSA_BITS <= key.key_size <= _KALSHI_MAX_RSA_BITS)
+    ):
+        raise ValueError("unsupported key")
+    return key
+
+
+def _cryptography_kalshi_sign(
+    crypto: Any, pem_buf: bytearray, key_id: str, timestamp_ms: int, method: str, path: str
+) -> dict[str, str]:
+    hashes, padding, _rsa, _ser = crypto
+    private_key = _load_rsa_private_key(crypto, pem_buf)
+    timestamp_str = str(timestamp_ms)
+    sig = private_key.sign(
+        _kalshi_message(timestamp_str, method, path),
+        padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=hashes.SHA256.digest_size),
+        hashes.SHA256(),
+    )
+    return {
+        KALSHI_ACCESS_KEY_HEADER: key_id,
+        KALSHI_ACCESS_TIMESTAMP_HEADER: timestamp_str,
+        KALSHI_ACCESS_SIGNATURE_HEADER: base64.b64encode(sig).decode("ascii"),
+    }
+
+
+def _verify_kalshi_rsa_pss(
+    crypto: Any, pem_buf: bytearray, message: bytes, signature_bytes: bytes
+) -> bool:
+    hashes, padding, _rsa, _ser = crypto
+    try:
+        private_key = _load_rsa_private_key(crypto, pem_buf)
+        private_key.public_key().verify(
+            signature_bytes,
+            message,
+            padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=hashes.SHA256.digest_size),
+            hashes.SHA256(),
+        )
+        return True
+    except Exception:  # noqa: BLE001 - any verification failure counts as a mismatch
+        return False
+
+
+def _python_sign_kalshi(
+    pem_buf: bytearray, key_id: str, timestamp_ms: int, method: str, path: str,
+    timestamp_str: str, python_signer: KalshiPythonSigner | None, crypto: Any, mode: str,
+) -> tuple[dict[str, str], bytes]:  # fmt: skip
+    if python_signer is None and crypto is None:
+        raise NativeSignerError("PYTHON_SIGNER_UNAVAILABLE", mode=mode, backend="python")
+    pem_call = bytearray(pem_buf)
+    try:
+        if python_signer is not None:
+            raw = _guarded(
+                "PYTHON_SIGNER_FAILED", mode, python_signer, pem_call, key_id, timestamp_ms, method, path
+            )
+        else:
+            raw = _guarded(
+                "PYTHON_SIGNER_FAILED", mode, _cryptography_kalshi_sign, crypto,
+                pem_call, key_id, timestamp_ms, method, path,
+            )  # fmt: skip
+    finally:
+        _wipe(pem_call)
+    validated = _validate_kalshi_headers(raw, key_id, timestamp_str)
+    if validated is None:
+        raise NativeSignerError("PYTHON_SIGNER_FAILED", mode=mode, backend="python")
+    return validated
+
+
+def _native_sign_kalshi(
+    native: Any, pem_buf: bytearray, key_id: str, timestamp_ms: int, method: str, path: str,
+    timestamp_str: str, metrics: NativeSignerMetrics, mode: str,
+) -> tuple[dict[str, str], bytes]:  # fmt: skip
+    """Calls native sign_kalshi_request on a fresh PEM copy; any failure fails closed."""
+    pem_copy = bytearray(pem_buf)
+    raw: object = None
+    failed = False
+    try:
+        raw = native.sign_kalshi_request(pem_copy, key_id, timestamp_ms, method, path)
+    except Exception:  # noqa: BLE001 - every native exception fails closed
+        failed = True
+    finally:
+        _wipe(pem_copy)
+    if failed:
+        metrics.native_error += 1
+        raise NativeSignerError("NATIVE_SIGN_FAILED", mode=mode, backend="native")
+    validated = _validate_kalshi_headers(raw, key_id, timestamp_str)
+    if validated is None:
+        metrics.native_error += 1
+        raise NativeSignerError("NATIVE_SIGN_FAILED", mode=mode, backend="native")
+    return validated
+
+
+def sign_kalshi_request(
+    pem: Any, key_id: str, timestamp_ms: int, method: str, path: str, *,
+    mode: str | None = None, python_signer: KalshiPythonSigner | None = None,
+    require_native: bool = False, metrics: NativeSignerMetrics | None = None,
+    on_shadow_event: Callable[[dict[str, Any]], None] | None = None,
+) -> SignedKalshiHeadersResult:  # fmt: skip
+    """Signs a Kalshi REST request using RSA-PSS SHA-256 and returns KALSHI-ACCESS-* headers."""
+    m, stats = _mode(mode), metrics or METRICS
+    if require_native and m == "off":
+        raise NativeSignerError("NATIVE_DISABLED", field=MODE_ENV, mode=m)
+    timestamp_str = _validate_kalshi_params(key_id, timestamp_ms, method, path)
+    pem_buf = _copy_kalshi_pem(pem, m)
+    try:
+        if m == "off":
+            crypto = _kalshi_crypto() if python_signer is None else None
+            headers, _ = _python_sign_kalshi(
+                pem_buf, key_id, timestamp_ms, method, path, timestamp_str, python_signer, crypto, m
+            )
+            return SignedKalshiHeadersResult(headers, "python", m)
+        native = _load_kalshi_native_module()
+        if native is None:
+            if require_native:
+                raise NativeSignerError("NATIVE_UNAVAILABLE", mode=m, backend="native")
+            if m == "shadow":
+                stats.native_unavailable += 1
+            else:
+                stats.fallback += 1
+            _LOG.warning("predictefy native kalshi signer unavailable; Python signer used (mode=%s)", m)
+            crypto = _kalshi_crypto() if python_signer is None else None
+            headers, _ = _python_sign_kalshi(
+                pem_buf, key_id, timestamp_ms, method, path, timestamp_str, python_signer, crypto, m
+            )
+            return SignedKalshiHeadersResult(headers, "python_fallback", m)
+        native_headers, native_sig_bytes = _native_sign_kalshi(
+            native, pem_buf, key_id, timestamp_ms, method, path, timestamp_str, stats, m
+        )
+        if m == "active":
+            return SignedKalshiHeadersResult(native_headers, "native", m)
+        crypto = _kalshi_crypto()
+        py_headers, py_sig_bytes = _python_sign_kalshi(
+            pem_buf, key_id, timestamp_ms, method, path, timestamp_str, python_signer, crypto, m
+        )
+        key_match = native_headers[KALSHI_ACCESS_KEY_HEADER] == py_headers[KALSHI_ACCESS_KEY_HEADER]
+        ts_match = (
+            native_headers[KALSHI_ACCESS_TIMESTAMP_HEADER]
+            == py_headers[KALSHI_ACCESS_TIMESTAMP_HEADER]
+        )
+        headers_match = key_match and ts_match
+        if crypto is None:
+            if headers_match:
+                _LOG.warning(
+                    "predictefy native kalshi signer shadow verification skipped; "
+                    "cryptography unavailable"
+                )
+                return SignedKalshiHeadersResult(py_headers, "python", m, shadow_matched=None)
+            native_sig_valid: bool | None = None
+            python_sig_valid: bool | None = None
+            sig_match: bool | None = None
+        else:
+            message = _kalshi_message(timestamp_str, method, path)
+            native_sig_valid = _verify_kalshi_rsa_pss(crypto, pem_buf, message, native_sig_bytes)
+            python_sig_valid = _verify_kalshi_rsa_pss(crypto, pem_buf, message, py_sig_bytes)
+            sig_match = native_sig_valid and python_sig_valid
+            if headers_match and sig_match:
+                stats.matched += 1
+                return SignedKalshiHeadersResult(py_headers, "python", m, shadow_matched=True)
+        stats.mismatched += 1
+        event: dict[str, Any] = {
+            "event": "shadow_mismatch",
+            "venue": "kalshi",
+            "key_match": key_match,
+            "timestamp_match": ts_match,
+            "headers_match": headers_match,
+            "signature_match": sig_match,
+            "native_sig_valid": native_sig_valid,
+            "python_sig_valid": python_sig_valid,
+        }
+        _LOG.warning("predictefy native kalshi signer shadow mismatch: %s", event)
+        if on_shadow_event is not None:
+            try:
+                on_shadow_event(event)
+            except Exception:  # noqa: BLE001, S110 - reporting is best effort
+                pass
+        return SignedKalshiHeadersResult(py_headers, "python", m, shadow_matched=False)
+    finally:
+        _wipe(pem_buf)

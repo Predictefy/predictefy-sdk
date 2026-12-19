@@ -11,7 +11,8 @@ metadata:
 
 When asked to set up Predictefy, carry the work through to a successful authenticated market
 query using the chosen integration. Reading this file is enough to start; installing it as a
-persistent skill is optional. For an existing integration task, skip setup steps already complete.
+persistent skill (`npx skills add docs.predictefy.com`) is optional. For an existing integration
+task, skip setup steps already complete.
 
 ### Choose the integration
 
@@ -115,10 +116,10 @@ serve. Check venue coverage first.
 
 | Package           | Registry | Version           |
 | ----------------- | -------- | ----------------- |
-| `@predictefy/sdk` | npm      | `{{SDK_VERSION}}` |
-| `@predictefy/mcp` | npm      | `{{MCP_VERSION}}` |
-| `@predictefy/cli` | npm      | `{{CLI_VERSION}}` |
-| `predictefy`      | PyPI     | `{{PY_VERSION}}`  |
+| `@predictefy/sdk` | npm      | `1.0.0-beta.20` |
+| `@predictefy/mcp` | npm      | `1.0.0-beta.20` |
+| `@predictefy/cli` | npm      | `1.0.0-beta.20` |
+| `predictefy`      | PyPI     | `1.0.0b20`  |
 
 Because these are beta lines the versions move; pin an exact one rather than tracking `latest`.
 This block is time-sensitive — verify before relying on it:
@@ -322,6 +323,8 @@ route returns provider-native data or an unsigned artifact, and the caller signs
   Cross-VM destinations such as Solana additionally require `toAddress` — without it LI.FI defaults
   the recipient to the EVM `fromAddress` and rejects the quote.
 - `POST /v1/bridge/session` — the Glide-backed venues, Hyperliquid and SX Bet.
+  These always deliver to `fromAddress`: a different recipient or any slippage limit on their quote
+  or session is a 400.
 
 Gas is a two-chain problem: the approval and order that follow a bridge need native gas on both the
 source and destination chains. Quote native gas to the destination chain first, then bridge the
@@ -339,10 +342,15 @@ submits none of them, and no balance moves through the API.
 
 ### MCP server
 
-`@predictefy/mcp` runs over stdio. Its ungated data, intelligence, and platform surface has
-**{{MCP_READ_TOOL_COUNT}} tools**; two are honestly annotated, account-scoped writes
-(`manage_webhook` and `create_billing_session`). Ten execution and collateral tools are off by
-default; `MCP_ENABLE_TRADE=true` or `1` enables them, while unset or `false` leaves them off.
+`@predictefy/mcp` runs over stdio and registers **60 tools** by default.
+These include paper trading and two account management tools (`manage_webhook` and
+`create_billing_session`). Ten execution and collateral tools are off by default.
+Set `MCP_ENABLE_TRADE=true` or `1` to enable them. Unset or `false` leaves them off.
+
+If your agent only needs market data, use `--read-only` or set `MCP_READ_ONLY=true` (or `1`).
+This registers only the 48 read-only tools (market-data reads plus `get_account` and `get_usage`).
+It drops all trade tools, paper-trading tools, `get_webhooks`, `manage_webhook`, and
+`create_billing_session`. The server refuses to start if trade mode is also enabled.
 
 For an onboarding connection, pin the package and disable the trade tools:
 
@@ -351,7 +359,7 @@ For an onboarding connection, pin the package and disable the trade tools:
   "mcpServers": {
     "predictefy": {
       "command": "npx",
-      "args": ["-y", "@predictefy/mcp@{{MCP_VERSION}}"],
+      "args": ["-y", "@predictefy/mcp@1.0.0-beta.20"],
       "env": {
         "PREDICTEFY_API_KEY": "pk_live_your_key_here",
         "MCP_ENABLE_TRADE": "false",

@@ -5,6 +5,7 @@ import {
   Wallet,
   concat,
   keccak256,
+  recoverAddress,
   toUtf8Bytes,
   verifyTypedData,
   type TypedDataDomain,
@@ -352,13 +353,13 @@ function assertSigningEnvelope(
       venue,
     );
   }
-  if (String(domain.version) !== envelope.domainVersion) {
+  if (domain.version !== envelope.domainVersion) {
     throw refuseClobEnvelope(
       `domain.version is '${String(domain.version)}', not ${venue}'s '${envelope.domainVersion}'`,
       venue,
     );
   }
-  if (Number(domain.chainId) !== envelope.chainId) {
+  if (wireInteger(domain.chainId) !== envelope.chainId) {
     throw refuseClobEnvelope(
       `domain.chainId is '${String(domain.chainId)}', not ${venue}'s ${envelope.chainId}`,
       venue,
@@ -434,6 +435,15 @@ export async function signClobOrder(
   if (!signer || typeof signer.signTypedData !== 'function') {
     throw invalidClobPayload('CLOB signer must expose signTypedData');
   }
+  if (
+    typeof intent?.venue !== 'string' ||
+    !intent.venue ||
+    intent.venue.trim() !== intent.venue ||
+    typeof intent.owner !== 'string' ||
+    !EVM_ADDRESS.test(intent.owner)
+  ) {
+    throw invalidClobPayload('CLOB signing requires a venue and a valid signing address');
+  }
   const payload = clobRecord(unsigned, 'root object');
   const domain = clobRecord(payload.domain, 'domain');
   const verifyingContract = domain.verifyingContract;
@@ -459,6 +469,26 @@ export async function signClobOrder(
     throw invalidClobPayload('CLOB unsigned payload types do not define primaryType');
   }
   const message = clobRecord(payload.message, 'message');
+  if (
+    Object.keys(domain).length !== CANONICAL_DOMAIN_KEYS.length ||
+    !CANONICAL_DOMAIN_KEYS.every((key) => Object.hasOwn(domain, key)) ||
+    (types.EIP712Domain &&
+      encodeType('EIP712Domain', types.EIP712Domain) !==
+        'EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)')
+  ) {
+    throw refuseClobEnvelope(
+      'exchange domain must contain exactly the canonical four keys',
+      intent.venue,
+    );
+  }
+  // Reject arrays and padded digits before dispatching by side or signature type.
+  const order =
+    primaryType === 'TypedDataSign' ? clobRecord(message.contents, 'message.contents') : message;
+  for (const field of ['side', 'signatureType']) {
+    if (field in order && !isUint8(order[field])) {
+      throw refuseClobEnvelope('invalid order side or signatureType', intent.venue);
+    }
+  }
 
   // Deposit-wallet paths skip assertSigningEnvelope; apply the shared isBuy and venue
   // checks before dispatch so both paths are fail-closed against non-boolean isBuy and
@@ -503,15 +533,46 @@ export async function signClobOrder(
       signer,
     );
   }
+  // Hash the checked flat struct before handing it to the caller-supplied signer.
+  const owner = intent.owner;
+  let digest: string;
+  try {
+    digest = TypedDataEncoder.hash(domain, { [primaryType]: [...types[primaryType]!] }, message);
+  } catch {
+    throw invalidClobPayload('CLOB order has invalid typed-data values');
+  }
   const signature = await signer.signTypedData({ domain, types, primaryType, message });
-  if (typeof signature !== 'string' || !signature) {
+  if (!isEcdsaSignature(signature) || !sameAddress(recoveredSigner(digest, signature), owner)) {
     throw invalidClobPayload('CLOB signer returned an invalid signature');
   }
   return { signature };
 }
 
 const ZERO_BYTES32 = `0x${'00'.repeat(32)}`;
-const INNER_SIGNATURE_RE = /^0x[0-9a-fA-F]{130}$/;
+function isUint8(value: unknown): boolean {
+  return (
+    (typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 255) ||
+    (typeof value === 'string' && /^(0|[1-9]\d{0,2})$/.test(value) && Number(value) <= 255)
+  );
+}
+
+function isEcdsaSignature(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length === 132 &&
+    /^0x[0-9a-fA-F]{128}(?:00|01|1[bBcC])$/.test(value)
+  );
+}
+
+function recoveredSigner(digest: string, signature: string): string | null {
+  try {
+    return recoverAddress(digest, signature);
+  } catch {
+    // Do not expose signer output through a library error.
+    return null;
+  }
+}
+
 type EthersTypedDataTypes = Record<string, Array<{ name: string; type: string }>>;
 const ETHERS_TYPED_DATA_SIGN_TYPES: EthersTypedDataTypes = {
   TypedDataSign: POLYMARKET_TYPED_DATA_SIGN_TYPES.TypedDataSign.map((f) => ({ ...f })),
@@ -543,16 +604,6 @@ async function signXoSmartAccountOrder(
       );
     }
   }
-  if (
-    Object.keys(domain).length !== CANONICAL_DOMAIN_KEYS.length ||
-    !CANONICAL_DOMAIN_KEYS.every((key) => Object.hasOwn(domain, key))
-  ) {
-    throw refuseClobEnvelope(
-      'XO exchange domain must contain exactly the canonical four keys',
-      'xo',
-    );
-  }
-
   // The owner EOA signs the smart account's Kernel wrapper over the locally derived order hash.
   let hash: string;
   try {
@@ -560,17 +611,15 @@ async function signXoSmartAccountOrder(
   } catch {
     throw refuseClobEnvelope('XO order has invalid typed-data values', 'xo');
   }
-  const signature = await signer.signTypedData({
+  const wrapper = {
     domain: { name: 'Kernel', version: '0.3.1', chainId: XO_CHAIN_ID, verifyingContract: owner },
     types: { Kernel: [{ name: 'hash', type: 'bytes32' }] },
     primaryType: 'Kernel',
     message: { hash },
-  });
-  if (
-    typeof signature !== 'string' ||
-    signature.length !== 132 ||
-    !/^0x[0-9a-fA-F]{128}(?:00|01|1[bBcC])$/.test(signature)
-  ) {
+  };
+  const digest = TypedDataEncoder.hash(wrapper.domain, wrapper.types, wrapper.message);
+  const signature = await signer.signTypedData(wrapper);
+  if (!isEcdsaSignature(signature) || !recoveredSigner(digest, signature)) {
     throw invalidClobPayload('XO signer must return a 65-byte ECDSA signature with valid v');
   }
 
@@ -590,16 +639,6 @@ function assertPolymarketOrderEnvelope(
 ): void {
   const venue = intent.venue;
   const envelope = CLOB_SIGNING_ENVELOPES[venue]!;
-  const domainKeys = Object.keys(domain).sort();
-  if (
-    domainKeys.length !== CANONICAL_DOMAIN_KEYS.length ||
-    !domainKeys.every((key, i) => key === CANONICAL_DOMAIN_KEYS[i])
-  ) {
-    throw refuseClobEnvelope(
-      'exchange domain must contain exactly the canonical four keys (name, version, chainId, verifyingContract)',
-      venue,
-    );
-  }
   const encoded = encodeType('Order', types.Order ?? []);
   if (encoded !== envelope.encodedType) {
     throw refuseClobEnvelope(
@@ -613,13 +652,13 @@ function assertPolymarketOrderEnvelope(
       venue,
     );
   }
-  if (String(domain.version) !== envelope.domainVersion) {
+  if (domain.version !== envelope.domainVersion) {
     throw refuseClobEnvelope(
       `domain.version is '${String(domain.version)}', not ${venue}'s '${envelope.domainVersion}'`,
       venue,
     );
   }
-  if (Number(domain.chainId) !== envelope.chainId) {
+  if (wireInteger(domain.chainId) !== envelope.chainId) {
     throw refuseClobEnvelope(
       `domain.chainId is '${String(domain.chainId)}', not ${venue}'s ${envelope.chainId}`,
       venue,
@@ -705,7 +744,7 @@ async function signPolymarketDepositWalletClobOrder(
     primaryType: 'TypedDataSign',
     message: typedDataSignMessage,
   });
-  if (typeof innerSig !== 'string' || !INNER_SIGNATURE_RE.test(innerSig)) {
+  if (!isEcdsaSignature(innerSig)) {
     throw refuseClobEnvelope('signer returned an invalid deposit wallet signature', venue);
   }
   let recovered: string;
@@ -785,7 +824,7 @@ async function signPolymarketTypedDataSignClobOrder(
   if (message.name !== 'DepositWallet' || message.version !== '1') {
     throw refuseClobEnvelope('TypedDataSign wallet name/version must be DepositWallet/1', venue);
   }
-  if (Number(message.chainId) !== POLYMARKET_CHAIN_ID) {
+  if (wireInteger(message.chainId) !== POLYMARKET_CHAIN_ID) {
     throw refuseClobEnvelope('TypedDataSign chainId must be 137', venue);
   }
   if (!sameAddress(message.verifyingContract, contents.maker)) {
@@ -793,9 +832,6 @@ async function signPolymarketTypedDataSignClobOrder(
   }
   if (message.salt !== ZERO_BYTES32) {
     throw refuseClobEnvelope('TypedDataSign salt must be zero', venue);
-  }
-  if (!sameAddress(intent.owner, intent.owner)) {
-    throw refuseClobEnvelope('signing account is required', venue);
   }
   if (sameAddress(intent.owner, contents.maker)) {
     throw refuseClobEnvelope(
@@ -824,7 +860,7 @@ async function signPolymarketTypedDataSignClobOrder(
     primaryType: 'TypedDataSign',
     message,
   });
-  if (typeof innerSig !== 'string' || !INNER_SIGNATURE_RE.test(innerSig)) {
+  if (!isEcdsaSignature(innerSig)) {
     throw refuseClobEnvelope('signer returned an invalid deposit wallet signature', venue);
   }
   let recovered: string;
@@ -909,6 +945,20 @@ function exactKeys(
   if (!sameJson(actual, expected)) throw new Error(`hyperliquid ${label} has unexpected fields`);
 }
 
+function wireInteger(value: unknown): number {
+  if (typeof value === 'number') return value;
+  return typeof value === 'string' && /^\d{1,16}$/.test(value) ? Number(value) : NaN;
+}
+
+function positiveWireNumber(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    /^\d+(?:\.\d+)?$/.test(value) &&
+    Number.isFinite(Number(value)) &&
+    Number(value) > 0
+  );
+}
+
 function canonicalOrderType(value: unknown): Record<string, unknown> {
   const type = record(value, 'order t');
   const hasLimit = type.limit !== undefined;
@@ -932,8 +982,8 @@ function canonicalOrderType(value: unknown): Record<string, unknown> {
   if (typeof trigger.isMarket !== 'boolean') {
     throw new Error('hyperliquid trigger isMarket must be boolean');
   }
-  const triggerPx = String(trigger.triggerPx);
-  if (!triggerPx || !Number.isFinite(Number(triggerPx)) || Number(triggerPx) <= 0) {
+  const triggerPx = trigger.triggerPx;
+  if (!positiveWireNumber(triggerPx)) {
     throw new Error('hyperliquid triggerPx must be a positive wire number');
   }
   if (trigger.tpsl !== 'tp' && trigger.tpsl !== 'sl') {
@@ -949,19 +999,22 @@ function canonicalOrder(value: unknown): Record<string, unknown> {
     order.c == null ? ['a', 'b', 'p', 's', 'r', 't'] : ['a', 'b', 'p', 's', 'r', 't', 'c'],
     'order',
   );
-  const asset = Number(order.a);
-  if (!Number.isInteger(asset) || asset < 0) {
+  const asset = wireInteger(order.a);
+  if (!Number.isSafeInteger(asset) || asset < 0) {
     throw new Error('hyperliquid asset id must be a non-negative integer');
   }
   if (typeof order.b !== 'boolean' || typeof order.r !== 'boolean') {
     throw new Error('hyperliquid order side and reduceOnly must be boolean');
   }
-  const price = String(order.p);
-  const size = String(order.s);
-  if (!price || !Number.isFinite(Number(price)) || Number(price) <= 0) {
+  if (order.c != null && (typeof order.c !== 'string' || !/^0x[0-9a-fA-F]{32}$/.test(order.c))) {
+    throw new Error('invalid client order id');
+  }
+  const price = order.p;
+  const size = order.s;
+  if (!positiveWireNumber(price)) {
     throw new Error('hyperliquid price must be a positive wire number');
   }
-  if (!size || !Number.isFinite(Number(size)) || Number(size) <= 0) {
+  if (!positiveWireNumber(size)) {
     throw new Error('hyperliquid size must be a positive wire number');
   }
   return {
@@ -989,7 +1042,7 @@ function canonicalL1Action(value: unknown): Record<string, unknown> {
     if (action.grouping !== 'na' || !Array.isArray(action.orders) || action.orders.length === 0) {
       throw new Error('hyperliquid order action is malformed');
     }
-    return { type, orders: action.orders.map(canonicalOrder), grouping: 'na' };
+    return { type, orders: Array.from(action.orders, canonicalOrder), grouping: 'na' };
   }
   if (type === 'cancel') {
     exactKeys(action, ['type', 'cancels'], 'cancel action');
@@ -998,13 +1051,13 @@ function canonicalL1Action(value: unknown): Record<string, unknown> {
     }
     return {
       type,
-      cancels: action.cancels.map((value) => {
+      cancels: Array.from(action.cancels, (value) => {
         const cancel = record(value, 'cancel');
         exactKeys(cancel, ['a', 'o'], 'cancel');
-        const asset = Number(cancel.a);
-        const orderId = Number(cancel.o);
+        const asset = wireInteger(cancel.a);
+        const orderId = wireInteger(cancel.o);
         if (
-          !Number.isInteger(asset) ||
+          !Number.isSafeInteger(asset) ||
           asset < 0 ||
           !Number.isSafeInteger(orderId) ||
           orderId <= 0
@@ -1022,14 +1075,15 @@ function canonicalL1Action(value: unknown): Record<string, unknown> {
     }
     return {
       type,
-      cancels: action.cancels.map((value) => {
+      cancels: Array.from(action.cancels, (value) => {
         const cancel = record(value, 'cancelByCloid');
         exactKeys(cancel, ['asset', 'cloid'], 'cancelByCloid');
-        const asset = Number(cancel.asset);
+        const asset = wireInteger(cancel.asset);
         if (
-          !Number.isInteger(asset) ||
+          !Number.isSafeInteger(asset) ||
           asset < 0 ||
-          !/^0x[0-9a-fA-F]{32}$/.test(String(cancel.cloid))
+          typeof cancel.cloid !== 'string' ||
+          !/^0x[0-9a-fA-F]{32}$/.test(cancel.cloid)
         ) {
           throw new Error('hyperliquid cancelByCloid is malformed');
         }
@@ -1038,7 +1092,7 @@ function canonicalL1Action(value: unknown): Record<string, unknown> {
     };
   }
   exactKeys(action, ['type', 'oid', 'order'], 'modify action');
-  const orderId = Number(action.oid);
+  const orderId = wireInteger(action.oid);
   if (!Number.isSafeInteger(orderId) || orderId <= 0) {
     throw new Error('hyperliquid modify order id must be a safe positive integer');
   }
@@ -1290,7 +1344,11 @@ export function makeHyperliquidSigner(
 ): HyperliquidSigner {
   let wallet: Wallet;
   try {
-    wallet = new Wallet(options.privateKey);
+    const key = options.privateKey;
+    if (typeof key !== 'string' || !/^(?:0x)?[0-9a-fA-F]{64}$/.test(key)) {
+      throw new Error('invalid key format');
+    }
+    wallet = new Wallet(key);
   } catch {
     throw new ValidationError({
       status: 400,
@@ -1301,7 +1359,10 @@ export function makeHyperliquidSigner(
     });
   }
   const owner = wallet.address.toLowerCase();
-  if (options.agentFor !== undefined && !EVM_ADDRESS.test(options.agentFor)) {
+  if (
+    options.agentFor !== undefined &&
+    (typeof options.agentFor !== 'string' || !EVM_ADDRESS.test(options.agentFor))
+  ) {
     throw new ValidationError({
       status: 400,
       code: 'VALIDATION_ERROR',
@@ -1310,7 +1371,10 @@ export function makeHyperliquidSigner(
       exchange: 'hyperliquid',
     });
   }
-  if (options.vaultAddress !== undefined && !EVM_ADDRESS.test(options.vaultAddress)) {
+  if (
+    options.vaultAddress !== undefined &&
+    (typeof options.vaultAddress !== 'string' || !EVM_ADDRESS.test(options.vaultAddress))
+  ) {
     throw new ValidationError({
       status: 400,
       code: 'VALIDATION_ERROR',
@@ -1405,11 +1469,11 @@ export function makeHyperliquidSigner(
     const domain = record(typedData.domain, 'typedData.domain') as TypedDataDomain;
     const types = record(typedData.types, 'typedData.types');
     const message = record(typedData.message, 'typedData.message');
-    const nonce = typeof payload.nonce === 'number' ? payload.nonce : Number(payload.nonce);
+    const nonce = wireInteger(payload.nonce);
     if (!Number.isSafeInteger(nonce) || nonce <= 0) {
       throw new Error('hyperliquid unsigned nonce must be a safe positive integer');
     }
-    const expiresAfter = payload.expiresAfter == null ? null : Number(payload.expiresAfter);
+    const expiresAfter = payload.expiresAfter == null ? null : wireInteger(payload.expiresAfter);
     if (expiresAfter !== null && (!Number.isSafeInteger(expiresAfter) || expiresAfter <= 0)) {
       throw new Error('hyperliquid unsigned expiresAfter must be a safe positive integer');
     }
