@@ -33,7 +33,7 @@ Predictefy runs the normalization, order-book capture, deterministic cross-venue
 | **Live Arbitrage, Middles, +EV & Low-Hold** | Built-in **PM Scanner** (`/v1/pm-scanner/*`) + WebSocket `watchArbitrage` | Not included (DIY) | Not included |
 | **Historical OHLCV & L2 Order Books** | Server-captured 1s/1m/1h candles + historical L2 book replay | Limited to what each venue retains | Most venues lack L2 history |
 | **Trader & Smart-Money Intelligence** | Cross-venue leaderboards, scored smart-money feed, wallet profiles | Not included | Venue-specific or absent |
-| **AI Agent / MCP Integration** | Official `@predictefy/mcp` (**56 read/paper tools** by default, **+10 guardrailed execution tools** opt-in) + `llms.txt` | Community / custom wrappers | Manual tool definitions |
+| **AI Agent / MCP Integration** | Official `@predictefy/mcp` (**60 read/paper tools** by default, **+10 guardrailed execution tools** opt-in) + `llms.txt` | Community / custom wrappers | Manual tool definitions |
 | **Client runtime footprint** | Python: 1 runtime dep (`httpx`). TypeScript: standard `fetch`, ESM + types | Bundled per-venue clients | Multiple SDKs & auth flows |
 
 ---
@@ -163,7 +163,7 @@ Guides:
 - [Download Polymarket and Kalshi history](https://docs.predictefy.com/guides/polymarket-kalshi-history/)
 - [MCP server for Polymarket and Kalshi](https://docs.predictefy.com/guides/mcp-polymarket-kalshi/)
 
-Predictefy ships an official, guardrailed Model Context Protocol (MCP) server with **56 default tools** (47 read, intelligence, cross-venue matching, and scanner tools across all 16 venues + 9 paper-trading simulation tools). Live execution tools (**+10 tools**, 66 total) stay disabled unless `MCP_ENABLE_TRADE=true` is explicitly enabled.
+Predictefy ships an official, guardrailed Model Context Protocol (MCP) server with **60 default tools** (51 read, intelligence, cross-venue matching, and scanner tools across all 16 venues + 9 paper-trading simulation tools). Live execution tools (**+10 tools**, 70 total) stay disabled unless `MCP_ENABLE_TRADE=true` is explicitly enabled.
 
 **Claude Code one-liner:**
 
