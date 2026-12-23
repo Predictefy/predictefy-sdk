@@ -525,10 +525,14 @@ Fetch one venue wallet profile:
 predictefy traders wallet 0xabc --venue polymarket
 ```
 
-Show the smart-money feed, optionally narrowed to one venue:
+Show the smart-money feed, optionally narrowed by venue, score, market, wallet, category, or
+window. Pass `--json` to read `nextCursor`, then pass it as `--cursor <nextCursor>` with the same
+original filters to continue paging:
 
 ```bash
-predictefy traders smart-money --venue kalshi --limit 20
+predictefy traders smart-money --venue polymarket --min-score 70 --category whale --window week --limit 20 --json
+predictefy traders smart-money --venue polymarket --min-score 70 --category whale --window week --limit 20 --cursor <nextCursor>
+predictefy traders smart-money --venue polymarket --market <marketId> --wallet <address> --limit 20
 ```
 
 List the attributed trade tape and the current holders for one market:

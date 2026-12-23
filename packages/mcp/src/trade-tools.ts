@@ -33,7 +33,13 @@ import {
 import { ExecHttpError, type ExecClient, type ExecListEnvelope } from './exec-client.js';
 import { MUTATING, READ_ONLY, TOP_CURSOR_SENTENCE, rejectUnsupported } from './tool-shared.js';
 import { prepareExtras, submitExtras, submitLocally, type LocalSigning } from './local-signer.js';
-import { parseQuoteFill, quoteNotionalUsd } from './quote-preview.js';
+import {
+  extractBookEvidence,
+  parsePositiveFiniteSize,
+  parseQuoteFill,
+  quoteNotionalUsd,
+  quotePreviewNote,
+} from './quote-preview.js';
 
 const VENUE_LIST = PRODUCT_VENUES.join(', ');
 
@@ -140,17 +146,17 @@ export function registerTradeTools(server: McpServer, deps: TradeToolDeps): void
     },
     async (args) =>
       deps.run(async () => {
-        if (!(args.size > 0)) {
-          throw new Error('size must be a positive number of contracts/shares.');
-        }
-        const exchange = deps.venueClient(args.venue); // validates the venue (unknown → error)
+        const size = parsePositiveFiniteSize(args.size);
+        const exchange = deps.venueClient(args.venue); // validates the venue (unknown -> error)
         const book = await exchange.fetchOrderBook({
           outcomeId: args.outcomeId,
           limit: MAX_LIST_LIMIT,
         });
+        const bookEvidence = extractBookEvidence(book);
         // Board #12: a malformed price response is an error, never a $0 or NaN notional.
         const quote = parseQuoteFill(
-          await exchange.getExecutionPriceDetailed(book, args.side, args.size),
+          await exchange.getExecutionPriceDetailed(book, args.side, size),
+          size,
         );
         const notionalUsd = quoteNotionalUsd(quote);
         return capPayload(
@@ -158,17 +164,21 @@ export function registerTradeTools(server: McpServer, deps: TradeToolDeps): void
             venue: args.venue,
             outcomeId: args.outcomeId,
             side: args.side,
-            requestedSize: args.size,
+            requestedSize: size,
             executionPrice: quote.price,
             filledAmount: quote.filledAmount,
             fullyFilled: quote.fullyFilled,
             notionalUsd,
             indicative: true,
+            bookAsOf: bookEvidence.bookAsOf,
+            bookCached: bookEvidence.bookCached,
+            bookSynthetic: bookEvidence.bookSynthetic,
+            ...(bookEvidence.bookProvenance !== undefined
+              ? { bookProvenance: bookEvidence.bookProvenance }
+              : {}),
           },
           {
-            note:
-              'Indicative preview from live book depth. Nothing was built, signed, or submitted. ' +
-              'Fees + the authoritative spend-cap notional are computed by exec_prepare.',
+            note: quotePreviewNote(bookEvidence),
           },
         );
       }),

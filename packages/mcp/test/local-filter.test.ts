@@ -136,46 +136,53 @@ describe('screen/search filter locally over the fetched page', () => {
     { marketId: 'mk-no-side', venue: 'polymarket', no: { price: 0.4 } },
   ];
 
-  // 2026-10-29: price is a SERVER filter now. The tool sends
-  // priceMin/priceMax and serves the page unchanged, including rows the predicate would drop.
+  // priceMin/priceMax filter stored binary yes_price on the server, so price(yes) runs
+  // server-side without a walk. priceChange24hMin uses selectRepresentativeOutcome (which
+  // picks the highest-priced leg on >2-outcome markets), so priceChange24h(yes) may pre-filter
+  // with priceChange24hMin on movers-compatible queries but ALWAYS verifies locally too.
   describe.each(['search_markets', 'screen_markets'])(
-    '%s maps 5c filters to the server',
+    '%s maps 5c filters honestly to server and local verification',
     (toolName) => {
-      it.each([
-        {
-          name: 'price to priceMin/priceMax',
-          arg: 'price',
-          value: { outcome: 'yes', min: 0.6, max: 0.7 },
-          params: { priceMin: '0.6', priceMax: '0.7' },
-        },
-        {
-          name: 'priceChange24h to priceChange24hMin',
-          arg: 'priceChange24h',
-          value: { outcome: 'yes', min: 0.5 },
-          params: { priceChange24hMin: '0.5' },
-        },
-      ])('forwards $name and never filters locally', async (testCase) => {
+      it('forwards price(yes) to priceMin/priceMax without filtering locally', async () => {
         const api = guardedApi(page);
         rig = await connectServer([], { fetch: api.fn, enableTrade: false });
         const { json, isError } = await callTool(rig.client, toolName, {
           venue: 'polymarket',
-          [testCase.arg]: testCase.value,
+          price: { outcome: 'yes', min: 0.6, max: 0.7 },
         });
         expect(isError).toBe(false);
-        // ONE call, and no page walk: these filters are the server's to apply.
         expect(api.calls).toHaveLength(1);
         const { path, params } = parseUrl(api.calls[0]!.url);
         expect(path).toBe('/api/polymarket/fetchMarkets');
-        for (const [key, value] of Object.entries(testCase.params)) {
-          expect(params.get(key)).toBe(value);
-        }
+        expect(params.get('priceMin')).toBe('0.6');
+        expect(params.get('priceMax')).toBe('0.7');
         const payload = json as {
           data: Array<{ marketId: string }>;
           meta?: { localFilter?: unknown };
         };
-        // Every row comes back, including the ones a local predicate would have dropped.
         expect(payload.data.map((m) => m.marketId)).toEqual(['mk-in', 'mk-below', 'mk-no-side']);
         expect(payload.meta?.localFilter).toBeUndefined();
+      });
+
+      it('forwards priceChange24h(yes) as a movers pre-filter and still enforces literal YES locally', async () => {
+        const api = guardedApi(page);
+        rig = await connectServer([], { fetch: api.fn, enableTrade: false });
+        const { json, isError } = await callTool(rig.client, toolName, {
+          venue: 'polymarket',
+          priceChange24h: { outcome: 'yes', min: 0.5 },
+        });
+        expect(isError).toBe(false);
+        expect(api.calls).toHaveLength(1);
+        const { path, params } = parseUrl(api.calls[0]!.url);
+        expect(path).toBe('/api/polymarket/fetchMarkets');
+        expect(params.get('priceChange24hMin')).toBe('0.5');
+        const payload = json as {
+          data: Array<{ marketId: string }>;
+          meta?: { localFilter?: { scope?: string } };
+        };
+        // Only mk-in carries a literal yes outcome with priceChange24h >= 0.5.
+        expect(payload.data.map((m) => m.marketId)).toEqual(['mk-in']);
+        expect(payload.meta?.localFilter?.scope).toBe('page-walk');
       });
     },
   );

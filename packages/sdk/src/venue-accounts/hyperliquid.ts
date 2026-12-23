@@ -1,4 +1,31 @@
-import { Signature, Wallet, verifyTypedData } from 'ethers';
+import { createHash } from 'node:crypto';
+import { encode } from '@msgpack/msgpack';
+import {
+  SigningKey,
+  TypedDataEncoder,
+  Wallet,
+  computeAddress,
+  concat,
+  getBytes,
+  keccak256,
+  Signature,
+  verifyTypedData,
+} from 'ethers';
+import type {
+  DirectOrder,
+  OrderResult,
+  VenueDirectAdapter,
+} from '../direct-transport/direct-session.js';
+import type { Fill } from '../direct-transport/direct-wal.js';
+import type { MarketExecutionSpec } from '../direct-transport/market-spec.js';
+import type { VenueResponse } from '../direct-transport/warm-pool.js';
+import { validId } from '../direct-transport/wal-state.js';
+import {
+  check as directCheck,
+  nativeAddon as directNativeAddon,
+  receipt as directReceipt,
+  record as directRecord,
+} from '../direct-transport/adapters/shared.js';
 import { NetworkError, PredictefyError, ValidationError } from '../errors.js';
 import type { ClobTypedDataSigner } from '../types.js';
 import type { AccountBalance, AccountOpenOrder, AccountPosition } from './types.js';
@@ -983,5 +1010,1276 @@ export class HyperliquidAccountClient {
       timestamp: raw.timestamp,
       raw,
     };
+  }
+}
+
+// --- Wave 3 Direct zero-hop adapter ---
+
+const DEFAULT_HYPERLIQUID_TESTNET_BASE_URL = 'https://api.hyperliquid-testnet.xyz';
+const HYPERLIQUID_L1_DOMAIN = {
+  name: 'Exchange',
+  version: '1',
+  chainId: 1337,
+  verifyingContract: ZERO_ADDRESS,
+} as const;
+const HYPERLIQUID_L1_AGENT_TYPES = {
+  Agent: [
+    { name: 'source', type: 'string' },
+    { name: 'connectionId', type: 'bytes32' },
+  ],
+};
+const HYPERLIQUID_MAX_CACHED_ORDERS = 4_096;
+const HYPERLIQUID_CLOID_RE = /^0x[0-9a-fA-F]{32}$/;
+const HYPERLIQUID_EVM_ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
+const HYPERLIQUID_PRIV_KEY_HEX_RE = /^(?:0x)?[0-9a-fA-F]{64}$/;
+const HYPERLIQUID_SIG_HEX32_RE = /^0x[0-9a-f]{64}$/;
+const HYPERLIQUID_ORDER_ID_RE = /^[1-9]\d*$/;
+const HYPERLIQUID_UINT_RE = /^(?:0|[1-9]\d*)$/;
+const HYPERLIQUID_WIRE_DECIMAL_RE = /^\d{1,16}(?:\.\d{1,8})?$/;
+const HYPERLIQUID_WIRE_DECIMAL_SCALE = 8;
+const HYPERLIQUID_DECIMAL_RE = /^\d+(?:\.\d+)?$/;
+// Definitive non-executed Hyperliquid order rejections (anchored, case-insensitive).
+// Any unrecognized message fails closed as an ambiguous outcome so WAL reservations
+// are never released without proof of non-execution.
+const HYPERLIQUID_DEFINITIVE_ORDER_REJECTION_PATTERNS: readonly RegExp[] = [
+  /^invalid nonce\.?$/i,
+  /^nonce (?:too large|too small|expired|is too old|is in the future)\.?$/i,
+  /^expired nonce\.?$/i,
+  /^invalid signature\.?$/i,
+  /^invalid vault(?: address)?\.?$/i,
+  /^invalid (?:asset|cloid|oid|order|price|size|tick size|tif|time in force|grouping)\.?$/i,
+  /^invalid order (?:price|size|tick size|type)\.?$/i,
+  /^bad aloid\.?$/i,
+  /^insufficient (?:balance|margin|spot balance|perp margin)(?: to place order)?\.?(?:\s+asset=\d+)?$/i,
+  /^order has zero size\.?$/i,
+  /^order must have minimum value of \$\d+(?:\.\d+)?\.?(?:\s+asset=\d+)?$/i,
+  /^order could not immediately match against any resting orders\.?(?:\s+asset=\d+)?$/i,
+  /^post only order would have immediately matched(?:,\s*bbo was [\d.@]+)?\.?(?:\s+asset=\d+)?$/i,
+  /^reduce only order would increase position\.?(?:\s+asset=\d+)?$/i,
+  /^order price cannot be more than \d+(?:\.\d+)?% away from the reference price\.?(?:\s+asset=\d+)?$/i,
+  /^too many open orders\.?$/i,
+  /^max open orders reached\.?$/i,
+  /^market (?:is )?(?:closed|paused|halted|not open)\.?$/i,
+  /^trading (?:is )?(?:disabled|halted|paused)\.?$/i,
+  /^user or api wallet 0x[0-9a-f]{40} does not exist\.?$/i,
+  /^account is (?:liquidated|frozen|disabled|restricted)\.?$/i,
+  /^self[- ]?trade prevention\.?$/i,
+  /^order rejected\.?$/i,
+];
+// Definitive Hyperliquid cancel rejections (anchored, case-insensitive).
+const HYPERLIQUID_DEFINITIVE_CANCEL_REJECTION_PATTERNS: readonly RegExp[] = [
+  /^invalid nonce\.?$/i,
+  /^nonce (?:too large|too small|expired|is too old|is in the future)\.?$/i,
+  /^expired nonce\.?$/i,
+  /^invalid signature\.?$/i,
+  /^invalid vault(?: address)?\.?$/i,
+  /^invalid (?:asset|cloid|oid|cancel)\.?$/i,
+  /^order (?:was )?(?:already canceled|already cancelled|already filled|never placed|not found)\.?$/i,
+  /^order was never placed, already canceled, or filled\.?(?:\s+asset=\d+)?$/i,
+  /^order does not exist\.?$/i,
+  /^user or api wallet 0x[0-9a-f]{40} does not exist\.?$/i,
+];
+const HYPERLIQUID_ORDER_EVIDENCE_KEYS = [
+  'resting',
+  'filled',
+  'fills',
+  'oid',
+  'orderId',
+  'tid',
+  'fillId',
+  'totalSz',
+  'avgPx',
+] as const;
+const HYPERLIQUID_CANCEL_EXECUTION_EVIDENCE_KEYS = [
+  'resting',
+  'filled',
+  'fills',
+  'tid',
+  'fillId',
+  'totalSz',
+  'avgPx',
+] as const;
+const HYPERLIQUID_CLOID_DOMAIN = 'predictefy.hyperliquid.cloid.v1\0';
+const HYPERLIQUID_SECP256K1_N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+const HYPERLIQUID_SECP256K1_HALF_N =
+  0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0n;
+
+export type HyperliquidDirectTif = 'Alo' | 'Ioc' | 'Gtc';
+
+export interface HyperliquidNativeSignOutput {
+  connectionId: string;
+  digest: string;
+  r: string;
+  s: string;
+  v: number;
+}
+
+export interface HyperliquidNativeSigner {
+  readonly isClosed?: boolean;
+  readonly address: string;
+  signOrderAction(
+    action: Record<string, unknown>,
+    chain: HyperliquidChain,
+    nonce: number,
+    vaultAddress?: string | null,
+    expiresAfter?: number | null,
+  ): HyperliquidNativeSignOutput;
+  signCancelAction(
+    action: Record<string, unknown>,
+    chain: HyperliquidChain,
+    nonce: number,
+    vaultAddress?: string | null,
+    expiresAfter?: number | null,
+  ): HyperliquidNativeSignOutput;
+  signCancelByCloidAction(
+    action: Record<string, unknown>,
+    chain: HyperliquidChain,
+    nonce: number,
+    vaultAddress?: string | null,
+    expiresAfter?: number | null,
+  ): HyperliquidNativeSignOutput;
+  close(): void;
+}
+
+interface HyperliquidNativeAddonSurface {
+  ABI_VERSION: number;
+  RECORD_LEN: number;
+  HyperliquidSigner?: new (secretKey: Uint8Array | string) => HyperliquidNativeSigner;
+}
+
+export interface HyperliquidDirectAdapterOptions {
+  /** Agent or master secp256k1 private key (32-byte Uint8Array or hex string). */
+  privateKey?: string | Uint8Array;
+  /** Optional master/owner EVM address for deterministic cloid derivation. Defaults to signer address. */
+  owner?: string;
+  /** True for Mainnet (source 'a'), false for Testnet (source 'b'). Defaults to true. */
+  isMainnet?: boolean;
+  /** Optional chain alias; if both chain and isMainnet are provided, they must match. */
+  chain?: HyperliquidChain;
+  /** Authenticated /exchange origin override (https, or http on loopback only). */
+  origin?: string;
+  /** Optional vault or sub-account address bound into the signed action hash. */
+  vaultAddress?: string;
+  /** Optional positive millisecond TTL added to nonce as expiresAfter. */
+  expiresAfterMs?: number;
+  /** Default limit-order time in force. Defaults to 'Gtc'. */
+  tif?: HyperliquidDirectTif;
+  /** Default reduceOnly flag. Defaults to false. */
+  reduceOnly?: boolean;
+  /** Stamp deterministic 128-bit cloid derived from (owner, order.id). Defaults to true. */
+  deriveCloid?: boolean;
+  /**
+   * Native signer injection:
+   * - instance: borrowed for the lifetime of the adapter (not closed on adapter.close()).
+   * - false: force pure-JS ethers fallback even when the native addon is installed.
+   * - undefined: auto-detect native HyperliquidSigner, falling back to ethers when absent.
+   */
+  signer?: HyperliquidNativeSigner | false;
+  nowMs?: () => number;
+}
+
+function directHyperliquidId(value: unknown): value is string {
+  return validId(value) && value !== '.' && value !== '..' && !/\p{Cs}/u.test(value);
+}
+
+function directHyperliquidOrigin(raw: string): string {
+  directCheck(typeof raw === 'string');
+  const url = new URL(raw);
+  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  directCheck(url.protocol === 'https:' || (loopback && url.protocol === 'http:'));
+  directCheck(raw === url.origin || raw === url.origin + '/');
+  return url.origin;
+}
+
+function parseNonNegDecimal(raw: unknown): { units: bigint; scale: number } {
+  directCheck(typeof raw === 'string' && raw.length <= 64 && HYPERLIQUID_DECIMAL_RE.test(raw));
+  const dot = raw.indexOf('.');
+  const scale = dot < 0 ? 0 : raw.length - dot - 1;
+  const units = BigInt(dot < 0 ? raw : raw.slice(0, dot) + raw.slice(dot + 1));
+  return { units, scale };
+}
+
+function compareNonNegDecimal(a: string, b: string): number {
+  const x = parseNonNegDecimal(a);
+  const y = parseNonNegDecimal(b);
+  const scale = Math.max(x.scale, y.scale);
+  const xu = x.units * 10n ** BigInt(scale - x.scale);
+  const yu = y.units * 10n ** BigInt(scale - y.scale);
+  return xu < yu ? -1 : xu > yu ? 1 : 0;
+}
+
+function toScaledWireUnits(value: string): bigint {
+  const parsed = parseNonNegDecimal(value);
+  directCheck(parsed.scale <= HYPERLIQUID_WIRE_DECIMAL_SCALE);
+  return parsed.units * 10n ** BigInt(HYPERLIQUID_WIRE_DECIMAL_SCALE - parsed.scale);
+}
+
+function isDefinitiveHyperliquidRejection(
+  raw: unknown,
+  patterns: readonly RegExp[],
+): raw is string {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > 256) return false;
+  return patterns.some((pattern) => pattern.test(trimmed));
+}
+
+function hasAnyKey(level: Record<string, unknown>, keys: readonly string[]): boolean {
+  return keys.some((key) => level[key] !== undefined);
+}
+
+function isDecimalMultiple(value: string, step: string): boolean {
+  const v = parseNonNegDecimal(value);
+  const s = parseNonNegDecimal(step);
+  directCheck(s.units > 0n);
+  const scale = Math.max(v.scale, s.scale);
+  return (
+    (v.units * 10n ** BigInt(scale - v.scale)) % (s.units * 10n ** BigInt(scale - s.scale)) === 0n
+  );
+}
+
+function hyperliquidFloatToWire(value: number): string {
+  directCheck(
+    typeof value === 'number' &&
+      Number.isFinite(value) &&
+      value > 0 &&
+      value <= Number.MAX_SAFE_INTEGER,
+  );
+  const text = String(value);
+  if (/^\d+(?:\.\d{1,8})?$/.test(text)) return text;
+  const rounded = value.toFixed(8);
+  directCheck(Number(rounded) === value);
+  const trimmed = rounded.replace(/\.?0+$/, '');
+  directCheck(HYPERLIQUID_WIRE_DECIMAL_RE.test(trimmed) && Number(trimmed) > 0);
+  return trimmed;
+}
+
+function hyperliquidPriceWire(value: number): string {
+  const price = hyperliquidFloatToWire(value);
+  directCheck(value <= 1 && price.replace(/^0\.0*/, '').length <= 5);
+  return price;
+}
+
+function hyperliquidSizeWire(value: number): string {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    const rounded = Number(value.toFixed(8));
+    if (rounded < value && value - rounded < 1e-12) return hyperliquidFloatToWire(rounded);
+  }
+  return hyperliquidFloatToWire(value);
+}
+
+function parseHyperliquidAssetId(raw: unknown): number {
+  if (typeof raw === 'number') {
+    directCheck(Number.isSafeInteger(raw) && raw >= 0);
+    return raw;
+  }
+  directCheck(typeof raw === 'string' && HYPERLIQUID_UINT_RE.test(raw));
+  const value = Number(raw);
+  directCheck(Number.isSafeInteger(value) && value >= 0);
+  return value;
+}
+
+function parseHyperliquidOrderId(raw: unknown): string {
+  if (typeof raw === 'number') {
+    directCheck(Number.isSafeInteger(raw) && raw > 0);
+    return String(raw);
+  }
+  directCheck(typeof raw === 'string' && HYPERLIQUID_ORDER_ID_RE.test(raw));
+  const value = Number(raw);
+  directCheck(Number.isSafeInteger(value) && value > 0);
+  return String(value);
+}
+
+function parseWireDecimalValue(raw: unknown, maxOne: boolean): string {
+  let text: string;
+  if (typeof raw === 'string') {
+    text = raw;
+  } else if (typeof raw === 'number') {
+    text = hyperliquidFloatToWire(raw);
+  } else {
+    throw Error('Invalid venue response');
+  }
+  directCheck(HYPERLIQUID_WIRE_DECIMAL_RE.test(text));
+  const num = Number(text);
+  directCheck(Number.isFinite(num) && num > 0 && num <= (maxOne ? 1 : Number.MAX_SAFE_INTEGER));
+  return text;
+}
+
+function deriveDirectCloid(owner: string, idempotencyKey: string): string {
+  directCheck(HYPERLIQUID_EVM_ADDRESS_RE.test(owner));
+  directCheck(directHyperliquidId(idempotencyKey));
+  const digest = createHash('sha256')
+    .update(HYPERLIQUID_CLOID_DOMAIN)
+    .update(owner.toLowerCase())
+    .update('\0')
+    .update(idempotencyKey)
+    .digest();
+  return `0x${digest.subarray(0, 16).toString('hex')}`;
+}
+
+function hyperliquidU64Be(value: number): Uint8Array {
+  const bytes = new Uint8Array(8);
+  new DataView(bytes.buffer).setBigUint64(0, BigInt(value), false);
+  return bytes;
+}
+
+function hyperliquidActionHash(
+  action: Record<string, unknown>,
+  nonce: number,
+  vaultAddress: string | undefined,
+  expiresAfter: number | undefined,
+): string {
+  const parts: Uint8Array[] = [encode(action), hyperliquidU64Be(nonce)];
+  if (vaultAddress !== undefined) {
+    parts.push(new Uint8Array([1]), getBytes(vaultAddress));
+  } else {
+    parts.push(new Uint8Array([0]));
+  }
+  if (expiresAfter !== undefined) {
+    parts.push(new Uint8Array([0]), hyperliquidU64Be(expiresAfter));
+  }
+  return keccak256(concat(parts));
+}
+
+function validateHyperliquidSignature(sig: unknown): HyperliquidSignature {
+  directCheck(directRecord(sig));
+  const { r, s, v } = sig;
+  directCheck(
+    typeof r === 'string' &&
+      HYPERLIQUID_SIG_HEX32_RE.test(r) &&
+      typeof s === 'string' &&
+      HYPERLIQUID_SIG_HEX32_RE.test(s) &&
+      (v === 27 || v === 28),
+  );
+  const rVal = BigInt(r);
+  const sVal = BigInt(s);
+  directCheck(rVal > 0n && rVal < HYPERLIQUID_SECP256K1_N);
+  directCheck(sVal > 0n && sVal <= HYPERLIQUID_SECP256K1_HALF_N);
+  return { r: r as HyperliquidHex, s: s as HyperliquidHex, v };
+}
+
+function isValidNativeHyperliquidSigner(value: unknown): value is HyperliquidNativeSigner {
+  return (
+    directRecord(value) &&
+    value.isClosed !== true &&
+    typeof value.address === 'string' &&
+    HYPERLIQUID_EVM_ADDRESS_RE.test(value.address) &&
+    typeof value.signOrderAction === 'function' &&
+    typeof value.signCancelAction === 'function' &&
+    typeof value.signCancelByCloidAction === 'function' &&
+    typeof value.close === 'function'
+  );
+}
+
+function copySecretKeyBytes(privateKey: unknown): Uint8Array {
+  if (typeof privateKey === 'string') {
+    directCheck(HYPERLIQUID_PRIV_KEY_HEX_RE.test(privateKey));
+    const hex = privateKey.startsWith('0x') ? privateKey.slice(2) : privateKey;
+    const out = new Uint8Array(32);
+    out.set(Buffer.from(hex, 'hex'));
+    return out;
+  }
+  if (privateKey instanceof Uint8Array) {
+    directCheck(privateKey.byteLength === 32);
+    if (typeof SharedArrayBuffer !== 'undefined') {
+      directCheck(!(privateKey.buffer instanceof SharedArrayBuffer));
+    }
+    const out = new Uint8Array(32);
+    out.set(privateKey);
+    return out;
+  }
+  throw Error('Invalid Hyperliquid secret key');
+}
+
+function hasRefusalSignal(level: unknown): boolean {
+  if (!directRecord(level)) return false;
+  return (
+    level.error !== undefined ||
+    level.err !== undefined ||
+    level.success === false ||
+    level.ok === false ||
+    (level.status !== undefined && level.status !== 'ok')
+  );
+}
+
+function checkReceiptCloid(
+  observed: unknown,
+  expectedCloid: string | undefined,
+  requireAbsentWhenUnset: boolean,
+): void {
+  if (observed === undefined) return;
+  directCheck(typeof observed === 'string' && HYPERLIQUID_CLOID_RE.test(observed));
+  if (expectedCloid !== undefined) {
+    directCheck(observed.toLowerCase() === expectedCloid.toLowerCase());
+  } else if (requireAbsentWhenUnset) {
+    throw Error('Invalid venue response');
+  }
+}
+
+function parseDirectOrderSnapshot(order: Readonly<DirectOrder>): {
+  id: string;
+  marketId: string;
+  outcomeId: string;
+  side: 'buy' | 'sell';
+  price: number;
+  size: number;
+  asset: number;
+  priceStr: string;
+  sizeStr: string;
+} {
+  directCheck(directRecord(order));
+  const { id, marketId, outcomeId, side: orderSide, price, size } = order;
+  directCheck(
+    directHyperliquidId(id) &&
+      directHyperliquidId(marketId) &&
+      directHyperliquidId(outcomeId) &&
+      (orderSide === 'buy' || orderSide === 'sell'),
+  );
+  const asset = parseHyperliquidAssetId(outcomeId);
+  const priceStr = hyperliquidPriceWire(price);
+  const sizeStr = hyperliquidSizeWire(size);
+  return { id, marketId, outcomeId, side: orderSide, price, size, asset, priceStr, sizeStr };
+}
+
+function parseDirectSpecForOrder(
+  spec: MarketExecutionSpec,
+  snap: ReturnType<typeof parseDirectOrderSnapshot>,
+  salt: number,
+): void {
+  directCheck(
+    directRecord(spec) &&
+      Number.isSafeInteger(salt) &&
+      salt >= 0 &&
+      spec.version === 1 &&
+      spec.venue === 'hyperliquid' &&
+      spec.marketId === snap.marketId &&
+      spec.outcomeId === snap.outcomeId,
+  );
+  const tick = parseNonNegDecimal(spec.tickSize);
+  directCheck(tick.units > 0n && compareNonNegDecimal(spec.tickSize, '1') < 0);
+  const minSize = parseNonNegDecimal(spec.minOrderSize);
+  directCheck(minSize.units > 0n);
+  directCheck(
+    isDecimalMultiple(snap.priceStr, spec.tickSize) &&
+      compareNonNegDecimal(snap.sizeStr, spec.minOrderSize) >= 0,
+  );
+  if (spec.extra !== undefined) {
+    directCheck(directRecord(spec.extra));
+    if (spec.extra.asset !== undefined) {
+      directCheck(parseHyperliquidAssetId(spec.extra.asset) === snap.asset);
+    }
+    if (spec.extra.assetId !== undefined) {
+      directCheck(parseHyperliquidAssetId(spec.extra.assetId) === snap.asset);
+    }
+  }
+}
+
+function parseFillId(raw: unknown): string {
+  if (typeof raw === 'number') {
+    directCheck(Number.isSafeInteger(raw) && raw > 0);
+    return String(raw);
+  }
+  directCheck(directHyperliquidId(raw));
+  return raw;
+}
+
+function checkLimitPriceSanity(
+  avgPxStr: string,
+  expectedSide: 'buy' | 'sell',
+  expectedPriceStr: string,
+): void {
+  const cmp = compareNonNegDecimal(avgPxStr, expectedPriceStr);
+  directCheck(expectedSide === 'buy' ? cmp <= 0 : cmp >= 0);
+}
+
+function checkCloidConsistency(...candidates: unknown[]): string | undefined {
+  let seen: string | undefined;
+  for (const candidate of candidates) {
+    if (candidate === undefined) continue;
+    directCheck(typeof candidate === 'string' && HYPERLIQUID_CLOID_RE.test(candidate));
+    const lower = candidate.toLowerCase();
+    if (seen !== undefined) directCheck(seen === lower);
+    seen = lower;
+  }
+  return seen;
+}
+
+function parseDirectHyperliquidOrderReceipt(
+  body: Record<string, unknown>,
+  expected: {
+    cloid?: string;
+    requireCloidAbsent: boolean;
+    side?: 'buy' | 'sell';
+    priceStr?: string;
+    sizeStr?: string;
+  },
+): {
+  result: OrderResult;
+  cloid?: string;
+  outcome: 'resting' | 'filled' | 'rejected';
+  isPartialFill: boolean;
+} {
+  const { cloid: expectedCloid, requireCloidAbsent, side: expSide, priceStr, sizeStr } = expected;
+
+  if (body.status === 'err') {
+    // Correlate cloid and reject any live order evidence BEFORE returning rejected.
+    directCheck(
+      body.data === undefined &&
+        body.statuses === undefined &&
+        body.success !== true &&
+        body.ok !== true &&
+        !hasAnyKey(body, HYPERLIQUID_ORDER_EVIDENCE_KEYS),
+    );
+    checkReceiptCloid(body.cloid, expectedCloid, requireCloidAbsent);
+    directCheck(
+      isDefinitiveHyperliquidRejection(
+        body.response,
+        HYPERLIQUID_DEFINITIVE_ORDER_REJECTION_PATTERNS,
+      ),
+    );
+    return { result: { accepted: false }, outcome: 'rejected', isPartialFill: false };
+  }
+
+  directCheck(
+    body.status === 'ok' &&
+      !hasRefusalSignal(body) &&
+      body.statuses === undefined &&
+      !hasAnyKey(body, HYPERLIQUID_ORDER_EVIDENCE_KEYS),
+  );
+  const response = body.response;
+  directCheck(
+    directRecord(response) &&
+      response.type === 'order' &&
+      !hasRefusalSignal(response) &&
+      response.statuses === undefined &&
+      !hasAnyKey(response, HYPERLIQUID_ORDER_EVIDENCE_KEYS),
+  );
+  const data = response.data;
+  directCheck(
+    directRecord(data) &&
+      !hasRefusalSignal(data) &&
+      !hasAnyKey(data, HYPERLIQUID_ORDER_EVIDENCE_KEYS),
+  );
+  const envelopeCloid = checkCloidConsistency(body.cloid, response.cloid, data.cloid);
+  checkReceiptCloid(envelopeCloid, expectedCloid, requireCloidAbsent);
+
+  const statuses = data.statuses;
+  directCheck(Array.isArray(statuses) && statuses.length === 1);
+  // Guard against sparse array holes (e.g. `new Array(1)`).
+  directCheck(Object.prototype.hasOwnProperty.call(statuses, 0));
+  const row = statuses[0];
+  directCheck(directRecord(row));
+  directCheck(
+    !hasAnyKey(row, ['oid', 'orderId', 'fills', 'tid', 'fillId', 'totalSz', 'avgPx', 'success']),
+  );
+
+  const hasResting = row.resting !== undefined;
+  const hasFilled = row.filled !== undefined;
+  const hasError = row.error !== undefined;
+  // Exactly one outcome claim per status row; reject contradictory combinations.
+  directCheck(Number(hasResting) + Number(hasFilled) + Number(hasError) === 1);
+
+  if (hasError) {
+    // Reject contradictory positive outcome flags at any envelope level.
+    directCheck(body.success !== true && response.success !== true && data.success !== true);
+    // Validate cloid correlation and consistency BEFORE returning rejected.
+    const observedCloid = checkCloidConsistency(envelopeCloid, row.cloid);
+    checkReceiptCloid(observedCloid, expectedCloid, requireCloidAbsent);
+    directCheck(
+      isDefinitiveHyperliquidRejection(row.error, HYPERLIQUID_DEFINITIVE_ORDER_REJECTION_PATTERNS),
+    );
+    return { result: { accepted: false }, outcome: 'rejected', isPartialFill: false };
+  }
+
+  directCheck(!hasRefusalSignal(row));
+
+  if (hasResting) {
+    const resting = row.resting;
+    directCheck(
+      directRecord(resting) &&
+        !hasRefusalSignal(resting) &&
+        !hasAnyKey(resting, ['filled', 'fills', 'totalSz', 'avgPx', 'tid', 'fillId', 'orderId']),
+    );
+    const venueOrderId = parseHyperliquidOrderId(resting.oid);
+    const observedCloid = checkCloidConsistency(envelopeCloid, row.cloid, resting.cloid);
+    checkReceiptCloid(observedCloid, expectedCloid, requireCloidAbsent);
+    return {
+      result: { accepted: true, venueOrderId },
+      cloid: observedCloid,
+      outcome: 'resting',
+      isPartialFill: false,
+    };
+  }
+
+  const filled = row.filled;
+  directCheck(
+    directRecord(filled) &&
+      !hasRefusalSignal(filled) &&
+      filled.resting === undefined &&
+      filled.orderId === undefined,
+  );
+  const venueOrderId = parseHyperliquidOrderId(filled.oid);
+  const observedCloid = checkCloidConsistency(envelopeCloid, row.cloid, filled.cloid);
+  // Validate cloid correlation BEFORE returning filled.
+  checkReceiptCloid(observedCloid, expectedCloid, requireCloidAbsent);
+
+  const totalSzStr = parseWireDecimalValue(filled.totalSz, false);
+  const totalSzNum = Number(totalSzStr);
+  directCheck(Number.isFinite(totalSzNum) && totalSzNum > 0);
+  const isPartialFill = sizeStr !== undefined && compareNonNegDecimal(totalSzStr, sizeStr) < 0;
+  if (sizeStr !== undefined) {
+    directCheck(compareNonNegDecimal(totalSzStr, sizeStr) <= 0);
+  }
+  // Never fabricate fill price from the order's limit price: require explicit venue avgPx.
+  const avgPxStr = parseWireDecimalValue(filled.avgPx, true);
+  const avgPxNum = Number(avgPxStr);
+  directCheck(Number.isFinite(avgPxNum) && avgPxNum > 0 && avgPxNum <= 1);
+  if (expSide !== undefined && priceStr !== undefined) {
+    checkLimitPriceSanity(avgPxStr, expSide, priceStr);
+  }
+
+  const totalSzScaled = toScaledWireUnits(totalSzStr);
+  const avgPxScaled = toScaledWireUnits(avgPxStr);
+
+  const fills: Fill[] = [];
+  if (filled.fills !== undefined) {
+    directCheck(Array.isArray(filled.fills) && filled.fills.length > 0);
+    const seenFillIds = new Set<string>();
+    let sumSzScaled = 0n;
+    let sumNotionalScaled = 0n;
+    for (let i = 0; i < filled.fills.length; i++) {
+      directCheck(Object.prototype.hasOwnProperty.call(filled.fills, i));
+      const entry = filled.fills[i];
+      directCheck(directRecord(entry) && !hasRefusalSignal(entry));
+      directCheck(
+        (entry.fillId === undefined || entry.tid === undefined) &&
+          (entry.size === undefined || entry.sz === undefined) &&
+          (entry.price === undefined || entry.px === undefined),
+      );
+      const fillId = parseFillId(entry.fillId ?? entry.tid);
+      directCheck(!seenFillIds.has(fillId));
+      seenFillIds.add(fillId);
+      const entrySzStr = parseWireDecimalValue(entry.size ?? entry.sz, false);
+      const entryPxStr = parseWireDecimalValue(entry.price ?? entry.px, true);
+      if (expSide !== undefined && priceStr !== undefined) {
+        checkLimitPriceSanity(entryPxStr, expSide, priceStr);
+      }
+      const entrySzScaled = toScaledWireUnits(entrySzStr);
+      const entryPxScaled = toScaledWireUnits(entryPxStr);
+      sumSzScaled += entrySzScaled;
+      sumNotionalScaled += entrySzScaled * entryPxScaled;
+      fills.push({ fillId, size: Number(entrySzStr), price: Number(entryPxStr) });
+    }
+    directCheck(sumSzScaled === totalSzScaled);
+    // Reconcile weighted fill price sum(sz * px) / sum(sz) against avgPx in exact scaled BigInt
+    // math: |sum(sz * px) - avgPx * totalSz| <= totalSz * 1e-8 (1 ULP at 8-decimal wire scale).
+    const expectedNotionalScaled = avgPxScaled * totalSzScaled;
+    const notionalDiff =
+      sumNotionalScaled >= expectedNotionalScaled
+        ? sumNotionalScaled - expectedNotionalScaled
+        : expectedNotionalScaled - sumNotionalScaled;
+    directCheck(notionalDiff <= totalSzScaled);
+  } else {
+    const fillId = filled.tid !== undefined ? parseFillId(filled.tid) : venueOrderId;
+    fills.push({ fillId, size: totalSzNum, price: avgPxNum });
+  }
+
+  return {
+    result: { accepted: true, venueOrderId, fills },
+    cloid: observedCloid,
+    outcome: 'filled',
+    isPartialFill,
+  };
+}
+
+/**
+ * Zero-hop Hyperliquid adapter for DirectSession. Uses native `@predictefy/exec-core-node`
+ * `HyperliquidSigner` when available (with ABI verification), falling back to synchronous
+ * ethers EIP-712 phantom-agent signing when absent.
+ */
+export class HyperliquidDirectAdapter implements VenueDirectAdapter {
+  readonly venue = 'hyperliquid';
+  readonly origin: string;
+  readonly #chain: HyperliquidChain;
+  readonly #now: () => number;
+  readonly #tif: HyperliquidDirectTif;
+  readonly #reduceOnly: boolean;
+  readonly #deriveCloid: boolean;
+  readonly #expiresAfterMs?: number;
+  // Confirmed live resting orders are never evicted by pending or terminal churn.
+  readonly #restingAssetsByOrderId = new Map<string, number>();
+  readonly #restingAssetsByCloid = new Map<string, number>();
+  readonly #cloidByOrderId = new Map<string, string>();
+  readonly #orderIdByCloid = new Map<string, string>();
+  // Bounded caches for in-flight orders and explicitAsset/partial-fill fallback lookups.
+  readonly #pendingAssetsByCloid = new Map<string, number>();
+  readonly #fallbackAssetsByOrderId = new Map<string, number>();
+  #owner: string;
+  #vaultAddress?: string;
+  #native?: HyperliquidNativeSigner;
+  #signingKey?: SigningKey;
+  #owned = false;
+  #lastNonce = 0;
+  #closed = false;
+
+  constructor(options: HyperliquidDirectAdapterOptions) {
+    let keyBytes: Uint8Array | undefined;
+    try {
+      directCheck(directRecord(options));
+      const {
+        privateKey,
+        owner,
+        isMainnet,
+        chain,
+        origin,
+        vaultAddress,
+        expiresAfterMs,
+        tif = 'Gtc',
+        reduceOnly = false,
+        deriveCloid = true,
+        signer,
+        nowMs = Date.now,
+      } = options;
+
+      directCheck(typeof nowMs === 'function');
+      this.#now = nowMs as () => number;
+      directCheck(isMainnet === undefined || typeof isMainnet === 'boolean');
+      directCheck(chain === undefined || chain === 'Mainnet' || chain === 'Testnet');
+      if (isMainnet !== undefined && chain !== undefined) {
+        directCheck(isMainnet === (chain === 'Mainnet'));
+      }
+      this.#chain = (isMainnet ?? chain !== 'Testnet') ? 'Mainnet' : 'Testnet';
+      directCheck(origin === undefined || typeof origin === 'string');
+      this.origin = directHyperliquidOrigin(
+        origin ??
+          (this.#chain === 'Mainnet'
+            ? DEFAULT_HYPERLIQUID_BASE_URL
+            : DEFAULT_HYPERLIQUID_TESTNET_BASE_URL),
+      );
+      directCheck(tif === 'Alo' || tif === 'Ioc' || tif === 'Gtc');
+      this.#tif = tif;
+      directCheck(typeof reduceOnly === 'boolean');
+      this.#reduceOnly = reduceOnly;
+      directCheck(typeof deriveCloid === 'boolean');
+      this.#deriveCloid = deriveCloid;
+
+      if (expiresAfterMs !== undefined) {
+        directCheck(
+          typeof expiresAfterMs === 'number' &&
+            Number.isSafeInteger(expiresAfterMs) &&
+            expiresAfterMs > 0,
+        );
+        this.#expiresAfterMs = expiresAfterMs;
+      }
+      if (vaultAddress !== undefined) {
+        directCheck(
+          typeof vaultAddress === 'string' && HYPERLIQUID_EVM_ADDRESS_RE.test(vaultAddress),
+        );
+        this.#vaultAddress = vaultAddress.toLowerCase();
+      }
+      if (owner !== undefined) {
+        directCheck(typeof owner === 'string' && HYPERLIQUID_EVM_ADDRESS_RE.test(owner));
+      }
+
+      let signerAddress: string;
+      if (signer !== undefined && signer !== false) {
+        directCheck(isValidNativeHyperliquidSigner(signer));
+        this.#native = signer;
+        signerAddress = signer.address.toLowerCase();
+      } else {
+        keyBytes = copySecretKeyBytes(privateKey);
+        if (signer === false) {
+          this.#signingKey = new SigningKey(keyBytes);
+          signerAddress = computeAddress(this.#signingKey.publicKey).toLowerCase();
+        } else {
+          const addon = directNativeAddon() as HyperliquidNativeAddonSurface | undefined;
+          if (typeof addon?.HyperliquidSigner === 'function') {
+            const instance = new addon.HyperliquidSigner(keyBytes);
+            this.#native = instance;
+            this.#owned = true;
+            directCheck(isValidNativeHyperliquidSigner(instance));
+            signerAddress = instance.address.toLowerCase();
+          } else {
+            this.#signingKey = new SigningKey(keyBytes);
+            signerAddress = computeAddress(this.#signingKey.publicKey).toLowerCase();
+          }
+        }
+      }
+
+      this.#owner = owner ? owner.toLowerCase() : signerAddress;
+    } catch {
+      try {
+        this.close();
+      } catch {
+        // Keep the redacted constructor error when cleaning up a partial native signer.
+      }
+      throw Error('Invalid Hyperliquid credentials or options');
+    } finally {
+      keyBytes?.fill(0);
+    }
+  }
+
+  #nextNonce(): { nonce: number; expiresAfter?: number } {
+    const now = this.#now();
+    directCheck(Number.isSafeInteger(now) && now > 0);
+    const nonce = Math.max(now, this.#lastNonce + 1);
+    directCheck(Number.isSafeInteger(nonce) && nonce > this.#lastNonce);
+    let expiresAfter: number | undefined;
+    if (this.#expiresAfterMs !== undefined) {
+      expiresAfter = nonce + this.#expiresAfterMs;
+      directCheck(Number.isSafeInteger(expiresAfter) && expiresAfter > nonce);
+    }
+    this.#lastNonce = nonce;
+    return { nonce, expiresAfter };
+  }
+
+  #rememberBounded(map: Map<string, number>, key: string, asset: number): void {
+    map.delete(key);
+    map.set(key, asset);
+    if (map.size > HYPERLIQUID_MAX_CACHED_ORDERS) {
+      map.delete(map.keys().next().value!);
+    }
+  }
+
+  #recordRestingOrder(oid: string, asset: number, cloid: string | undefined): void {
+    const previousCloid = this.#cloidByOrderId.get(oid);
+    if (previousCloid !== undefined && previousCloid !== cloid) {
+      this.#restingAssetsByCloid.delete(previousCloid);
+      this.#orderIdByCloid.delete(previousCloid);
+    }
+    this.#fallbackAssetsByOrderId.delete(oid);
+    this.#restingAssetsByOrderId.set(oid, asset);
+    if (cloid !== undefined) {
+      const previousOid = this.#orderIdByCloid.get(cloid);
+      if (previousOid !== undefined && previousOid !== oid) {
+        this.#restingAssetsByOrderId.delete(previousOid);
+        this.#cloidByOrderId.delete(previousOid);
+      }
+      this.#pendingAssetsByCloid.delete(cloid);
+      this.#restingAssetsByCloid.set(cloid, asset);
+      this.#cloidByOrderId.set(oid, cloid);
+      this.#orderIdByCloid.set(cloid, oid);
+    }
+  }
+
+  #removeRestingByOrderId(oid: string): void {
+    this.#restingAssetsByOrderId.delete(oid);
+    this.#fallbackAssetsByOrderId.delete(oid);
+    const cloid = this.#cloidByOrderId.get(oid);
+    if (cloid !== undefined) {
+      this.#cloidByOrderId.delete(oid);
+      this.#orderIdByCloid.delete(cloid);
+      this.#restingAssetsByCloid.delete(cloid);
+      this.#pendingAssetsByCloid.delete(cloid);
+    }
+  }
+
+  #removeRestingByCloid(cloid: string): void {
+    const lower = cloid.toLowerCase();
+    this.#restingAssetsByCloid.delete(lower);
+    this.#pendingAssetsByCloid.delete(lower);
+    const oid = this.#orderIdByCloid.get(lower);
+    if (oid !== undefined) {
+      this.#orderIdByCloid.delete(lower);
+      this.#cloidByOrderId.delete(oid);
+      this.#restingAssetsByOrderId.delete(oid);
+      this.#fallbackAssetsByOrderId.delete(oid);
+    }
+  }
+
+  #assertCancelIdPairConsistent(oid: string | undefined, cloid: string | undefined): void {
+    if (oid === undefined || cloid === undefined) return;
+    const mappedCloid = this.#cloidByOrderId.get(oid);
+    if (mappedCloid !== undefined) {
+      directCheck(mappedCloid === cloid);
+    }
+    const mappedOid = this.#orderIdByCloid.get(cloid);
+    if (mappedOid !== undefined) {
+      directCheck(mappedOid === oid);
+    }
+    // An unlinked resting oid and a pending cloid cannot belong to the same order.
+    if (this.#restingAssetsByOrderId.has(oid) && mappedCloid === undefined) {
+      directCheck(!this.#pendingAssetsByCloid.has(cloid));
+    }
+  }
+
+  #removeOrderMapping(
+    venueOrderId: string | undefined,
+    seenOid: string | undefined,
+    seenCloid: string | undefined,
+  ): void {
+    if (venueOrderId !== undefined) {
+      if (HYPERLIQUID_CLOID_RE.test(venueOrderId)) {
+        this.#removeRestingByCloid(venueOrderId);
+      } else {
+        this.#removeRestingByOrderId(parseHyperliquidOrderId(venueOrderId));
+      }
+    }
+    if (seenOid !== undefined) this.#removeRestingByOrderId(seenOid);
+    if (seenCloid !== undefined) this.#removeRestingByCloid(seenCloid);
+  }
+
+  #signAction(
+    method: 'signOrderAction' | 'signCancelAction' | 'signCancelByCloidAction',
+    action: Record<string, unknown>,
+    nonce: number,
+    expiresAfter: number | undefined,
+  ): HyperliquidSignature {
+    if (this.#closed) throw Error('Hyperliquid adapter closed');
+    if (this.#native) {
+      const out = this.#native[method](
+        action,
+        this.#chain,
+        nonce,
+        this.#vaultAddress ?? null,
+        expiresAfter ?? null,
+      );
+      if (this.#closed) throw Error('Hyperliquid adapter closed');
+      directCheck(
+        directRecord(out) &&
+          typeof out.connectionId === 'string' &&
+          HYPERLIQUID_SIG_HEX32_RE.test(out.connectionId) &&
+          typeof out.digest === 'string' &&
+          HYPERLIQUID_SIG_HEX32_RE.test(out.digest),
+      );
+      return validateHyperliquidSignature(out);
+    }
+    const signingKey = this.#signingKey;
+    directCheck(signingKey !== undefined);
+    const connectionId = hyperliquidActionHash(action, nonce, this.#vaultAddress, expiresAfter);
+    const digest = TypedDataEncoder.hash(HYPERLIQUID_L1_DOMAIN, HYPERLIQUID_L1_AGENT_TYPES, {
+      source: this.#chain === 'Mainnet' ? 'a' : 'b',
+      connectionId,
+    });
+    const sig = signingKey.sign(digest);
+    if (this.#closed) throw Error('Hyperliquid adapter closed');
+    return validateHyperliquidSignature({ r: sig.r, s: sig.s, v: sig.v });
+  }
+
+  #envelope(
+    action: Record<string, unknown>,
+    nonce: number,
+    signature: HyperliquidSignature,
+    expiresAfter: number | undefined,
+  ) {
+    const body: Record<string, unknown> = { action, nonce, signature };
+    if (this.#vaultAddress !== undefined) body.vaultAddress = this.#vaultAddress;
+    if (expiresAfter !== undefined) body.expiresAfter = expiresAfter;
+    // WarmVenuePool forbids Content-Length headers.
+    return {
+      method: 'POST' as const,
+      path: '/exchange',
+      headers: {
+        accept: 'application/json',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    };
+  }
+
+  signOrder(order: Readonly<DirectOrder>, spec: MarketExecutionSpec, salt: number) {
+    if (this.#closed) throw Error('Hyperliquid adapter closed');
+    try {
+      const snap = parseDirectOrderSnapshot(order);
+      parseDirectSpecForOrder(spec, snap, salt);
+      const cloid = this.#deriveCloid ? deriveDirectCloid(this.#owner, snap.id) : undefined;
+      const orderWire: Record<string, unknown> = {
+        a: snap.asset,
+        b: snap.side === 'buy',
+        p: snap.priceStr,
+        s: snap.sizeStr,
+        r: this.#reduceOnly,
+        t: { limit: { tif: this.#tif } },
+      };
+      if (cloid !== undefined) orderWire.c = cloid;
+      // Canonical msgpack key order: type -> orders -> grouping.
+      const action: Record<string, unknown> = {
+        type: 'order',
+        orders: [orderWire],
+        grouping: 'na',
+      };
+      const { nonce, expiresAfter } = this.#nextNonce();
+      if (this.#closed) throw Error('Hyperliquid adapter closed');
+      const signature = this.#signAction('signOrderAction', action, nonce, expiresAfter);
+      if (this.#closed) throw Error('Hyperliquid adapter closed');
+      if (cloid !== undefined) {
+        const lowerCloid = cloid.toLowerCase();
+        if (!this.#restingAssetsByCloid.has(lowerCloid)) {
+          this.#rememberBounded(this.#pendingAssetsByCloid, lowerCloid, snap.asset);
+        }
+      }
+      return this.#envelope(action, nonce, signature, expiresAfter);
+    } catch (error) {
+      if (this.#closed) throw Error('Hyperliquid adapter closed');
+      if (error instanceof Error && error.message === 'Hyperliquid adapter closed') throw error;
+      throw Error('Hyperliquid order signing failed');
+    }
+  }
+
+  /**
+   * Parse a Hyperliquid /exchange placement receipt strictly and fail closed on any ambiguity,
+   * missing avgPx, cloid mismatch, contradictory resting+filled state, or duplicate fill ID.
+   */
+  parseOrder(response: VenueResponse, order?: Readonly<DirectOrder>): OrderResult {
+    const body = directReceipt(response);
+    if (this.#closed) throw Error('Hyperliquid adapter closed');
+    try {
+      let expectedCloid: string | undefined;
+      let expectedAsset: number | undefined;
+      let expSide: 'buy' | 'sell' | undefined;
+      let priceStr: string | undefined;
+      let sizeStr: string | undefined;
+      if (order !== undefined) {
+        const snap = parseDirectOrderSnapshot(order);
+        expectedAsset = snap.asset;
+        expSide = snap.side;
+        priceStr = snap.priceStr;
+        sizeStr = snap.sizeStr;
+        if (this.#deriveCloid) {
+          expectedCloid = deriveDirectCloid(this.#owner, snap.id);
+        }
+      }
+      const parsed = parseDirectHyperliquidOrderReceipt(body, {
+        cloid: expectedCloid,
+        requireCloidAbsent: order !== undefined && !this.#deriveCloid,
+        side: expSide,
+        priceStr,
+        sizeStr,
+      });
+      if (this.#closed) throw Error('Hyperliquid adapter closed');
+      const resolvedCloid = parsed.cloid ?? expectedCloid?.toLowerCase();
+      const asset =
+        expectedAsset ??
+        (resolvedCloid !== undefined
+          ? (this.#pendingAssetsByCloid.get(resolvedCloid) ??
+            this.#restingAssetsByCloid.get(resolvedCloid))
+          : undefined);
+      if (parsed.outcome === 'resting') {
+        if (resolvedCloid !== undefined) this.#pendingAssetsByCloid.delete(resolvedCloid);
+        if (parsed.result.venueOrderId && asset !== undefined) {
+          this.#recordRestingOrder(parsed.result.venueOrderId, asset, resolvedCloid);
+        }
+      } else if (parsed.outcome === 'filled') {
+        if (resolvedCloid !== undefined) this.#pendingAssetsByCloid.delete(resolvedCloid);
+        if (parsed.isPartialFill && this.#tif !== 'Ioc') {
+          if (parsed.result.venueOrderId && asset !== undefined) {
+            this.#recordRestingOrder(parsed.result.venueOrderId, asset, resolvedCloid);
+          }
+        } else {
+          if (parsed.result.venueOrderId) {
+            this.#removeRestingByOrderId(parsed.result.venueOrderId);
+          }
+          if (resolvedCloid !== undefined) this.#removeRestingByCloid(resolvedCloid);
+        }
+      } else if (expectedCloid !== undefined) {
+        this.#pendingAssetsByCloid.delete(expectedCloid.toLowerCase());
+      }
+      return parsed.result;
+    } catch (error) {
+      if (this.#closed) throw Error('Hyperliquid adapter closed');
+      if (error instanceof Error && error.message === 'Hyperliquid adapter closed') throw error;
+      throw Error('Invalid venue response');
+    }
+  }
+
+  /** Cancel by numeric venue oid or cached/derived 128-bit cloid. */
+  signCancel(venueOrderId: string, explicitAsset?: number) {
+    if (this.#closed) throw Error('Hyperliquid adapter closed');
+    try {
+      directCheck(directHyperliquidId(venueOrderId));
+      const isCloid = HYPERLIQUID_CLOID_RE.test(venueOrderId);
+      let asset: number | undefined;
+      let action: Record<string, unknown>;
+      let method: 'signCancelAction' | 'signCancelByCloidAction';
+
+      if (isCloid) {
+        const lowerCloid = venueOrderId.toLowerCase();
+        asset =
+          explicitAsset !== undefined
+            ? parseHyperliquidAssetId(explicitAsset)
+            : (this.#restingAssetsByCloid.get(lowerCloid) ??
+              this.#pendingAssetsByCloid.get(lowerCloid));
+        directCheck(asset !== undefined);
+        method = 'signCancelByCloidAction';
+        action = { type: 'cancelByCloid', cancels: [{ asset, cloid: venueOrderId }] };
+      } else {
+        const oid = parseHyperliquidOrderId(venueOrderId);
+        asset =
+          explicitAsset !== undefined
+            ? parseHyperliquidAssetId(explicitAsset)
+            : (this.#restingAssetsByOrderId.get(oid) ?? this.#fallbackAssetsByOrderId.get(oid));
+        directCheck(asset !== undefined);
+        method = 'signCancelAction';
+        action = { type: 'cancel', cancels: [{ a: asset, o: Number(oid) }] };
+      }
+
+      const { nonce, expiresAfter } = this.#nextNonce();
+      if (this.#closed) throw Error('Hyperliquid adapter closed');
+      const signature = this.#signAction(method, action, nonce, expiresAfter);
+      if (this.#closed) throw Error('Hyperliquid adapter closed');
+      if (isCloid) {
+        const lowerCloid = venueOrderId.toLowerCase();
+        if (!this.#restingAssetsByCloid.has(lowerCloid)) {
+          this.#rememberBounded(this.#pendingAssetsByCloid, lowerCloid, asset);
+        }
+      } else {
+        const oid = parseHyperliquidOrderId(venueOrderId);
+        if (!this.#restingAssetsByOrderId.has(oid)) {
+          this.#rememberBounded(this.#fallbackAssetsByOrderId, oid, asset);
+        }
+      }
+      return this.#envelope(action, nonce, signature, expiresAfter);
+    } catch (error) {
+      if (this.#closed) throw Error('Hyperliquid adapter closed');
+      if (error instanceof Error && error.message === 'Hyperliquid adapter closed') throw error;
+      throw Error('Hyperliquid cancel signing failed');
+    }
+  }
+
+  /**
+   * Parse a Hyperliquid /exchange cancel receipt strictly. Never swallows malformed JSON,
+   * non-2xx status, ambiguous timeout errors, or mismatched oid/cloid correlation.
+   */
+  parseCancel(response: VenueResponse, venueOrderId?: string): boolean {
+    const body = directReceipt(response);
+    if (this.#closed) throw Error('Hyperliquid adapter closed');
+    try {
+      let seenOid: string | undefined;
+      let seenCloid: string | undefined;
+      const expectedIsCloid =
+        venueOrderId !== undefined ? HYPERLIQUID_CLOID_RE.test(venueOrderId) : undefined;
+      const expectedOid =
+        venueOrderId !== undefined && !expectedIsCloid
+          ? parseHyperliquidOrderId(venueOrderId)
+          : undefined;
+      const expectedCloid =
+        venueOrderId !== undefined && expectedIsCloid ? venueOrderId.toLowerCase() : undefined;
+
+      const checkCancelId = (level: Record<string, unknown>) => {
+        if (level.oid !== undefined) {
+          directCheck(expectedIsCloid !== true);
+          const oid = parseHyperliquidOrderId(level.oid);
+          if (expectedOid !== undefined) directCheck(oid === expectedOid);
+          if (seenOid !== undefined) directCheck(seenOid === oid);
+          seenOid = oid;
+        }
+        if (level.orderId !== undefined) {
+          directCheck(expectedIsCloid !== true);
+          const orderId = parseHyperliquidOrderId(level.orderId);
+          if (expectedOid !== undefined) directCheck(orderId === expectedOid);
+          if (seenOid !== undefined) directCheck(seenOid === orderId);
+          seenOid = orderId;
+        }
+        if (level.cloid !== undefined) {
+          directCheck(expectedIsCloid !== false);
+          directCheck(typeof level.cloid === 'string' && HYPERLIQUID_CLOID_RE.test(level.cloid));
+          const cloid = level.cloid.toLowerCase();
+          if (expectedCloid !== undefined) directCheck(cloid === expectedCloid);
+          if (seenCloid !== undefined) directCheck(seenCloid === cloid);
+          seenCloid = cloid;
+        }
+      };
+
+      if (venueOrderId !== undefined) {
+        directCheck(directHyperliquidId(venueOrderId));
+        if (!HYPERLIQUID_CLOID_RE.test(venueOrderId)) {
+          parseHyperliquidOrderId(venueOrderId);
+        }
+      }
+
+      if (body.status === 'err') {
+        directCheck(
+          body.data === undefined &&
+            body.statuses === undefined &&
+            body.success !== true &&
+            body.ok !== true &&
+            !hasAnyKey(body, HYPERLIQUID_CANCEL_EXECUTION_EVIDENCE_KEYS),
+        );
+        checkCancelId(body);
+        this.#assertCancelIdPairConsistent(seenOid, seenCloid);
+        directCheck(
+          isDefinitiveHyperliquidRejection(
+            body.response,
+            HYPERLIQUID_DEFINITIVE_CANCEL_REJECTION_PATTERNS,
+          ),
+        );
+        return false;
+      }
+
+      directCheck(
+        body.status === 'ok' &&
+          !hasRefusalSignal(body) &&
+          body.statuses === undefined &&
+          !hasAnyKey(body, HYPERLIQUID_CANCEL_EXECUTION_EVIDENCE_KEYS),
+      );
+      checkCancelId(body);
+      const responseObj = body.response;
+      directCheck(
+        directRecord(responseObj) &&
+          responseObj.type === 'cancel' &&
+          !hasRefusalSignal(responseObj) &&
+          responseObj.statuses === undefined &&
+          !hasAnyKey(responseObj, HYPERLIQUID_CANCEL_EXECUTION_EVIDENCE_KEYS),
+      );
+      checkCancelId(responseObj);
+      const data = responseObj.data;
+      directCheck(
+        directRecord(data) &&
+          !hasRefusalSignal(data) &&
+          !hasAnyKey(data, HYPERLIQUID_CANCEL_EXECUTION_EVIDENCE_KEYS),
+      );
+      checkCancelId(data);
+
+      const statuses = data.statuses;
+      directCheck(Array.isArray(statuses) && statuses.length === 1);
+      directCheck(Object.prototype.hasOwnProperty.call(statuses, 0));
+      const entry = statuses[0];
+      if (entry === 'success') {
+        this.#assertCancelIdPairConsistent(seenOid, seenCloid);
+        this.#removeOrderMapping(venueOrderId, seenOid, seenCloid);
+        return true;
+      }
+      directCheck(directRecord(entry));
+      directCheck(
+        !hasAnyKey(entry, HYPERLIQUID_CANCEL_EXECUTION_EVIDENCE_KEYS) &&
+          entry.success === undefined &&
+          entry.error !== undefined,
+      );
+      directCheck(body.success !== true && responseObj.success !== true && data.success !== true);
+      checkCancelId(entry);
+      this.#assertCancelIdPairConsistent(seenOid, seenCloid);
+      directCheck(
+        isDefinitiveHyperliquidRejection(
+          entry.error,
+          HYPERLIQUID_DEFINITIVE_CANCEL_REJECTION_PATTERNS,
+        ),
+      );
+      return false;
+    } catch {
+      throw Error('Invalid venue response');
+    }
+  }
+
+  close() {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#restingAssetsByOrderId.clear();
+    this.#restingAssetsByCloid.clear();
+    this.#cloidByOrderId.clear();
+    this.#orderIdByCloid.clear();
+    this.#pendingAssetsByCloid.clear();
+    this.#fallbackAssetsByOrderId.clear();
+    this.#owner = '';
+    this.#vaultAddress = undefined;
+    this.#signingKey = undefined;
+    const signer = this.#native;
+    this.#native = undefined;
+    const owned = this.#owned;
+    this.#owned = false;
+    try {
+      if (owned && typeof signer?.close === 'function') signer.close();
+    } catch {
+      throw Error('Hyperliquid signer close failed');
+    }
   }
 }

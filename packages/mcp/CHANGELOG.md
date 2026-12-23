@@ -5,6 +5,41 @@ Changes and Deprecations first, with a sunset date when one is set, or says None
 
 ## Unreleased
 
+## 1.0.0-beta.21 (2026-12-23)
+
+Requires `@predictefy/sdk` 1.0.0-beta.21.
+
+### Breaking Changes
+
+- `get_smart_money` now accepts `minScore` only as an integer from 0 to 100, matching the REST API
+  trade-score filter.
+- `search_markets` and `screen_markets` now reject price-mover sorts and filters that cannot be
+  combined. They fail with retryable `409 SNAPSHOT_CHANGED` if the market data changes between
+  pages of a multi-page scan.
+- `exec_quote` and `get_execution_price` now return an error for an invalid size or a malformed
+  price response, and `get_execution_price` also rejects a malformed order book, instead of
+  reporting a zero or `NaN` value.
+
+### Deprecations
+
+None.
+
+### Added
+
+- `exec_quote` now returns the age and origin of the order book it used (`bookAsOf`, `bookCached`,
+  `bookSynthetic`, and `bookProvenance` when present), and its note reflects them.
+- `server.json` now lists the hosted server at `https://mcp.predictefy.com/mcp` with its
+  `Authorization` header, so MCP Registry clients can find it.
+
+### Fixed
+
+- List results keep their `meta` fields when the response is shortened to fit the size limit.
+- Tool errors now show the error code, HTTP status, retryable flag, reason, exchange, and
+  `requestId` when present.
+- The `get_smart_money` description now says that results are ordered newest first, not by score.
+- The `screen_sports` description and README now explain how prices are ranked net of known fees and
+  that quotes below a venue's minimum size never win.
+
 ## 1.0.0-beta.20 (2026-12-19)
 
 Requires `@predictefy/sdk` 1.0.0-beta.20.

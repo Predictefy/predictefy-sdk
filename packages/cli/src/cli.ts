@@ -42,6 +42,7 @@ import {
   jsonArgument,
   positiveInteger,
   positiveNumber,
+  scoreInteger,
   stakeUsd,
   unitInterval,
   UsageError,
@@ -805,10 +806,13 @@ export async function runCli(argv: string[], dependencies: CliDependencies = {})
     );
   });
 
+  const TRADER_WINDOWS: readonly TraderWindow[] = ['day', 'week', 'month', 'all'];
+  const TRADER_CATEGORIES = ['bot', 'whale', 'smart', 'fresh', 'fish'] as const;
+  type TraderCategory = (typeof TRADER_CATEGORIES)[number];
   const traders = program.command('traders').description('query Trader Intelligence');
   const leaderboard = traders.command('leaderboard').description('show ranked traders');
   leaderboard.addOption(
-    new Option('--window <window>').choices(['day', 'week', 'month', 'all']).default('all'),
+    new Option('--window <window>').choices([...TRADER_WINDOWS]).default('all'),
   );
   leaderboard.option('--limit <n>', 'maximum traders', positiveInteger);
   leaderboard.action(() => {
@@ -832,13 +836,34 @@ export async function runCli(argv: string[], dependencies: CliDependencies = {})
     ),
   );
   const smartMoney = traders.command('smart-money').description('show scored smart-money trades');
-  smartMoney.option('--limit <n>', 'maximum trades', positiveInteger);
+  smartMoney.option('--min-score <n>', 'minimum trade score (integer 0..100)', scoreInteger);
+  smartMoney.option('--market <id>', 'filter by market ID');
+  smartMoney.option('--wallet <address>', 'filter by wallet address');
+  smartMoney.addOption(
+    new Option('--category <cat>', 'filter by trader category').choices([...TRADER_CATEGORIES]),
+  );
+  smartMoney.addOption(new Option('--window <window>', 'time window').choices([...TRADER_WINDOWS]));
+  addCursorOptions(smartMoney);
   smartMoney.action(() => {
-    const local = smartMoney.opts<{ limit?: number }>();
+    const local = smartMoney.opts<{
+      minScore?: number;
+      market?: string;
+      wallet?: string;
+      category?: TraderCategory;
+      window?: TraderWindow;
+      limit?: number;
+      cursor?: string;
+    }>();
     const selected = venue(smartMoney);
     const params: SmartMoneyParams = {
-      venue: selected === 'router' ? undefined : selected,
-      limit: local.limit,
+      ...(selected === 'router' ? {} : { venue: selected }),
+      ...(local.minScore !== undefined ? { minScore: local.minScore } : {}),
+      ...(local.market !== undefined ? { market: local.market } : {}),
+      ...(local.wallet !== undefined ? { wallet: local.wallet } : {}),
+      ...(local.category !== undefined ? { category: local.category } : {}),
+      ...(local.window !== undefined ? { window: local.window } : {}),
+      ...(local.limit !== undefined ? { limit: local.limit } : {}),
+      ...(local.cursor !== undefined ? { cursor: local.cursor } : {}),
     };
     return remote(smartMoney, () => client().then((sdk) => sdk.fetchSmartMoney(params)));
   });

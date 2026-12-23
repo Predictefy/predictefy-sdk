@@ -37,7 +37,7 @@ Verified sources (re-verify before adding venues or on venue fee announcements):
   pascal     — https://docs.pascal.trade/#fees (read 2026-08-22): fees are configured per
                market and MarketSpec publishes taker_fee_rate. The model drops (1-P) and
                CEILS to 5dp, a conservative bound from the venue-published rate.
-  predictstreet — https://docs.adipredictstreet.com/concepts/trading/fees (read
+  predictstreet: https://docs.predictstreet.com/concepts/trading/fees (read
                2026-08-30): PS_QUADRATIC_V1 is fee = k x P x (1-P) x outcomeTokens,
                feeRateBps = k x 10,000, signed rate capped at 1000 bps.
   novig:       https://docs.novig.com/api/concepts/fees (eff. 2026-12-01,

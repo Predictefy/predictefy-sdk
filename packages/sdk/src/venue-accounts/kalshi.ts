@@ -1,4 +1,29 @@
-import { constants, createSign, randomUUID } from 'node:crypto';
+import {
+  constants,
+  createPrivateKey,
+  createSign,
+  randomUUID,
+  sign as cryptoSign,
+  type KeyObject,
+} from 'node:crypto';
+import type {
+  DirectOrder,
+  OrderResult,
+  VenueDirectAdapter,
+} from '../direct-transport/direct-session.js';
+import type { MarketExecutionSpec } from '../direct-transport/market-spec.js';
+import type { VenueResponse } from '../direct-transport/warm-pool.js';
+import { validId } from '../direct-transport/wal-state.js';
+import {
+  check as directCheck,
+  nativeAddon as directNativeAddon,
+  priceUnits as directPriceUnits,
+  quantity as directQuantity,
+  receipt as directReceipt,
+  record as directRecord,
+  type NativeAddon as DirectNativeAddon,
+  type KalshiSigner as DirectKalshiSigner,
+} from '../direct-transport/adapters/shared.js';
 import {
   DirectExecutionOutcomeUnknownError,
   mapApiError,
@@ -98,7 +123,7 @@ interface KalshiBatchOrderEntry {
   average_fill_price?: string | null;
   average_fee_paid?: string | null;
   ts_ms?: number | null;
-  error?: KalshiErrorEntry | null;
+  error?: KalshiErrorEntry | string | null;
 }
 
 /** A batch cancel entry. `reduced_by` is zero when the cancel errored — and also on a
@@ -319,17 +344,36 @@ function assertBatchFits(count: number, tokensPerItem: number, opts?: KalshiBatc
   }
 }
 
-/** Map a venue-authored per-item rejection. An error member present at all means rejected. */
+const ORDER_IN_PROGRESS_CODE = 'order_in_progress';
+const ORDER_IN_PROGRESS_MESSAGE =
+  'Kalshi reported order_in_progress; original client_order_id is still pending';
+
+function isOrderInProgressText(value: unknown): boolean {
+  return typeof value === 'string' && value.trim().toLowerCase() === ORDER_IN_PROGRESS_CODE;
+}
+
+/** Map a venue-authored per-item error. `order_in_progress` stays pending/unknown, never rejected. */
 function mapItemError(
-  raw: KalshiErrorEntry | null | undefined,
+  raw: KalshiErrorEntry | string | null | undefined,
   redact: (text: string) => string,
 ): KalshiBatchItemError | undefined {
   if (!raw) return undefined;
+  if (typeof raw === 'string') {
+    if (isOrderInProgressText(raw)) {
+      return { code: ORDER_IN_PROGRESS_CODE, message: ORDER_IN_PROGRESS_MESSAGE };
+    }
+    return {
+      code: 'VENUE_BATCH_ITEM_ERROR',
+      message: raw.trim() ? redact(raw) : 'Kalshi rejected this batch item without a message',
+    };
+  }
   const code = typeof raw.code === 'string' && raw.code ? raw.code : 'VENUE_BATCH_ITEM_ERROR';
   const message =
     typeof raw.message === 'string' && raw.message
       ? raw.message
-      : 'Kalshi rejected this batch item without a message';
+      : isOrderInProgressText(code)
+        ? ORDER_IN_PROGRESS_MESSAGE
+        : 'Kalshi rejected this batch item without a message';
   return {
     code,
     message: redact(message),
@@ -674,6 +718,11 @@ export class KalshiAccountClient {
           error,
         };
       }
+      // Kalshi's order_in_progress error (effective 2026-12-24 on 1-order batches) means the
+      // original submission for this client_order_id is still pending, never a clean rejection.
+      if (error && isOrderInProgressText(error.code)) {
+        return { index, clientOrderId, correlation, status: 'unknown', error };
+      }
       if (error) return { index, clientOrderId, correlation, status: 'rejected', error };
       // No id and no error is no outcome; claiming a placement here would invent one.
       if (!entry.order_id) return { index, clientOrderId, correlation, status: 'unknown' };
@@ -908,15 +957,27 @@ export class KalshiAccountClient {
     if (response.ok) return responseBody as T;
 
     const root = responseBody as
-      | { code?: unknown; message?: unknown; error?: { code?: unknown; message?: unknown } }
+      | {
+          code?: unknown;
+          message?: unknown;
+          error?: string | { code?: unknown; message?: unknown };
+        }
       | undefined;
-    const detail = root?.error ?? root;
+    const detail = root?.error && typeof root.error === 'object' ? root.error : root;
+    const stringOrderInProgress = response.status === 409 && isOrderInProgressText(root?.error);
+    const code = stringOrderInProgress
+      ? ORDER_IN_PROGRESS_CODE
+      : typeof detail?.code === 'string'
+        ? detail.code
+        : 'VENUE_HTTP_ERROR';
     const message =
-      typeof detail?.message === 'string'
+      typeof detail?.message === 'string' && detail.message
         ? detail.message
-        : `Kalshi venue request failed with HTTP ${response.status}`;
+        : stringOrderInProgress
+          ? ORDER_IN_PROGRESS_MESSAGE
+          : `Kalshi venue request failed with HTTP ${response.status}`;
     throw mapApiError(response.status, {
-      code: typeof detail?.code === 'string' ? detail.code : 'VENUE_HTTP_ERROR',
+      code,
       message: redactSecret(redactSecret(message, credentials.apiKeyId), credentials.privateKeyPem),
       exchange: 'kalshi',
     });
@@ -937,5 +998,273 @@ export class KalshiAccountClient {
       message: 'kalshi apiKeyId and privateKeyPem are required for this account read',
       retryable: false,
     });
+  }
+}
+
+// --- Wave 2 Direct zero-hop adapter ---
+
+export interface KalshiDirectAdapterOptions {
+  origin?: string;
+  apiKeyId: string;
+  privateKeyPem: string;
+  nowMs?: () => number;
+  /** Use events for current Kalshi writes. The legacy format is for compatible endpoints only. */
+  orderApi?: 'legacy' | 'events';
+  /** Instances are borrowed. Constructors create owned signers. False forces Node crypto. */
+  nativeSigner?: DirectKalshiSigner | DirectNativeAddon['KalshiSigner'] | false;
+}
+
+const MAX_EVENT_ORDERS = 4096;
+
+function outcome(value: unknown): 'yes' | 'no' {
+  const side = typeof value === 'string' ? value.toLowerCase() : '';
+  directCheck(side === 'yes' || side === 'no');
+  return side;
+}
+
+function fillCost(value: unknown) {
+  const cents = value === undefined ? 0 : directQuantity(value);
+  directCheck(Number.isSafeInteger(cents));
+  return cents;
+}
+
+function orderBody(
+  order: Readonly<DirectOrder>,
+  spec: MarketExecutionSpec,
+  salt: number,
+  events: boolean,
+  side: 'yes' | 'no',
+) {
+  const price = directPriceUnits(order, spec, 'kalshi', salt);
+  const ticker = spec.extra?.ticker ?? order.marketId;
+  directCheck(validId(ticker));
+  directCheck(Number.isSafeInteger(order.size) && price % 100n === 0n);
+  const cents = Number(price / 100n);
+  const common = { ticker, client_order_id: order.id };
+  if (events) {
+    // The event book always quotes YES. Buying NO is an ask at the complement.
+    const bid = (side === 'yes') === (order.side === 'buy');
+    return JSON.stringify({
+      ...common,
+      side: bid ? 'bid' : 'ask',
+      count: order.size.toFixed(2),
+      price: ((side === 'yes' ? cents : 100 - cents) / 100).toFixed(4),
+      time_in_force: 'good_till_canceled',
+      self_trade_prevention_type: 'taker_at_cross',
+    });
+  }
+  return JSON.stringify({
+    ...common,
+    action: order.side,
+    side,
+    type: 'limit',
+    count: order.size,
+    [side + '_price']: cents,
+  });
+}
+
+export class KalshiDirectAdapter implements VenueDirectAdapter {
+  readonly venue = 'kalshi';
+  readonly origin: string;
+  readonly #path: string;
+  readonly #events: boolean;
+  readonly #eventOutcomes = new Map<string, 'yes' | 'no'>();
+  readonly #now: () => number;
+  #keyId: string;
+  #privateKey?: KeyObject;
+  #native?: DirectKalshiSigner;
+  #owned = false;
+  #closed = false;
+
+  constructor(options: KalshiDirectAdapterOptions) {
+    try {
+      const { apiKeyId, privateKeyPem, nativeSigner, orderApi = 'legacy' } = options;
+      this.origin = options.origin ?? 'https://api.elections.kalshi.com';
+      directCheck(orderApi === 'legacy' || orderApi === 'events');
+      this.#events = orderApi === 'events';
+      this.#path = '/trade-api/v2/portfolio/' + (this.#events ? 'events/orders' : 'orders');
+      this.#now = options.nowMs ?? Date.now;
+      directCheck(validId(apiKeyId) && /^[!-~]{1,256}$/.test(apiKeyId));
+      this.#keyId = apiKeyId;
+      directCheck(typeof privateKeyPem === 'string' && privateKeyPem.length <= 16384);
+      const pem = privateKeyPem.replaceAll('\\n', '\n');
+      const signer = nativeSigner ?? directNativeAddon()?.KalshiSigner;
+      if (signer) {
+        this.#owned = typeof signer === 'function';
+        this.#native = typeof signer === 'function' ? new signer(pem) : signer;
+      } else {
+        const bytes = Buffer.from(pem);
+        try {
+          this.#privateKey = createPrivateKey(bytes);
+          const bits = this.#privateKey.asymmetricKeyDetails?.modulusLength ?? 0;
+          directCheck(this.#privateKey.asymmetricKeyType === 'rsa' && bits >= 2048 && bits <= 4096);
+        } finally {
+          bytes.fill(0);
+        }
+      }
+    } catch {
+      this.close();
+      throw Error('Invalid Kalshi credentials');
+    }
+  }
+
+  #request(method: 'POST' | 'DELETE', path: string, body?: string) {
+    const timestamp = this.#now();
+    directCheck(Number.isSafeInteger(timestamp) && timestamp >= 0);
+    const unsignedPath = path.split('?', 1)[0]!;
+    let signature: string;
+    if (this.#native) {
+      const result = this.#native.signRequest(this.#keyId, timestamp, method, unsignedPath);
+      directCheck(result.accessKey === this.#keyId && result.timestamp === String(timestamp));
+      signature = result.signature;
+      directCheck(
+        typeof signature === 'string' &&
+          /^[A-Za-z0-9+/]+={0,2}$/.test(signature) &&
+          Buffer.from(signature, 'base64').toString('base64') === signature,
+      );
+    } else {
+      signature = cryptoSign('sha256', Buffer.from(String(timestamp) + method + unsignedPath), {
+        key: this.#privateKey!,
+        padding: constants.RSA_PKCS1_PSS_PADDING,
+        saltLength: 32,
+      }).toString('base64');
+    }
+    const headers = {
+      'Content-Type': 'application/json',
+      'KALSHI-ACCESS-KEY': this.#keyId,
+      'KALSHI-ACCESS-TIMESTAMP': String(timestamp),
+      'KALSHI-ACCESS-SIGNATURE': signature,
+    };
+    return { method, path, headers, body };
+  }
+
+  signOrder(order: Readonly<DirectOrder>, spec: MarketExecutionSpec, salt: number) {
+    if (this.#closed) throw Error('Kalshi adapter closed');
+    try {
+      const side = outcome(order.outcomeId);
+      const body = orderBody(order, spec, salt, this.#events, side);
+      const request = this.#request('POST', this.#path, body);
+      if (this.#events) {
+        const previous = this.#eventOutcomes.get(order.id);
+        directCheck(previous === undefined || previous === side);
+        this.#eventOutcomes.set(order.id, side);
+        // Lost replies must not grow the map indefinitely. Late fills fail closed.
+        if (this.#eventOutcomes.size > MAX_EVENT_ORDERS) {
+          this.#eventOutcomes.delete(this.#eventOutcomes.keys().next().value!);
+        }
+      }
+      return request;
+    } catch {
+      throw Error('Kalshi order signing failed');
+    }
+  }
+
+  signCancel(venueOrderId: string, marketTicker?: string) {
+    if (this.#closed) throw Error('Kalshi adapter closed');
+    try {
+      directCheck(validId(venueOrderId) && venueOrderId !== '.' && venueOrderId !== '..');
+      let path = this.#path + '/' + encodeURIComponent(venueOrderId);
+      if (marketTicker !== undefined) {
+        directCheck(validId(marketTicker));
+        path += '?' + new URLSearchParams({ market_ticker: marketTicker });
+      }
+      return this.#request('DELETE', path);
+    } catch {
+      throw Error('Kalshi cancel signing failed');
+    }
+  }
+
+  parseOrder(response: VenueResponse): OrderResult {
+    const body = directReceipt(response);
+    const order = this.#events ? body : body.order;
+    directCheck(directRecord(order));
+    const { order_id, client_order_id } = order;
+    const clientId = this.#events && validId(client_order_id) ? client_order_id : undefined;
+    const hasStatus = 'status' in order;
+    const status = typeof order.status === 'string' ? order.status.toLowerCase() : undefined;
+    if (status === 'rejected') {
+      directCheck(order_id == null || order_id === '');
+      directCheck(
+        directQuantity(order.fill_count ?? 0) === 0 &&
+          directQuantity(order.remaining_count ?? 0) === 0,
+      );
+      if (clientId) this.#eventOutcomes.delete(clientId);
+      return { accepted: false };
+    }
+    directCheck(validId(order_id));
+    const size = directQuantity(order.fill_count);
+    const remaining = directQuantity(order.remaining_count);
+    // Kalshi's V2 events CreateOrderV2Response omits `status`; derive acceptance from counts only
+    // when the key is absent, and keep strict validation whenever `status` is present or legacy.
+    if (!this.#events || hasStatus) {
+      directCheck(status === 'resting' || status === 'executed' || status === 'canceled');
+      directCheck(status === 'resting' ? remaining > 0 : remaining === 0);
+    }
+    if (!this.#events) directCheck(Number.isSafeInteger(size) && Number.isSafeInteger(remaining));
+    const result: OrderResult = { accepted: size > 0 || remaining > 0, venueOrderId: order_id };
+    if (size) {
+      const price = this.#fillPrice(order, size, clientId);
+      result.fills = [{ fillId: order_id, size, price }];
+    }
+    if (clientId && !remaining) this.#eventOutcomes.delete(clientId);
+    return result;
+  }
+
+  #fillPrice(order: Record<string, unknown>, size: number, clientId?: string) {
+    const eventOutcome = clientId ? this.#eventOutcomes.get(clientId) : undefined;
+    if (this.#events) {
+      // A bid or ask alone cannot identify the ordered outcome.
+      directCheck(eventOutcome !== undefined);
+      if (order.side !== undefined) {
+        const side = typeof order.side === 'string' ? order.side.toLowerCase() : '';
+        directCheck(side === 'ask' || side === 'bid');
+      }
+    } else {
+      outcome(order.side);
+    }
+    // Limit prices do not establish an execution price.
+    let price: number;
+    if (order.average_fill_price != null) {
+      const average = directQuantity(order.average_fill_price);
+      price = eventOutcome === 'no' ? (10000 - Math.round(average * 10000)) / 10000 : average;
+    } else {
+      const cents = fillCost(order.taker_fill_cost) + fillCost(order.maker_fill_cost);
+      directCheck(Number.isSafeInteger(cents));
+      price = cents / (100 * size);
+    }
+    directCheck(price > 0 && price < 1);
+    return price;
+  }
+
+  parseCancel(response: VenueResponse) {
+    try {
+      const body = directReceipt(response);
+      if (this.#events) return validId(body.order_id) && directQuantity(body.reduced_by) > 0;
+      const order = body.order;
+      return (
+        directRecord(order) &&
+        validId(order.order_id) &&
+        typeof order.status === 'string' &&
+        order.status.toLowerCase() === 'canceled' &&
+        (order.remaining_count == null || directQuantity(order.remaining_count) === 0)
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  close() {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#eventOutcomes.clear();
+    this.#privateKey = undefined;
+    this.#keyId = '';
+    const signer = this.#native;
+    this.#native = undefined;
+    try {
+      if (this.#owned) signer?.close();
+    } catch {
+      throw Error('Kalshi signer close failed');
+    }
   }
 }

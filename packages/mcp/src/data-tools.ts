@@ -46,6 +46,12 @@ import {
   venueOptional,
   venueRequired,
 } from './tool-shared.js';
+import {
+  formatDetailedExecutionPrice,
+  formatPlainExecutionPrice,
+  parsePositiveFiniteSize,
+  parseSuppliedOrderBook,
+} from './quote-preview.js';
 
 export const incentivesSchema = z
   .string()
@@ -641,22 +647,28 @@ export function registerDataTools(server: McpServer, deps: DataToolDeps): void {
     },
     async (args) =>
       deps.run(async () => {
-        if (!(args.size > 0)) {
-          throw new Error('size must be a positive number of contracts/shares.');
-        }
+        const size = parsePositiveFiniteSize(args.size);
+        const validated = parseSuppliedOrderBook(args.orderBook);
         const exchange = venueClient(args.venue);
         // Bound the supplied depth to the same 100 levels get_orderbook clamps to, so an
         // oversized hand-built book cannot bypass that rail. Trims are disclosed, never silent.
-        const raw = args.orderBook as { bids?: unknown; asks?: unknown };
-        const bids = capInput(Array.isArray(raw.bids) ? raw.bids : [], 'bids');
-        const asks = capInput(Array.isArray(raw.asks) ? raw.asks : [], 'asks');
-        const book = { ...raw, bids: bids.items, asks: asks.items } as unknown as Parameters<
-          typeof exchange.getExecutionPrice
-        >[0];
+        const bids = capInput(validated.bids, 'bids');
+        const asks = capInput(validated.asks, 'asks');
+        const book = {
+          ...validated.raw,
+          bids: bids.items,
+          asks: asks.items,
+        } as unknown as Parameters<typeof exchange.getExecutionPrice>[0];
         const result =
           args.detailed === true
-            ? await exchange.getExecutionPriceDetailed(book, args.side, args.size)
-            : { price: await exchange.getExecutionPrice(book, args.side, args.size) };
+            ? formatDetailedExecutionPrice(
+                await exchange.getExecutionPriceDetailed(book, args.side, size),
+                size,
+              )
+            : formatPlainExecutionPrice(
+                await exchange.getExecutionPrice(book, args.side, size),
+                size,
+              );
         return capPayload(result, { indicative: true, ...bids.disclosure, ...asks.disclosure });
       }),
   );

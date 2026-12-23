@@ -13,18 +13,18 @@ Smarkets stays implemented but is not available on this deployment, with no agre
 answers `404 EXCHANGE_NOT_AVAILABLE` and router fan-outs exclude it — so it is absent from the
 served count while its client-side owner-account path below is unaffected.
 
-Pascal, XO Market, and PRED ship isolated server execution paths. Pascal is production-armed
-(2026-08-15) for server-built place/cancel permits — build, submit and cancel. XO Market is
-production-armed for build and submit behind a verified exchange allowlist; its cancel path is
-implemented but declared off pending two venue answers. PRED was switched off on 2026-08-13 after the
+Pascal, XO Market, and PRED ship isolated server execution paths. Pascal supports
+server-built place and cancel permits (build, submit, and cancel). XO Market supports
+build, submit, and off-chain CLOB REST cancel behind a verified exchange allowlist
+(no live credentialed XO submit or cancel has been verified end-to-end yet). PRED was switched off on 2026-08-13 after the
 venue confirmed it rejects platform-key submits for caller-owned Safe makers, so only builds and
 client signing remain valid there. Catalog reads and order books cover all three, plus a public
 trades tape on Pascal only. Pascal alone has a hosted account path (public balances, positions,
 open orders and fills by Solana owner address, 2026-09-19); none has a venue-history path.
 
 PredictStreet adds keyless ADI Chain catalog/detail/books plus a server-built VAULT execution
-path, production-armed 2026-08-15 for build and submit; it has no cancel path. Arming stays an
-owner-gated per-deployment operation, so read each venue's current verbs from the execution
+path supporting build, submit, and cancel (`POST /api/orders/cancel`). Venue trading availability
+is configured per deployment, so read each venue's current verbs from the execution
 venue registry rather than inferring them from SDK support.
 
 Thin by design: global `fetch`, Node `>=20.19 <21 || >=22.12` (Node 22.12+ recommended),
@@ -64,8 +64,8 @@ Guides:
 
 ## Quickstart
 
-> **Release status:** `@predictefy/sdk@1.0.0-beta.20` is published on npm. The current
-> Python SDK release is `predictefy==1.0.0b20` on PyPI.
+> **Release status:** `@predictefy/sdk@1.0.0-beta.21` is published on npm. The current
+> Python SDK release is `predictefy==1.0.0b21` on PyPI.
 
 ```ts
 import Predictefy from '@predictefy/sdk';
@@ -853,6 +853,42 @@ Support:
 | SX Bet        | Venue-direct maker limit orders (EIP-191), taker fills and all three cancel variants (EIP-712), EIP-2612 betting enablement through `client.funding` (V2 only ; refused under V3, where `client.accounts.sxbet.depositToProxy` funds the proxy wallet instead), and the heartbeat dead-man switch. Requires a registered sx.bet account for the trading wallet and betting enabled once per token per network. Server execution is unsupported. |
 | Others        | Not yet exposed in the SDK account namespace.                                                                                                                                                                                                                                                                                                                                                                                                   |
 
+## Direct execution adapters
+
+In addition to `client.accounts.*`, the SDK includes 9 direct venue adapters. Orders are signed locally in your application and submitted directly to each venue's API, so private keys and API secrets never pass through Predictefy servers. Eight of the adapters also sign cancellations locally. Predict.fun cancellations happen on-chain instead: `PredictfunDirectAdapter.signCancel()` (and `client.accounts.predictfun.cancelOrder()`) throws `NotSupportedError`, and `parseCancel()` rejects HTTP receipts claiming cancellation because you must submit and confirm an on-chain `CTFExchange.cancelOrders` transaction yourself (`/v1/orders/remove` only removes the order from the book).
+
+When the optional `@predictefy/exec-core-node` Node-API addon (built from the `predictefy-exec-core` Rust crate) is installed, each adapter auto-detects its native local signer for request and order signing. When the addon is absent, or when you opt into the JavaScript fallback option shown below, the adapter signs locally with Node `crypto` or `ethers`.
+
+Import any of the 9 adapters directly from `@predictefy/sdk`:
+
+```ts
+import {
+  PolymarketDirectAdapter,
+  KalshiDirectAdapter,
+  PolymarketUsDirectAdapter,
+  GeminiDirectAdapter,
+  SxbetDirectAdapter,
+  HyperliquidDirectAdapter,
+  LimitlessDirectAdapter,
+  OpinionDirectAdapter,
+  PredictfunDirectAdapter,
+} from '@predictefy/sdk';
+```
+
+| Adapter                     | Venue ID        | Default origin                                                                 | Native signer (`@predictefy/exec-core-node`) | Local JS fallback                           | Cancel                                                                                 | `@predictefy/sdk` import |
+| --------------------------- | --------------- | ------------------------------------------------------------------------------ | -------------------------------------------- | ------------------------------------------- | -------------------------------------------------------------------------------------- | ------------------------ |
+| `PolymarketDirectAdapter`   | `polymarket`    | `https://clob.polymarket.com`                                                  | `PolymarketSigner`                           | Pure JS (`nativeSigner: false`)             | `DELETE`                                                                               | Re-exported              |
+| `KalshiDirectAdapter`       | `kalshi`        | `https://api.elections.kalshi.com`                                             | `KalshiSigner`                               | Node `crypto` (`nativeSigner: false`)       | `DELETE`                                                                               | Re-exported              |
+| `PolymarketUsDirectAdapter` | `polymarket_us` | `https://api.polymarket.us`                                                    | `PolymarketUsSigner`                         | Node `crypto` Ed25519 (auto when absent)    | `POST`                                                                                 | Re-exported              |
+| `GeminiDirectAdapter`       | `gemini`        | `https://api.gemini.com`                                                       | `GeminiSigner` / `signGeminiPayload`         | Node HMAC-SHA384 (`signer: false`)          | `POST`                                                                                 | Re-exported              |
+| `SxbetDirectAdapter`        | `sxbet`         | `https://api.sx.bet`                                                           | `SxbetSigner`                                | `ethers` EIP-712 (`signer: false`)          | `DELETE`                                                                               | Re-exported              |
+| `HyperliquidDirectAdapter`  | `hyperliquid`   | `https://api.hyperliquid.xyz` (testnet: `https://api.hyperliquid-testnet.xyz`) | `HyperliquidSigner`                          | Pure JS (`signer: false`)                   | `POST`                                                                                 | Re-exported              |
+| `LimitlessDirectAdapter`    | `limitless`     | `https://api.limitless.exchange`                                               | `CtfOrderSigner`                             | `ethers` (`signer: false`)                  | `DELETE`                                                                               | Re-exported              |
+| `OpinionDirectAdapter`      | `opinion`       | `https://openapi.opinion.trade`                                                | `CtfOrderSigner`                             | `ethers` SigningKey (`nativeSigner: false`) | `POST`                                                                                 | Re-exported              |
+| `PredictfunDirectAdapter`   | `predictfun`    | `https://api.predict.fun`                                                      | `CtfOrderSigner`                             | `ethers` (`nativeSigner: false`)            | Unsupported (throws `NotSupportedError`; requires on-chain `CTFExchange.cancelOrders`) | Re-exported              |
+
+All 9 adapters validate explicit `origin` overrides to require HTTPS (HTTP is permitted only on loopback hosts for local testing) and fail closed with typed errors instead of echoing upstream response bodies.
+
 ## Credits & errors
 
 Every request is metered against your credit balance (endpoint-weighted). Errors are
@@ -984,7 +1020,7 @@ One `kind` per request — `tob`, `trades`, or `candles` (which also needs a `re
 kinds client-side. `outcomeId` accepts the canonical or the venue-native id, with `marketId`
 disambiguating a native id shared by several markets. Windows are capped at **31 days** and each
 page at **20,000 rows**, and every page is metered as one history read. The route is **Pro and
-above**: a Free or Builder key gets `403 PLAN_REQUIRED`. A page that arrives without its closing
+above**: a Free or Advanced key gets `403 PLAN_REQUIRED`. A page that arrives without its closing
 cursor line was truncated in transport, and throws `NetworkError` (`INVALID_RESPONSE`) rather than
 reporting a short window as a complete one.
 
@@ -1030,7 +1066,7 @@ deliberately does not simulate, and the full error table.
 A conditional order attaches a **trigger rule** to an execution you have already built, so the
 order waits for a price instead of resting on a venue. Arming builds nothing, signs nothing and
 relays nothing — it records what should happen to a still-`built` execution later. Live since
-2026-09-11 for **Pro and above**; Free and Builder get `403 PLAN_REQUIRED` naming Pro, and the
+2026-09-11 for **Pro and above**; Free and Advanced get `403 PLAN_REQUIRED` naming Pro, and the
 per-plan cap on orders armed at once is 25 (Pro), 200 (Scale), uncapped (Enterprise). Every route
 needs the `trade` scope.
 

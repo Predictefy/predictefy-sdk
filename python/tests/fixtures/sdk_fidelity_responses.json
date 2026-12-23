@@ -390,6 +390,7 @@
           "id": "approve_pusd_to_exchange",
           "kind": "erc20_approve",
           "description": "Approve exactly 25 pUSD to the ctf exchange.",
+          "skipIfMaxApproved": true,
           "unsignedTransaction": {
             "to": "0x3333333333333333333333333333333333333333",
             "data": "0x095ea7b3",

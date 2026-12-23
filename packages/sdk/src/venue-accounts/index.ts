@@ -15,6 +15,7 @@ import type { VenueAccountsClientOptions } from './types.js';
 
 export {
   HyperliquidAccountClient,
+  HyperliquidDirectAdapter,
   buildApproveAgent,
   buildSendAsset,
   buildUserSetAbstraction,
@@ -31,7 +32,11 @@ export {
   type HyperliquidApproveAgentRequest,
   type HyperliquidApproveAgentResponse,
   type HyperliquidChain,
+  type HyperliquidDirectAdapterOptions,
+  type HyperliquidDirectTif,
   type HyperliquidHex,
+  type HyperliquidNativeSignOutput,
+  type HyperliquidNativeSigner,
   type HyperliquidSendAssetAction,
   type HyperliquidSendAssetRequest,
   type HyperliquidSendAssetResponse,
@@ -46,7 +51,12 @@ export {
   type SubmitSendAssetParams,
   type SubmitHyperliquidTransferParams,
 } from './hyperliquid.js';
-export { KalshiAccountClient, buildKalshiRequestHeaders } from './kalshi.js';
+export {
+  KalshiAccountClient,
+  KalshiDirectAdapter,
+  buildKalshiRequestHeaders,
+  type KalshiDirectAdapterOptions,
+} from './kalshi.js';
 export {
   KALSHI_CALLER_SIGNED_HEADER_NAMES,
   signKalshiCallerRequest,
@@ -70,10 +80,16 @@ export {
   OPINION_ORDER_TYPES,
   OPINION_USDT_BSC,
   OpinionAccountClient,
+  OpinionDirectAdapter,
   buildOpinionOrderPayload,
   signOpinionServerOrder,
   type OpinionAccountAuth,
   type OpinionBuildOrder,
+  type OpinionCtfDomain,
+  type OpinionCtfNativeSigner,
+  type OpinionCtfOrderInput,
+  type OpinionCtfSignOutput,
+  type OpinionDirectAdapterOptions,
   type OpinionDirectCancelResult,
   type OpinionDirectCreateOrderParams,
   type OpinionDirectOrderSubmission,
@@ -93,10 +109,17 @@ export {
   PREDICTFUN_YIELD_BEARING_CTF_EXCHANGE,
   PREDICTFUN_YIELD_BEARING_NEG_RISK_CTF_EXCHANGE,
   PredictfunAccountClient,
+  PredictfunDirectAdapter,
   buildPredictfunOrderPayload,
   signPredictfunServerOrder,
   type PredictfunBuildOrder,
   type PredictfunContractOrder,
+  type PredictfunCtfOrderDomain,
+  type PredictfunCtfOrderInput,
+  type PredictfunCtfOrderSignOutput,
+  type PredictfunCtfOrderSigner,
+  type PredictfunCtfOrderSignerCtor,
+  type PredictfunDirectAdapterOptions,
   type PredictfunDirectCreateOrderParams,
   type PredictfunDirectOrderSubmission,
   type PredictfunMarketOutcomeMapping,
@@ -128,6 +151,8 @@ export {
   type PolymarketOpenOrdersFilter,
   type PolymarketMarketTokenMapping,
   type PolymarketMarketTokenMappingResolver,
+  PolymarketDirectAdapter,
+  type PolymarketDirectAdapterOptions,
 } from './polymarket.js';
 export {
   DEFAULT_RAIN_API_URL,
@@ -142,7 +167,12 @@ export {
 } from './rain.js';
 export {
   GeminiTitanAccountClient,
+  GeminiDirectAdapter,
   buildGeminiRequestHeaders,
+  type GeminiDirectAdapterOptions,
+  type GeminiDirectTimeInForce,
+  type GeminiNativeAuthHeaders,
+  type GeminiNativeSigner,
   type GeminiRequestHeadersArgs,
   type GeminiOrderHistoryReadParams,
   type GeminiOrderReadParams,
@@ -176,25 +206,40 @@ export {
   type MyriadCanonicalRequestArgs,
   type MyriadRequestHeadersArgs,
 } from './myriad.js';
-export { PolymarketUsAccountClient, buildPolymarketUsAuthHeaders } from './polymarket-us.js';
+export {
+  PolymarketUsAccountClient,
+  PolymarketUsDirectAdapter,
+  buildPolymarketUsAuthHeaders,
+  type PolymarketUsDirectAdapterOptions,
+} from './polymarket-us.js';
 export {
   LIMITLESS_BASE_CHAIN_ID,
   LIMITLESS_V3_SIMPLE_EXCHANGE,
   LimitlessAccountClient,
+  LimitlessDirectAdapter,
   buildLimitlessRequestHeaders,
   buildLimitlessOrder,
   signLimitlessOrder,
+  type LimitlessCtfOrderDomain,
+  type LimitlessCtfOrderInput,
+  type LimitlessCtfOrderSignOutput,
+  type LimitlessDirectAdapterOptions,
+  type LimitlessNativeCtfOrderSigner,
 } from './limitless.js';
 export {
   SxbetAccountClient,
+  SxbetDirectAdapter,
   SxbetKycRequiredError,
   type SxbetCancelResult,
   type SxbetCancelledOrder,
+  type SxbetDirectAdapterOptions,
+  type SxbetNativeSignOutput,
+  type SxbetNativeSigner,
   type SxbetNotCancelledOrder,
   type SxbetPendingCancelFill,
   type SxbetPendingFill,
 } from './sxbet.js';
-export { signSxbetV3Order } from './sxbet-signing-v3.js';
+export { signSxbetV3Order, type SxbetTimeInForce, type SxbetV3Domain } from './sxbet-signing-v3.js';
 export {
   SXBET_PERMIT_MIN_TTL_SECONDS,
   SXBET_PERMIT_TYPES,

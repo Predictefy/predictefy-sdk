@@ -14,6 +14,7 @@ import {
   MAX_RESPONSE_BYTES,
   capPayload,
   fetchPageWithinBudget,
+  withAttachedArrayMeta,
   type PageResult,
 } from './guardrails.js';
 
@@ -205,9 +206,10 @@ export const NO_CURSOR_SENTENCE = ' Pages over 50 KB are served with a smaller l
  *  The server applies the yes-side bounds exactly; the bounds it cannot express walk pages
  *  under fixed caps and report meta.localFilter, so a partial scan never reads as complete. */
 export const LOCAL_FILTER_SENTENCE =
-  ' `price` with outcome=yes and `priceChange24h` with outcome=yes and no max are applied by' +
-  ' the server (priceMin/priceMax and priceChange24hMin); every other price or priceChange' +
-  ' bound runs over a bounded page walk that stops at the requested count, the end of the' +
+  ' `price` with outcome=yes is applied by the server (priceMin/priceMax); every other price or' +
+  ' priceChange bound (including priceChange24h with outcome=yes, which is always locally' +
+  ' verified to require a literal YES outcome even when priceChange24hMin pre-filters the movers' +
+  ' list) runs over a bounded page walk that stops at the requested count, the end of the' +
   ' catalog, 10 pages, 1,000 rows or 8 seconds. A walk response carries meta.localFilter' +
   ' (pagesScanned, rowsScanned, matched, unfilteredTotal, exhausted, scanCap, elapsedMs);' +
   ' page.total is the API unfiltered total, never the match count, and page.resumeOffset' +
@@ -220,17 +222,18 @@ export function capCompleteSet(
   extra: Record<string, unknown>,
   narrowHint: string,
 ): string {
+  const resolvedExtra = withAttachedArrayMeta(data, extra);
   const total = data.length;
-  const full = JSON.stringify({ ...extra, data });
+  const full = JSON.stringify({ ...resolvedExtra, data });
   if (Buffer.byteLength(full, 'utf8') <= MAX_RESPONSE_BYTES) return full;
   const envelope = (slice: unknown[]): string =>
     JSON.stringify({
-      ...extra,
+      ...resolvedExtra,
       truncated: true,
       truncatedNote: `showing ${slice.length} of ${total} items (${MAX_RESPONSE_BYTES}-byte response budget)`,
       returned: slice.length,
       // A caller-supplied total (such as an API page total) is kept; only the page count is a fallback.
-      total: typeof extra.total === 'number' ? extra.total : total,
+      total: typeof resolvedExtra.total === 'number' ? resolvedExtra.total : total,
       narrowHint,
       data: slice,
     });
@@ -242,7 +245,7 @@ export function capCompleteSet(
     else hi = mid - 1;
   }
   // Even one row does not fit: keep today's marked preview with no invented counts.
-  if (lo === 0) return capPayload(data, extra);
+  if (lo === 0) return capPayload(data, resolvedExtra);
   return envelope(data.slice(0, lo));
 }
 

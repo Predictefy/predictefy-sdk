@@ -38,6 +38,40 @@ function byteLength(text: string): number {
   return Buffer.byteLength(text, 'utf8');
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const proto: unknown = Object.getPrototypeOf(value);
+  if (proto === null) return true;
+  // Cross-realm safe (e.g. Response.json() under Node/VM contexts): a plain object's
+  // prototype sits directly at the root of its realm's chain and has tag [object Object].
+  return (
+    Object.getPrototypeOf(proto) === null &&
+    Object.prototype.toString.call(value) === '[object Object]'
+  );
+}
+
+/** Lift a plain-object `.meta` attached to an SDK array onto `extra`, because
+ *  `JSON.stringify` drops custom properties on JavaScript arrays. */
+export function withAttachedArrayMeta(
+  data: unknown,
+  extra: Record<string, unknown> = {},
+): Record<string, unknown> {
+  if (!Array.isArray(data) || !Object.hasOwn(data, 'meta')) return extra;
+  const attached: unknown = Reflect.get(data, 'meta');
+  if (!isPlainObject(attached)) return extra;
+
+  if (!Object.hasOwn(extra, 'meta') || extra.meta === undefined) {
+    return { ...extra, meta: attached };
+  }
+  if (!isPlainObject(extra.meta)) return extra;
+
+  const mergedMeta = Object.assign(Object.create(null) as Record<string, unknown>, attached);
+  for (const [key, value] of Object.entries(extra.meta)) {
+    if (value !== undefined) mergedMeta[key] = value;
+  }
+  return { ...extra, meta: { ...mergedMeta } };
+}
+
 /** Serialize `{...extra, data}` under a byte budget. Oversized arrays are sliced to
  *  the largest fitting prefix; anything else falls back to a marked string preview.
  *  Truncation includes a marker and note when the budget can hold them. */
@@ -46,13 +80,14 @@ export function capPayload(
   extra: Record<string, unknown> = {},
   maxBytes: number = MAX_RESPONSE_BYTES,
 ): string {
-  const full = JSON.stringify({ ...extra, data });
+  const resolvedExtra = withAttachedArrayMeta(data, extra);
+  const full = JSON.stringify({ ...resolvedExtra, data });
   if (byteLength(full) <= maxBytes) return full;
 
   if (Array.isArray(data)) {
     const envelope = (slice: unknown[], total: number): string =>
       JSON.stringify({
-        ...extra,
+        ...resolvedExtra,
         truncated: true,
         truncatedNote: `showing ${slice.length} of ${total} items (${maxBytes}-byte response budget)`,
         data: slice,
@@ -66,21 +101,22 @@ export function capPayload(
       else hi = mid - 1;
     }
     if (lo > 0) return envelope(data.slice(0, lo), data.length);
-    // Even one item blows the budget — fall through to the preview path.
+    // Even one item blows the budget: fall through to the preview path.
   }
 
   // Non-array (or single-oversized-item) payload: a marked string preview.
-  return previewPayload(data, extra, maxBytes);
+  return previewPayload(data, resolvedExtra, maxBytes);
 }
 
 /** The marked JSON preview, shared by capPayload and the paged helper when no row fits. */
 function previewPayload(data: unknown, extra: Record<string, unknown>, maxBytes: number): string {
   if (!(maxBytes >= 0)) throw new RangeError('response byte budget must be non-negative');
+  const resolvedExtra = withAttachedArrayMeta(data, extra);
   const raw = JSON.stringify(data) ?? 'null';
   const note = `payload exceeded the ${maxBytes}-byte response budget; showing a JSON prefix`;
   const envelope = (length: number): string =>
     JSON.stringify({
-      ...extra,
+      ...resolvedExtra,
       truncated: true,
       truncatedNote: note,
       dataPreview: raw.slice(0, length),

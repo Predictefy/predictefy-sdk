@@ -7,6 +7,7 @@
 This file is self-contained and written to be pasted into an AI agent. Everything needed to make a
 first successful call is below, in order. The full documentation corpus is at
 https://docs.predictefy.com/llms-full.txt and the human docs at https://docs.predictefy.com.
+For blog articles and agent-readable guides, see https://blog.predictefy.com/agents (markdown index at https://blog.predictefy.com/agents.md).
 
 Read the "Rules for agents" section at the end before you report results to a user. Predictefy's
 API is deliberately capability-honest: it answers "not supported" rather than returning invented
@@ -457,6 +458,7 @@ Predictefy's contract is capability-honest. Preserve that when you summarize:
 ## Docs
 
 - [Quickstart](https://docs.predictefy.com/quickstart/): API key, first request, pagination, errors.
+- [Predictefy Terminal](https://docs.predictefy.com/guides/terminal/): web aggregator and non-custodial trading terminal, $1 3-day Advanced trial, Portfolio and Connections, screens, and settings.
 - [API reference](https://docs.predictefy.com/api/): the complete endpoint contract, generated from the OpenAPI spec.
 - [TypeScript SDK](https://docs.predictefy.com/guides/sdk/): typed client surface and error classes.
 - [Python SDK](https://docs.predictefy.com/guides/python-sdk/): synchronous client and CLI.

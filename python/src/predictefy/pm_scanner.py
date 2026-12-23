@@ -31,10 +31,12 @@ PmScannerLineMovementKind: TypeAlias = Literal["mainLine", "venuePrice"]
 PmScannerPriceBasis: TypeAlias = Literal["gross", "net"]
 
 # ---- Bare page envelopes (Python 3.10 compatible; no Generic TypedDict) --------------------
-PmScannerPageBase = TypedDict("PmScannerPageBase", {
+_ReqPmScannerPageBase = TypedDict("_ReqPmScannerPageBase", {
     "status": PmScannerPageStatus, "snapshotGeneratedAtMs": int | None,
     "snapshotExpiresAtMs": int | None, "total": int, "limit": int, "offset": int, "hasMore": bool,
 })
+class PmScannerPageBase(_ReqPmScannerPageBase, total=False):
+    refreshing: bool
 PmScannerUnavailablePage = TypedDict("PmScannerUnavailablePage", {
     "status": Literal["unavailable"], "snapshotGeneratedAtMs": None, "snapshotExpiresAtMs": None,
     "total": Literal[0], "limit": int, "offset": int, "hasMore": Literal[False], "items": list[Any],
@@ -380,15 +382,22 @@ def classify_pm_scanner_body(body: object, status: int = 200, *, check_item: Cal
     if not _is_int(status) or not isinstance(body, dict) or "snapshotGeneratedAtMs" not in body or "snapshotExpiresAtMs" not in body:
         return "invalid"
     gen, exp = body["snapshotGeneratedAtMs"], body["snapshotExpiresAtMs"]
+    refreshing = body.get("refreshing")
     total, limit, offset, has_more, items = body.get("total"), body.get("limit"), body.get("offset"), body.get("hasMore"), body.get("items")
     if not (
-        (gen is None or _is_int(gen)) and (exp is None or _is_int(exp)) and _is_int(total) and total >= 0
+        (gen is None or _is_int(gen)) and (exp is None or _is_int(exp))
+        and ("refreshing" not in body or isinstance(refreshing, bool))
+        and _is_int(total) and total >= 0
         and _is_int(limit) and 1 <= limit <= max_limit and _is_int(offset) and offset >= 0 and isinstance(has_more, bool) and isinstance(items, list)
     ):
         return "invalid"
     if status == 200 and body.get("status") == "ok":
-        return "ok" if (_paging_ok(total, limit, offset, has_more, len(items)) and (check_item is None or all(check_item(i) for i in items))) else "invalid"
-    if status == 503 and body.get("status") == "unavailable" and not items and total == 0 and has_more is False and gen is None and exp is None:
+        return "ok" if (
+            (not refreshing or (not items and total == 0 and has_more is False))
+            and _paging_ok(total, limit, offset, has_more, len(items))
+            and (check_item is None or all(check_item(i) for i in items))
+        ) else "invalid"
+    if status == 503 and body.get("status") == "unavailable" and "refreshing" not in body and not items and total == 0 and has_more is False and gen is None and exp is None:
         return "unavailable"
     return "invalid"
 

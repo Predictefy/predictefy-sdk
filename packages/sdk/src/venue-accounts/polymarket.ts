@@ -1,4 +1,29 @@
+import { createHmac as directCreateHmac } from 'node:crypto';
 import { selectPolymarketIdentity } from '../polymarket-protocol.js';
+import {
+  computeAddress as directComputeAddress,
+  getAddress as directGetAddress,
+  SigningKey as DirectSigningKey,
+  ZeroHash as DirectZeroHash,
+} from 'ethers';
+import { toScaledDecimal as directToScaledDecimal } from '../direct/scaled-decimal.js';
+import type {
+  DirectOrder,
+  OrderResult,
+  VenueDirectAdapter,
+} from '../direct-transport/direct-session.js';
+import type { MarketExecutionSpec } from '../direct-transport/market-spec.js';
+import type { VenueResponse } from '../direct-transport/warm-pool.js';
+import { validId as directValidId } from '../direct-transport/wal-state.js';
+import {
+  check as directCheck,
+  nativeAddon as directNativeAddon,
+  priceUnits as directPriceUnits,
+  quantity as directQuantity,
+  receipt as directReceipt,
+  type NativeAddon as DirectNativeAddon,
+  type PolymarketSigner as DirectPolymarketSigner,
+} from '../direct-transport/adapters/shared.js';
 import {
   TypedDataEncoder,
   computeHmac,
@@ -469,17 +494,108 @@ const MAX_PUSD_AMOUNT_TOKENS = new Set([
 // "pUSD allowance must be unlimited", but not "Max pUSD order size exceeded" (no approval words).
 // Text is lowercased and "-" / "_" become spaces before these run, so "max_pusd" reads "max pusd".
 // Words that alone prove an unlimited allowance. A bare "uint256" is only a type, so it is absent.
+// Hex counts only as all 64 "f" digits or a visible abbreviation ("0xffff...ffff"), because a
+// plain "0xffffffff" is a finite 32-bit amount. "unbounded" follows the "max" rules below.
 const UNLIMITED_WORD_RE =
-  /\b(?:unlimited|infinite|maxuint256|max ?uint256|uint256 ?max)\b|type\(uint256\)\.max|uint256\.max|\b2 ?(?:\^|\*\*) ?256\b/;
-// "max" or "maximum" counts only when the sentence states no finite amount: "Maximum pUSD
-// allowance is 100" is a cap, not an unlimited requirement.
-const MAX_WORD_RE = /\bmax(?:imum)?(?=\b|p ?usd\b)/;
+  /\b(?:unlimited|infinite|max ?uint(?:256)?|uint256 ?max)\b|type\(uint256\)\.max|uint256\.max|\b2 ?(?:\^|\*\*) ?256\b|\b0x(?:f{64}|f{4,}(?:\.\.\.|…)f*)(?!\w)|\b115792089237316195423570985008687907853269984665640564039457584007913129639935\b/;
+// "max" or "maximum" never counts alone, because venues also use it for caps ("Maximum pUSD
+// allowance exceeded"). One clause must demand the maximum approval in one of these closed forms.
+// No other word may stand between "max" and the approval, so a new adjective never matches.
+const MAX_DEMAND_PATTERNS = [
+  // "max pUSD approval is required"
+  /\bmax(?:imum)?(?: ?p ?usd)?(?: token| wallet)? (?:approvals?|allowance)(?: (?:for|of|on) p ?usd)?(?: (?:is|are|still|now))* (?:required|needed|necessary|missing)\b/,
+  // "max pUSD approval must be granted"
+  /\bmax(?:imum)?(?: ?p ?usd)?(?: token| wallet)? approvals?(?: (?:for|of|on) p ?usd)? must be (?:set|granted|given|approved)\b/,
+  // "trading is disabled until max pUSD approval is set"
+  /\b(?:until|unless|before)(?: (?:an?|the|your))* max(?:imum)?(?: ?p ?usd)?(?: token| wallet)? approvals?(?: is)? (?:set|granted|given|approved)\b/,
+  // "requires max allowance on pUSD", "cannot trade without max pUSD approval"
+  /\b(?:requires?|needs?|without)(?: (?:an?|the|your|explicit))* max(?:imum)?(?: ?p ?usd)?(?: token| wallet)? (?:approvals?|allowance)\b/,
+  // "grant the maximum pUSD approval"
+  /\b(?:set|grant|give|provide)(?: (?:an?|the|your|explicit))* max(?:imum)?(?: ?p ?usd)?(?: token| wallet)? approvals?\b/,
+  // "approve max pUSD"
+  /\bapprove(?: the)? max(?:imum)? ?p ?usd(?= ?(?:$|[^\w ]| (?:before|to|or|and|so|first|until)\b))/,
+  // "pUSD approval must be set to the maximum"
+  /\b(?:approvals?|allowance)(?: \w+){0,4} (?:must|should|(?:needs?|has|have) to) be (?:(?:set|raised|increased) to )?(?:the )?max(?:imum)?(?: ?p ?usd)?(?: (?:amount|value|approval|allowance))?(?= ?(?:$|[^\w ]| (?:before|to|or|and|so|first|until)\b))/,
+  // "set pUSD allowance to the maximum"
+  /\b(?:set|raise|increase|approve|grant)(?: \w+){0,4} (?:approvals?|allowance) to (?:the )?max(?:imum)?(?: ?p ?usd)?(?: (?:amount|value|approval|allowance))?(?= ?(?:$|[^\w ]| (?:before|to|or|and|so|first|until)\b))/,
+];
+// A clause that compares or limits an amount is a cap message, whatever words surround "maximum".
+// "limit order" is an order type, not a cap.
+const CAP_RE =
+  /\b(?:exceed\w*|above|over|past|beyond|below|under|within|than|reach(?:ed|es)?|hit|limit(?! orders?\b)(?:s|ed)?|cap(?:s|ped)?|(?:order|trade|position) sizes?|notional)\b/;
+// Colons and commas separate the reason from the demand: "Order exceeds allowance: max pUSD
+// approval required".
+const CLAUSE_SPLIT_RE = /[,:]/;
+// Only for a refusal that precedes "without" (stripRequirementClauses). It never proves a demand.
+const MAX_WORD_RE = /\bmax(?:imum)?(?=\b|p ?usd\b)|\bunbounded\b/;
 // A standalone number; digits inside a word ("uint256") or a power ("2^256") do not count.
 const FINITE_AMOUNT_RE = /(?<![\w.^*])\d[\d,]*(?:\.\d+)?(?![\w^*])/;
 const PUSD_WORD_RE = /(?:\b|(?<=max))p ?usd\b/;
 const APPROVAL_WORD_RE = /\b(?:approv\w*|allowance)\b/;
-// Sentence breaks: ";", "!", "?", a newline, or a period that ends a sentence (not "uint256.max").
-const SENTENCE_SPLIT_RE = /[;!?\n]|\.(?=\s|$)/;
+// A sentence that also names another token may ask for that token's approval, so it never prompts.
+const OTHER_TOKEN_RE = /\b(?:usdce?|usdt|dai)\b/;
+// Sentence breaks: after ";", "!", "?", a newline, or a period that ends a sentence (not
+// "uint256.max"). Each sentence keeps its end mark, so a question can be told from a statement.
+const SENTENCE_SPLIT_RE = /(?<=[;!?\n])|(?<=\.)(?=\s|$)/;
+// A denial in any sentence cancels the whole text ("Max pUSD approval required? No.").
+const DENIAL_RE =
+  /(?:^|[.;!?\n])\s*(?:no|nope|false|none)\s*(?:[.,;!?\n]|$)|\bnot (?:required|needed|necessary)\b|\balready approved\b|\bunnecessary\b/;
+// The same denial written as a key and a value: "approval required: false", "required = no" or
+// `"approvalRequired":false`. "allowance" and "approved" are absent because "allowance: none" and
+// "approved: false" report a missing approval, which is a reason to prompt.
+const KEY_VALUE_DENIAL_RE =
+  /(?:requir\w*|needed|necessary)["'\\\s]*(?:[:=?(>]+|\bis\b)["'\\\s]*(?:false|no|none|nope|n|0(?![\w]|\.\d))(?!\w)|(?:requir\w*|needed|necessary) +false\b|approvals?["'\\\s]*[:=?(>]+["'\\\s]*(?:false|no|nope)\b/;
+// Other wording that denies the approval itself. A bare "not" is not enough here: "approval is not
+// granted" and "cannot be placed until approval is set" both still ask for the approval.
+const APPROVAL_DENIAL_RE =
+  /(?:\b(?:not|never|no longer)|n['\u2019]t) (?:(?:be|currently|strictly|actually|really|longer) )*(?:requir\w*|need(?:ed|s)?|necessary|mandatory)\b|\bno (?:(?:max(?:imum)?|unlimited|infinite|p ?usd|maxpusd|uint256|additional|further|wallet|token|such) )*(?:approval|allowance)s? (?:(?:is|are|was|currently) )*(?:required|needed|necessary)\b|\b(?:approv\w*|allowance)s? (?:\w+ )?(?:not|cannot|never|\w+n['\u2019]t) (?:be )?(?:permitted|allowed|supported|unlimited|infinite|max(?:imum)?)\b|\b(?:approv\w*|allowance)s? (?:(?:is|are|was|has been) )?(?:optional|waived|prohibited|forbidden|disallowed)\b|\balready granted\b/;
+// Advice or statements that no approval is needed: "No need to approve", "need not approve", "do
+// not grant", "avoid setting". "allowance was never set" reports a missing approval, so it is not
+// a denial (Codex R2 on 1245).
+const NO_NEED_RE =
+  /\bno (?:need|requirement|necessity)\b|\bneed not\b|\bneedn['\u2019]?t\b|\b(?:isnt|arent|doesnt|dont|wont) (?:(?:be|currently|strictly|actually|really) )*(?:requir\w*|need(?:ed|s)?|necessary|mandatory)\b|(?:\bnot|n['\u2019]t|\bdont|\bdoesnt) have to\b|(?:\b(?:do|should|must) not|\b(?:do|should|must)n['\u2019]t|\bdont) (?:\w+ )?(?:approve|grant|set|authorize)\b|(?<!\b(?:was|is|were|are|been|has|have|had|approvals?|allowances?) )\bnever (?:approve|grant|set|authorize)\b|\bavoid (?:approving|granting|setting|authorizing)\b|\bno (?:\w+ ){0,4}(?:approval|allowance)s? (?:for|of|from|on) (?:\w+ ){1,4}(?:is|are) (?:required|needed|necessary)\b/;
+// "You can trade without approving max pUSD" denies the need, but "Cannot trade without approving
+// max pUSD" states it, so a refusal earlier in the same clause cancels this match.
+const WITHOUT_DENIAL_RE =
+  /\bwithout (?:requiring|needing|having to)\b|(?<!(?:\b(?:cannot|cant|not|never|unable|impossible|fail\w*|reject\w*|refus\w*|block\w*|denied)\b|n['\u2019]t\b)[^.,:;!?\n]*)\bwithout (?:approving|setting|granting|authorizing)\b/;
+// The approval itself is off or optional. "Trading is disabled until max pUSD approval is set" is
+// still a requirement, so the word must describe the approval or be the whole value of a field.
+const APPROVAL_OFF_RE =
+  /\b(?:approv\w*|allowance|max(?:imum)?|maxpusd|unlimited|infinite)\b(?:(?!\b(?:requir\w*|need\w*|must|missing|before|until|because|so|or|and)\b)[^.:;!?\n])*\b(?:disabled|not enabled|unsupported|optional)\b|\b(?:disabled|unsupported|optional):? (?:(?!(?:until|unless|without|for|because)\b)\w+ ){0,4}(?:approval|allowance)s?\b|(?:^|: ?)(?:disabled|not enabled|unsupported|optional)[.!]?$/;
+// The wallet already has what it needs. "Insufficient", "does not have sufficient" and "until the
+// allowance is sufficient" report a missing approval instead, so they never match.
+const SUFFICIENT_RE =
+  /(?<!(?:\b(?:not|no|cannot|without|lacks?|lacking|until|unless|if|requires?|needs?|must|ensure|missing|grant|set)\b|n['\u2019]t\b)[^.:;!?\n]*)(?:\bsufficient (?:(?:max(?:imum)?|unlimited|p ?usd|token|wallet) )*(?:allowance|approval)s?\b(?! (?:(?:is|are) )?(?:required|needed|necessary|missing|not)\b)|\b(?:allowance|approval)s? (?:is|are) (?:(?:already|currently) )?(?:sufficient|enough)\b)|\balready authorized\b/;
+// The approval itself is refused or capped: "unlimited pUSD approvals are blocked", "Polymarket
+// rejects unlimited pUSD approvals", "use a finite allowance". The word must describe the approval,
+// because "Polymarket rejected: max pUSD approval required" still asks for one (1249 Codex R1 P1).
+// A cap is not a refusal only when later text explicitly requires the unlimited or max approval, as
+// in "allowance is finite, unlimited pUSD approval required". A bare "must" is not enough, because
+// "approvals are capped, you must reduce the allowance" is still a refusal (1249 Codex R2 P1).
+const APPROVAL_REFUSED_RE =
+  /\b(?:approvals?|allowances?|max(?:imum)?|maxpusd|unlimited|infinite)\b(?:(?:(?!\b(?:requir\w*|need\w*|must|missing|before|until|unless|because|since|if|so|or|avoid|prevent)\b)[^.,:;!?\n])*\b(?:is|are|was|were|be|been|being|gets?))? (?:(?:\w+ly|now|being) )*(?:(?:blocked|rejected|refused|restricted|disabled|unsupported|banned|declined)\b|(?:finite|capped|bounded|limited)\b(?![^\n]*\b(?:(?:unlimited|infinite|max(?:imum)?|maxpusd)(?: (?:p ?usd|uint256|token|wallet|approvals?|allowances?|is|are))* (?:required|needed|must be (?:granted|set|approved))|(?:requires?|needs?|must)(?: (?:to|be|an?|the|set|grant|approve))* (?:unlimited|infinite|max(?:imum)? ?p ?usd approvals?))\b))|\b(?:block|reject|refus|restrict|disabl|bann?|declin)(?:s|es|ed|ing)? (?:(?:an?|the|all|any|your|unlimited|infinite|unbounded|max(?:imum)?|uint256|p ?usd|maxpusd|token|wallet) )*(?:approvals?|allowances?)\b(?! (?:(?:is|are) )?(?:required|needed|necessary|missing)\b)/;
+// A finite allowance is what the venue asks for. "A finite allowance is not enough" is not a match.
+const FINITE_REQUEST_RE =
+  /\b(?:use|set|grant|choose|provide|approve|requires?|only|(?:must|should|(?:needs?|has|have) to) be) (?:(?:an?|the|only|p ?usd) )*(?:finite|capped|bounded|limited)\b|\b(?:finite|capped|bounded|limited) (?:p ?usd )?(?:approvals?|allowances?) (?:(?:is|are) )?(?:only|required|needed|instead)\b/;
+// The refusal written as a key and a value: 'Unlimited pUSD allowance: "blocked"', or the same key
+// with "false". The key must name both the approval and its unlimited size, so "pUSD allowance:
+// false" stays a missing approval.
+const REFUSED_VALUE_RE =
+  /\b(?=unlimited|infinite|unbounded|max|approval|allowance)(?=[^.,:;=!?\n]*(?:approval|allowance))(?=[^.,:;=!?\n]*(?:unlimited|infinite|unbounded|max))(?:(?!requir|need|must)[^.,:;=!?\n])*[:=]["'\\\s]*(?:false|no|none|blocked|prohibited|disallowed|rejected|refused|disabled|denied|unsupported|forbidden|restricted|banned|declined|not ?(?:allowed|permitted|supported))\b/;
+const DENIAL_PATTERNS = [
+  DENIAL_RE,
+  KEY_VALUE_DENIAL_RE,
+  APPROVAL_DENIAL_RE,
+  NO_NEED_RE,
+  WITHOUT_DENIAL_RE,
+  APPROVAL_OFF_RE,
+  APPROVAL_REFUSED_RE,
+  REFUSED_VALUE_RE,
+  FINITE_REQUEST_RE,
+  SUFFICIENT_RE,
+];
+// A response with more values than this is not a normal rejection, so it never prompts.
+const DENIAL_MAX_VALUES = 1_000;
 // A clause that makes the approval a precondition ("cannot place order without unlimited pUSD
 // approval") states a requirement, not a refusal, so it is removed before NEGATION_RE runs
 // (Codex r4 P1). The match stops at a comma so it never swallows a separate clause. "without"
@@ -487,14 +603,23 @@ const SENTENCE_SPLIT_RE = /[;!?\n]|\.(?=\s|$)/;
 // approval is not permitted without verification" and "... without a maximum order size" keep
 // their refusal (Codex r5 and r6 P1). The phrase must name pUSD with no other word in between,
 // so "pUSD approval is not permitted without unlimited USDC approval" stays a refusal (Codex r7 P1).
+// "Trading is blocked without max pUSD approval" is the same requirement, so refusal words open a
+// clause too.
 const REQUIREMENT_CLAUSE_RE =
-  /\b(?:cannot|can ?not|can['\u2019]?t|won['\u2019]?t|will not|unable to|never|(?:isn|aren|wasn|weren|doesn|don|didn|won|can|couldn|shouldn|wouldn|mustn|hasn|haven|hadn)['\u2019]t|(?:do|does|is|are|must|may) not)\b[^,]*?\bwithout (?=(?:an? |the )?(?:unlimited|infinite|max(?:imum)?)(?: ?uint256)? ?p ?usd (?:approv\w*|allowance)\b)/g;
+  /\b(?:blocked|rejected|refused|restricted|disabled|denied|cannot|can ?not|can['\u2019]?t|won['\u2019]?t|will not|unable to|never|(?:isn|aren|wasn|weren|doesn|don|didn|won|can|couldn|shouldn|wouldn|mustn|hasn|haven|hadn)['\u2019]t|(?:do|does|is|are|must|may) not)\b[^,]*?\bwithout (?=(?:an? |the )?(?:unlimited|infinite|unbounded|max(?:imum)?)(?: ?uint256)? ?p ?usd (?:approv\w*|allowance)\b)/g;
 // A sentence that negates or refuses the unlimited approval ("Unlimited pUSD approval is not
 // permitted", "pUSD allowance cannot be unlimited", "Unlimited pUSD approval isn't required")
 // never asks for one (Codex r3 and r4 P1). Contractions come from a closed list of real English
-// negatives, so a word like "insufficient" never reads as one (Codex r5 P1).
+// negatives, so a word like "insufficient" never reads as one (Codex r5 P1). Any "no" or "not"
+// counts, except Polymarket's own "not enough balance / allowance" wording.
 const NEGATION_RE =
-  /\b(?:not (?:permitted|allowed|required|needed|supported|accepted)|prohibited|forbidden|disallowed|denied|cannot|can ?not|must not|may not|do not|never|(?:isn|aren|wasn|weren|doesn|don|didn|won|can|couldn|shouldn|wouldn|mustn|hasn|haven|hadn)['\u2019]t|isnt|arent|doesnt|dont|wont|cant)\b/;
+  /\b(?:not(?! (?:enough|sufficient)\b)|no|nor|neither|none|never|without|already|unnecessary|optional|waived|exempt|prohibited|forbidden|disallowed|denied|cannot|(?:isn|aren|wasn|weren|doesn|don|didn|won|can|couldn|shouldn|wouldn|mustn|needn|hasn|haven|hadn)['\u2019]t|isnt|arent|doesnt|dont|wont|cant)\b/;
+
+// A refusal label that ends in a colon ("Order not placed: max pUSD approval required") negates the
+// order, not the approval, so it is removed before NEGATION_RE runs. The list is closed and never
+// spans approval, allowance or pUSD words, so "max pUSD approval: not needed" keeps its denial.
+const ORDER_REFUSAL_LABEL_RE =
+  /(^|:)\s*(?:(?:the|your|this) )?(?:orders? (?:(?:was|were|is|has|have|could|can|ca) ?)?(?:not|never|n['\u2019]t) (?:be |been )?(?:placed|submitted|accepted|posted|created|executed|filled|matched)|orders? (?:(?:was|is) )?denied|(?:we )?(?:could|can|ca|did) ?(?:not|n['\u2019]t) (?:place|submit|accept|post|create|execute|fill) (?:(?:the|your|this) )?orders?)\s*:/g;
 
 // Removes each precondition clause, unless the text before "without" already names the unlimited
 // approval, as in "Unlimited pUSD approval is not permitted without ...": that is a refusal (Codex r6 P1).
@@ -506,11 +631,21 @@ function stripRequirementClauses(sentence: string): string {
   });
 }
 
+// "unbounded" reads as "max" here, so it needs the same closed demand and gets the same cap veto.
+function demandsMax(clause: string): boolean {
+  const text = clause.replace(/\bunbounded\b/g, 'max');
+  return !CAP_RE.test(text) && MAX_DEMAND_PATTERNS.some((pattern) => pattern.test(text));
+}
+
 function namesMaxPusdApproval(sentence: string): boolean {
   if (!PUSD_WORD_RE.test(sentence) || !APPROVAL_WORD_RE.test(sentence)) return false;
-  if (NEGATION_RE.test(stripRequirementClauses(sentence))) return false;
+  if (OTHER_TOKEN_RE.test(sentence) || sentence.trimEnd().endsWith('?')) return false;
+  // Clauses go first: "Cannot place order: trading is blocked without ..." is one requirement, and
+  // removing its label first would leave a bare "without" that reads as a refusal.
+  const withoutRequirement = stripRequirementClauses(sentence);
+  if (NEGATION_RE.test(withoutRequirement.replace(ORDER_REFUSAL_LABEL_RE, '$1 '))) return false;
   if (UNLIMITED_WORD_RE.test(sentence)) return true;
-  return MAX_WORD_RE.test(sentence) && !FINITE_AMOUNT_RE.test(sentence);
+  return !FINITE_AMOUNT_RE.test(sentence) && sentence.split(CLAUSE_SPLIT_RE).some(demandsMax);
 }
 
 export interface PolymarketMaxPusdApprovalPrompt {
@@ -577,22 +712,87 @@ function asPlainRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-function matchesMaxPusdText(value: unknown): boolean {
+// Fields that name the token an answer is about, compared in lowercase without "_" or "-".
+const TOKEN_FIELDS = new Set([
+  ...['token', 'tokensymbol', 'tokenname', 'tokenaddress', 'symbol', 'currency'],
+  ...['asset', 'assetsymbol', 'assetaddress'],
+  ...['collateral', 'collateraltoken', 'collateralsymbol', 'collateraladdress'],
+]);
+const PUSD_NAMES = new Set(['pusd', POLYMARKET_APPROVAL_CONTRACTS.pusd.toLowerCase()]);
+
+/** Which token the records name: pUSD only, any other token, or none. */
+function namedToken(records: readonly Record<string, unknown>[]): 'pusd' | 'other' | 'none' {
+  const names = records
+    .flatMap((record) => Object.entries(record))
+    .filter(([key]) => TOKEN_FIELDS.has(key.toLowerCase().replace(/[-_]/g, '')))
+    .map(([, value]) => value)
+    .filter((value) => value !== null && value !== undefined && value !== '');
+  if (names.length === 0) return 'none';
+  return names.every((n) => typeof n === 'string' && PUSD_NAMES.has(n.trim().toLowerCase()))
+    ? 'pusd'
+    : 'other';
+}
+
+/** A structured approval code. A code that names no token ("max_allowance_required") counts only
+ *  when the answer itself names pUSD. */
+function hasStructuredCode(field: unknown, pusdNamed: boolean): boolean {
+  if (typeof field !== 'string') return false;
+  const code = field.trim().toLowerCase();
+  return MAX_PUSD_STRUCTURED_CODES.has(code) && (pusdNamed || code.includes('pusd'));
+}
+
+/** A max amount in an approval field. A bare "max" follows the same token rule as the codes. */
+function hasMaxAmount(field: unknown, pusdNamed: boolean): boolean {
+  if (!isPolymarketMaxPusdAmountRequest(field)) return false;
+  return pusdNamed || String(field).toLowerCase().includes('pusd');
+}
+
+function normalizeText(value: string): string {
+  // Repeated spaces collapse, so "no  need" reads like "no need". Newlines stay: they end sentences.
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/[-_]/g, ' ')
+    .replace(/[^\S\n]+/g, ' ');
+}
+
+function deniesApproval(text: string): boolean {
+  return DENIAL_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+/** True when any value in the response, at any depth, denies the approval. A one-word or boolean
+ *  value is read together with its key, so `approvalRequired: false` counts and `retry: "no"` does
+ *  not. A response too large to read in full also counts, so it never prompts. */
+function responseDeniesApproval(payload: unknown): boolean {
+  const pending: [key: string, value: unknown][] = [['', payload]];
+  for (let read = 0; pending.length > 0; read += 1) {
+    if (read >= DENIAL_MAX_VALUES) return true;
+    const [key, value] = pending.pop()!;
+    if (Array.isArray(value)) {
+      if (value.length > DENIAL_MAX_VALUES) return true;
+      for (const item of value) pending.push([key, item]);
+    } else if (value !== null && typeof value === 'object') {
+      for (const entry of Object.entries(value)) pending.push(entry);
+    } else if (typeof value === 'string' && /\s/.test(value.trim())) {
+      if (deniesApproval(normalizeText(value))) return true;
+    } else if (['string', 'boolean', 'number'].includes(typeof value)) {
+      if (deniesApproval(normalizeText(`${key}: ${String(value)}`))) return true;
+    }
+  }
+  return false;
+}
+
+function matchesMaxPusdText(value: unknown, pusdNamed: boolean): boolean {
   if (typeof value !== 'string') return false;
-  const normalized = value.trim().toLowerCase();
-  if (!normalized) return false;
-  if (MAX_PUSD_STRUCTURED_CODES.has(normalized)) return true;
-  return normalized.replace(/[-_]/g, ' ').split(SENTENCE_SPLIT_RE).some(namesMaxPusdApproval);
+  if (hasStructuredCode(value, pusdNamed)) return true;
+  const text = normalizeText(value);
+  return !deniesApproval(text) && text.split(SENTENCE_SPLIT_RE).some(namesMaxPusdApproval);
 }
 
-function hasStructuredCode(field: unknown): boolean {
-  return typeof field === 'string' && MAX_PUSD_STRUCTURED_CODES.has(field.trim().toLowerCase());
-}
-
-function matchesMaxPusdRecord(record: Record<string, unknown>): boolean {
+function matchesMaxPusdRecord(record: Record<string, unknown>, pusdNamed: boolean): boolean {
   // Generic code fields must carry an approval code; a bare "max_pusd" there may be a size cap.
   const codeFields = [record.code, record.errorCode, record.error_code, record.requirement];
-  if (codeFields.some(hasStructuredCode)) return true;
+  if (codeFields.some((f) => hasStructuredCode(f, pusdNamed))) return true;
   // Fields that are themselves about approval or allowance may also hold a bare max amount.
   const approvalFields = [
     record.approvalRequirement,
@@ -604,18 +804,19 @@ function matchesMaxPusdRecord(record: Record<string, unknown>): boolean {
     record.requiredAllowance,
     record.required_allowance,
   ];
-  if (approvalFields.some((f) => hasStructuredCode(f) || isPolymarketMaxPusdAmountRequest(f))) {
+  if (approvalFields.some((f) => hasStructuredCode(f, pusdNamed) || hasMaxAmount(f, pusdNamed))) {
     return true;
   }
   const textFields = [
     record.errorMsg,
     record.error_msg,
+    record.error_message,
     record.error,
     record.message,
     record.detail,
     record.reason,
   ];
-  return textFields.some(matchesMaxPusdText);
+  return textFields.some((f) => matchesMaxPusdText(f, pusdNamed));
 }
 
 /**
@@ -627,21 +828,21 @@ export function detectPolymarketMaxPusdApprovalRequirement(
   payload: unknown,
   options: { exchange?: PolymarketApprovalExchange } = {},
 ): PolymarketMaxPusdApprovalPrompt | null {
-  if (matchesMaxPusdText(payload)) {
+  if (matchesMaxPusdText(payload, false)) {
     return buildPolymarketMaxPusdApprovalPrompt(options);
   }
   const root = asPlainRecord(payload);
   if (!root) return null;
-  if (matchesMaxPusdRecord(root)) {
-    return buildPolymarketMaxPusdApprovalPrompt(options);
+  const records = [root, asPlainRecord(root.data), asPlainRecord(root.error)].filter(
+    (record): record is Record<string, unknown> => record !== null,
+  );
+  // An answer about another token (for example USDC) never asks for a pUSD approval.
+  const token = namedToken(records);
+  if (token === 'other' || !records.some((r) => matchesMaxPusdRecord(r, token === 'pusd'))) {
+    return null;
   }
-  const nestedCandidates = [asPlainRecord(root.data), asPlainRecord(root.error)];
-  for (const nested of nestedCandidates) {
-    if (nested && matchesMaxPusdRecord(nested)) {
-      return buildPolymarketMaxPusdApprovalPrompt(options);
-    }
-  }
-  return null;
+  // An explicit denial anywhere in the response vetoes structured and text matches alike.
+  return responseDeniesApproval(root) ? null : buildPolymarketMaxPusdApprovalPrompt(options);
 }
 
 export interface PolymarketMaxPusdApprovalRequiredErrorInit extends PredictefyErrorInit {
@@ -811,54 +1012,85 @@ function hasPlacementId(record: Record<string, unknown>): boolean {
 // Envelopes a CLOB answer (or a proxy) may wrap the order in, read up to this depth. Error
 // envelopes count because an error object can still echo a placed order (Codex r4 P1).
 const PLACEMENT_NESTED_FIELDS = ['data', 'payload', 'order', 'result', 'error', 'errors', 'detail'];
-const PLACEMENT_MAX_DEPTH = 4;
+// Objects and arrays each count as one level, so four envelopes that each hold an array still fit.
+const PLACEMENT_MAX_DEPTH = 8;
+const PLACEMENT_MAX_NODES = 1_000;
 
-/** True when a venue body claims the order exists: `success: true` at any level, or an order id
- *  in a scope that no enclosing `success: false` refuses (a refusal often echoes the id it
- *  refused). Walks the PLACEMENT_NESTED_FIELDS envelopes (an array holds one record per item) up
- *  to 4 levels deep, like execution. */
-function claimsOrderPlaced(body: unknown): boolean {
-  const walk = (
-    scope: Record<string, unknown> | null,
-    depth: number,
-    refused: boolean,
-  ): boolean => {
-    if (!scope) return false;
-    if (scope.success === true) return true;
-    const scopeRefused = refused || scope.success === false;
-    if (!scopeRefused && hasPlacementId(scope)) return true;
-    if (depth >= PLACEMENT_MAX_DEPTH) return false;
-    return PLACEMENT_NESTED_FIELDS.some((field) => {
-      const value = scope[field];
-      const items = Array.isArray(value) ? value : [value];
-      return items.some((item) => walk(asRecord(item), depth + 1, scopeRefused));
-    });
-  };
-  return walk(asRecord(body), 0, false);
+interface PlacementNode {
+  value: unknown;
+  depth: number;
+  /** An enclosing envelope says `success: false`. */
+  refused: boolean;
+}
+
+/** The body and every value inside its envelopes and arrays, or null when the body is too deep or
+ *  too large to read in full (the caller then fails closed). */
+function placementNodes(body: unknown): PlacementNode[] | null {
+  const nodes: PlacementNode[] = [{ value: body, depth: 0, refused: false }];
+  // The loop also visits the nodes it appends.
+  for (const { value, depth, refused } of nodes) {
+    const scope = asRecord(value);
+    const nested = scope ? PLACEMENT_NESTED_FIELDS.map((field) => scope[field]) : value;
+    if (!Array.isArray(nested)) continue;
+    const children = nested.filter((child) => child !== null && child !== undefined);
+    if (children.length === 0) continue;
+    if (depth >= PLACEMENT_MAX_DEPTH || nodes.length + children.length > PLACEMENT_MAX_NODES) {
+      return null;
+    }
+    const childRefused = refused || scope?.success === false;
+    for (const child of children) {
+      nodes.push({ value: child, depth: depth + 1, refused: childRefused });
+    }
+  }
+  return nodes;
+}
+
+/** True when a scope claims the order exists: `success: true`, or an order id that no
+ *  `success: false` refuses (a refusal often echoes the id it refused). */
+function claimsOrderPlaced(scope: Record<string, unknown>, refused: boolean): boolean {
+  if (scope.success === true) return true;
+  return !refused && scope.success !== false && hasPlacementId(scope);
 }
 
 // Placement evidence in a body that is not valid JSON (for example a truncated response). The id
 // value needs no closing quote, so a body cut off inside `"orderID":"0xabc` still counts, and a
-// numeric id such as `"orderID":123` counts too (Codex r4 P1).
+// numeric id such as `"orderID":123` counts too (Codex r4 P1). Spaces before the value never hide
+// it, and a body cut off before the value counts because the value is unknown (Codex R2 on 1245).
 const RAW_PLACEMENT_EVIDENCE_RE =
-  /"success"\s*:\s*true\b|"(?:orderID|orderId|order_id|orderHash|order_hash|id)"\s*:\s*(?:"[^"\s,}]+|\d+)/;
+  /"success"\s*:\s*"?\s*(?:t|1|$)|"(?:orderID|orderId|order_id|orderHash|order_hash|id)"\s*:\s*(?:"\s*(?:[^"\s]|$)|-?\d|$)/;
 
-// Codex r1 P1 #3: an approval refusal can still carry proof the order was placed or traded
-// (`success: false` next to `status: "matched"`, an echoed id, tx hashes or a filled amount). The
-// approval path must not trust `success: false` to excuse that proof: a retryable "approve, then
-// retry the SELL" prompt could sell twice. Mirrors execution's showsPolymarketPlacementOrFill.
+// Codex r1 P1 #3: a refusal can still carry proof the order was placed or traded (`success: false`
+// next to `status: "matched"`, an echoed id, tx hashes or a filled amount). That proof always wins
+// over `success: false`: a caller told "approve, then retry the SELL" could sell twice.
+// "unmatched" is absent because an ordinary refusal of an order that found no match reports it.
 const PLACED_STATUSES = new Set([
-  'matched',
-  'live',
-  'placed',
-  'filled',
-  'partially_filled',
-  'delayed',
-  'unmatched',
-  'mined',
-  'confirmed',
-  'open',
+  ...['matched', 'live', 'placed', 'filled', 'partially_filled', 'delayed', 'mined', 'confirmed'],
+  ...['open', 'executed', 'accepted', 'submitted', 'pending', 'resting', 'settled', 'success'],
 ]);
+// The strict guard trusts only these statuses; any other one may mean a placed order.
+const REFUSED_STATUSES = new Set(['', 'rejected', 'failed', 'error', 'invalid']);
+const STATUS_FIELDS = [
+  'status',
+  'state',
+  'orderStatus',
+  'order_status',
+  'orderState',
+  'order_state',
+  'executionStatus',
+  'execution_status',
+  'fillStatus',
+  'fill_status',
+];
+// Fields that hold the venue's own wording. Ids and statuses have their own checks.
+const MESSAGE_FIELDS = [
+  ...['message', 'msg', 'errorMsg', 'error_msg', 'errorMessage', 'error_message'],
+  ...['reason', 'description'],
+];
+// Words, ids and hashes in free text that may report a placed, resting or traded order. A negated
+// word ("not filled") counts too, because the order may still rest. The quoted JSON key "success"
+// is excluded, and so is the all-"f" value, which is uint256.max and not a hash.
+const PLACED_TEXT_RE =
+  /\b(?:\w*matched|\w*filled|fills?|\w*executed|execution|placed|live|open(?:ed)?|resting|delayed|pending|accepted|submitted|traded|settled|mined|confirmed|posted|booked|queued|created|added to|active order|order ?book|on the book|(?<!")success(?:ful(?:ly)?)?|(?:order|trade|fill|tx|transactions?) ?(?:ids?|hash(?:es)?)|(?:taking|making) ?amount)\b|\b0x(?!f{64}\b)[0-9a-f]{64}\b/;
 const TX_HASH_FIELDS = [
   'transactionsHashes',
   'transactionHashes',
@@ -877,7 +1109,43 @@ const FILL_AMOUNT_FIELDS = [
 ];
 // The same evidence in a body that is not valid JSON. A value cut off mid-string still counts.
 const RAW_FILL_EVIDENCE_RE =
-  /"status"\s*:\s*"\s*(?:matched|live|placed|filled|partially[ _-]?filled|delayed|unmatched|mined|confirmed|open)\b|"(?:transactions?_?hash(?:es)?|transactionsHashes)"\s*:\s*(?:\[\s*)?"[^"\s]|"(?:taking_?amount|making_?amount|size_?matched)"\s*:\s*"?\s*[+-]?[0.]*[1-9]/i;
+  /"status"\s*:\s*"\s*(?:matched|live|placed|filled|partially[ _-]?filled|delayed|unmatched|mined|confirmed|open)\b|"(?:transactions?_?hash(?:es)?|transactionsHashes)"\s*:\s*(?:\[\s*)?"\s*[^"\s]|"(?:taking_?amount|making_?amount|size_?matched)"\s*:\s*"?\s*[+-]?[0.]*[1-9]/i;
+
+// Every status key in raw text, quoted or not: `"status":`, `\"orderStatus\":`, `status: `. A
+// quoted key cut off before its colon counts too.
+const RAW_STATUS_KEY_RE = /(?:status|state)(?:\s*(["'\\]*)\s*[:=]\s*|["'\\]+\s*$)/gi;
+const RAW_PLAIN_REFUSED_STATUS_RE =
+  /^(?:null|rejected|failed|error|invalid|4\d\d)\.?(?=["'\\,;}\]\s]|$)/i;
+
+/** The full value of a quoted string at the start of `text`, or null when it is not a string or
+ *  has no closing quote. An escaped opening quote (JSON inside JSON) closes on the same mark. */
+function readRawString(text: string): string | null {
+  const open = /^\\*["']/.exec(text)?.[0];
+  if (!open) return null;
+  if (open.length > 1) {
+    const end = text.indexOf(open, open.length);
+    return end < 0 ? null : text.slice(open.length, end);
+  }
+  for (let i = 1; i < text.length; i += 1) {
+    if (text[i] === '\\') i += 1;
+    else if (text[i] === open) return text.slice(1, i);
+  }
+  return null;
+}
+
+/** True when raw text holds a status that is not a complete, known refusal. A value that is cut
+ *  off, blank, unknown or not a string leaves the order state unknown, so it counts (Codex R2 on
+ *  1245). Unquoted keys (`status: rejected`) are prose, so they are read only when `prose` is set. */
+function hasUnrefusedRawStatus(text: string, prose: boolean): boolean {
+  return [...text.matchAll(RAW_STATUS_KEY_RE)].some((match) => {
+    const rest = text.slice(match.index + match[0].length);
+    const quotedKey = match[1] !== '';
+    if (!quotedKey && !prose) return false;
+    if (!quotedKey && !/^\\*["']/.test(rest)) return !RAW_PLAIN_REFUSED_STATUS_RE.test(rest);
+    const status = readRawString(rest)?.trim().toLowerCase();
+    return !status || !REFUSED_STATUSES.has(status);
+  });
+}
 
 function hasTxHash(value: unknown): boolean {
   const items = Array.isArray(value) ? value : [value];
@@ -890,36 +1158,66 @@ function nonZeroAmount(value: unknown): boolean {
   return typeof value === 'string' && value.trim() !== '' && !/^[+-]?0*\.?0*$/.test(value.trim());
 }
 
-function scopeShowsPlacementOrFill(scope: Record<string, unknown>): boolean {
-  const status =
-    typeof scope.status === 'string' ? scope.status.trim().toLowerCase().replace(/[ -]/g, '_') : '';
-  return (
-    hasPlacementId(scope) ||
-    PLACED_STATUSES.has(status) ||
+/** Placement or fill evidence in free text or an unreadable body. A proxy's HTML page is checked
+ *  for wording only when strict, and an unrecognized status counts only when strict. */
+function textShowsPlacement(value: unknown, strict: boolean): boolean {
+  if (typeof value !== 'string') return false;
+  if (RAW_PLACEMENT_EVIDENCE_RE.test(value) || RAW_FILL_EVIDENCE_RE.test(value)) return true;
+  if (strict && hasUnrefusedRawStatus(value, true)) return true;
+  if (!strict && value.trimStart().startsWith('<')) return false;
+  return PLACED_TEXT_RE.test(value.toLowerCase().replace(/[-_]/g, ' '));
+}
+
+/** No status, a known refusal, or an echoed HTTP 4xx code. */
+function isRefusedStatus(value: unknown): boolean {
+  if (typeof value === 'number') return value >= 400 && value < 500;
+  if (typeof value !== 'string') return value === null || value === undefined;
+  return REFUSED_STATUSES.has(value.trim().toLowerCase());
+}
+
+function scopeShowsPlacementOrFill(scope: Record<string, unknown>, strict: boolean): boolean {
+  if (
     TX_HASH_FIELDS.some((field) => hasTxHash(scope[field])) ||
     FILL_AMOUNT_FIELDS.some((field) => nonZeroAmount(scope[field]))
+  ) {
+    return true;
+  }
+  const statuses = STATUS_FIELDS.map((field) => scope[field]);
+  if (strict) {
+    return (
+      hasPlacementId(scope) ||
+      !statuses.every(isRefusedStatus) ||
+      Object.values(scope).some((value) => textShowsPlacement(value, true))
+    );
+  }
+  return (
+    MESSAGE_FIELDS.some((field) => textShowsPlacement(scope[field], false)) ||
+    statuses.some(
+      (status) =>
+        typeof status === 'string' &&
+        PLACED_STATUSES.has(status.trim().toLowerCase().replace(/[ -]/g, '_')),
+    )
   );
 }
 
-/** Strict guard for the approval path: true when the body claims a placed order, or when any
- *  envelope level (even one marked `success: false`) carries an order id, a placed or filled
- *  status, transaction hashes or a non-zero filled amount. Empty and zero values never count. */
-function showsPlacementOrFill(body: unknown): boolean {
-  if (typeof body === 'string') {
-    return RAW_PLACEMENT_EVIDENCE_RE.test(body) || RAW_FILL_EVIDENCE_RE.test(body);
+/** True when an order-submit answer claims a placed order, or when any envelope or array level
+ *  (even one marked `success: false`) carries a placed status, transaction hashes, a non-zero
+ *  filled amount or placement wording. `strict` is for answers that invite another POST (an
+ *  approval prompt, HTTP 425): there an echoed order id or an unrecognized status also counts.
+ *  A body too deep or too large to read in full counts too, and so does an unreadable JSON body
+ *  whose status is not a known refusal. */
+function showsPlacementOrFill(body: unknown, strict: boolean): boolean {
+  // A string body is unparsed text. A proxy's HTML page may embed unrelated JSON, so it is skipped.
+  if (typeof body === 'string' && !body.trimStart().startsWith('<')) {
+    if (hasUnrefusedRawStatus(body, false)) return true;
   }
-  if (claimsOrderPlaced(body)) return true;
-  const walk = (scope: Record<string, unknown> | null, depth: number): boolean => {
-    if (!scope) return false;
-    if (scopeShowsPlacementOrFill(scope)) return true;
-    if (depth >= PLACEMENT_MAX_DEPTH) return false;
-    return PLACEMENT_NESTED_FIELDS.some((field) => {
-      const value = scope[field];
-      const items = Array.isArray(value) ? value : [value];
-      return items.some((item) => walk(asRecord(item), depth + 1));
-    });
-  };
-  return walk(asRecord(body), 0);
+  const nodes = placementNodes(body);
+  if (!nodes) return true;
+  return nodes.some(({ value, refused }) => {
+    const scope = asRecord(value);
+    if (!scope) return textShowsPlacement(value, strict);
+    return claimsOrderPlaced(scope, refused) || scopeShowsPlacementOrFill(scope, strict);
+  });
 }
 
 const HTTP_TOO_EARLY = 425;
@@ -938,7 +1236,7 @@ function tooEarlyError(placed: boolean): NetworkError {
   });
 }
 
-// A 4xx order-submit answer that ALSO shows placement evidence. The order may be live, so
+// An order-submit error answer that ALSO shows placement evidence. The order may be live, so
 // outcomeUnknown() turns it into a reconciliation-required error with the client order id.
 const placementEvidenceErrors = new WeakSet<NetworkError>();
 
@@ -2183,20 +2481,12 @@ export class PolymarketAccountClient {
     }
     const response = asRecord(raw);
     if (response?.success === false) {
-      // Same guard as the 4xx path: a refusal that also claims a placed order is contradictory,
-      // so it never prompts and the caller must reconcile first (Codex r4 P1).
-      if (claimsOrderPlaced(response)) {
-        throw outcomeUnknown(
-          invalidVenueResponse('Polymarket order rejection also claimed a placed order'),
-          built.executionId,
-          sentClientOrderId,
-        );
-      }
       const approvalError = orderApprovalError(409, response, submitContext);
-      // Codex r1 P1 #3: an approval refusal with placement or fill evidence may have traded.
-      if (approvalError && showsPlacementOrFill(response)) {
+      // Same guard as the 4xx path: a refusal that also shows a placed or filled order is
+      // contradictory, so it never prompts and the caller must reconcile first (Codex r4 P1).
+      if (showsPlacementOrFill(response, approvalError !== null)) {
         throw outcomeUnknown(
-          invalidVenueResponse('Polymarket approval rejection also showed placement or fill'),
+          invalidVenueResponse('Polymarket order rejection also showed placement or fill'),
           built.executionId,
           sentClientOrderId,
         );
@@ -2651,49 +2941,35 @@ export class PolymarketAccountClient {
       rawText = await response.text();
       raw = rawText ? JSON.parse(rawText) : null;
     } catch {
-      // A non-JSON 425 (for example plain text `Too Early`) keeps its maintenance classification
-      // unless the text shows placement or fill evidence, which stays an unknown outcome below.
-      if (response.status === HTTP_TOO_EARLY && !(orderSubmit && showsPlacementOrFill(rawText))) {
-        throw tooEarlyError(false);
-      }
-      // An unreadable order-submit body that still shows placement evidence is contradictory: it
-      // never prompts for approval and stays an unknown outcome, so the caller reconciles first.
-      const claimsPlaced = orderSubmit !== undefined && RAW_PLACEMENT_EVIDENCE_RE.test(rawText);
-      const textError =
-        approvalCheck && !claimsPlaced
-          ? orderApprovalError(response.status, rawText, approvalCheck)
-          : null;
-      // Codex r1 P1 #3: approval text beside placement or fill evidence stays an unknown outcome.
-      // A truncated 425 body with fill evidence has no approval text to classify, but it may still
-      // have matched, so it also stays an unknown outcome instead of a definitive refusal.
-      const contradicts =
-        (textError !== null || response.status === HTTP_TOO_EARLY) &&
+      const textError = approvalCheck
+        ? orderApprovalError(response.status, rawText, approvalCheck)
+        : null;
+      // An unreadable order-submit body that shows placement or fill evidence is contradictory: it
+      // never prompts for approval, is never retryable and stays an unknown outcome to reconcile.
+      const claimsPlaced =
         orderSubmit !== undefined &&
-        showsPlacementOrFill(rawText);
-      if (textError && !contradicts) throw textError;
+        showsPlacementOrFill(rawText, textError !== null || response.status === HTTP_TOO_EARLY);
+      // A non-JSON 425 (for example plain text `Too Early`) keeps its maintenance classification.
+      if (response.status === HTTP_TOO_EARLY && !claimsPlaced) throw tooEarlyError(false);
+      if (textError && !claimsPlaced) throw textError;
       const error = invalidVenueResponse('Polymarket CLOB returned unreadable JSON');
-      if (response.status >= 400 && response.status < 500 && !claimsPlaced && !contradicts) {
+      if (response.status >= 400 && response.status < 500 && !claimsPlaced) {
         definitiveOutcomeErrors.add(error);
       }
       throw error;
     }
     if (response.ok) return raw;
 
-    // A body that also claims the order was placed (success true, or an order id without
-    // success false) is contradictory: it never asks for approval, and the HTTP error is marked
-    // so the order submit reports an unknown outcome that the caller must reconcile.
-    let claimsPlaced = orderSubmit !== undefined && claimsOrderPlaced(raw);
-    // A 425 with placement or fill evidence may have matched: never retryable, reconcile first.
-    if (response.status === HTTP_TOO_EARLY && orderSubmit && showsPlacementOrFill(raw)) {
-      claimsPlaced = true;
-    }
-    if (approvalCheck && !claimsPlaced) {
-      const approvalError = orderApprovalError(response.status, raw, approvalCheck);
-      // Codex r1 P1 #3: an approval refusal with placement or fill evidence (even beside
-      // `success: false`) may have traded, so it stays an unknown outcome to reconcile.
-      if (approvalError && showsPlacementOrFill(raw)) claimsPlaced = true;
-      else if (approvalError) throw approvalError;
-    }
+    const approvalError = approvalCheck
+      ? orderApprovalError(response.status, raw, approvalCheck)
+      : null;
+    // A refusal that also shows a placed or filled order is contradictory: it never asks for
+    // approval, and the HTTP error is marked so the order submit reports an unknown outcome that
+    // the caller must reconcile (Codex r1 P1 #3).
+    const claimsPlaced =
+      orderSubmit !== undefined &&
+      showsPlacementOrFill(raw, approvalError !== null || response.status === HTTP_TOO_EARLY);
+    if (approvalError && !claimsPlaced) throw approvalError;
 
     const error = new NetworkError({
       status: response.status,
@@ -2703,11 +2979,11 @@ export class PolymarketAccountClient {
           ? POLYMARKET_TOO_EARLY_MESSAGE
           : `Polymarket CLOB request failed with HTTP ${response.status}`,
       // 425 is a pre-match refusal (engine restarting or close-only): retrying after the window is
-      // safe. Nothing in the SDK retries it automatically, and it is never an unknown outcome.
+      // safe. Nothing in the SDK retries it automatically. No status is retryable once the answer
+      // shows placement evidence, because a second POST could execute the order twice.
       retryable:
-        response.status === 429 ||
-        (response.status === HTTP_TOO_EARLY && !claimsPlaced) ||
-        response.status >= 500,
+        !claimsPlaced &&
+        (response.status === 429 || response.status === HTTP_TOO_EARLY || response.status >= 500),
       exchange: 'polymarket',
     });
     if (claimsPlaced) placementEvidenceErrors.add(error);
@@ -2827,5 +3103,287 @@ export class PolymarketAccountClient {
       throw invalidVenueResponse('Polymarket value response omitted a valid data.value');
     }
     return value;
+  }
+}
+
+// --- Wave 2 Direct zero-hop adapter ---
+
+const types = { Order: [...POLYMARKET_TYPED_DATA_SIGN_TYPES.Order] };
+
+export interface PolymarketDirectAdapterOptions {
+  origin?: string;
+  address: string;
+  privateKeyHex: string;
+  apiKey: string;
+  apiSecret: string;
+  apiPassphrase: string;
+  signatureType?: 0 | 1 | 2;
+  funder?: string;
+  chainId?: number;
+  /** Instances are borrowed. Constructors create owned signers. False forces JS. */
+  nativeSigner?: DirectPolymarketSigner | DirectNativeAddon['PolymarketSigner'] | false;
+}
+
+class OffStepSizeError extends Error {}
+
+function amounts(order: Readonly<DirectOrder>, spec: MarketExecutionSpec, salt: number) {
+  const price = directPriceUnits(order, spec, 'polymarket', salt);
+  directCheck([1000n, 100n, 50n, 25n, 10n, 1n].includes(parseUnits(spec.tickSize, 4)));
+  // V2 assesses fees separately. The signed legs are gross, both at six decimals.
+  directCheck(
+    Number.isInteger(spec.feeRateBps) && spec.feeRateBps >= 0 && spec.feeRateBps <= 10000,
+  );
+  directCheck(order.size <= Math.floor(Number.MAX_SAFE_INTEGER / 1e6));
+  const { units, scale } = directToScaledDecimal(order.size);
+  const divisor = 10n ** BigInt(scale);
+  if ((units * 100n) % divisor !== 0n)
+    throw new OffStepSizeError('Polymarket order size must be a multiple of 0.01');
+  const hundredths = (units * 100n) / divisor;
+  directCheck(hundredths > 0n);
+  const shares = String(hundredths * 10000n);
+  const cash = String(price * hundredths);
+  return order.side === 'buy'
+    ? { makerAmount: cash, takerAmount: shares, side: 0 }
+    : { makerAmount: shares, takerAmount: cash, side: 1 };
+}
+
+// exec-core ABI 1 uses little-endian integers and raw address bytes. The final
+// 64 zero bytes are the default metadata and builder.
+function packed(
+  order: ReturnType<typeof amounts> & {
+    salt: number;
+    timestamp: string;
+    signatureType: number;
+    maker: string;
+    signer: string;
+    tokenId: string;
+  },
+  negRisk: boolean,
+) {
+  const buf = Buffer.alloc(192);
+  buf.set([1, 0, 0, order.side, order.signatureType, Number(negRisk)]);
+  buf.writeBigUInt64LE(BigInt(order.salt), 8);
+  buf.writeBigUInt64LE(BigInt(order.timestamp), 16);
+  buf.write(order.maker.slice(2), 24, 'hex');
+  buf.write(order.signer.slice(2), 44, 'hex');
+  buf.set(Buffer.from(BigInt(order.tokenId).toString(16).padStart(64, '0'), 'hex').reverse(), 64);
+  buf.writeBigUInt64LE(BigInt(order.makerAmount), 96);
+  buf.writeBigUInt64LE(BigInt(order.takerAmount), 112);
+  return buf;
+}
+
+export class PolymarketDirectAdapter implements VenueDirectAdapter {
+  readonly venue = 'polymarket';
+  readonly origin: string;
+  readonly #address: string;
+  readonly #maker: string;
+  readonly #chainId: number;
+  readonly #signatureType: number;
+  #apiKey: string;
+  #passphrase: string;
+  #key = Buffer.alloc(32);
+  #secret = Buffer.alloc(0);
+  #native?: DirectPolymarketSigner;
+  #owned = false;
+  #closed = false;
+
+  constructor(options: PolymarketDirectAdapterOptions) {
+    try {
+      const {
+        address,
+        privateKeyHex,
+        apiKey,
+        apiSecret,
+        apiPassphrase,
+        signatureType = 0,
+        funder = address,
+        chainId = 137,
+        nativeSigner,
+      } = options;
+      this.origin = options.origin ?? 'https://clob.polymarket.com';
+      directCheck(directValidId(privateKeyHex) && /^(?:0x)?[\da-fA-F]{64}$/.test(privateKeyHex));
+      this.#key.write(privateKeyHex.slice(-64), 'hex');
+      this.#address = directGetAddress(address);
+      this.#maker = directGetAddress(funder);
+      directCheck(directComputeAddress(new DirectSigningKey(this.#key)) === this.#address);
+      directCheck(
+        [0, 1, 2].includes(signatureType) &&
+          (signatureType === 0) === (this.#address === this.#maker),
+      );
+      directCheck(Number.isSafeInteger(chainId) && chainId > 0);
+      this.#chainId = chainId;
+      this.#signatureType = signatureType;
+      directCheck(
+        directValidId(apiKey) &&
+          directValidId(apiPassphrase) &&
+          directValidId(apiSecret) &&
+          /^[\w+/-]+={0,2}$/.test(apiSecret),
+      );
+      this.#apiKey = apiKey;
+      this.#passphrase = apiPassphrase;
+      this.#secret = Buffer.alloc(Buffer.byteLength(apiSecret, 'base64'));
+      directCheck(
+        this.#secret.write(apiSecret, 'base64') === this.#secret.length && this.#secret.length > 0,
+      );
+      if (chainId === 137 && nativeSigner !== false) {
+        const signer = nativeSigner ?? directNativeAddon()?.PolymarketSigner;
+        this.#owned = typeof signer === 'function';
+        this.#native = typeof signer === 'function' ? new signer(this.#key) : signer;
+        if (this.#native) this.#key.fill(0);
+      }
+    } catch {
+      this.close();
+      throw Error('Invalid Polymarket credentials');
+    }
+  }
+
+  #request(method: 'POST' | 'DELETE', body: string, now: number) {
+    const timestamp = String(Math.floor(now / 1000));
+    const signature = directCreateHmac('sha256', this.#secret)
+      .update(timestamp + method + '/order' + body)
+      .digest('base64')
+      .replaceAll('+', '-')
+      .replaceAll('/', '_');
+    const headers = {
+      'Content-Type': 'application/json',
+      POLY_ADDRESS: this.#address,
+      POLY_SIGNATURE: signature,
+      POLY_TIMESTAMP: timestamp,
+      POLY_API_KEY: this.#apiKey,
+      POLY_PASSPHRASE: this.#passphrase,
+    };
+    return { method, path: '/order', headers, body };
+  }
+
+  signOrder(order: Readonly<DirectOrder>, spec: MarketExecutionSpec, salt: number) {
+    if (this.#closed) throw Error('Polymarket adapter closed');
+    try {
+      const legs = amounts(order, spec, salt);
+      directCheck(typeof spec.negRisk === 'boolean');
+      const verifyingContract = spec.negRisk
+        ? POLYMARKET_NEG_RISK_CTF_EXCHANGE
+        : POLYMARKET_CTF_EXCHANGE;
+      directCheck(
+        spec.exchangeContract === null ||
+          directGetAddress(spec.exchangeContract) === verifyingContract,
+      );
+      const tokenId = spec.extra?.tokenId ?? order.outcomeId;
+      directCheck(
+        directValidId(tokenId) &&
+          /^(0|[1-9]\d{0,77})$/.test(tokenId) &&
+          BigInt(tokenId) < 1n << 256n,
+      );
+      const now = Date.now();
+      const message = {
+        salt,
+        maker: this.#maker,
+        signer: this.#address,
+        tokenId,
+        ...legs,
+        signatureType: this.#signatureType,
+        timestamp: String(now),
+        metadata: DirectZeroHash,
+        builder: DirectZeroHash,
+      };
+      const domain = {
+        name: POLYMARKET_DOMAIN_NAME,
+        version: POLYMARKET_DOMAIN_VERSION,
+        chainId: this.#chainId,
+        verifyingContract,
+      };
+      const digest = TypedDataEncoder.hash(domain, types, message);
+      let signature: string;
+      if (this.#native) {
+        const out = Buffer.alloc(97);
+        directCheck(this.#native.signOrder(packed(message, spec.negRisk), out) === 0);
+        signature = hexlify(out.subarray(32));
+        directCheck(
+          hexlify(out.subarray(0, 32)) === digest &&
+            recoverAddress(digest, signature) === this.#address,
+        );
+      } else {
+        signature = new DirectSigningKey(this.#key).sign(digest).serialized;
+      }
+      const body = JSON.stringify({
+        deferExec: false,
+        postOnly: false,
+        order: { ...message, side: legs.side === 0 ? 'BUY' : 'SELL', expiration: '0', signature },
+        owner: this.#apiKey,
+        orderType: 'GTC',
+      });
+      return this.#request('POST', body, now);
+    } catch (error) {
+      if (error instanceof OffStepSizeError) throw error;
+      throw Error('Polymarket order signing failed');
+    }
+  }
+
+  signCancel(venueOrderId: string) {
+    if (this.#closed) throw Error('Polymarket adapter closed');
+    directCheck(directValidId(venueOrderId));
+    return this.#request('DELETE', JSON.stringify({ orderID: venueOrderId }), Date.now());
+  }
+
+  parseOrder(response: VenueResponse): OrderResult {
+    const {
+      success,
+      orderID,
+      status: rawStatus,
+      takingAmount,
+      makingAmount,
+      transactionsHashes,
+    } = directReceipt(response);
+    directCheck(rawStatus == null || typeof rawStatus === 'string');
+    const status = rawStatus?.toLowerCase() ?? '';
+    const hashes = transactionsHashes ?? [];
+    directCheck(Array.isArray(hashes) && hashes.every(directValidId));
+    const taken = directQuantity(takingAmount === '' ? 0 : (takingAmount ?? 0));
+    const made = directQuantity(makingAmount === '' ? 0 : (makingAmount ?? 0));
+    if (success === false || success === undefined) {
+      directCheck(
+        (success === false && !status) || ['rejected', 'failed', 'invalid'].includes(status),
+      );
+      directCheck((orderID == null || orderID === '') && !taken && !made && !hashes.length);
+      return { accepted: false };
+    }
+    directCheck(
+      success === true &&
+        directValidId(orderID) &&
+        ['live', 'matched', 'delayed', 'unmatched'].includes(status),
+    );
+    const accepted = { accepted: true, venueOrderId: orderID };
+    if (!taken && !made) return accepted;
+    directCheck(taken && made);
+    // An acknowledgement reports totals, not one fill per transaction. The
+    // shares leg can equal the cash leg after rounding a tiny fill.
+    const size = Math.max(taken, made);
+    const price = Math.min(taken, made) / size;
+    directCheck(price > 0 && price <= 1);
+    const fillId = hashes[0] ?? orderID;
+    return { ...accepted, fills: [{ fillId, price, size }] };
+  }
+
+  parseCancel(response: VenueResponse) {
+    try {
+      const { canceled } = directReceipt(response);
+      return Array.isArray(canceled) && canceled.length === 1 && directValidId(canceled[0]);
+    } catch {
+      return false;
+    }
+  }
+
+  close() {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#key.fill(0);
+    this.#secret.fill(0);
+    this.#apiKey = this.#passphrase = '';
+    const signer = this.#native;
+    this.#native = undefined;
+    try {
+      if (this.#owned) signer?.close();
+    } catch {
+      throw Error('Polymarket signer close failed');
+    }
   }
 }

@@ -2,8 +2,8 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "com.predictefy/prediction-markets",
   "title": "Predictefy",
-  "description": "Prediction market data from 15+ venues, including Polymarket and Kalshi: prices, books and trades.",
-  "version": "1.0.0-beta.20",
+  "description": "Prediction market data and order execution across 16+ venues, including Polymarket and Kalshi.",
+  "version": "1.0.0-beta.21",
   "repository": {
     "url": "https://github.com/Predictefy/predictefy-sdk",
     "source": "github",
@@ -15,7 +15,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@predictefy/mcp",
-      "version": "1.0.0-beta.20",
+      "version": "1.0.0-beta.21",
       "transport": {
         "type": "stdio"
       },
@@ -23,6 +23,21 @@
         {
           "name": "PREDICTEFY_API_KEY",
           "description": "Predictefy API key for authenticated prediction market data reads.",
+          "isRequired": true,
+          "isSecret": true,
+          "format": "string"
+        }
+      ]
+    }
+  ],
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://mcp.predictefy.com/mcp",
+      "headers": [
+        {
+          "name": "Authorization",
+          "description": "Bearer token using your Predictefy API key (format: Bearer <PREDICTEFY_API_KEY>).",
           "isRequired": true,
           "isSecret": true,
           "format": "string"

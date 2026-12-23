@@ -359,6 +359,196 @@ describe('kalshi batch create', () => {
     });
   });
 
+  it('marks 1-order batch entry error order_in_progress as unknown without an order id', async () => {
+    const { accounts } = path(
+      jsonResponse(
+        {
+          orders: [
+            {
+              client_order_id: 'client-a',
+              error: { code: 'order_in_progress', message: 'original request still pending' },
+            },
+          ],
+        },
+        { status: 201 },
+      ),
+      jsonResponse(
+        {
+          orders: [
+            {
+              client_order_id: 'client-b',
+              error: { code: ' ORDER_IN_PROGRESS ' },
+            },
+          ],
+        },
+        { status: 201 },
+      ),
+    );
+
+    const first = await accounts.kalshi.batchCreateOrders([
+      limitOrder({ clientOrderId: 'client-a' }),
+    ]);
+    expect(first.results[0]).toEqual({
+      index: 0,
+      clientOrderId: 'client-a',
+      correlation: 'echoed',
+      status: 'unknown',
+      error: { code: 'order_in_progress', message: 'original request still pending' },
+    });
+
+    const second = await accounts.kalshi.batchCreateOrders([
+      limitOrder({ clientOrderId: 'client-b' }),
+    ]);
+    expect(second.results[0]).toEqual({
+      index: 0,
+      clientOrderId: 'client-b',
+      correlation: 'echoed',
+      status: 'unknown',
+      error: {
+        code: ' ORDER_IN_PROGRESS ',
+        message: 'Kalshi reported order_in_progress; original client_order_id is still pending',
+      },
+    });
+  });
+
+  it('marks string-valued batch entry error order_in_progress as unknown', async () => {
+    const { accounts } = path(
+      jsonResponse(
+        {
+          orders: [
+            {
+              client_order_id: 'client-a',
+              error: 'order_in_progress',
+            },
+          ],
+        },
+        { status: 201 },
+      ),
+      jsonResponse(
+        {
+          orders: [
+            {
+              client_order_id: 'client-b',
+              error: ' ORDER_IN_PROGRESS ',
+            },
+          ],
+        },
+        { status: 201 },
+      ),
+      jsonResponse(
+        {
+          orders: [
+            {
+              client_order_id: 'client-c',
+              error: `failed for ${KEY_ID}`,
+            },
+          ],
+        },
+        { status: 201 },
+      ),
+    );
+
+    const first = await accounts.kalshi.batchCreateOrders([
+      limitOrder({ clientOrderId: 'client-a' }),
+    ]);
+    expect(first.results[0]).toEqual({
+      index: 0,
+      clientOrderId: 'client-a',
+      correlation: 'echoed',
+      status: 'unknown',
+      error: {
+        code: 'order_in_progress',
+        message: 'Kalshi reported order_in_progress; original client_order_id is still pending',
+      },
+    });
+
+    const second = await accounts.kalshi.batchCreateOrders([
+      limitOrder({ clientOrderId: 'client-b' }),
+    ]);
+    expect(second.results[0]).toEqual({
+      index: 0,
+      clientOrderId: 'client-b',
+      correlation: 'echoed',
+      status: 'unknown',
+      error: {
+        code: 'order_in_progress',
+        message: 'Kalshi reported order_in_progress; original client_order_id is still pending',
+      },
+    });
+
+    const third = await accounts.kalshi.batchCreateOrders([
+      limitOrder({ clientOrderId: 'client-c' }),
+    ]);
+    expect(third.results[0]).toEqual({
+      index: 0,
+      clientOrderId: 'client-c',
+      correlation: 'echoed',
+      status: 'rejected',
+      error: {
+        code: 'VENUE_BATCH_ITEM_ERROR',
+        message: 'failed for [redacted]',
+      },
+    });
+  });
+
+  it('preserves HTTP 409 order_in_progress with retryable false on single createOrder', async () => {
+    const { accounts } = path(
+      jsonResponse(
+        {
+          error: {
+            code: 'order_in_progress',
+            message: `pending for ${KEY_ID}`,
+            retryable: true,
+          },
+        },
+        { status: 409 },
+      ),
+      jsonResponse(
+        { code: 'order_in_progress', message: 'flat conflict pending' },
+        { status: 409 },
+      ),
+      jsonResponse({ error: 'order_in_progress' }, { status: 409 }),
+      jsonResponse(
+        { error: ' ORDER_IN_PROGRESS ', message: `still pending ${KEY_ID}` },
+        { status: 409 },
+      ),
+    );
+
+    await expect(
+      accounts.kalshi.createOrder(limitOrder({ clientOrderId: 'client-a' })),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: 'order_in_progress',
+      retryable: false,
+      exchange: 'kalshi',
+      message: 'pending for [redacted]',
+    });
+
+    await expect(accounts.kalshi.createOrder(limitOrder())).rejects.toMatchObject({
+      status: 409,
+      code: 'order_in_progress',
+      retryable: false,
+      exchange: 'kalshi',
+      message: 'flat conflict pending',
+    });
+
+    await expect(accounts.kalshi.createOrder(limitOrder())).rejects.toMatchObject({
+      status: 409,
+      code: 'order_in_progress',
+      retryable: false,
+      exchange: 'kalshi',
+      message: 'Kalshi reported order_in_progress; original client_order_id is still pending',
+    });
+
+    await expect(accounts.kalshi.createOrder(limitOrder())).rejects.toMatchObject({
+      status: 409,
+      code: 'order_in_progress',
+      retryable: false,
+      exchange: 'kalshi',
+      message: 'still pending [redacted]',
+    });
+  });
+
   it('hands back unmatched venue entries with the caller credentials redacted', async () => {
     const key = userKey();
     const stray = {

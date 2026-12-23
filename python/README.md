@@ -21,8 +21,8 @@ the separate execution service (`client.exec`, see below), and only where the de
 armed them; `client.exec.list_venues()` is the honest answer for any given deployment.
 
 Thin by design: **three runtime dependencies** (`httpx` for REST, `websockets` for the async
-stream client, `orjson` for fast stream JSON parsing), Python 3.10+. REST calls are synchronous; streaming is `asyncio`. All venue
-logic lives server-side; this SDK is a typed wrapper over the hosted REST and stream APIs.
+stream client, `orjson` for fast stream JSON parsing), Python 3.10+. REST calls are synchronous and streaming uses `asyncio`.
+The hosted clients wrap the REST and stream APIs. The optional Direct adapters sign venue requests locally.
 
 ## Using an LLM or building an agent?
 
@@ -362,9 +362,9 @@ Execution lives on a **separate service**, and the reads API deliberately does n
 Opt in with `exec_base_url`; without it, `client.exec` raises `EXEC_BASE_URL_REQUIRED`. Every
 execution route needs an API key with the `trade` scope.
 
-> **This SDK never signs anything.** It never accepts, transports, or derives a private key,
-> mnemonic, or seed. `build_*` returns the venue-shaped **unsigned** artifact; you sign it with
-> your own wallet or tooling, and `submit_order` carries the resulting signature back. Where a
+> **The hosted execution client never signs orders.** It never accepts, transports, or derives a
+> private key, mnemonic, or seed. `build_*` returns the venue-shaped **unsigned** artifact.
+> You sign it with your wallet or tooling and `submit_order` carries the signature back. Where a
 > venue instead authenticates with your own venue API credentials, those are passed through for
 > that single request exactly as the route contract defines, and are never persisted.
 
@@ -414,7 +414,7 @@ per call unless you pass `idempotency_key=`. Refresh takes none — it only read
 `build_batch_cancel` builds ONE unsigned cancel for 1 to 20 of your own executions on one venue.
 Submit the returned `executionId`, then read `submittedArtifact["results"]` for each target, in
 request order. `caller_auth_request` returns the exact venue request (method, path, body and
-header names) that you authenticate with your own key. The SDK never receives that key, and a
+header names) that you authenticate with your own key. The hosted service never receives that key, and a
 venue without a caller-signed path raises `NotSupportedError`.
 
 `precheck_order` returns `{"ok": True, "result": preview}` when the builder accepts the market,
@@ -426,12 +426,51 @@ or `refresh_order_status`. `fetch_positions` discloses a fills-derived fallback 
 `result.meta["derivation"] == "fills"`, and `fetch_balance` raises `NotSupportedError` while no
 venue exposes a native balance reader.
 
+## Direct venue orders
+
+Direct adapters sign orders locally so your transport sends signed requests directly to each venue
+with no hosted execution hop. Pass an adapter as `adapter` to `DirectSession` (from
+`predictefy.direct`). Keep request headers and bodies out of logs.
+
+| Adapter                     | Venue           | Import path                    | Native signer (`predictefy_exec_core`)      | Fallback (`native_signer=False` or unavailable)                       | Key credentials                                                                                                                      |
+| --------------------------- | --------------- | ------------------------------ | ------------------------------------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `PolymarketDirectAdapter`   | `polymarket`    | `predictefy.direct`            | `PolymarketSigner` (Polygon `chain_id=137`) | Deterministic Python secp256k1 signing                                | `address`, `private_key_hex`, `api_key`, `api_secret`, `api_passphrase` (optional `funder`, `signature_type` 1 or 2)                 |
+| `KalshiDirectAdapter`       | `kalshi`        | `predictefy.direct`            | `KalshiSigner`                              | Optional `cryptography` (RSA-PSS)                                     | `api_key_id`, `private_key_pem` (optional `order_api="events"`, default `"legacy"`)                                                  |
+| `PolymarketUsDirectAdapter` | `polymarket_us` | `predictefy.direct`            | `PolymarketUsSigner`                        | Optional `cryptography` (Ed25519)                                     | `api_key_id`, `api_secret_key`                                                                                                       |
+| `GeminiDirectAdapter`       | `gemini`        | `predictefy.direct`            | `GeminiSigner`                              | Python stdlib HMAC-SHA384                                             | `api_key`, `api_secret` (optional `account`, `time_in_force`, `maker_or_cancel`)                                                     |
+| `SxbetDirectAdapter`        | `sxbet`         | `predictefy.direct`            | `SxbetSigner`                               | Deterministic Python secp256k1 (EIP-712)                              | `private_key_hex`, `api_key` (optional `address`, `chain_id`, `verifying_contract`, `base_token`, `time_in_force`, `expiry_seconds`) |
+| `HyperliquidDirectAdapter`  | `hyperliquid`   | `predictefy.direct`            | `HyperliquidSigner`                         | Deterministic Python secp256k1 (L1 action)                            | `private_key_hex` (optional `is_mainnet`, `address`, `vault_address`, `expires_after`, `time_in_force`, `reduce_only`)               |
+| `LimitlessDirectAdapter`    | `limitless`     | `predictefy.direct.ctf_venues` | `CtfOrderSigner`                            | Optional `eth_account`, else Python secp256k1 (EIP-712 + HMAC-SHA256) | `private_key_hex`, `verifying_contract`, `api_key`, `api_secret`                                                                     |
+| `OpinionDirectAdapter`      | `opinion`       | `predictefy.direct.ctf_venues` | `CtfOrderSigner`                            | Optional `eth_account`, else Python secp256k1 (EIP-712)               | `private_key_hex`, `verifying_contract`, `api_key` (optional `user_api_key` for cancel)                                              |
+| `PredictfunDirectAdapter`   | `predictfun`    | `predictefy.direct.ctf_venues` | `CtfOrderSigner`                            | Optional `eth_account`, else Python secp256k1 (EIP-712)               | `private_key_hex`, `api_key`, `auth_token` (optional `is_yield_bearing`)                                                             |
+
+All nine adapters discover the optional PyO3 native Rust signer package `predictefy-exec-core`
+(imported as `predictefy_exec_core`) after checking ABI compatibility. Pass `native_signer=False`
+to force the local fallback, or pass a prebuilt signer instance.
+
+- For `PolymarketDirectAdapter`, the default wallet signs for itself; for a proxy or Safe, supply
+  `funder` and the matching `signature_type` of 1 or 2.
+- For `KalshiDirectAdapter`, set `order_api="events"` for the event book (default `"legacy"` uses
+  the compatibility endpoint). Event fills need the original client order ID to price NO trades.
+- For `LimitlessDirectAdapter`, `OpinionDirectAdapter`, and `PredictfunDirectAdapter`, import from
+  `predictefy.direct.ctf_venues`. Limitless targets Base mainnet (`chainId` 8453); Opinion and
+  Predict.fun target BNB Chain (`chainId` 56). Predict.fun requires on-chain confirmation before
+  treating a cancel as final.
+- `KalshiDirectAdapter` and `PolymarketUsDirectAdapter` raise `RuntimeError` if neither
+  `predictefy_exec_core` nor the optional `cryptography` package is available.
+- Pure-Python secp256k1 fallbacks use variable-time integer arithmetic. Prefer the native Rust
+  signer for sensitive workloads.
+
+Call `adapter.close()` in a `finally` block after closing the session. This wipes owned key buffers
+and releases cached keys. If you pass a signer instance, you own it and must close it separately.
+The adapter cannot erase your original credential strings.
+
 ## Conditional orders (TP/SL)
 
 A conditional order attaches a **trigger rule** to an execution you have already built, so the
 order waits for a price instead of resting on a venue. Arming builds nothing, signs nothing and
 relays nothing — it records what should happen to a still-`built` execution later. Live since
-2026-09-11 for **Pro and above**; Free and Builder receive `403 PLAN_REQUIRED` naming Pro, and
+2026-09-11 for **Pro and above**; Free and Advanced receive `403 PLAN_REQUIRED` naming Pro, and
 the cap on orders armed at once is 25 (Pro), uncapped (Enterprise).
 
 ```python
@@ -515,7 +554,7 @@ trigger vocabulary, OCO groups, hosted arming, and the error table.
 `place_paper_order` and its eight siblings simulate a strategy against the **real** venue books
 Predictefy already streams: the same order parameters as live execution, no venue call, and no
 real funds involved. Live on every plan since 2026-09-11, and the only per-plan difference is how many
-paper orders may rest at once (Free 10, Builder 50, Pro 200, Enterprise uncapped). A
+paper orders may rest at once (Free 10, Advanced 50, Pro 200, Enterprise uncapped). A
 full allowance returns `409 PAPER_WORKING_ORDER_CAP` naming the cap and your plan. Every route
 needs an API key with the `trade` scope, which new keys do not carry by default.
 
@@ -657,8 +696,8 @@ growing `offset`. The window defaults to the last 24 hours and a span over 90 da
 
 ## PM Scanner: Neg-Risk, Logical, Opposing Bids & Futures Hedge
 
-Three live feeds and one calculator extend the six `/v1/pm-scanner/*` feeds. All four are
-read-only: the SDK places no order and signs nothing.
+Three live feeds and one calculator extend the six `/v1/pm-scanner/*` feeds. All four are read
+feeds. To place orders, use the trading methods.
 
 ```python
 baskets = client.fetch_pm_scanner_neg_risk(strategy="all_yes_complete_set", limit=100)
@@ -845,7 +884,7 @@ One `kind` per request — `tob`, `trades`, or `candles` (which also needs a `re
 the venue-native id, with `market_id` disambiguating a native id shared by several markets.
 Windows are capped at **31 days** and each page at **20,000 rows**, and every page is metered as
 one history read at 5 credits. The route is **Pro and above** since the 2026-10-13 plan change
-(Builder and above from 2026-09-11): a Free or Builder key gets `403 PLAN_REQUIRED`. A page that
+(Advanced and above from 2026-09-11): a Free or Advanced key gets `403 PLAN_REQUIRED`. A page that
 arrives without its closing cursor line was truncated in transport and raises `NetworkError`
 (`INVALID_RESPONSE`) rather than reporting a short window as a complete one.
 

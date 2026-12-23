@@ -2200,6 +2200,7 @@ export type ImageSource = 'venue' | 'series' | 'event' | 'league' | 'team' | 'si
 /** Explicit catalog evidence; absent is unknown, never inferred from an outcome ID. */
 export type PolymarketTokenProvenance =
   | { source: 'gamma-clobTokenIds'; tokenId: string }
+  | { source: 'gamma-positionIds'; tokenId: string }
   | { source: 'ordinal-fallback'; tokenId?: never };
 
 export interface MarketOutcome {

@@ -11,6 +11,7 @@ import json
 import httpx
 
 from helpers import fidelity_response, make_client
+from predictefy import ExecutableFundingStep
 
 
 def _record(response_factory):
@@ -75,6 +76,10 @@ def test_build_funding_steps_returns_ordered_unsigned_polymarket_transactions() 
     # The caller signs and broadcasts each transaction itself, in index order.
     assert [step["index"] for step in steps["steps"]] == [1, 2, 3]
     assert steps["steps"][0]["unsignedTransaction"]["chainId"] == 137
+    # Only the finite pUSD approval is flagged; the other steps omit the optional key.
+    assert [step.get("skipIfMaxApproved") for step in steps["steps"]] == [None, None, True]
+    assert "skipIfMaxApproved" in ExecutableFundingStep.__annotations__
+    assert "skipIfMaxApproved" in ExecutableFundingStep.__optional_keys__
 
 
 def test_build_funding_steps_reports_hyperliquid_readiness_without_steps() -> None:

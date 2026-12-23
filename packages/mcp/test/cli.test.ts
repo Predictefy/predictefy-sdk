@@ -88,7 +88,7 @@ describe('bin wiring', () => {
       bugs?: { url?: string; email?: string };
     };
     expect(manifest.description).toBe(
-      "Predictefy's MCP server for prediction market data: markets, order books and prices from 15+ venues, including Polymarket and Kalshi. Live trading is off by default.",
+      "Predictefy's MCP server for prediction markets: data and trading tools across 16+ venues, including Polymarket and Kalshi. Trading tools are opt-in.",
     );
     expect(manifest.mcpName).toBe('com.predictefy/prediction-markets');
     expect(manifest.keywords).toEqual([

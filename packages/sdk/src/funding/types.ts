@@ -102,6 +102,12 @@ export interface ExecutableFundingStep {
     | 'approve_pusd_to_neg_risk_adapter';
   kind: 'erc20_approve' | 'collateral_wrap';
   description: string;
+  /**
+   * Present (always true) only on finite Polymarket pUSD approvals. Before signing, read the
+   * on-chain allowance for this step's spender and skip the step when it is already uint256.max:
+   * approve() would replace the max approval that Polymarket NEX requires.
+   */
+  skipIfMaxApproved?: true;
   unsignedTransaction: UnsignedFundingTransaction;
 }
 
@@ -340,7 +346,11 @@ export interface BuildApprovalTxParams {
   venue: string;
   /** Human decimal token amount. Numbers are accepted only when safely representable. */
   amount: string | number;
-  /** Required for per-market and market-derived spender registries. */
+  /**
+   * Required for per-market and market-derived spender registries. Predict.fun also accepts it to
+   * select one of its verified exchanges; omit it there for the standard CTF exchange.
+   * Fixed-spender venues such as Polymarket accept only their own spender; omit it there.
+   */
   marketSpender?: string;
 }
 
@@ -350,6 +360,11 @@ export interface UnsignedApprovalTx {
   data: string;
   value: '0x0';
   chainId: number;
+  /**
+   * Show this to the user before signing. Set on finite Polymarket pUSD approvals only. It is
+   * non-enumerable, so JSON, spreads and wallet requests carry just the transaction fields.
+   */
+  readonly warning?: string;
 }
 
 /** Unsigned EVM transaction. The caller reviews and signs it locally. */

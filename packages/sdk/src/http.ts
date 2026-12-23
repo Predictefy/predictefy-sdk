@@ -292,6 +292,10 @@ export class HttpClient {
       body?: unknown;
       retryOn429?: boolean;
       retryOnTransportFailure?: boolean;
+      /** Idempotent batches can retry any 5xx unless the server explicitly opts out. */
+      defaultRetryable5xx?: boolean;
+      /** Preserve the HTTP status for routes with per-item failures inside a 2xx. */
+      onResponseStatus?: (status: number) => void;
       headers?: Record<string, string>;
       /** The route answers a bare JSON object with no `success` envelope (the PM scanner
        *  pages). The classifier judges a non-envelope object body: `ok` is returned as `data`,
@@ -358,7 +362,8 @@ export class HttpClient {
       }
       // Non-429 responses keep the UNBOUNDED read: a normal payload is legitimately large
       // (a full catalog page), and truncating one would lose data, not protect anyone.
-      return this.decode<T, TMeta>(res, opts.bareBody);
+      if (res.ok) opts.onResponseStatus?.(res.status);
+      return this.decode<T, TMeta>(res, opts.bareBody, opts.defaultRetryable5xx);
     }
   }
 
@@ -458,6 +463,7 @@ export class HttpClient {
   private async decode<T, TMeta = ResponseMeta>(
     res: Response,
     bareBody?: BareBodyClassifier,
+    defaultRetryable5xx = false,
   ): Promise<SuccessEnvelope<T, TMeta>> {
     let body: unknown;
     try {
@@ -465,7 +471,7 @@ export class HttpClient {
     } catch {
       body = undefined;
     }
-    return this.decodeBody<T, TMeta>(res, body, bareBody);
+    return this.decodeBody<T, TMeta>(res, body, bareBody, defaultRetryable5xx);
   }
 
   /** Everything after the body read — split out so the 429 retry path can map the envelope
@@ -474,6 +480,7 @@ export class HttpClient {
     res: Response,
     body: unknown,
     bareBody?: BareBodyClassifier,
+    defaultRetryable5xx = false,
   ): SuccessEnvelope<T, TMeta> {
     const envelope = body as RawEnvelope;
     // A bare-body route (the PM scanner pages) never returns a `success` envelope. A 2xx plain
@@ -516,7 +523,7 @@ export class HttpClient {
     const detail = sanitizeErrorDetail(envelope?.error, this.#apiKey, res.status);
     throw mapApiError(
       res.status,
-      detail,
+      defaultRetryable5xx && res.status >= 500 ? { retryable: true, ...detail } : detail,
       res.status === 429 ? { retryAfterMs: parseRetryAfter(res.headers.get('retry-after')) } : {},
     );
   }

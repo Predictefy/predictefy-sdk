@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Predictefy Unified Data and Execution API
-  version: 1.0.0-beta.20
+  version: 1.0.0-beta.21
   description: 'Read prediction-market data at `https://data.predictefy.com`. Set
     `{exchange}` to a venue ID such as `polymarket`. A venue is the exchange that
     lists the market. The API covers all 16 public venues plus `router` for operations
@@ -11818,7 +11818,9 @@ paths:
         `sourceAsset=usdce` prepares USDC.e approval, conversion to pUSD, and pUSD
         approval. Choose `ctf` for the standard exchange or `neg_risk` for negative-risk
         markets. The latter includes a separate pUSD approval for the negative-risk
-        contract. Handle any outcome-token approvals in your wallet.
+        contract. Handle any outcome-token approvals in your wallet. If a step has
+        `skipIfMaxApproved: true`, skip it when the wallet''s pUSD allowance for that
+        spender is already `uint256.max`.
 
         For Hyperliquid, the response reports spendable spot USDC, calculated as the
         balance minus funds on hold. If you send a target amount, the response also
@@ -12086,6 +12088,7 @@ paths:
                       kind: erc20_approve
                       description: From the order maker, approve the exact requested
                         pUSD amount to the standard CLOB V2 exchange.
+                      skipIfMaxApproved: true
                       unsignedTransaction:
                         to: '0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB'
                         data: '0x095ea7b3000000000000000000000000e111180000d2663c0091e4f400237545b87b996b0000000000000000000000000000000000000000000000000000000005e69ec0'
@@ -18946,16 +18949,33 @@ paths:
 
 
         `gross` is the price before fees. `net` includes known fees and is null when
-        the fee is unknown.
+        the fee is unknown
 
-        A basis point is one hundredth of a percentage point. `avg` averages eligible
-        prices before
+        or the quote is below the venue''s minimum order value. A basis point is one
+        hundredth of a
 
-        fees. `fair` adjusts the selection averages so they sum to 100%. When `edgeOnGross`
-        is true,
+        percentage point. `avg` averages gross prices across qualified complete-market
+        venues. `fair`
 
-        the `edge` comparison uses the price before fees. Stale or stored prices cannot
-        be marked best.
+        normalizes each qualified venue''s outcome prices to 100% before averaging
+        them across the
+
+        cohort. By default, `avg`, `fair`, `edge`, and `hold.average` require at least
+        two qualified
+
+        complete-market venues and return null otherwise; passing `avgVenues` lowers
+        the quorum to one
+
+        qualified selected venue. `best` is selected independently (it can come from
+        outside the
+
+        averaging group), prefers live executable quotes with verified fees, and falls
+        back to gross
+
+        only when no verified-net live quote is available, setting `edgeOnGross` to
+        true. Stale,
+
+        stored, or sub-minimum prices cannot be marked best.
 
 
         Cancelled and postponed games return an empty `data` array. An empty array
@@ -19057,15 +19077,9 @@ paths:
                       stale: false
                       source: live
                       launchStatus: preview
-                    avg:
-                      probability: 0.5
-                      american: 100
-                      decimal: 2
-                    fair:
-                      probability: 0.5
-                      american: 100
-                      decimal: 2
-                    edge: 0
+                    avg: null
+                    fair: null
+                    edge: null
                     edgeOnGross: false
                   - selection:
                       key: under
@@ -19114,18 +19128,12 @@ paths:
                       stale: false
                       source: live
                       launchStatus: preview
-                    avg:
-                      probability: 0.5
-                      american: 100
-                      decimal: 2
-                    fair:
-                      probability: 0.5
-                      american: 100
-                      decimal: 2
-                    edge: 0
+                    avg: null
+                    fair: null
+                    edge: null
                     edgeOnGross: false
                   hold:
-                    average: 0
+                    average: null
                     byVenue:
                       a: 0
                 - marketType: total
@@ -19187,15 +19195,9 @@ paths:
                       stale: false
                       source: live
                       launchStatus: preview
-                    avg:
-                      probability: 0.5
-                      american: 100
-                      decimal: 2
-                    fair:
-                      probability: 0.5
-                      american: 100
-                      decimal: 2
-                    edge: 0
+                    avg: null
+                    fair: null
+                    edge: null
                     edgeOnGross: false
                   - selection:
                       key: under
@@ -19244,18 +19246,12 @@ paths:
                       stale: false
                       source: live
                       launchStatus: preview
-                    avg:
-                      probability: 0.5
-                      american: 100
-                      decimal: 2
-                    fair:
-                      probability: 0.5
-                      american: 100
-                      decimal: 2
-                    edge: 0
+                    avg: null
+                    fair: null
+                    edge: null
                     edgeOnGross: false
                   hold:
-                    average: 0
+                    average: null
                     byVenue:
                       b: 0
                 meta:
@@ -19891,6 +19887,13 @@ paths:
               schema:
                 type: string
                 example: no-store
+            X-PM-Scanner-Snapshot:
+              description: Set to `refreshing` only while the snapshot is expired
+                inside its bounded refresh grace window.
+              schema:
+                type: string
+                enum:
+                - refreshing
           content:
             application/json:
               schema:
@@ -20034,6 +20037,13 @@ paths:
               schema:
                 type: string
                 example: no-store
+            X-PM-Scanner-Snapshot:
+              description: Set to `refreshing` only while the snapshot is expired
+                inside its bounded refresh grace window.
+              schema:
+                type: string
+                enum:
+                - refreshing
           content:
             application/json:
               schema:
@@ -20162,6 +20172,13 @@ paths:
               schema:
                 type: string
                 example: no-store
+            X-PM-Scanner-Snapshot:
+              description: Set to `refreshing` only while the snapshot is expired
+                inside its bounded refresh grace window.
+              schema:
+                type: string
+                enum:
+                - refreshing
           content:
             application/json:
               schema:
@@ -20284,6 +20301,13 @@ paths:
               schema:
                 type: string
                 example: no-store
+            X-PM-Scanner-Snapshot:
+              description: Set to `refreshing` only while the snapshot is expired
+                inside its bounded refresh grace window.
+              schema:
+                type: string
+                enum:
+                - refreshing
           content:
             application/json:
               schema:
@@ -20387,6 +20411,13 @@ paths:
               schema:
                 type: string
                 example: no-store
+            X-PM-Scanner-Snapshot:
+              description: Set to `refreshing` only while the snapshot is expired
+                inside its bounded refresh grace window.
+              schema:
+                type: string
+                enum:
+                - refreshing
           content:
             application/json:
               schema:
@@ -23916,10 +23947,14 @@ components:
           - 'null'
         edgeOnGross:
           type: boolean
-      description: Predictefy computes average, normalized fair probability, edge,
-        and hold. Edge is null whenever fair is null. Best is an eligible live, non-stale
-        quote or null; unknown fees can select best on gross with edgeOnGross=true
-        and net=null. Best does not promise a verified all-in execution cost.
+      description: Predictefy computes average, per-venue normalized fair probability,
+        edge, and hold across qualified complete-market venues (at least two by default,
+        or one when `avgVenues` is supplied). Edge is null whenever fair is null.
+        `hold.byVenue` retains raw holds for excluded complete venues. Best is selected
+        independently (it can come from outside the averaging group) and is an eligible
+        live, non-stale quote meeting venue minimums, or null; unknown fees fall back
+        to gross with edgeOnGross=true and net=null only when no verified-net live
+        quote is available. Best does not promise a verified all-in execution cost.
     SportsLineSummary:
       type: object
       additionalProperties: false
@@ -31529,6 +31564,13 @@ components:
         description:
           type: string
           minLength: 1
+        skipIfMaxApproved:
+          type: boolean
+          const: true
+          description: Present only on finite Polymarket pUSD approvals. Before signing,
+            read the wallet's pUSD allowance for this step's spender. If it is already
+            `uint256.max`, skip this step. Signing it would replace the max approval
+            that Polymarket NEX requires from 2026-12-29 15:00 UTC.
         unsignedTransaction:
           $ref: '#/components/schemas/UnsignedFundingTransaction'
     PolymarketFundingStepsRequest:
@@ -38929,6 +38971,11 @@ components:
           - integer
           - 'null'
           description: When the snapshot stops being live, in epoch milliseconds.
+        refreshing:
+          type: boolean
+          description: Present and true only when the snapshot expired and the feed
+            is inside its bounded refresh grace window; items is always empty while
+            refreshing. Omitted on fresh snapshots.
         total:
           type: integer
           minimum: 0

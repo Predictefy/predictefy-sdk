@@ -69,6 +69,18 @@ export function unitInterval(value: string): number {
   return parsed;
 }
 
+/** Strict base-10 integer in [0, 100] for 0-100 score filters. */
+export function scoreInteger(value: string): number {
+  if (!/^\d+$/.test(value)) {
+    throw new InvalidArgumentError('expected an integer in [0, 100]');
+  }
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 100) {
+    throw new InvalidArgumentError('expected an integer in [0, 100]');
+  }
+  return parsed;
+}
+
 export function commaSeparated(value: string): string[] {
   const values = value
     .split(',')

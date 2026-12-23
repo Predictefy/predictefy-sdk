@@ -264,6 +264,90 @@ describe('finite ERC-20 approval builder', () => {
     ).toThrow(ValidationError);
   });
 
+  it.each<[string, string | undefined, string]>([
+    ['default', undefined, '0x8BC070BEdAB741406F4B1Eb65A72bee27894B689'],
+    ...[
+      '0x8BC070BEdAB741406F4B1Eb65A72bee27894B689',
+      '0x365fb81bd4A24D6303cd2F19c349dE6894D8d58A',
+      '0x6bEb5a40C032AFc305961162d8204CDA16DECFa5',
+      '0x8A289d458f5a134bA40015085A8F50Ffb681B41d',
+    ].flatMap((spender): [string, string, string][] => [
+      ['checksummed', spender, spender],
+      ['upper-cased', `0x${spender.slice(2).toUpperCase()}`, spender],
+    ]),
+  ])('approves the %s Predict.fun exchange (%s)', (_name, marketSpender, expected) => {
+    const tx = client().funding.buildApprovalTx({
+      venue: 'predictfun',
+      amount: '1',
+      marketSpender,
+    });
+    expect(tx.to).toBe('0x55d398326f99059fF775485246999027B3197955');
+    expect(tx.data.slice(10, 74)).toBe(expected.slice(2).toLowerCase().padStart(64, '0'));
+    expect(amountWord(tx)).toBe((10n ** 18n).toString(16).padStart(64, '0'));
+    expect(tx.chainId).toBe(56);
+  });
+
+  it.each([
+    ['unverified address', '0x1111111111111111111111111111111111111111'],
+    ['one-nibble lookalike', '0x8BC070BEdAB741406F4B1Eb65A72bee27894B688'],
+    ['short address', '0xbad'],
+    ['padded exchange', ' 0x8BC070BEdAB741406F4B1Eb65A72bee27894B689'],
+    ['empty string', ''],
+    ['null', null],
+  ])('refuses a Predict.fun marketSpender that is an %s', (_name, marketSpender) => {
+    expect(() =>
+      client().funding.buildApprovalTx({
+        venue: 'predictfun',
+        amount: '1',
+        marketSpender: marketSpender as string,
+      }),
+    ).toThrow(ValidationError);
+  });
+
+  describe.each([
+    ['polymarket', '0xE111180000d2663C0091e4f400237545B87B996B'],
+    ['limitless', '0x05c748E2f4DcDe0ec9Fa8DDc40DE6b867f923fa5'],
+  ])('fixed spender venue %s', (venue, fixed) => {
+    const build = (marketSpender?: string, amount = '1') =>
+      client().funding.buildApprovalTx({ venue, amount, marketSpender });
+
+    it('approves the fixed spender when marketSpender is omitted or matches in any case', () => {
+      const expected = client().funding.buildApprovalTx({ venue, amount: '1' });
+      expect(expected.data.slice(10, 74)).toBe(fixed.slice(2).toLowerCase().padStart(64, '0'));
+      for (const spender of [
+        undefined,
+        fixed,
+        fixed.toLowerCase(),
+        `0x${fixed.slice(2).toUpperCase()}`,
+      ]) {
+        expect(build(spender)).toEqual(expected);
+      }
+    });
+
+    it.each(['1', 'max'])('refuses a different marketSpender for amount %s', (amount) => {
+      expect(() => build('0x1111111111111111111111111111111111111111', amount)).toThrow(
+        expect.objectContaining({
+          constructor: ValidationError,
+          message: `marketSpender must match the fixed ${venue} spender ${fixed}, or be omitted`,
+        }),
+      );
+    });
+
+    it.each([
+      ['short address', '0xbad'],
+      ['padded address', ` ${fixed}`],
+      ['empty string', ''],
+      ['null', null],
+    ])('refuses a malformed marketSpender (%s)', (_name, marketSpender) => {
+      expect(() => build(marketSpender as string)).toThrow(
+        expect.objectContaining({
+          constructor: ValidationError,
+          message: 'marketSpender must be a 0x-prefixed address',
+        }),
+      );
+    });
+  });
+
   it.each(['kalshi', 'gemini', 'smarkets', 'polymarket_us', 'myriad'])(
     'rejects the excluded venue %s with its registry note',
     (venue) => {

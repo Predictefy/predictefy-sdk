@@ -1,6 +1,6 @@
 ---
 name: predictefy
-description: Set up Predictefy in a new or existing project, connect an agent through MCP, and build prediction-market integrations. Use for SDK installation, API-key configuration, a verified first market query, normalized data, trader intelligence, and client-signed execution.
+description: Set up Predictefy (one API, SDK and MCP server for 16+ prediction markets, including Polymarket and Kalshi) in a new or existing project. Use for SDK installation, API-key configuration, a verified first market query, normalized data, cross-venue price comparison and arbitrage checks, trader intelligence, and user-confirmed, non-custodial trading.
 metadata:
   version: '1.1'
 ---
@@ -26,8 +26,8 @@ installed version; do not upgrade it merely to match this skill's release table.
 - **Python project:** install `predictefy` into the existing environment with its dependency
   manager; use a local virtual environment for a new project.
 - **Chat-client setup:** configure `@predictefy/mcp` for the user's client using
-  `https://docs.predictefy.com/guides/agents.md` and
-  `https://docs.predictefy.com/guides/mcp.md`. Merge only the Predictefy server entry and preserve
+  [https://docs.predictefy.com/guides/agents.md](https://docs.predictefy.com/guides/agents.md) and
+  [https://docs.predictefy.com/guides/mcp.md](https://docs.predictefy.com/guides/mcp.md). Merge only the Predictefy server entry and preserve
   other servers and settings. Use the client's supported secret input or environment mechanism.
   For a new onboarding connection, set `MCP_ENABLE_TRADE=false`; preserve an existing connection's
   trade setting. Do not also install an SDK unless the user needs one.
@@ -45,7 +45,7 @@ the project's dependency conventions. Do not replace lockfiles or scaffold over 
 
 Use `PREDICTEFY_API_KEY`. Check whether it is set without displaying its value. If it is missing,
 finish the example and placeholder configuration, then direct the user to
-`https://portal.predictefy.com/keys` to sign in and create a key. Have them enter it locally in
+[https://portal.predictefy.com/keys](https://portal.predictefy.com/keys) to sign in and create a key. Have them enter it locally in
 their secret manager or an ignored environment file, never in chat or command arguments. Resume
 verification once it is available; do not declare setup complete while waiting for credentials.
 
@@ -90,7 +90,7 @@ and examples instead of adding duplicate files or servers.
 Predictefy is unified prediction-market infrastructure: one normalized API and SDK across
 **16 served product venues** plus a `router` pseudo-venue that answers for all served venues at
 once. You integrate once and change the venue parameter to reach a different market. Base URL:
-`https://data.predictefy.com`. Every record carries honest-data fields (`asOf`,
+[https://data.predictefy.com](https://data.predictefy.com). Every record carries honest-data fields (`asOf`,
 `provenance`, `capabilities`), and per-venue support is **capability-qualified** — read the
 `has` verb for a venue's map rather than assuming a verb works everywhere.
 
@@ -116,10 +116,10 @@ serve. Check venue coverage first.
 
 | Package           | Registry | Version           |
 | ----------------- | -------- | ----------------- |
-| `@predictefy/sdk` | npm      | `1.0.0-beta.20` |
-| `@predictefy/mcp` | npm      | `1.0.0-beta.20` |
-| `@predictefy/cli` | npm      | `1.0.0-beta.20` |
-| `predictefy`      | PyPI     | `1.0.0b20`  |
+| `@predictefy/sdk` | npm      | `1.0.0-beta.21` |
+| `@predictefy/mcp` | npm      | `1.0.0-beta.21` |
+| `@predictefy/cli` | npm      | `1.0.0-beta.21` |
+| `predictefy`      | PyPI     | `1.0.0b21`  |
 
 Because these are beta lines the versions move; pin an exact one rather than tracking `latest`.
 This block is time-sensitive — verify before relying on it:
@@ -140,7 +140,7 @@ Every route requires an API key. Anonymous requests answer `401 UNAUTHORIZED`.
 Authorization: Bearer pk_live_…
 ```
 
-Keys are created at **`https://portal.predictefy.com/keys`** (Privy sign-in → dashboard → API
+Keys are created at **[https://portal.predictefy.com/keys](https://portal.predictefy.com/keys)** (Privy sign-in → dashboard → API
 keys). The raw key is shown **once**; only a hash and display prefix are stored. Send it in the
 header — never in a query string.
 
@@ -255,7 +255,7 @@ Trader intelligence lives under `/v1/traders/…` rather than `/api/{exchange}/�
 `/v1/traders/{venue}/markets/{marketId}/holders`.
 
 The full operation inventory (all 131 public operations, with parameters and response schemas) is at
-`https://docs.predictefy.com/api/`, generated from the OpenAPI contract. Treat that as
+[https://docs.predictefy.com/api/](https://docs.predictefy.com/api/), generated from the OpenAPI contract. Treat that as
 authoritative over this summary.
 
 ### Price-gap wording — this matters
@@ -303,7 +303,7 @@ and no hosted signing endpoint exists.
 `exec_submit` tool, which previews unless passed `confirm: true`. Confirm venue, side, size, and
 price with the human before calling either, and check `has` for the venue's `trade` capability
 first. Order parameters and signing payloads are venue-shaped: read the operation pages under
-`https://docs.predictefy.com/api/` rather than guessing field names or price units.
+[https://docs.predictefy.com/api/](https://docs.predictefy.com/api/) rather than guessing field names or price units.
 
 ### Funding
 
@@ -359,7 +359,7 @@ For an onboarding connection, pin the package and disable the trade tools:
   "mcpServers": {
     "predictefy": {
       "command": "npx",
-      "args": ["-y", "@predictefy/mcp@1.0.0-beta.20"],
+      "args": ["-y", "@predictefy/mcp@1.0.0-beta.21"],
       "env": {
         "PREDICTEFY_API_KEY": "pk_live_your_key_here",
         "MCP_ENABLE_TRADE": "false",
@@ -430,6 +430,8 @@ Treat `retryable` as authoritative rather than inferring from the status code.
 
 ## Further reference
 
-- Full documentation index: `https://docs.predictefy.com/llms.txt`
-- Complete corpus: `https://docs.predictefy.com/llms-full.txt`
-- Generated API reference: `https://docs.predictefy.com/api/`
+- Full documentation index: [https://docs.predictefy.com/llms.txt](https://docs.predictefy.com/llms.txt)
+- Complete corpus: [https://docs.predictefy.com/llms-full.txt](https://docs.predictefy.com/llms-full.txt)
+- Generated API reference: [https://docs.predictefy.com/api/](https://docs.predictefy.com/api/)
+- Pricing and credits: [https://predictefy.com/en/pricing](https://predictefy.com/en/pricing)
+- Plain-text product facts: [https://blog.predictefy.com/agents](https://blog.predictefy.com/agents)

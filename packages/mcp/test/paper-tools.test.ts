@@ -528,6 +528,8 @@ describe('paper refusals surface something an agent can act on', () => {
     rig = await connect([apiError(500, 'INTERNAL', 'upstream exploded')]);
     const { text, isError } = await callTool(rig.client, 'paper_account');
     expect(isError).toBe(true);
-    expect(text).toBe('INTERNAL: upstream exploded (requestId: mcp-test-request-id)');
+    expect(text).toBe(
+      'INTERNAL: upstream exploded (status: 500, retryable: false, requestId: mcp-test-request-id)',
+    );
   });
 });

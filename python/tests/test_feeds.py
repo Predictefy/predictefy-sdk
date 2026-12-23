@@ -241,21 +241,22 @@ def test_fetch_historical_prices_omits_unset_bounds_and_never_echoes_the_feed() 
 
 
 @pytest.mark.parametrize(
-    ("call", "verb"),
+    ("call", "verb", "data"),
     [
-        (lambda feeds: feeds.load_markets("bin/ance"), "loadMarkets"),
-        (lambda feeds: feeds.fetch_ticker("bin/ance", "BTC/USDT"), "fetchTicker"),
-        (lambda feeds: feeds.fetch_tickers("bin/ance"), "fetchTickers"),
-        (lambda feeds: feeds.fetch_oracle_round("bin/ance", "BTC/USD"), "fetchOracleRound"),
-        (lambda feeds: feeds.fetch_oracle_history("bin/ance", "BTC/USD"), "fetchOracleHistory"),
+        (lambda feeds: feeds.load_markets("bin/ance"), "loadMarkets", []),
+        (lambda feeds: feeds.fetch_ticker("bin/ance", "BTC/USDT"), "fetchTicker", {}),
+        (lambda feeds: feeds.fetch_tickers("bin/ance"), "fetchTickers", {}),
+        (lambda feeds: feeds.fetch_oracle_round("bin/ance", "BTC/USD"), "fetchOracleRound", {}),
+        (lambda feeds: feeds.fetch_oracle_history("bin/ance", "BTC/USD"), "fetchOracleHistory", []),
         (
             lambda feeds: feeds.fetch_historical_prices("bin/ance", {"symbol": "BTC/USD"}),
             "fetchHistoricalPrices",
+            [],
         ),
     ],
 )
-def test_the_feed_path_segment_is_url_encoded(call, verb: str) -> None:
-    handler, seen = _record(lambda: ok({}))
+def test_the_feed_path_segment_is_url_encoded(call, verb: str, data: object) -> None:
+    handler, seen = _record(lambda: ok(data))
 
     call(_feeds(handler))
 

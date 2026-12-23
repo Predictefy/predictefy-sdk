@@ -5,6 +5,7 @@ import {
   nonNegativeInteger,
   positiveInteger,
   positiveNumber,
+  scoreInteger,
   unitInterval,
 } from '../src/args.js';
 
@@ -95,6 +96,31 @@ describe('unitInterval', () => {
   it('rejects Infinity string', () => expectInvalidArg(() => unitInterval('Infinity')));
   it('rejects NaN string', () => expectInvalidArg(() => unitInterval('NaN')));
   it('rejects non-numeric text', () => expectInvalidArg(() => unitInterval('abc')));
+});
+
+describe('scoreInteger', () => {
+  it('accepts integers in [0, 100]', () => {
+    expect(scoreInteger('0')).toBe(0);
+    expect(scoreInteger('50')).toBe(50);
+    expect(scoreInteger('100')).toBe(100);
+  });
+
+  it('rejects out-of-range and non-integer inputs', () => {
+    for (const bad of [
+      '-1',
+      '101',
+      '50.5',
+      'abc',
+      '',
+      ' 50',
+      '50 ',
+      '1e2',
+      '0x10',
+      '99999999999999999',
+    ]) {
+      expectInvalidArg(() => scoreInteger(bad));
+    }
+  });
 });
 
 describe('keyValue', () => {

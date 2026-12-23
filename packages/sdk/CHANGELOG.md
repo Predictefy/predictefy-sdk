@@ -5,6 +5,55 @@ Changes and Deprecations first, with a sunset date when one is set, or says None
 
 ## Unreleased
 
+## 1.0.0-beta.21 (2026-12-23)
+
+Released in lockstep with `@predictefy/cli`, `@predictefy/mcp` and `predictefy` 1.0.0b21.
+
+### Breaking Changes
+
+- `buildApprovalTx` now throws `ValidationError` when `marketSpender` is not a verified exchange
+  for the venue. On fixed-spender venues such as `polymarket` and `limitless`, any address other
+  than the venue's own spender now fails. On `predictfun`, only the four verified BNB Chain
+  exchanges are accepted, and the one you pass is the one approved. Before, `marketSpender` was
+  ignored on these venues and the default spender was approved. Omitting it still approves the
+  default spender.
+- List methods now throw `NetworkError` (`INVALID_RESPONSE`) when a response has a missing or
+  non-array `data`, or a `page` or `meta` that is not an object. Paper trading lists and historical
+  book events also reject a cursor that is not a string. Before, malformed responses were passed
+  through.
+
+### Deprecations
+
+None.
+
+### Added
+
+- Direct execution adapters for nine venues (`PolymarketDirectAdapter`,
+  `KalshiDirectAdapter`, `PolymarketUsDirectAdapter`, `GeminiDirectAdapter`, `SxbetDirectAdapter`,
+  `HyperliquidDirectAdapter`, `LimitlessDirectAdapter`, `OpinionDirectAdapter`, and
+  `PredictfunDirectAdapter`), all exported from `@predictefy/sdk`. They
+  sign locally, with an optional native signer, and accept only HTTPS origins except on loopback
+  hosts.
+- `MarketSpecCache` verifies Ed25519-signed market specs and rejects expired or invalid ones. It can
+  use an optional native verifier.
+- `DropCopyBatcher` reports your direct orders and fills to Predictefy in the background.
+- `buildApprovalTx` results for Polymarket now carry a non-enumerable `warning`
+  (`POLYMARKET_NEX_FINITE_APPROVAL_WARNING`), because Polymarket rejects finite pUSD approvals from
+  2026-12-29 15:00 UTC.
+- Funding steps from `buildFundingSteps` now carry an optional `skipIfMaxApproved` field. It is
+  `true` only on finite Polymarket pUSD approvals. Skip such a step when the wallet's allowance for that
+  spender is already `uint256.max`, because signing it would replace the max approval.
+
+### Fixed
+
+- Detection of Polymarket's unlimited pUSD approval refusal now reads `error_message` fields and
+  prefixed messages, and ignores negated statements.
+- Kalshi batch items that return `order_in_progress` now have status `unknown` instead of
+  `rejected`, because the original order is still pending. A single order refused with HTTP 409 for
+  the same reason now throws an error with code `order_in_progress`.
+- The direct transport now compiles from source against older `@types/node` releases.
+- README corrects plan names, cancel support, and the Direct execution adapter table.
+
 ## 1.0.0-beta.20 (2026-12-19)
 
 Released in lockstep with `@predictefy/cli`, `@predictefy/mcp` and `predictefy` 1.0.0b20.

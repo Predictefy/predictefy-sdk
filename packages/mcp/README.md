@@ -8,7 +8,7 @@ Polymarket US, Myriad, Gemini, Rain, PredictFun, SX Bet, Pascal, XO Market, PRED
 PredictStreet, Novig). Smarkets is implemented but not served on this deployment, with no agreement:
 every `/api/smarkets/…` read answers `404 EXCHANGE_NOT_AVAILABLE`, so it is not served here.
 
-> **Release status:** `@predictefy/mcp@1.0.0-beta.20` is published on npm. `npx -y @predictefy/mcp`
+> **Release status:** `@predictefy/mcp@1.0.0-beta.21` is published on npm. `npx -y @predictefy/mcp`
 > tracks `latest`, which moves while the beta line moves: pin an exact version in a client config.
 
 It is a thin client over the **hosted** Predictefy API via `@predictefy/sdk` — it holds no
@@ -198,10 +198,11 @@ Complete-set sports arrays (`get_sports_facets`, `get_fixture`, `compare_fixture
 `narrowHint` naming an input that narrows the next call.
 
 This is a price comparison, not an arbitrage claim. `avg`, `fair`, `edge` and `hold` are
-Predictefy's own definitions: fair is the no-vig average, and edge is fair / best - 1, which
-may be negative. Catalog and stale cells never win best; unknown fees rank on gross and set
-`edgeOnGross`. Check `meta.degraded` and cell freshness. Fixture status `final` means our keyed
-markets closed, not a settlement claim.
+Predictefy's own definitions: `fair` averages each qualified venue's no-vig probabilities, and
+`edge` is `fair / best - 1`, which may be negative. Catalog, stale, and sub-minimum cells never
+win `best`; unknown fees fall back to gross and set `edgeOnGross` only when no verified-net live
+quote is available. Check `meta.degraded` and cell freshness. Fixture status `final` means our
+keyed markets closed, not a settlement claim.
 
 ### Market data
 
@@ -509,8 +510,8 @@ for client setup details.
 - **Auth:** each `POST /mcp` must send `Authorization: Bearer <API key>`. The key is forwarded to
   `PREDICTEFY_API_URL` for that request only. It is never logged, cached or shared. A missing or
   malformed header gets `401` with `WWW-Authenticate: Bearer`.
-- **Routes:** `POST /mcp`, `OPTIONS /mcp` (CORS preflight), and `GET /healthz` and
-  `GET /health/ready` (200, no auth). `GET` and `DELETE /mcp` get `405`, and other paths get `404`.
+- **Routes:** `POST /mcp`, `OPTIONS /mcp` (CORS preflight), and `GET /health/ready` (200, no
+  auth). `GET` and `DELETE /mcp` get `405`, and other paths get `404`.
 - **Limits:** a 64 KiB request body (`413` above it), JSON only (`415` otherwise), 64 requests in
   flight per instance (`503` above it), and the 15 s per-tool budget.
 - **Fail-closed boot:** the server refuses to start when any trade, paper, webhook, billing,

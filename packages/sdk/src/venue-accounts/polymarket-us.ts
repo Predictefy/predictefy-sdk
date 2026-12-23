@@ -1,4 +1,21 @@
-import { createPrivateKey, sign as edSign, type KeyObject } from 'node:crypto';
+import { createPrivateKey, createPublicKey, sign as edSign, type KeyObject } from 'node:crypto';
+import type {
+  DirectOrder,
+  OrderResult,
+  VenueDirectAdapter,
+} from '../direct-transport/direct-session.js';
+import type { Fill } from '../direct-transport/direct-wal.js';
+import type { MarketExecutionSpec } from '../direct-transport/market-spec.js';
+import type { VenueResponse } from '../direct-transport/warm-pool.js';
+import { validId } from '../direct-transport/wal-state.js';
+import {
+  check as directCheck,
+  nativeAddon as directNativeAddon,
+  quantity as directQuantity,
+  receipt as directReceipt,
+  record as directRecord,
+  type PolymarketUsSigner as PolymarketUsNativeSigner,
+} from '../direct-transport/adapters/shared.js';
 import { NetworkError, NotSupportedError, PredictefyError, ValidationError } from '../errors.js';
 import type {
   PolymarketUsCreateOrderParams,
@@ -12,6 +29,7 @@ import { sdkVolumeAmount } from '../volume-observations.js';
 // Authenticated Polymarket US REST origin. Public gateway reads are out of scope.
 const DEFAULT_POLYMARKET_US_API_URL = 'https://api.polymarket.us';
 const DEFAULT_MAX_CACHED_ORDERS = 4_096;
+const MAX_PENDING_SLUGS = 64;
 
 // Long-side price convention constants, ported from verified Polymarket US behavior.
 const POLYMARKET_US_MIN_PRICE = 0.01;
@@ -28,6 +46,11 @@ type PolymarketUsOrderIntent =
   | 'ORDER_INTENT_SELL_LONG'
   | 'ORDER_INTENT_BUY_SHORT'
   | 'ORDER_INTENT_SELL_SHORT';
+
+type PolymarketUsTimeInForce =
+  | 'TIME_IN_FORCE_GOOD_TILL_CANCEL'
+  | 'TIME_IN_FORCE_IMMEDIATE_OR_CANCEL'
+  | 'TIME_IN_FORCE_FILL_OR_KILL';
 
 // Prices are always quoted long-side (USD Amount), even for short orders.
 interface WireAmount {
@@ -69,16 +92,6 @@ function validation(message: string): ValidationError {
     status: 400,
     code: 'BAD_REQUEST',
     message,
-    retryable: false,
-    exchange: 'PolymarketUS',
-  });
-}
-
-function unsupported(verb: string, reason: string): NotSupportedError {
-  return new NotSupportedError({
-    status: 501,
-    code: 'NOT_SUPPORTED',
-    message: `Polymarket US ${verb} is not supported: ${reason}`,
     retryable: false,
     exchange: 'PolymarketUS',
   });
@@ -132,6 +145,84 @@ function fromLongSidePrice(intent: PolymarketUsOrderIntent, longPrice: number): 
   return userPrice;
 }
 
+/** Map side + `${slug}:long|:short` outcome onto the venue's market slug and order intent. */
+function resolveIntent(
+  params: Pick<PolymarketUsCreateOrderParams, 'marketId' | 'side' | 'outcomeId'>,
+): {
+  slug: string;
+  intent: PolymarketUsOrderIntent;
+} {
+  const slug = params.marketId;
+  if (!slug) throw validation('Polymarket US marketId (market slug) is required');
+  if (params.side !== 'buy' && params.side !== 'sell') {
+    throw validation('Polymarket US order side must be buy or sell');
+  }
+  let isShort: boolean;
+  if (params.outcomeId === `${slug}:long`) isShort = false;
+  else if (params.outcomeId === `${slug}:short`) isShort = true;
+  else throw validation('Polymarket US outcomeId must be "<marketId>:long" or "<marketId>:short"');
+
+  let intent: PolymarketUsOrderIntent;
+  if (params.side === 'buy' && !isShort) intent = 'ORDER_INTENT_BUY_LONG';
+  else if (params.side === 'sell' && !isShort) intent = 'ORDER_INTENT_SELL_LONG';
+  else if (params.side === 'buy' && isShort) intent = 'ORDER_INTENT_BUY_SHORT';
+  else intent = 'ORDER_INTENT_SELL_SHORT';
+  return { slug, intent };
+}
+
+function limitBody(
+  slug: string,
+  intent: PolymarketUsOrderIntent,
+  priceAmount: WireAmount,
+  quantity: number,
+  tif: PolymarketUsTimeInForce = 'TIME_IN_FORCE_GOOD_TILL_CANCEL',
+) {
+  return {
+    marketSlug: slug,
+    intent,
+    type: 'ORDER_TYPE_LIMIT',
+    price: priceAmount,
+    quantity,
+    tif,
+    // Truthful for SDK-placed orders: never manually clicked.
+    manualOrderIndicator: 'MANUAL_ORDER_INDICATOR_AUTOMATIC',
+  };
+}
+
+function ed25519PrivateKey(secretKey: string, strict = false): KeyObject {
+  const decoded = Buffer.from(secretKey, 'base64');
+  let der: Buffer | undefined;
+  try {
+    if (decoded.length !== 32 && decoded.length !== 64) {
+      throw validation(
+        'Polymarket US secretKey must base64-decode to a 32- or 64-byte Ed25519 key',
+      );
+    }
+    if (strict) directCheck(decoded.toString('base64') === secretKey);
+    der = Buffer.concat([ED25519_PKCS8_PREFIX, decoded.subarray(0, 32)]);
+    const key = createPrivateKey({ key: der, format: 'der', type: 'pkcs8' });
+    // Rust also verifies the public half of a supplied keypair.
+    if (strict && decoded.length === 64) {
+      const spki = createPublicKey(key).export({ format: 'der', type: 'spki' });
+      directCheck(spki.subarray(-32).equals(decoded.subarray(32)));
+    }
+    return key;
+  } finally {
+    decoded.fill(0);
+    der?.fill(0);
+  }
+}
+
+function unsupported(verb: string, reason: string): NotSupportedError {
+  return new NotSupportedError({
+    status: 501,
+    code: 'NOT_SUPPORTED',
+    message: `Polymarket US ${verb} is not supported: ${reason}`,
+    retryable: false,
+    exchange: 'PolymarketUS',
+  });
+}
+
 function priceFromAmount(amount: { value?: string } | undefined): number {
   if (!amount || !amount.value) return 0;
   return parseFloat(amount.value);
@@ -155,14 +246,6 @@ function mapOrderStatus(state: string | undefined): PolymarketUsOrder['status'] 
   }
 }
 
-function ed25519PrivateKeyFromSeed(seed: Buffer): KeyObject {
-  return createPrivateKey({
-    key: Buffer.concat([ED25519_PKCS8_PREFIX, seed]),
-    format: 'der',
-    type: 'pkcs8',
-  });
-}
-
 /**
  * Build the exact Polymarket US request-auth headers. Ported byte-for-byte from the official
  * client: message = `${timestamp}${METHOD}${pathname}`, Ed25519-signed with the base64 secret
@@ -177,13 +260,8 @@ export function buildPolymarketUsAuthHeaders(
   timestamp: number,
 ): Record<string, string> {
   const ts = String(timestamp);
-  const decoded = Buffer.from(secretKey, 'base64');
-  const seed = decoded.length === 64 ? decoded.subarray(0, 32) : decoded;
-  if (seed.length !== 32) {
-    throw validation('Polymarket US secretKey must base64-decode to a 32- or 64-byte Ed25519 key');
-  }
   const message = Buffer.from(`${ts}${method}${path}`, 'utf8');
-  const signature = edSign(null, message, ed25519PrivateKeyFromSeed(seed)).toString('base64');
+  const signature = edSign(null, message, ed25519PrivateKey(secretKey)).toString('base64');
   return {
     'X-PM-Access-Key': keyId,
     'X-PM-Timestamp': ts,
@@ -242,21 +320,12 @@ export class PolymarketUsAccountClient {
     }
     if (params.price === undefined) throw validation('Polymarket US limit orders require a price');
     const credentials = this.requireCredentials();
-    const { slug, intent } = this.resolveIntent(params);
+    const { slug, intent } = resolveIntent(params);
     const quantity = this.checkedQuantity(params.amount);
 
     const priceAmount = limitAmount(intent, params.price, params.tickSize);
 
-    const body = {
-      marketSlug: slug,
-      intent,
-      type: 'ORDER_TYPE_LIMIT',
-      price: priceAmount,
-      quantity,
-      tif: 'TIME_IN_FORCE_GOOD_TILL_CANCEL',
-      // Truthful for SDK-placed orders: never manually clicked.
-      manualOrderIndicator: 'MANUAL_ORDER_INDICATOR_AUTOMATIC',
-    };
+    const body = limitBody(slug, intent, priceAmount, quantity);
 
     const res = await this.authedJson<CreateOrderResponse>('POST', '/v1/orders', credentials, body);
     const id = typeof res.id === 'string' ? res.id : '';
@@ -408,30 +477,6 @@ export class PolymarketUsAccountClient {
     return this.credentials;
   }
 
-  /** Map side + `${slug}:long|:short` outcome onto the venue's market slug and order intent. */
-  private resolveIntent(params: PolymarketUsCreateOrderParams): {
-    slug: string;
-    intent: PolymarketUsOrderIntent;
-  } {
-    const slug = params.marketId;
-    if (!slug) throw validation('Polymarket US marketId (market slug) is required');
-    if (params.side !== 'buy' && params.side !== 'sell') {
-      throw validation('Polymarket US order side must be buy or sell');
-    }
-    let isShort: boolean;
-    if (params.outcomeId === `${slug}:long`) isShort = false;
-    else if (params.outcomeId === `${slug}:short`) isShort = true;
-    else
-      throw validation('Polymarket US outcomeId must be "<marketId>:long" or "<marketId>:short"');
-
-    let intent: PolymarketUsOrderIntent;
-    if (params.side === 'buy' && !isShort) intent = 'ORDER_INTENT_BUY_LONG';
-    else if (params.side === 'sell' && !isShort) intent = 'ORDER_INTENT_SELL_LONG';
-    else if (params.side === 'buy' && isShort) intent = 'ORDER_INTENT_BUY_SHORT';
-    else intent = 'ORDER_INTENT_SELL_SHORT';
-    return { slug, intent };
-  }
-
   private checkedQuantity(amount: number): number {
     if (!Number.isFinite(amount) || amount <= 0) {
       throw validation('Polymarket US order amount must be a positive number of contracts');
@@ -521,5 +566,409 @@ export class PolymarketUsAccountClient {
     };
     this.cacheOrder(orderId, slug, order);
     return { slug, order };
+  }
+}
+
+export interface PolymarketUsDirectAdapterOptions {
+  apiKeyId: string;
+  apiSecretKey?: string;
+  origin?: string;
+  /** Borrowed for the lifetime of the adapter. */
+  signer?: PolymarketUsNativeSigner;
+  nowMs?: () => number;
+  /** Lifetime of market hints for standalone parseOrder calls. Defaults to 30 seconds. */
+  pendingSlugTtlMs?: number;
+  tif?: PolymarketUsTimeInForce;
+}
+
+function directId(value: unknown): value is string {
+  return validId(value) && value !== '.' && value !== '..' && !/\p{Cs}/u.test(value);
+}
+
+function directOrigin(raw = DEFAULT_POLYMARKET_US_API_URL): string {
+  const url = new URL(raw);
+  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  directCheck(url.protocol === 'https:' || (loopback && url.protocol === 'http:'));
+  directCheck(raw === url.origin || raw === url.origin + '/');
+  return url.origin;
+}
+
+function directLimitBody(
+  order: Readonly<DirectOrder>,
+  spec: MarketExecutionSpec,
+  salt: number,
+  tif: PolymarketUsDirectAdapterOptions['tif'],
+) {
+  directCheck(
+    directId(order.id) &&
+      directId(order.marketId) &&
+      directId(order.outcomeId) &&
+      Number.isSafeInteger(salt) &&
+      salt >= 0 &&
+      spec.version === 1 &&
+      spec.venue === 'polymarket_us' &&
+      spec.marketId === order.marketId &&
+      spec.outcomeId === order.outcomeId &&
+      Number.isSafeInteger(order.size) &&
+      order.size > 0 &&
+      typeof spec.minOrderSize === 'string' &&
+      /^\d+(?:\.\d+)?$/.test(spec.minOrderSize) &&
+      Number(spec.minOrderSize) > 0 &&
+      order.size >= Number(spec.minOrderSize) &&
+      typeof spec.tickSize === 'string' &&
+      /^0+\.\d{1,3}0*$/.test(spec.tickSize),
+  );
+  const { slug, intent } = resolveIntent(order);
+  const price = limitAmount(intent, order.price, Number(spec.tickSize));
+  return limitBody(slug, intent, price, order.size, tif);
+}
+
+function fillPrice(amount: unknown, intent: PolymarketUsOrderIntent | undefined): number {
+  directCheck(directRecord(amount) && (amount.currency === undefined || amount.currency === 'USD'));
+  directCheck(intent !== undefined);
+  const longPrice = directQuantity(amount.value);
+  // Remove float drift from the complement so a short fill at 0.9 records 0.1.
+  return Number(fromLongSidePrice(intent, longPrice).toFixed(15));
+}
+
+function parseDirectOrder(body: Record<string, unknown>): { result: OrderResult; slug?: string } {
+  const { executions = [], order = body } = body;
+  directCheck(directRecord(order) && Array.isArray(executions));
+  // An envelope cannot override the state or quantities in an order snapshot.
+  if (order !== body || executions.length) {
+    directCheck(!executions.length || order === body);
+    directCheck(
+      Object.keys(body).every((key) => ['id', 'order', 'marketSlug', 'executions'].includes(key)),
+    );
+  }
+  const fills: Fill[] = [];
+  const fillIds = new Set<string>();
+  let id: string | undefined;
+  let slug: string | undefined;
+  let intent: PolymarketUsOrderIntent | undefined;
+  let rejected = false;
+  let filled = 0;
+
+  function identify(snapshot: Record<string, unknown>) {
+    directCheck(
+      snapshot.fills === undefined &&
+        snapshot.error === undefined &&
+        snapshot.success === undefined &&
+        snapshot.status === undefined,
+    );
+    if (snapshot.id !== undefined) {
+      directCheck(directId(snapshot.id) && (id === undefined || id === snapshot.id));
+      id = snapshot.id;
+    }
+    if (snapshot.marketSlug !== undefined) {
+      directCheck(
+        directId(snapshot.marketSlug) && (slug === undefined || slug === snapshot.marketSlug),
+      );
+      slug = snapshot.marketSlug;
+    }
+    if (snapshot.intent !== undefined) {
+      directCheck(intent === undefined || intent === snapshot.intent);
+      directCheck(
+        snapshot.intent === 'ORDER_INTENT_BUY_LONG' ||
+          snapshot.intent === 'ORDER_INTENT_SELL_LONG' ||
+          snapshot.intent === 'ORDER_INTENT_BUY_SHORT' ||
+          snapshot.intent === 'ORDER_INTENT_SELL_SHORT',
+      );
+      intent = snapshot.intent;
+    }
+  }
+
+  identify(body);
+  if (order !== body) identify(order);
+  let snapshot = order;
+  for (const execution of executions) {
+    directCheck(directRecord(execution) && directRecord(execution.order));
+    snapshot = execution.order;
+    identify(snapshot);
+    const { type } = execution;
+    const size = execution.lastShares === undefined ? 0 : directQuantity(execution.lastShares);
+    if (type === 'EXECUTION_TYPE_FILL' || type === 'EXECUTION_TYPE_PARTIAL_FILL') {
+      directCheck(size > 0 && directId(execution.id) && !fillIds.has(execution.id));
+      fillIds.add(execution.id);
+      filled += size;
+      fills.push({ fillId: execution.id, size, price: fillPrice(execution.lastPx, intent) });
+    } else {
+      directCheck(
+        size === 0 &&
+          (type === 'EXECUTION_TYPE_NEW' ||
+            type === 'EXECUTION_TYPE_CANCELED' ||
+            type === 'EXECUTION_TYPE_REPLACE' ||
+            type === 'EXECUTION_TYPE_EXPIRED' ||
+            type === 'EXECUTION_TYPE_DONE_FOR_DAY' ||
+            type === 'EXECUTION_TYPE_REJECTED'),
+      );
+      rejected = type === 'EXECUTION_TYPE_REJECTED';
+      if (rejected) directCheck(execution.tradeId === undefined && execution.lastPx === undefined);
+    }
+    if (snapshot.cumQuantity !== undefined) {
+      directCheck(directQuantity(snapshot.cumQuantity) === filled);
+    }
+    directCheck(
+      (!rejected && snapshot.state !== 'ORDER_STATE_REJECTED') || executions.length === 1,
+    );
+  }
+
+  const { state, cumQuantity, leavesQuantity, quantity } = snapshot;
+  const size = cumQuantity === undefined ? filled : directQuantity(cumQuantity);
+  const remaining = leavesQuantity === undefined ? undefined : directQuantity(leavesQuantity);
+  const total = quantity === undefined ? undefined : directQuantity(quantity);
+  directCheck(total === undefined || (total > 0 && size + (remaining ?? 0) <= total));
+  if (rejected || state === 'ORDER_STATE_REJECTED') {
+    // Only a definitive rejection with no evidence of trading can release a reservation.
+    directCheck(
+      (state === undefined || state === 'ORDER_STATE_REJECTED') &&
+        size === 0 &&
+        !remaining &&
+        !fills.length &&
+        (!executions.length || rejected),
+    );
+    directCheck(snapshot.avgPx === undefined && snapshot.lastShares === undefined);
+    directCheck(snapshot === body || snapshot.executions === undefined);
+    return { result: { accepted: false }, slug };
+  }
+
+  directCheck(directId(id));
+  switch (state) {
+    case undefined: // The asynchronous create receipt contains only the exchange ID.
+      directCheck(executions.length > 0 || (size === 0 && remaining === undefined));
+      break;
+    case 'ORDER_STATE_NEW':
+    case 'ORDER_STATE_PENDING_NEW':
+    case 'ORDER_STATE_PENDING_RISK':
+      directCheck(size === 0 && remaining !== 0);
+      break;
+    case 'ORDER_STATE_PARTIALLY_FILLED':
+      directCheck(size > 0 && remaining !== 0);
+      break;
+    case 'ORDER_STATE_FILLED':
+      directCheck(size > 0 && !remaining && (total === undefined || size === total));
+      break;
+    case 'ORDER_STATE_CANCELED':
+    case 'ORDER_STATE_EXPIRED':
+      directCheck(!remaining);
+      break;
+    case 'ORDER_STATE_PENDING_CANCEL':
+    case 'ORDER_STATE_PENDING_REPLACE':
+    case 'ORDER_STATE_REPLACED':
+      break;
+    default:
+      throw Error('Invalid venue response');
+  }
+
+  const result: OrderResult = { accepted: true, venueOrderId: id };
+  if (fills.length) {
+    result.fills = fills;
+  } else if (size > 0) {
+    // A limit price alone is not evidence of the execution price.
+    result.fills = [{ fillId: id, size, price: fillPrice(snapshot.avgPx, intent) }];
+  }
+  return { result, slug };
+}
+
+/** Signs Polymarket US limit orders locally for DirectSession. */
+export class PolymarketUsDirectAdapter implements VenueDirectAdapter {
+  readonly venue = 'polymarket_us';
+  readonly origin: string;
+  readonly #now: () => number;
+  readonly #tif: PolymarketUsDirectAdapterOptions['tif'];
+  readonly #slugs = new Map<string, string>();
+  readonly #pendingSlugTtlMs: number;
+  readonly #pending: { id: string; slug: string; signedAtMs: number }[] = [];
+  #unmatchedReceipts = 0;
+  #droppedAtMs?: number;
+  #keyId: string;
+  #privateKey?: KeyObject;
+  #native?: PolymarketUsNativeSigner;
+  #owned = false;
+  #closed = false;
+
+  constructor(options: PolymarketUsDirectAdapterOptions) {
+    try {
+      const { apiKeyId, apiSecretKey, signer, tif, pendingSlugTtlMs = 30_000 } = options;
+      directCheck(Number.isSafeInteger(pendingSlugTtlMs) && pendingSlugTtlMs > 0);
+      this.#pendingSlugTtlMs = pendingSlugTtlMs;
+      this.origin = directOrigin(options.origin);
+      this.#now = options.nowMs ?? Date.now;
+      directCheck(
+        tif === undefined ||
+          tif === 'TIME_IN_FORCE_GOOD_TILL_CANCEL' ||
+          tif === 'TIME_IN_FORCE_IMMEDIATE_OR_CANCEL' ||
+          tif === 'TIME_IN_FORCE_FILL_OR_KILL',
+      );
+      this.#tif = tif;
+      directCheck(validId(apiKeyId) && /^[!-~]{1,256}$/.test(apiKeyId));
+      this.#keyId = apiKeyId;
+      if (signer !== undefined) {
+        directCheck(typeof signer.signRequest === 'function');
+        this.#native = signer;
+      } else {
+        directCheck(typeof apiSecretKey === 'string' && apiSecretKey.length <= 88);
+        const Native = directNativeAddon()?.PolymarketUsSigner;
+        if (Native) {
+          this.#native = new Native(apiKeyId, apiSecretKey);
+          this.#owned = true;
+        } else {
+          this.#privateKey = ed25519PrivateKey(apiSecretKey, true);
+        }
+      }
+    } catch {
+      throw Error('Invalid Polymarket US credentials or options');
+    }
+  }
+
+  #request(path: string, body: object, timestamp = this.#now()) {
+    directCheck(Number.isSafeInteger(timestamp) && timestamp >= 0);
+    const method = 'POST' as const;
+    const pathname = path.split('?', 1)[0]!;
+    let signature: string;
+    if (this.#native) {
+      const result = this.#native.signRequest(timestamp, method, pathname);
+      directCheck(result.accessKey === this.#keyId && result.timestamp === String(timestamp));
+      signature = result.signature;
+      directCheck(
+        typeof signature === 'string' &&
+          signature.length === 88 &&
+          signature.endsWith('==') &&
+          Buffer.from(signature, 'base64').toString('base64') === signature,
+      );
+    } else {
+      const message = Buffer.from(`${timestamp}${method}${pathname}`);
+      signature = edSign(null, message, this.#privateKey!).toString('base64');
+    }
+    const headers = {
+      accept: 'application/json',
+      'content-type': 'application/json',
+      'X-PM-Access-Key': this.#keyId,
+      'X-PM-Timestamp': String(timestamp),
+      'X-PM-Signature': signature,
+    };
+    return { method, path, headers, body: JSON.stringify(body) };
+  }
+
+  signOrder(order: Readonly<DirectOrder>, spec: MarketExecutionSpec, salt: number) {
+    if (this.#closed) throw Error('Polymarket US adapter closed');
+    try {
+      const body = directLimitBody(order, spec, salt, this.#tif);
+      const signedAtMs = this.#now();
+      const request = this.#request('/v1/orders', body, signedAtMs);
+      this.#prune(signedAtMs);
+      if (this.#pending.length === MAX_PENDING_SLUGS) {
+        // Eviction must not turn a mixed batch into an apparently unambiguous one.
+        this.#droppedAtMs = this.#pending.shift()!.signedAtMs;
+        this.#unmatchedReceipts = 0;
+      }
+      this.#pending.push({ id: order.id, slug: body.marketSlug, signedAtMs });
+      return request;
+    } catch {
+      throw Error('Polymarket US order signing failed');
+    }
+  }
+
+  #remember(id: string, slug: string) {
+    this.#slugs.delete(id);
+    this.#slugs.set(id, slug);
+    if (this.#slugs.size > DEFAULT_MAX_CACHED_ORDERS) {
+      this.#slugs.delete(this.#slugs.keys().next().value!);
+    }
+  }
+
+  #prune(now: number) {
+    while (this.#pending.length && now - this.#pending[0]!.signedAtMs > this.#pendingSlugTtlMs) {
+      this.#pending.shift();
+      if (this.#unmatchedReceipts) this.#unmatchedReceipts--;
+    }
+    if (this.#droppedAtMs !== undefined && now - this.#droppedAtMs > this.#pendingSlugTtlMs) {
+      this.#droppedAtMs = undefined;
+    }
+  }
+
+  #consumeSlug(order?: Readonly<DirectOrder>, reported?: string) {
+    let known = order?.marketId ?? reported;
+    const pending = this.#pending;
+    if (!pending.length) return known;
+    this.#prune(this.#now());
+    if (known !== undefined) {
+      const match = pending.findIndex(
+        ({ id, slug }) => slug === known && (!order || id === order.id),
+      );
+      if (match >= 0) pending.splice(match, 1);
+    } else if (this.#droppedAtMs === undefined && pending.length) {
+      const candidate = pending[0]!.slug;
+      if (pending.every(({ slug }) => slug === candidate)) {
+        pending.shift();
+        known = candidate;
+      } else {
+        // Count this receipt but retain every possible market until the group drains.
+        this.#unmatchedReceipts++;
+      }
+    }
+    if (this.#unmatchedReceipts === pending.length) {
+      pending.length = 0;
+      this.#unmatchedReceipts = 0;
+    }
+    return known;
+  }
+
+  parseOrder(response: VenueResponse, order?: Readonly<DirectOrder>): OrderResult {
+    let parsed: ReturnType<typeof parseDirectOrder>;
+    try {
+      parsed = parseDirectOrder(directReceipt(response));
+    } catch {
+      this.#consumeSlug(order);
+      throw Error('Invalid venue response');
+    }
+    // DirectSession knows the exact request even for out-of-order replies and after timeouts.
+    const hint = this.#consumeSlug(order, parsed.slug);
+    const slug = parsed.slug ?? hint;
+    const { result } = parsed;
+    if (!this.#closed && result.accepted && result.venueOrderId && directId(slug)) {
+      this.#remember(result.venueOrderId, slug);
+    }
+    return result;
+  }
+
+  /** Supply marketSlug after eviction or for ambiguous ID-only replies within pendingSlugTtlMs. */
+  signCancel(venueOrderId: string, marketSlug = this.#slugs.get(venueOrderId)) {
+    if (this.#closed) throw Error('Polymarket US adapter closed');
+    try {
+      directCheck(directId(venueOrderId) && directId(marketSlug));
+      const path = `/v1/order/${encodeURIComponent(venueOrderId)}/cancel`;
+      const request = this.#request(path, { marketSlug });
+      this.#remember(venueOrderId, marketSlug);
+      return request;
+    } catch {
+      throw Error('Polymarket US cancel signing failed');
+    }
+  }
+
+  parseCancel(response: VenueResponse) {
+    try {
+      return Object.keys(directReceipt(response)).length === 0;
+    } catch {
+      return false;
+    }
+  }
+
+  close() {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#slugs.clear();
+    this.#pending.length = 0;
+    this.#unmatchedReceipts = 0;
+    this.#droppedAtMs = undefined;
+    this.#keyId = '';
+    this.#privateKey = undefined;
+    const signer = this.#native;
+    this.#native = undefined;
+    try {
+      if (this.#owned) signer?.close();
+    } catch {
+      throw Error('Polymarket US signer close failed');
+    }
   }
 }

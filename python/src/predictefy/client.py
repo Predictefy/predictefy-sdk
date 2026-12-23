@@ -1801,21 +1801,59 @@ class MappingResult(TypedDict):
     status: Optional[str]
 
 
+def _invalid_list_envelope(message: str) -> NetworkError:
+    """Build a non-retryable protocol error for a malformed list response envelope."""
+    return NetworkError(
+        status=0,
+        code="INVALID_RESPONSE",
+        message=message,
+        retryable=False,
+    )
+
+
+def _unwrap_list_base(env: Mapping[str, Any]) -> tuple[PageList[Any], Optional[JsonDict]]:
+    """Validate ``env``, ``data`` (list), and optional ``meta`` (object) for list envelopes."""
+    if not isinstance(env, Mapping):
+        raise _invalid_list_envelope(
+            f"list response envelope was {_describe_json_type(env)}, expected an object"
+        )
+    if "data" not in env:
+        raise _invalid_list_envelope("list response envelope is missing 'data'")
+    raw_data = env["data"]
+    if not isinstance(raw_data, list):
+        raise _invalid_list_envelope(
+            f"list response 'data' was {_describe_json_type(raw_data)}, expected an array"
+        )
+    out: PageList[Any] = PageList(raw_data)
+    raw_meta = env.get("meta")
+    meta: Optional[JsonDict] = None
+    if raw_meta is not None:
+        if not isinstance(raw_meta, Mapping):
+            raise _invalid_list_envelope(
+                f"list response 'meta' was {_describe_json_type(raw_meta)}, expected an object"
+            )
+        meta = dict(raw_meta)
+        out.meta = meta
+    return out, meta
+
+
 def _unwrap_list(env: Mapping[str, Any]) -> PageList[Any]:
     """Unwrap ``{success,data,meta?,page?}``: return data as a PageList with hints attached."""
-    out = PageList(env.get("data") or [])
+    out, _ = _unwrap_list_base(env)
     page = env.get("page")
     if page is not None:
-        out.page = page
-    if env.get("meta") is not None:
-        out.meta = env.get("meta")
+        if not isinstance(page, Mapping):
+            raise _invalid_list_envelope(
+                f"list response 'page' was {_describe_json_type(page)}, expected an object"
+            )
+        out.page = dict(page)
     nxt = env.get("nextCursor")
     if nxt is None and isinstance(page, Mapping):
         nxt = page.get("nextCursor")
     if nxt is not None:
         out.next_cursor = nxt
     total = env.get("totalCount")
-    if isinstance(total, int):
+    if type(total) is int:
         out.total_count = total
     return out
 
@@ -1836,7 +1874,7 @@ def _describe_json_type(value: Any) -> str:
         return f"a string of length {len(value)}"
     if isinstance(value, list):
         return f"an array of size {len(value)}"
-    if isinstance(value, dict):
+    if isinstance(value, Mapping):
         return f"an object of size {len(value)}"
     return "an unsupported type"
 
@@ -1868,15 +1906,13 @@ def _unwrap_paper_list(env: Mapping[str, Any]) -> PageList[Any]:
     ``_unwrap_list`` looks for ``nextCursor`` at the top level or under ``page``, so on its
     own it would leave ``next_cursor`` unset on a paper page that actually has one.
     """
-    out = PageList(env.get("data") or [])
-    meta = env.get("meta")
-    if isinstance(meta, Mapping):
-        out.meta = dict(meta)
+    out, meta = _unwrap_list_base(env)
+    if meta is not None:
         cursor = meta.get("nextCursor")
         if cursor is not None:  # the route sends null on the last page
             out.next_cursor = cursor
         total = meta.get("total")
-        if isinstance(total, int):
+        if type(total) is int:
             out.total_count = total
     return out
 
@@ -1887,10 +1923,8 @@ def _unwrap_book_event_list(env: Mapping[str, Any]) -> PageList[Any]:
     The key is ``cursor``, not ``nextCursor``, so ``_unwrap_list`` would leave
     ``next_cursor`` unset on a page that actually has one.
     """
-    out = PageList(env.get("data") or [])
-    meta = env.get("meta")
-    if isinstance(meta, Mapping):
-        out.meta = dict(meta)
+    out, meta = _unwrap_list_base(env)
+    if meta is not None:
         cursor = meta.get("cursor")
         if cursor is not None:  # absent entirely on the last page
             out.next_cursor = cursor
@@ -1903,10 +1937,8 @@ def _unwrap_conditional_list(env: Mapping[str, Any]) -> PageList[Any]:
     ``_unwrap_list`` looks for ``nextCursor`` at the top level or under ``page``, so on its
     own it would leave ``next_cursor`` unset on a conditional page that actually has one.
     """
-    out = PageList(env.get("data") or [])
-    meta = env.get("meta")
-    if isinstance(meta, Mapping):
-        out.meta = dict(meta)
+    out, meta = _unwrap_list_base(env)
+    if meta is not None:
         cursor = meta.get("nextCursor")
         if cursor is not None:  # the route sends null on the last page
             out.next_cursor = cursor
@@ -3739,9 +3771,7 @@ FundingStepsParams: TypeAlias = Union[
 ]
 
 
-class ExecutableFundingStep(TypedDict):
-    """One ordered, finite, caller-signable Polymarket funding transaction."""
-
+class _RequiredExecutableFundingStep(TypedDict):
     index: int
     id: Literal[
         "approve_usdce_to_onramp",
@@ -3753,6 +3783,14 @@ class ExecutableFundingStep(TypedDict):
     description: str
     #: Complete unsigned Polygon transaction: review, sign, and broadcast it yourself.
     unsignedTransaction: JsonDict
+
+
+class ExecutableFundingStep(_RequiredExecutableFundingStep, total=False):
+    """One ordered, finite, caller-signable Polymarket funding transaction."""
+
+    #: Present (always True) only on finite pUSD approvals. Skip the step when the on-chain pUSD
+    #: allowance for its spender is already uint256.max: approve() would replace that approval.
+    skipIfMaxApproved: Literal[True]
 
 
 class PolymarketFundingSteps(TypedDict):

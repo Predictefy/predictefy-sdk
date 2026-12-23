@@ -13,7 +13,32 @@
 // vendored client (rank fee, default 100). NOTE: the internal execution route requires 300 for its
 // backend; a fee mismatch is a SAFE rejection here (the venue rejects the signed order; no funds move).
 import { createHmac } from 'node:crypto';
-import { TypedDataEncoder, Wallet, getAddress, isAddress } from 'ethers';
+import {
+  Signature,
+  SigningKey,
+  TypedDataEncoder,
+  Wallet,
+  computeAddress,
+  getAddress,
+  isAddress,
+  recoverAddress,
+} from 'ethers';
+import type {
+  DirectOrder,
+  OrderResult,
+  VenueDirectAdapter,
+} from '../direct-transport/direct-session.js';
+import type { MarketExecutionSpec } from '../direct-transport/market-spec.js';
+import type { VenueResponse } from '../direct-transport/warm-pool.js';
+import { validId } from '../direct-transport/wal-state.js';
+import {
+  check as directCheck,
+  nativeAddon as directNativeAddon,
+  receipt as directReceipt,
+  record as directRecord,
+  type NativeAddon,
+} from '../direct-transport/adapters/shared.js';
+import { compareScaled, toScaledDecimal } from '../direct/scaled-decimal.js';
 import { NetworkError, NotSupportedError, PredictefyError, ValidationError } from '../errors.js';
 import { normalizeLimitlessOpenOrders } from '../account/normalize-limitless.js';
 import type { AccountOpenOrderRow } from '../account/types.js';
@@ -731,5 +756,1563 @@ export class LimitlessAccountClient {
       throw invalidResponse('Limitless order response side does not match the signed order');
     }
     return { id, status: normalizeStatus(ord?.status ?? raw?.status) };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Wave 3 Direct Zero-Hop Adapter (DirectSession / VenueDirectAdapter)
+// ---------------------------------------------------------------------------
+
+const SECP256K1_HALF_N = 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0n;
+const SIGNATURE_HEX_RE = /^0x[0-9a-fA-F]{130}$/;
+const RAW_ATOM_RE = /^(0|[1-9]\d*)$/;
+const DECIMAL_RE = /^\d+(?:\.\d+)?$/;
+const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const API_KEY_RE = /^[!-~]{1,256}$/;
+const PRIVATE_KEY_HEX_RE = /^(?:0x)?[\da-fA-F]{64}$/;
+const MAX_UINT256 = (1n << 256n) - 1n;
+const MAX_SCOPED_SECRET_LEN = 1024;
+const MAX_RECEIPT_DECIMAL_LEN = 64;
+const MAX_MAKER_MATCHES = 1024;
+const MAX_TRACKED_SIGNED_ORDERS = 1024;
+const FILLED_QTY_KEYS = [
+  'filledQuantity',
+  'filledSize',
+  'filled',
+  'matchedQuantity',
+  'matchedSize',
+  'executedQuantity',
+  'executedSize',
+] as const;
+const AVG_PRICE_KEYS = ['avgExecutionPrice', 'averagePrice'] as const;
+
+interface SignedOrderBinding {
+  salt: bigint;
+  signatureLower: string;
+}
+
+export interface LimitlessCtfOrderDomain {
+  name: string;
+  version: string;
+  chainId: number;
+  verifyingContract: string;
+}
+
+export interface LimitlessCtfOrderInput {
+  salt: string;
+  maker: string;
+  signer: string;
+  taker: string;
+  tokenId: string;
+  makerAmount: string;
+  takerAmount: string;
+  expiration: string;
+  nonce: string;
+  feeRateBps: string;
+  side: 0 | 1;
+  signatureType: 0 | 2;
+}
+
+export interface LimitlessCtfOrderSignOutput {
+  digest: string;
+  signature: string;
+  signer: string;
+}
+
+export interface LimitlessNativeCtfOrderSigner {
+  readonly closed?: boolean;
+  readonly address: string;
+  signOrder(
+    domain: LimitlessCtfOrderDomain,
+    order: LimitlessCtfOrderInput,
+  ): LimitlessCtfOrderSignOutput;
+  close(): void;
+}
+
+type LimitlessNativeAddonSurface = NativeAddon & {
+  CtfOrderSigner?: new (secretKey: Uint8Array) => LimitlessNativeCtfOrderSigner;
+};
+
+export interface LimitlessDirectAdapterOptions {
+  /** Base origin for Limitless REST API (defaults to https://api.limitless.exchange). */
+  origin?: string;
+  /** 32-byte secp256k1 private key hex (optional 0x prefix). Required unless `signer` is supplied. */
+  privateKey?: string;
+  /** Expected EOA wallet address (validated against the signing key / native signer). */
+  walletAddress?: string;
+  /** Limitless numeric owner profile id included in POST /orders payloads. */
+  ownerId: number;
+  /** Optional Limitless API key sent via `x-api-key`. */
+  apiKey?: string;
+  /** Optional scoped API key sent via `lmts-api-key` (paired with `scopedApiSecret`). */
+  scopedApiKey?: string;
+  /** Optional base64-encoded scoped API secret for HMAC auth via `buildLimitlessRequestHeaders`. */
+  scopedApiSecret?: string;
+  /**
+   * Native `CtfOrderSigner` override:
+   * - `undefined`: auto-discover `@predictefy/exec-core-node` `CtfOrderSigner` with `ethers` fallback.
+   * - `false`: force the `ethers` fallback signer.
+   * - object: use the caller-supplied signer (caller retains ownership on `close()`).
+   */
+  signer?: LimitlessNativeCtfOrderSigner | false;
+  /** Default order expiration in unix seconds (0 = no expiration). */
+  expiration?: number;
+  /** Clock function returning unix epoch milliseconds (defaults to `Date.now`). */
+  nowMs?: () => number;
+}
+
+type DirectOrderStatusBucket = 'open' | 'partial' | 'filled' | 'canceled' | 'expired' | 'rejected';
+type DirectSettlementStatus =
+  | 'UNMATCHED'
+  | 'MATCHED'
+  | 'PENDING'
+  | 'MINED'
+  | 'CONFIRMED'
+  | 'RETRYING'
+  | 'FAILED'
+  | 'DELAYED'
+  | 'CANCELED';
+
+function directLimitlessOrigin(raw = DEFAULT_LIMITLESS_BASE_URL): string {
+  directCheck(typeof raw === 'string');
+  const url = new URL(raw);
+  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  directCheck(url.protocol === 'https:' || (loopback && url.protocol === 'http:'));
+  directCheck(raw === url.origin || raw === url.origin + '/');
+  return url.origin;
+}
+
+function directLimitlessId(value: unknown): value is string {
+  return validId(value) && value !== '.' && value !== '..' && !/\p{Cs}/u.test(value);
+}
+
+function parseDirectOrderId(value: unknown): string {
+  if (typeof value === 'number') {
+    directCheck(Number.isSafeInteger(value) && value > 0);
+    return String(value);
+  }
+  if (typeof value === 'string') {
+    directCheck(directLimitlessId(value));
+    return value;
+  }
+  throw Error('Invalid venue response');
+}
+
+function parseDirectTokenId(value: unknown): string {
+  directCheck(typeof value === 'string' && TOKEN_ID_RE.test(value));
+  const parsed = BigInt(value);
+  directCheck(parsed <= MAX_UINT256);
+  return value;
+}
+
+function parseRawAtoms(value: unknown): bigint {
+  if (typeof value === 'number') {
+    directCheck(Number.isSafeInteger(value) && value >= 0);
+    return BigInt(value);
+  }
+  if (typeof value === 'string') {
+    directCheck(RAW_ATOM_RE.test(value) && value.length <= MAX_RECEIPT_DECIMAL_LEN);
+    return BigInt(value);
+  }
+  throw Error('Invalid venue response');
+}
+
+function parseDecimalValue(value: unknown): { units: bigint; scale: number } {
+  let text: string;
+  if (typeof value === 'number') {
+    directCheck(Number.isFinite(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER);
+    const scaled = toScaledDecimal(value);
+    directCheck(scaled.scale >= 0 && scaled.scale <= MAX_RECEIPT_DECIMAL_LEN);
+    return scaled;
+  }
+  if (typeof value === 'string') {
+    directCheck(value.length <= MAX_RECEIPT_DECIMAL_LEN && DECIMAL_RE.test(value));
+    text = value;
+  } else {
+    throw Error('Invalid venue response');
+  }
+  const dot = text.indexOf('.');
+  const scale = dot < 0 ? 0 : text.length - dot - 1;
+  const units = BigInt(dot < 0 ? text : text.slice(0, dot) + text.slice(dot + 1));
+  return { units, scale };
+}
+
+function parseStrictSide(value: unknown): 0 | 1 {
+  if (value === 0 || value === '0') return 0;
+  if (value === 1 || value === '1') return 1;
+  if (typeof value === 'string') {
+    const upper = value.toUpperCase();
+    if (upper === 'BUY') return 0;
+    if (upper === 'SELL') return 1;
+  }
+  throw Error('Invalid venue response');
+}
+
+function parseOrderStatusBucket(value: unknown): { bucket: DirectOrderStatusBucket; raw: string } {
+  directCheck(typeof value === 'string');
+  const raw = value.toUpperCase();
+  switch (raw) {
+    case 'LIVE':
+    case 'OPEN':
+    case 'ACTIVE':
+    case 'PENDING':
+    case 'ACCEPTED':
+    case 'NEW':
+    case 'DELAYED':
+    case 'RETRYING':
+    case 'UNMATCHED':
+      return { bucket: 'open', raw };
+    case 'PARTIALLY_FILLED':
+    case 'PARTIALLY-FILLED':
+    case 'PARTIAL':
+      return { bucket: 'partial', raw };
+    case 'MATCHED':
+    case 'FILLED':
+      return { bucket: 'filled', raw };
+    case 'CANCELLED':
+    case 'CANCELED':
+      return { bucket: 'canceled', raw };
+    case 'EXPIRED':
+      return { bucket: 'expired', raw };
+    case 'REJECTED':
+    case 'FAILED':
+    case 'INVALID':
+      return { bucket: 'rejected', raw };
+    default:
+      throw Error('Invalid venue response');
+  }
+}
+
+function parseSettlementStatus(value: unknown): DirectSettlementStatus {
+  directCheck(typeof value === 'string');
+  const upper = value.toUpperCase();
+  if (upper === 'CANCELLED' || upper === 'CANCELED') return 'CANCELED';
+  switch (upper) {
+    case 'UNMATCHED':
+    case 'MATCHED':
+    case 'PENDING':
+    case 'MINED':
+    case 'CONFIRMED':
+    case 'RETRYING':
+    case 'FAILED':
+    case 'DELAYED':
+      return upper;
+    default:
+      throw Error('Invalid venue response');
+  }
+}
+
+function verifyStrictEip2Signature(digest: string, signature: string, expectedOwner: string): void {
+  directCheck(SIGNATURE_HEX_RE.test(signature));
+  const vByte = Number.parseInt(signature.slice(130, 132), 16);
+  directCheck(vByte === 27 || vByte === 28);
+  const parsed = Signature.from(signature);
+  const sVal = BigInt(parsed.s);
+  directCheck(sVal >= 1n && sVal <= SECP256K1_HALF_N);
+  directCheck(getAddress(recoverAddress(digest, signature)) === expectedOwner);
+}
+
+function hasPresentError(obj: Record<string, unknown> | undefined): boolean {
+  if (!obj || !Object.hasOwn(obj, 'error')) return false;
+  const err = obj.error;
+  if (err === undefined || err === null || err === '') return false;
+  if (typeof err === 'string') return true;
+  if (directRecord(err)) return Object.keys(err).length > 0;
+  // Non-string/non-object truthy or false error payloads are malformed.
+  throw Error('Invalid venue response');
+}
+
+function unwrapSingleOptionalObject(
+  candidates: readonly unknown[],
+): Record<string, unknown> | undefined {
+  let found: Record<string, unknown> | undefined;
+  for (const candidate of candidates) {
+    if (candidate === undefined || candidate === null) continue;
+    directCheck(directRecord(candidate));
+    directCheck(found === undefined);
+    found = candidate;
+  }
+  return found;
+}
+
+function unwrapOrderEnvelope(body: Record<string, unknown>): {
+  dataObj?: Record<string, unknown>;
+  orderObj?: Record<string, unknown>;
+  ord: Record<string, unknown>;
+  levels: Record<string, unknown>[];
+  execution?: Record<string, unknown>;
+  makerMatches?: unknown[];
+} {
+  const dataObj =
+    body.data === undefined || body.data === null
+      ? undefined
+      : (directCheck(directRecord(body.data)), body.data);
+  const orderObj = unwrapSingleOptionalObject([body.order, dataObj?.order]);
+  const ord = orderObj ?? dataObj ?? body;
+  const levels: Record<string, unknown>[] = [body];
+  if (dataObj) levels.push(dataObj);
+  if (orderObj) levels.push(orderObj);
+  const execution = unwrapSingleOptionalObject([
+    body.execution,
+    body.orderExecution,
+    orderObj?.execution,
+    dataObj?.execution,
+  ]);
+  const matchCandidates = [body.makerMatches, dataObj?.makerMatches, orderObj?.makerMatches];
+  let makerMatches: unknown[] | undefined;
+  for (const candidate of matchCandidates) {
+    if (candidate === undefined || candidate === null) continue;
+    directCheck(Array.isArray(candidate) && candidate.length <= MAX_MAKER_MATCHES);
+    directCheck(makerMatches === undefined);
+    makerMatches = candidate;
+  }
+  return { dataObj, orderObj, ord, levels, execution, makerMatches };
+}
+
+function validateConsistentOrderId(levels: readonly Record<string, unknown>[]): string | undefined {
+  let resolved: string | undefined;
+  for (const level of levels) {
+    for (const key of ['id', 'orderId'] as const) {
+      if (!Object.hasOwn(level, key)) continue;
+      const raw = level[key];
+      if (raw === undefined || raw === null || raw === '') continue;
+      const parsed = parseDirectOrderId(raw);
+      directCheck(resolved === undefined || resolved === parsed);
+      resolved = parsed;
+    }
+  }
+  return resolved;
+}
+
+function hasBlankOrNullOrderId(levels: readonly Record<string, unknown>[]): boolean {
+  for (const level of levels) {
+    for (const key of ['id', 'orderId'] as const) {
+      if (!Object.hasOwn(level, key)) continue;
+      const raw = level[key];
+      if (raw !== undefined && raw !== null && raw !== '') return false;
+    }
+  }
+  return true;
+}
+
+interface ParsedOrderExpectation {
+  marketId: string;
+  tokenId: string;
+  side: 0 | 1;
+  priceAtomsVal: bigint;
+  shareAtomsVal: bigint;
+  expectedUsdcAtoms: bigint;
+  limitPriceScaled: { units: bigint; scale: number };
+  limitSizeScaled: { units: bigint; scale: number };
+}
+
+function buildOrderExpectation(order: Readonly<DirectOrder>): ParsedOrderExpectation {
+  directCheck(
+    directRecord(order) &&
+      directLimitlessId(order.marketId) &&
+      SLUG_RE.test(order.marketId) &&
+      (order.side === 'buy' || order.side === 'sell') &&
+      typeof order.price === 'number' &&
+      Number.isFinite(order.price) &&
+      typeof order.size === 'number' &&
+      Number.isFinite(order.size),
+  );
+  const tokenId = parseDirectTokenId(order.outcomeId);
+  const side: 0 | 1 = order.side === 'buy' ? 0 : 1;
+  const shares = shareAtoms(order.size);
+  const price = priceAtoms(order.price);
+  const usdc = (price * shares + (side === 0 ? 0n : ATOM_BIG - 1n)) / ATOM_BIG;
+  directCheck(usdc > 0n);
+  return {
+    marketId: order.marketId,
+    tokenId,
+    side,
+    priceAtomsVal: price,
+    shareAtomsVal: shares,
+    expectedUsdcAtoms: usdc,
+    limitPriceScaled: toScaledDecimal(order.price),
+    limitSizeScaled: toScaledDecimal(order.size),
+  };
+}
+
+function validateEchoedIdentity(
+  levels: readonly Record<string, unknown>[],
+  expectedOwner: string,
+  expectedOwnerId: number,
+  expectation: ParsedOrderExpectation | undefined,
+  signedOrderCheck?: { required: boolean; binding?: SignedOrderBinding },
+): void {
+  let seenMaker: string | undefined;
+  let seenSigner: string | undefined;
+  let seenMarket: string | undefined;
+  let seenToken: string | undefined;
+  let seenSide: 0 | 1 | undefined;
+  let seenOwnerId: number | undefined;
+  let seenPrice: { units: bigint; scale: number } | undefined;
+  let seenMakerAmt: bigint | undefined;
+  let seenTakerAmt: bigint | undefined;
+  let seenSignature: string | undefined;
+  let seenSalt: bigint | undefined;
+
+  for (const level of levels) {
+    if (level.maker !== undefined && level.maker !== null) {
+      directCheck(typeof level.maker === 'string' && isAddress(level.maker));
+      const addr = getAddress(level.maker);
+      directCheck(seenMaker === undefined || seenMaker === addr);
+      seenMaker = addr;
+    }
+    if (level.signer !== undefined && level.signer !== null) {
+      directCheck(typeof level.signer === 'string' && isAddress(level.signer));
+      const addr = getAddress(level.signer);
+      directCheck(seenSigner === undefined || seenSigner === addr);
+      seenSigner = addr;
+    }
+    if (level.ownerId !== undefined && level.ownerId !== null) {
+      directCheck(
+        typeof level.ownerId === 'number' &&
+          Number.isSafeInteger(level.ownerId) &&
+          level.ownerId > 0,
+      );
+      directCheck(seenOwnerId === undefined || seenOwnerId === level.ownerId);
+      seenOwnerId = level.ownerId;
+    }
+    for (const key of ['marketSlug', 'marketId'] as const) {
+      if (level[key] === undefined || level[key] === null) continue;
+      directCheck(typeof level[key] === 'string' && SLUG_RE.test(level[key]));
+      directCheck(seenMarket === undefined || seenMarket === level[key]);
+      seenMarket = level[key];
+    }
+    if (level.tokenId !== undefined && level.tokenId !== null) {
+      const tokenId = parseDirectTokenId(
+        typeof level.tokenId === 'number' &&
+          Number.isSafeInteger(level.tokenId) &&
+          level.tokenId >= 0
+          ? String(level.tokenId)
+          : level.tokenId,
+      );
+      directCheck(seenToken === undefined || seenToken === tokenId);
+      seenToken = tokenId;
+    }
+    if (level.side !== undefined && level.side !== null) {
+      const side = parseStrictSide(level.side);
+      directCheck(seenSide === undefined || seenSide === side);
+      seenSide = side;
+    }
+    if (Object.hasOwn(level, 'price') && level.price !== undefined) {
+      const price = parseDecimalValue(level.price);
+      directCheck(
+        compareScaled(price, { units: 0n, scale: 0 }) > 0 &&
+          compareScaled(price, { units: 1n, scale: 0 }) < 0,
+      );
+      directCheck(seenPrice === undefined || compareScaled(seenPrice, price) === 0);
+      seenPrice = price;
+    }
+    if (level.makerAmount !== undefined && level.makerAmount !== null) {
+      const amt = parseRawAtoms(level.makerAmount);
+      directCheck(amt > 0n);
+      directCheck(seenMakerAmt === undefined || seenMakerAmt === amt);
+      seenMakerAmt = amt;
+    }
+    if (level.takerAmount !== undefined && level.takerAmount !== null) {
+      const amt = parseRawAtoms(level.takerAmount);
+      directCheck(amt > 0n);
+      directCheck(seenTakerAmt === undefined || seenTakerAmt === amt);
+      seenTakerAmt = amt;
+    }
+    if (level.signature !== undefined && level.signature !== null) {
+      directCheck(typeof level.signature === 'string' && SIGNATURE_HEX_RE.test(level.signature));
+      const sigLower = level.signature.toLowerCase();
+      directCheck(seenSignature === undefined || seenSignature === sigLower);
+      seenSignature = sigLower;
+    }
+    if (level.salt !== undefined && level.salt !== null) {
+      const saltAtoms = parseRawAtoms(level.salt);
+      directCheck(saltAtoms > 0n);
+      directCheck(seenSalt === undefined || seenSalt === saltAtoms);
+      seenSalt = saltAtoms;
+    }
+  }
+
+  if (signedOrderCheck?.required && (seenSignature !== undefined || seenSalt !== undefined)) {
+    const binding = signedOrderCheck.binding;
+    directCheck(binding !== undefined);
+    if (seenSignature !== undefined) directCheck(seenSignature === binding.signatureLower);
+    if (seenSalt !== undefined) directCheck(seenSalt === binding.salt);
+  }
+
+  if (seenMaker && seenSigner) directCheck(seenMaker === seenSigner);
+  if (expectedOwner) {
+    if (seenMaker) directCheck(seenMaker === expectedOwner);
+    if (seenSigner) directCheck(seenSigner === expectedOwner);
+  }
+  if (expectedOwnerId > 0 && seenOwnerId !== undefined) {
+    directCheck(seenOwnerId === expectedOwnerId);
+  }
+  if (expectation) {
+    if (seenMarket !== undefined) directCheck(seenMarket === expectation.marketId);
+    if (seenToken !== undefined) directCheck(seenToken === expectation.tokenId);
+    if (seenSide !== undefined) directCheck(seenSide === expectation.side);
+    if (seenPrice !== undefined) {
+      directCheck(compareScaled(seenPrice, expectation.limitPriceScaled) === 0);
+    }
+    if (seenMakerAmt !== undefined) {
+      const expectedMaker =
+        expectation.side === 0 ? expectation.expectedUsdcAtoms : expectation.shareAtomsVal;
+      directCheck(seenMakerAmt === expectedMaker);
+    }
+    if (seenTakerAmt !== undefined) {
+      const expectedTaker =
+        expectation.side === 0 ? expectation.shareAtomsVal : expectation.expectedUsdcAtoms;
+      directCheck(seenTakerAmt === expectedTaker);
+    }
+  }
+}
+
+interface ReconciledFill {
+  sizeAtoms: bigint;
+  size: number;
+  price: number;
+  priceNum: bigint;
+  priceDen: bigint;
+  fillId: string;
+}
+
+interface ParsedTotalsRaw {
+  contractsGross: bigint;
+  contractsNet: bigint | null;
+  contractsFee: bigint | null;
+  usdGross: bigint | null;
+  usdNet: bigint | null;
+  usdFee: bigint | null;
+}
+
+interface ParsedMakerMatches {
+  totalAtoms: bigint;
+  matchCount: number;
+  allPriced: boolean;
+  weightedNum: bigint;
+  weightedScale: number;
+  firstMatchId?: string;
+  prices: Array<{ units: bigint; scale: number }>;
+}
+
+function parseTotalsRaw(execution: Record<string, unknown>): ParsedTotalsRaw | null {
+  if (execution.totalsRaw === undefined || execution.totalsRaw === null) return null;
+  directCheck(directRecord(execution.totalsRaw));
+  const raw = execution.totalsRaw;
+  const contractsGross = parseRawAtoms(raw.contractsGross);
+  const contractsNet = raw.contractsNet == null ? null : parseRawAtoms(raw.contractsNet);
+  const contractsFee = raw.contractsFee == null ? null : parseRawAtoms(raw.contractsFee);
+  const usdGross = raw.usdGross == null ? null : parseRawAtoms(raw.usdGross);
+  const usdNet = raw.usdNet == null ? null : parseRawAtoms(raw.usdNet);
+  const usdFee = raw.usdFee == null ? null : parseRawAtoms(raw.usdFee);
+  if (contractsNet !== null && contractsFee !== null) {
+    directCheck(contractsNet + contractsFee === contractsGross);
+  }
+  if (usdGross !== null && usdNet !== null && usdFee !== null) {
+    directCheck(usdNet + usdFee === usdGross);
+  }
+  return { contractsGross, contractsNet, contractsFee, usdGross, usdNet, usdFee };
+}
+
+function assertZeroTotals(totals: ParsedTotalsRaw): void {
+  directCheck(totals.contractsGross === 0n);
+  directCheck(totals.contractsNet === null || totals.contractsNet === 0n);
+  directCheck(totals.contractsFee === null || totals.contractsFee === 0n);
+  directCheck(totals.usdGross === null || totals.usdGross === 0n);
+  directCheck(totals.usdNet === null || totals.usdNet === 0n);
+  directCheck(totals.usdFee === null || totals.usdFee === 0n);
+}
+
+function assertNoExecutionTxRefs(execution: Record<string, unknown> | undefined): void {
+  if (!execution) return;
+  directCheck(
+    execution.txHash === undefined || execution.txHash === null || execution.txHash === '',
+  );
+  directCheck(
+    execution.tradeEventId === undefined ||
+      execution.tradeEventId === null ||
+      execution.tradeEventId === '',
+  );
+}
+
+function collectReportedFillQty(
+  levels: readonly Record<string, unknown>[],
+  execution?: Record<string, unknown>,
+): { units: bigint; scale: number } | null {
+  let seen: { units: bigint; scale: number } | null = null;
+  const sources = execution ? [...levels, execution] : levels;
+  for (const source of sources) {
+    for (const key of FILLED_QTY_KEYS) {
+      if (!Object.hasOwn(source, key)) continue;
+      const raw = source[key];
+      if (raw === undefined || raw === null) continue;
+      const parsed = parseDecimalValue(raw);
+      if (seen !== null) {
+        directCheck(compareScaled(seen, parsed) === 0);
+      } else {
+        seen = parsed;
+      }
+    }
+  }
+  return seen;
+}
+
+function assertNoPositiveReportedFill(
+  levels: readonly Record<string, unknown>[],
+  execution?: Record<string, unknown>,
+): void {
+  const reported = collectReportedFillQty(levels, execution);
+  if (reported !== null) directCheck(reported.units === 0n);
+}
+
+function collectAvgExecutionPrice(
+  levels: readonly Record<string, unknown>[],
+  execution?: Record<string, unknown>,
+): { units: bigint; scale: number } | null {
+  let seen: { units: bigint; scale: number } | null = null;
+  const sources = execution ? [...levels, execution] : levels;
+  for (const source of sources) {
+    for (const key of AVG_PRICE_KEYS) {
+      if (!Object.hasOwn(source, key)) continue;
+      const raw = source[key];
+      if (raw === undefined || raw === null) continue;
+      const parsed = parseDecimalValue(raw);
+      if (seen !== null) {
+        directCheck(compareScaled(seen, parsed) === 0);
+      } else {
+        seen = parsed;
+      }
+    }
+  }
+  return seen;
+}
+
+function parseExecutionFlags(execution: Record<string, unknown> | undefined): {
+  settlementStatus?: DirectSettlementStatus;
+  matched?: boolean;
+} {
+  let settlementStatus: DirectSettlementStatus | undefined;
+  let matched: boolean | undefined;
+  if (execution) {
+    if (execution.settlementStatus !== undefined && execution.settlementStatus !== null) {
+      settlementStatus = parseSettlementStatus(execution.settlementStatus);
+    }
+    if (execution.matched !== undefined && execution.matched !== null) {
+      directCheck(typeof execution.matched === 'boolean');
+      matched = execution.matched;
+    }
+  }
+  // Check explicit matched/settlementStatus consistency.
+  if (matched === true) {
+    directCheck(settlementStatus !== 'UNMATCHED' && settlementStatus !== 'FAILED');
+  }
+  if (matched === false) {
+    directCheck(
+      settlementStatus !== 'MATCHED' &&
+        settlementStatus !== 'MINED' &&
+        settlementStatus !== 'CONFIRMED',
+    );
+  }
+  return { settlementStatus, matched };
+}
+
+function parseMakerMatches(
+  makerMatches: readonly unknown[] | undefined,
+): ParsedMakerMatches | null {
+  if (!makerMatches || makerMatches.length === 0) return null;
+  let totalAtoms = 0n;
+  let allPriced = true;
+  let maxScale = 0;
+  let firstMatchId: string | undefined;
+  const seenIds = new Set<string>();
+  const parsed: Array<{ atoms: bigint; price?: { units: bigint; scale: number } }> = [];
+
+  for (let i = 0; i < makerMatches.length; i += 1) {
+    // Reject sparse holes and non-object entries.
+    directCheck(Object.hasOwn(makerMatches, i));
+    const entry = makerMatches[i];
+    directCheck(directRecord(entry));
+    const atoms = parseRawAtoms(entry.matchedSize);
+    directCheck(atoms > 0n);
+    totalAtoms += atoms;
+    if (entry.id !== undefined && entry.id !== null) {
+      const matchId = parseDirectOrderId(entry.id);
+      directCheck(!seenIds.has(matchId));
+      seenIds.add(matchId);
+      if (i === 0) firstMatchId = matchId;
+    }
+    if (entry.price !== undefined && entry.price !== null) {
+      const p = parseDecimalValue(entry.price);
+      directCheck(
+        compareScaled(p, { units: 0n, scale: 0 }) > 0 &&
+          compareScaled(p, { units: 1n, scale: 0 }) <= 0,
+      );
+      if (p.scale > maxScale) maxScale = p.scale;
+      parsed.push({ atoms, price: p });
+    } else {
+      allPriced = false;
+      parsed.push({ atoms });
+    }
+  }
+
+  let weightedNum = 0n;
+  const prices: Array<{ units: bigint; scale: number }> = [];
+  for (const item of parsed) {
+    if (item.price !== undefined) {
+      prices.push(item.price);
+      if (allPriced) {
+        weightedNum += item.atoms * item.price.units * 10n ** BigInt(maxScale - item.price.scale);
+      }
+    }
+  }
+  return {
+    totalAtoms,
+    matchCount: parsed.length,
+    allPriced,
+    weightedNum,
+    weightedScale: maxScale,
+    firstMatchId,
+    prices,
+  };
+}
+
+function checkIndividualMatchPrices(
+  matches: ParsedMakerMatches | null,
+  expectation: ParsedOrderExpectation | undefined,
+): void {
+  if (!matches || !expectation) return;
+  for (const p of matches.prices) {
+    checkExecutionPriceWithinLimit(
+      p.units,
+      10n ** BigInt(p.scale),
+      expectation.side,
+      expectation.limitPriceScaled,
+    );
+  }
+}
+
+function checkExecutionPriceWithinLimit(
+  priceNum: bigint,
+  priceDen: bigint,
+  side: 0 | 1,
+  limitPrice: { units: bigint; scale: number },
+): void {
+  const scaleFactor = 10n ** BigInt(limitPrice.scale);
+  const lhs = priceNum * scaleFactor;
+  const rhs = limitPrice.units * priceDen;
+  directCheck(side === 0 ? lhs <= rhs : lhs >= rhs);
+}
+
+function reconcileFillEvidence(
+  ord: Record<string, unknown>,
+  levels: readonly Record<string, unknown>[],
+  execution: Record<string, unknown> | undefined,
+  makerMatches: readonly unknown[] | undefined,
+  venueOrderId: string,
+  expectation: ParsedOrderExpectation | undefined,
+  fallbackSide: 0 | 1 | undefined,
+  isCanceledOrExpired: boolean,
+): ReconciledFill | null {
+  const totals = execution ? parseTotalsRaw(execution) : null;
+  const matches = parseMakerMatches(makerMatches);
+
+  const txHash =
+    execution?.txHash !== undefined && execution.txHash !== null && execution.txHash !== ''
+      ? (directCheck(directLimitlessId(execution.txHash)), execution.txHash)
+      : undefined;
+  const tradeEventId =
+    execution?.tradeEventId !== undefined &&
+    execution.tradeEventId !== null &&
+    execution.tradeEventId !== ''
+      ? (directCheck(directLimitlessId(execution.tradeEventId)), execution.tradeEventId)
+      : undefined;
+  const fillId =
+    txHash ??
+    tradeEventId ??
+    (matches?.matchCount === 1 && matches.firstMatchId ? matches.firstMatchId : venueOrderId);
+
+  if (totals) {
+    if (totals.contractsGross === 0n) {
+      assertZeroTotals(totals);
+      directCheck(matches === null);
+      assertNoPositiveReportedFill(levels, execution);
+      assertNoExecutionTxRefs(execution);
+      return null;
+    }
+    directCheck(totals.usdGross !== null && totals.usdGross > 0n);
+    directCheck(totals.usdGross <= totals.contractsGross);
+    if (matches) {
+      directCheck(matches.totalAtoms === totals.contractsGross);
+      if (matches.allPriced) {
+        const expectedScaledUsd = totals.usdGross * 10n ** BigInt(matches.weightedScale);
+        const diff =
+          matches.weightedNum >= expectedScaledUsd
+            ? matches.weightedNum - expectedScaledUsd
+            : expectedScaledUsd - matches.weightedNum;
+        // Permit at most 1 USDC atom of rounding per matched fill leg.
+        directCheck(diff <= BigInt(matches.matchCount) * 10n ** BigInt(matches.weightedScale));
+      }
+    }
+    if (expectation) {
+      directCheck(totals.contractsGross <= expectation.shareAtomsVal);
+      checkIndividualMatchPrices(matches, expectation);
+      checkExecutionPriceWithinLimit(
+        totals.usdGross,
+        totals.contractsGross,
+        expectation.side,
+        expectation.limitPriceScaled,
+      );
+    }
+    const size = Number(totals.contractsGross) / TOKEN_ATOM;
+    const price = Number(totals.usdGross) / Number(totals.contractsGross);
+    directCheck(
+      Number.isFinite(size) && size > 0 && Number.isFinite(price) && price > 0 && price <= 1,
+    );
+    return {
+      sizeAtoms: totals.contractsGross,
+      size,
+      price,
+      priceNum: totals.usdGross,
+      priceDen: totals.contractsGross,
+      fillId,
+    };
+  }
+
+  if (matches) {
+    // Limit price alone is never evidence of an execution price.
+    directCheck(matches.allPriced && matches.totalAtoms > 0n);
+    const priceDen = matches.totalAtoms * 10n ** BigInt(matches.weightedScale);
+    directCheck(matches.weightedNum > 0n && matches.weightedNum <= priceDen);
+    if (expectation) {
+      directCheck(matches.totalAtoms <= expectation.shareAtomsVal);
+      checkIndividualMatchPrices(matches, expectation);
+      checkExecutionPriceWithinLimit(
+        matches.weightedNum,
+        priceDen,
+        expectation.side,
+        expectation.limitPriceScaled,
+      );
+    }
+    const size = Number(matches.totalAtoms) / TOKEN_ATOM;
+    const price = Number(matches.weightedNum) / Number(priceDen);
+    directCheck(
+      Number.isFinite(size) && size > 0 && Number.isFinite(price) && price > 0 && price <= 1,
+    );
+    return {
+      sizeAtoms: matches.totalAtoms,
+      size,
+      price,
+      priceNum: matches.weightedNum,
+      priceDen,
+      fillId,
+    };
+  }
+
+  const filledScaled = collectReportedFillQty(levels, execution);
+  if (filledScaled !== null) {
+    const remainingRaw = ord.remainingQuantity ?? ord.remainingSize;
+    if (remainingRaw !== undefined && remainingRaw !== null) {
+      const remScaled = parseDecimalValue(remainingRaw);
+      const scale = Math.max(filledScaled.scale, remScaled.scale);
+      const sumUnits =
+        filledScaled.units * 10n ** BigInt(scale - filledScaled.scale) +
+        remScaled.units * 10n ** BigInt(scale - remScaled.scale);
+      if (expectation) {
+        const cmp = compareScaled({ units: sumUnits, scale }, expectation.limitSizeScaled);
+        directCheck(isCanceledOrExpired ? cmp <= 0 : cmp === 0);
+      }
+    }
+    if (filledScaled.units === 0n) return null;
+    if (expectation) {
+      directCheck(compareScaled(filledScaled, expectation.limitSizeScaled) <= 0);
+    }
+    const avgScaled = collectAvgExecutionPrice(levels, execution);
+    directCheck(avgScaled !== null);
+    directCheck(
+      compareScaled(avgScaled, { units: 0n, scale: 0 }) > 0 &&
+        compareScaled(avgScaled, { units: 1n, scale: 0 }) <= 0,
+    );
+    const side = expectation?.side ?? fallbackSide;
+    if (expectation && side !== undefined) {
+      checkExecutionPriceWithinLimit(
+        avgScaled.units,
+        10n ** BigInt(avgScaled.scale),
+        side,
+        expectation.limitPriceScaled,
+      );
+    }
+    const size = Number(`${filledScaled.units}e-${filledScaled.scale}`);
+    const price = Number(`${avgScaled.units}e-${avgScaled.scale}`);
+    directCheck(
+      Number.isFinite(size) && size > 0 && Number.isFinite(price) && price > 0 && price <= 1,
+    );
+    const scaledAtomsNum = filledScaled.units * ATOM_BIG;
+    const scaledAtomsDen = 10n ** BigInt(filledScaled.scale);
+    directCheck(scaledAtomsNum % scaledAtomsDen === 0n);
+    const sizeAtoms = scaledAtomsNum / scaledAtomsDen;
+    return {
+      sizeAtoms,
+      size,
+      price,
+      priceNum: avgScaled.units,
+      priceDen: 10n ** BigInt(avgScaled.scale),
+      fillId,
+    };
+  }
+
+  return null;
+}
+
+function collectStatuses(levels: readonly Record<string, unknown>[]): {
+  bucket?: DirectOrderStatusBucket;
+  raw?: string;
+} {
+  let bucket: DirectOrderStatusBucket | undefined;
+  let raw: string | undefined;
+  for (const level of levels) {
+    for (const key of ['status', 'state'] as const) {
+      if (!Object.hasOwn(level, key) || level[key] === undefined || level[key] === null) continue;
+      const parsed = parseOrderStatusBucket(level[key]);
+      if (bucket !== undefined) {
+        directCheck(bucket === parsed.bucket);
+        if (parsed.raw === 'FILLED') raw = 'FILLED';
+      } else {
+        bucket = parsed.bucket;
+        raw = parsed.raw;
+      }
+    }
+  }
+  return { bucket, raw };
+}
+
+function validateRemainingZero(levels: readonly Record<string, unknown>[]): void {
+  for (const level of levels) {
+    for (const key of ['remainingQuantity', 'remainingSize'] as const) {
+      if (level[key] === undefined || level[key] === null) continue;
+      const rem = parseDecimalValue(level[key]);
+      directCheck(rem.units === 0n);
+    }
+  }
+}
+
+function parseDirectLimitlessOrderReceipt(
+  body: Record<string, unknown>,
+  expectedOwner: string,
+  expectedOwnerId: number,
+  order: Readonly<DirectOrder> | undefined,
+  signedOrders: ReadonlyMap<string, SignedOrderBinding>,
+): OrderResult {
+  const { dataObj, orderObj, ord, levels, execution, makerMatches } = unwrapOrderEnvelope(body);
+  const expectation = order === undefined ? undefined : buildOrderExpectation(order);
+
+  // Reject malformed or contradictory error signals across every wrapper level.
+  const anyError =
+    hasPresentError(body) ||
+    hasPresentError(dataObj) ||
+    hasPresentError(orderObj) ||
+    hasPresentError(execution);
+  directCheck(!anyError);
+
+  const { bucket, raw: rawStatus } = collectStatuses(levels);
+  const { settlementStatus, matched } = parseExecutionFlags(execution);
+
+  // Must carry at least one explicit status signal.
+  directCheck(bucket !== undefined || settlementStatus !== undefined);
+
+  // Check cross-field status contradictions between order status and settlement status.
+  if (bucket === 'rejected') {
+    directCheck(
+      settlementStatus === undefined ||
+        settlementStatus === 'FAILED' ||
+        settlementStatus === 'UNMATCHED',
+    );
+    directCheck(matched !== true);
+  } else if (bucket === 'filled') {
+    directCheck(
+      settlementStatus === undefined ||
+        settlementStatus === 'MATCHED' ||
+        settlementStatus === 'MINED' ||
+        settlementStatus === 'CONFIRMED',
+    );
+    directCheck(matched !== false);
+  } else if (bucket === 'partial') {
+    directCheck(
+      settlementStatus === undefined ||
+        settlementStatus === 'MATCHED' ||
+        settlementStatus === 'MINED' ||
+        settlementStatus === 'CONFIRMED',
+    );
+    directCheck(matched !== false);
+  } else if (bucket === 'open') {
+    directCheck(
+      settlementStatus === undefined ||
+        settlementStatus === 'UNMATCHED' ||
+        settlementStatus === 'PENDING' ||
+        settlementStatus === 'RETRYING' ||
+        settlementStatus === 'DELAYED',
+    );
+    directCheck(matched !== true);
+  } else if (bucket === 'canceled' || bucket === 'expired') {
+    directCheck(
+      settlementStatus === undefined ||
+        (bucket === 'canceled' && settlementStatus === 'CANCELED') ||
+        settlementStatus === 'UNMATCHED' ||
+        (matched === true &&
+          (settlementStatus === 'MATCHED' ||
+            settlementStatus === 'MINED' ||
+            settlementStatus === 'CONFIRMED')),
+    );
+  }
+
+  // Always validate echoed identity before returning on rejected OR accepted/filled paths.
+  validateEchoedIdentity(levels, expectedOwner, expectedOwnerId, expectation, {
+    required: true,
+    binding: order === undefined ? undefined : signedOrders.get(order.id),
+  });
+
+  const effectiveStatus: DirectOrderStatusBucket =
+    bucket ??
+    (settlementStatus === 'FAILED'
+      ? 'rejected'
+      : settlementStatus === 'CANCELED'
+        ? 'canceled'
+        : settlementStatus === 'MINED' ||
+            settlementStatus === 'CONFIRMED' ||
+            settlementStatus === 'MATCHED'
+          ? 'filled'
+          : 'open');
+
+  if (effectiveStatus === 'rejected') {
+    // Only a definitive rejection with no live orderId and zero fill evidence releases spend.
+    directCheck(body.success !== true && body.ok !== true);
+    directCheck(hasBlankOrNullOrderId(levels));
+    directCheck(matched !== true);
+    if (execution) {
+      const totals = parseTotalsRaw(execution);
+      if (totals !== null) assertZeroTotals(totals);
+      assertNoExecutionTxRefs(execution);
+    }
+    directCheck(!makerMatches || makerMatches.length === 0);
+    assertNoPositiveReportedFill(levels, execution);
+    return { accepted: false };
+  }
+
+  directCheck(body.success !== false && body.ok !== false);
+  const venueOrderId = validateConsistentOrderId(levels);
+  directCheck(venueOrderId !== undefined);
+
+  const fallbackSide =
+    ord.side !== undefined && ord.side !== null ? parseStrictSide(ord.side) : undefined;
+  const fill = reconcileFillEvidence(
+    ord,
+    levels,
+    execution,
+    makerMatches,
+    venueOrderId,
+    expectation,
+    fallbackSide,
+    effectiveStatus === 'canceled' || effectiveStatus === 'expired',
+  );
+  if (matched === false) directCheck(fill === null);
+
+  if (effectiveStatus === 'open') {
+    directCheck(fill === null);
+    return { accepted: true, venueOrderId };
+  }
+
+  if (effectiveStatus === 'canceled' || effectiveStatus === 'expired') {
+    validateRemainingZero(levels);
+    if (!fill) {
+      directCheck(
+        matched !== true &&
+          settlementStatus !== 'MATCHED' &&
+          settlementStatus !== 'MINED' &&
+          settlementStatus !== 'CONFIRMED',
+      );
+      assertNoPositiveReportedFill(levels, execution);
+      return { accepted: false, venueOrderId };
+    }
+    if (expectation) directCheck(fill.sizeAtoms < expectation.shareAtomsVal);
+    return {
+      accepted: true,
+      venueOrderId,
+      fills: [{ fillId: fill.fillId, size: fill.size, price: fill.price }],
+    };
+  }
+
+  if (effectiveStatus === 'partial') {
+    directCheck(fill !== null);
+    if (expectation) directCheck(fill.sizeAtoms < expectation.shareAtomsVal);
+    return {
+      accepted: true,
+      venueOrderId,
+      fills: [{ fillId: fill.fillId, size: fill.size, price: fill.price }],
+    };
+  }
+
+  // effectiveStatus === 'filled'
+  if (rawStatus === 'FILLED' || settlementStatus === 'MINED' || settlementStatus === 'CONFIRMED') {
+    if (rawStatus === 'FILLED') {
+      directCheck(fill !== null);
+      validateRemainingZero(levels);
+      if (expectation) directCheck(fill.sizeAtoms === expectation.shareAtomsVal);
+    } else if (fill === null) {
+      // MINED/CONFIRMED without matched fill evidence is never treated as a fill.
+      directCheck(matched !== true);
+      return { accepted: true, venueOrderId };
+    }
+  } else if (fill === null) {
+    // status='MATCHED' without fill price/quantity evidence fails closed.
+    throw Error('Invalid venue response');
+  }
+
+  if (!fill) return { accepted: true, venueOrderId };
+  return {
+    accepted: true,
+    venueOrderId,
+    fills: [{ fillId: fill.fillId, size: fill.size, price: fill.price }],
+  };
+}
+
+/**
+ * Zero-hop Limitless Base v3 simple CTF Exchange adapter for DirectSession.
+ * Auto-discovers native `@predictefy/exec-core-node` `CtfOrderSigner` (ABI-validated) with
+ * `ethers` fallback, wipes secret key material on `close()`, and fails closed on ambiguous
+ * placement or cancellation receipts.
+ */
+export class LimitlessDirectAdapter implements VenueDirectAdapter {
+  readonly venue = 'limitless';
+  readonly origin: string;
+  readonly #now: () => number;
+  readonly #expiration: number;
+  #owner = '';
+  #ownerId = 0;
+  #apiKey = '';
+  #scopedApiKey = '';
+  #scopedSecret?: Buffer;
+  #key = Buffer.alloc(32);
+  #native?: LimitlessNativeCtfOrderSigner;
+  #owned = false;
+  #closed = false;
+  readonly #signedOrders = new Map<string, SignedOrderBinding>();
+
+  constructor(options: LimitlessDirectAdapterOptions) {
+    try {
+      directCheck(directRecord(options));
+      this.origin = directLimitlessOrigin(options.origin);
+      this.#now = options.nowMs ?? Date.now;
+      directCheck(typeof this.#now === 'function');
+      const expiration = options.expiration ?? 0;
+      directCheck(Number.isSafeInteger(expiration) && expiration >= 0);
+      this.#expiration = expiration;
+      directCheck(Number.isSafeInteger(options.ownerId) && options.ownerId > 0);
+      this.#ownerId = options.ownerId;
+
+      const hasApiKey = options.apiKey !== undefined;
+      const hasScopedKey = options.scopedApiKey !== undefined;
+      const hasScopedSecret = options.scopedApiSecret !== undefined;
+      directCheck(hasScopedKey === hasScopedSecret);
+      directCheck(hasApiKey || (hasScopedKey && hasScopedSecret));
+
+      if (hasApiKey) {
+        directCheck(typeof options.apiKey === 'string' && API_KEY_RE.test(options.apiKey));
+        this.#apiKey = options.apiKey;
+      }
+      if (hasScopedKey && hasScopedSecret) {
+        directCheck(
+          typeof options.scopedApiKey === 'string' && API_KEY_RE.test(options.scopedApiKey),
+        );
+        directCheck(
+          typeof options.scopedApiSecret === 'string' &&
+            options.scopedApiSecret.length > 0 &&
+            options.scopedApiSecret.length <= MAX_SCOPED_SECRET_LEN &&
+            options.scopedApiSecret.length % 4 === 0 &&
+            BASE64_RE.test(options.scopedApiSecret),
+        );
+        const decoded = Buffer.from(options.scopedApiSecret, 'base64');
+        try {
+          directCheck(decoded.length > 0 && decoded.toString('base64') === options.scopedApiSecret);
+          this.#scopedSecret = decoded;
+          this.#scopedApiKey = options.scopedApiKey;
+        } catch (err) {
+          decoded.fill(0);
+          throw err;
+        }
+      }
+
+      const expectedWallet =
+        options.walletAddress === undefined
+          ? undefined
+          : (directCheck(
+              typeof options.walletAddress === 'string' && isAddress(options.walletAddress),
+            ),
+            getAddress(options.walletAddress));
+
+      if (options.signer !== undefined && options.signer !== false) {
+        const signer = options.signer;
+        directCheck(
+          directRecord(signer) &&
+            typeof signer.signOrder === 'function' &&
+            typeof signer.close === 'function' &&
+            signer.closed !== true &&
+            typeof signer.address === 'string' &&
+            isAddress(signer.address),
+        );
+        const signerAddr = getAddress(signer.address);
+        if (expectedWallet !== undefined) directCheck(signerAddr === expectedWallet);
+        if (options.privateKey !== undefined) {
+          directCheck(
+            typeof options.privateKey === 'string' && PRIVATE_KEY_HEX_RE.test(options.privateKey),
+          );
+          this.#key.write(options.privateKey.slice(-64), 'hex');
+          const derived = getAddress(computeAddress(new SigningKey(this.#key)));
+          directCheck(derived === signerAddr);
+          this.#key.fill(0);
+        }
+        this.#owner = signerAddr;
+        this.#native = signer;
+        this.#owned = false;
+      } else {
+        directCheck(
+          typeof options.privateKey === 'string' && PRIVATE_KEY_HEX_RE.test(options.privateKey),
+        );
+        this.#key.write(options.privateKey.slice(-64), 'hex');
+        const derived = getAddress(computeAddress(new SigningKey(this.#key)));
+        if (expectedWallet !== undefined) directCheck(derived === expectedWallet);
+        this.#owner = derived;
+
+        if (options.signer !== false) {
+          const addon: LimitlessNativeAddonSurface | undefined = directNativeAddon();
+          if (typeof addon?.CtfOrderSigner === 'function') {
+            const keyBytes = Uint8Array.from(this.#key);
+            let candidate: LimitlessNativeCtfOrderSigner | undefined;
+            try {
+              candidate = new addon.CtfOrderSigner(keyBytes);
+              directCheck(
+                directRecord(candidate) &&
+                  typeof candidate.signOrder === 'function' &&
+                  typeof candidate.close === 'function' &&
+                  candidate.closed !== true &&
+                  typeof candidate.address === 'string' &&
+                  isAddress(candidate.address) &&
+                  getAddress(candidate.address) === this.#owner,
+              );
+              this.#native = candidate;
+              this.#owned = true;
+              this.#key.fill(0);
+            } catch (err) {
+              if (candidate && typeof candidate.close === 'function') {
+                try {
+                  candidate.close();
+                } catch {
+                  // Best-effort cleanup of rejected native signer instance.
+                }
+              }
+              throw err;
+            } finally {
+              keyBytes.fill(0);
+            }
+          }
+        }
+      }
+    } catch {
+      this.close();
+      throw Error('Invalid Limitless credentials or options');
+    }
+  }
+
+  #authHeaders(method: 'POST' | 'DELETE', path: string, body: string): Record<string, string> {
+    const headers: Record<string, string> = {
+      accept: 'application/json',
+      ...(method === 'POST' ? { 'content-type': 'application/json' } : {}),
+    };
+    if (this.#apiKey) headers['x-api-key'] = this.#apiKey;
+    if (this.#scopedApiKey && this.#scopedSecret) {
+      const scoped = buildLimitlessRequestHeaders({
+        credentials: {
+          scopedApiKey: this.#scopedApiKey,
+          scopedApiSecret: this.#scopedSecret.toString('base64'),
+        },
+        method,
+        path,
+        body,
+        clock: this.#now,
+      });
+      Object.assign(headers, scoped);
+    }
+    return headers;
+  }
+
+  signOrder(order: Readonly<DirectOrder>, spec: MarketExecutionSpec, salt: number) {
+    if (this.#closed) throw Error('Limitless adapter closed');
+    try {
+      directCheck(
+        directRecord(order) &&
+          directRecord(spec) &&
+          directLimitlessId(order.id) &&
+          directLimitlessId(order.marketId) &&
+          SLUG_RE.test(order.marketId) &&
+          directLimitlessId(order.outcomeId) &&
+          (order.side === 'buy' || order.side === 'sell') &&
+          Number.isSafeInteger(salt) &&
+          salt > 0 &&
+          spec.version === 1 &&
+          spec.venue === 'limitless' &&
+          spec.marketId === order.marketId &&
+          spec.outcomeId === order.outcomeId &&
+          spec.negRisk === false &&
+          (spec.exchangeContract === null ||
+            (isAddress(spec.exchangeContract) &&
+              getAddress(spec.exchangeContract) === LIMITLESS_V3_SIMPLE_EXCHANGE)) &&
+          Number.isSafeInteger(spec.feeRateBps) &&
+          spec.feeRateBps >= 0 &&
+          spec.feeRateBps <= 1_000,
+      );
+      if (spec.extra?.chainId !== undefined) {
+        directCheck(spec.extra.chainId === LIMITLESS_BASE_CHAIN_ID);
+      }
+      const tokenId = parseDirectTokenId(order.outcomeId);
+      if (spec.extra?.tokenId !== undefined && spec.extra.tokenId !== null) {
+        directCheck(parseDirectTokenId(spec.extra.tokenId) === tokenId);
+      }
+      directCheck(
+        typeof spec.tickSize === 'string' &&
+          spec.tickSize.length <= MAX_RECEIPT_DECIMAL_LEN &&
+          DECIMAL_RE.test(spec.tickSize) &&
+          typeof spec.minOrderSize === 'string' &&
+          spec.minOrderSize.length <= MAX_RECEIPT_DECIMAL_LEN &&
+          DECIMAL_RE.test(spec.minOrderSize),
+      );
+      const tick = parseDecimalValue(spec.tickSize);
+      const minSize = parseDecimalValue(spec.minOrderSize);
+      directCheck(
+        tick.units > 0n && compareScaled(tick, { units: 1n, scale: 0 }) < 0 && minSize.units > 0n,
+      );
+      const priceScaled = toScaledDecimal(order.price);
+      const sizeScaled = toScaledDecimal(order.size);
+      const tickAlignScale = Math.max(priceScaled.scale, tick.scale);
+      directCheck(
+        compareScaled(sizeScaled, minSize) >= 0 &&
+          (priceScaled.units * 10n ** BigInt(tickAlignScale - priceScaled.scale)) %
+            (tick.units * 10n ** BigInt(tickAlignScale - tick.scale)) ===
+            0n,
+      );
+
+      if (this.#expiration > 0) {
+        const nowSec = Math.floor(this.#now() / 1000);
+        if (this.#closed) throw Error('Limitless adapter closed');
+        directCheck(Number.isSafeInteger(nowSec) && this.#expiration > nowSec);
+      }
+
+      const rawOrder = buildLimitlessOrder({
+        owner: this.#owner,
+        tokenId,
+        side: order.side,
+        amount: order.size,
+        price: order.price,
+        feeRateBps: spec.feeRateBps,
+        salt,
+        expiration: this.#expiration,
+      });
+      const message = orderMessage(rawOrder);
+      const digest = TypedDataEncoder.hash(orderDomain, orderTypes, message);
+
+      let signature: string;
+      if (this.#native) {
+        const nativeOrder: LimitlessCtfOrderInput = {
+          salt: String(rawOrder.salt),
+          maker: rawOrder.maker,
+          signer: rawOrder.signer,
+          taker: rawOrder.taker,
+          tokenId: rawOrder.tokenId,
+          makerAmount: String(rawOrder.makerAmount),
+          takerAmount: String(rawOrder.takerAmount),
+          expiration: rawOrder.expiration,
+          nonce: String(rawOrder.nonce),
+          feeRateBps: String(rawOrder.feeRateBps),
+          side: rawOrder.side,
+          signatureType: rawOrder.signatureType,
+        };
+        const out = this.#native.signOrder(orderDomain, nativeOrder);
+        if (this.#closed) throw Error('Limitless adapter closed');
+        directCheck(
+          directRecord(out) &&
+            typeof out.digest === 'string' &&
+            out.digest.toLowerCase() === digest.toLowerCase() &&
+            typeof out.signature === 'string' &&
+            typeof out.signer === 'string' &&
+            isAddress(out.signer) &&
+            getAddress(out.signer) === this.#owner,
+        );
+        verifyStrictEip2Signature(digest, out.signature, this.#owner);
+        signature = out.signature;
+      } else {
+        if (this.#closed) throw Error('Limitless adapter closed');
+        signature = new SigningKey(this.#key).sign(digest).serialized;
+      }
+
+      const price = Math.round(order.price * TOKEN_ATOM) / TOKEN_ATOM;
+      const path = '/orders';
+      const body = JSON.stringify({
+        order: { ...rawOrder, price, signature },
+        orderType: 'GTC',
+        marketSlug: order.marketId,
+        ownerId: this.#ownerId,
+      });
+      const headers = this.#authHeaders('POST', path, body);
+      if (this.#closed) throw Error('Limitless adapter closed');
+      this.#signedOrders.delete(order.id);
+      if (this.#signedOrders.size >= MAX_TRACKED_SIGNED_ORDERS) {
+        const oldest = this.#signedOrders.keys().next().value;
+        if (oldest !== undefined) this.#signedOrders.delete(oldest);
+      }
+      this.#signedOrders.set(order.id, {
+        salt: BigInt(rawOrder.salt),
+        signatureLower: signature.toLowerCase(),
+      });
+      return { method: 'POST' as const, path, headers, body };
+    } catch (err) {
+      if (err instanceof Error && err.message === 'Limitless adapter closed') throw err;
+      throw Error('Limitless order signing failed');
+    }
+  }
+
+  parseOrder(response: VenueResponse, order?: Readonly<DirectOrder>): OrderResult {
+    const body = directReceipt(response);
+    try {
+      return parseDirectLimitlessOrderReceipt(
+        body,
+        this.#owner,
+        this.#ownerId,
+        order,
+        this.#signedOrders,
+      );
+    } catch {
+      throw Error('Invalid venue response');
+    }
+  }
+
+  signCancel(venueOrderId: string) {
+    if (this.#closed) throw Error('Limitless adapter closed');
+    try {
+      directCheck(directLimitlessId(venueOrderId));
+      const path = `/orders/${encodeURIComponent(venueOrderId)}`;
+      const headers = this.#authHeaders('DELETE', path, '');
+      if (this.#closed) throw Error('Limitless adapter closed');
+      return { method: 'DELETE' as const, path, headers, body: '' };
+    } catch (err) {
+      if (err instanceof Error && err.message === 'Limitless adapter closed') throw err;
+      throw Error('Limitless cancel signing failed');
+    }
+  }
+
+  parseCancel(response: VenueResponse, venueOrderId?: string): boolean {
+    const body = directReceipt(response);
+    try {
+      const expectedId = venueOrderId === undefined ? undefined : parseDirectOrderId(venueOrderId);
+      const { dataObj, orderObj, levels, execution, makerMatches } = unwrapOrderEnvelope(body);
+      const receiptId = validateConsistentOrderId(levels);
+      directCheck(receiptId !== undefined);
+      if (expectedId !== undefined) directCheck(receiptId === expectedId);
+
+      // Validate echoed ownership fields when present.
+      validateEchoedIdentity(levels, this.#owner, this.#ownerId, undefined);
+
+      const hasError =
+        hasPresentError(body) ||
+        hasPresentError(dataObj) ||
+        hasPresentError(orderObj) ||
+        hasPresentError(execution);
+      const { bucket } = collectStatuses(levels);
+      const { settlementStatus, matched } = parseExecutionFlags(execution);
+
+      const canceledFlag =
+        body.canceled !== undefined
+          ? (directCheck(typeof body.canceled === 'boolean'), body.canceled)
+          : body.cancelled !== undefined
+            ? (directCheck(typeof body.cancelled === 'boolean'), body.cancelled)
+            : undefined;
+      if (body.canceled !== undefined && body.cancelled !== undefined) {
+        directCheck(typeof body.cancelled === 'boolean' && body.canceled === body.cancelled);
+      }
+      const successFlag =
+        body.success !== undefined
+          ? (directCheck(typeof body.success === 'boolean'), body.success)
+          : undefined;
+      const okFlag =
+        body.ok !== undefined ? (directCheck(typeof body.ok === 'boolean'), body.ok) : undefined;
+
+      const isCanceledStatus = bucket === 'canceled' || settlementStatus === 'CANCELED';
+      if (bucket === 'canceled' && settlementStatus !== undefined) {
+        directCheck(settlementStatus === 'CANCELED' || settlementStatus === 'UNMATCHED');
+      }
+      if (settlementStatus === 'CANCELED' && bucket !== undefined) {
+        directCheck(bucket === 'canceled');
+      }
+
+      if (hasError) {
+        directCheck(
+          !isCanceledStatus && canceledFlag !== true && successFlag !== true && okFlag !== true,
+        );
+        return false;
+      }
+
+      if (canceledFlag === false || successFlag === false || okFlag === false) {
+        directCheck(!isCanceledStatus);
+        return false;
+      }
+
+      if (isCanceledStatus || canceledFlag === true) {
+        if (bucket !== undefined && bucket !== 'canceled') {
+          throw Error('Invalid venue response');
+        }
+        directCheck(
+          settlementStatus === undefined ||
+            settlementStatus === 'CANCELED' ||
+            settlementStatus === 'UNMATCHED',
+        );
+        directCheck(matched !== true);
+        if (execution) {
+          const totals = parseTotalsRaw(execution);
+          if (totals !== null) assertZeroTotals(totals);
+          assertNoExecutionTxRefs(execution);
+        }
+        directCheck(!makerMatches || makerMatches.length === 0);
+        assertNoPositiveReportedFill(levels, execution);
+        validateRemainingZero(levels);
+        return true;
+      }
+
+      if (bucket !== undefined || settlementStatus !== undefined) {
+        return false;
+      }
+
+      throw Error('Invalid venue response');
+    } catch {
+      throw Error('Invalid venue response');
+    }
+  }
+
+  close(): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#owner = '';
+    this.#ownerId = 0;
+    this.#apiKey = '';
+    this.#scopedApiKey = '';
+    this.#signedOrders.clear();
+    this.#key.fill(0);
+    this.#scopedSecret?.fill(0);
+    this.#scopedSecret = undefined;
+    const signer = this.#native;
+    this.#native = undefined;
+    const owned = this.#owned;
+    this.#owned = false;
+    try {
+      if (owned) signer?.close();
+    } catch {
+      throw Error('Limitless signer close failed');
+    }
   }
 }

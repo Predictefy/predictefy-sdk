@@ -72,6 +72,14 @@ import {
   rejectUnsupported,
   restrictToolRegistrations,
 } from './tool-shared.js';
+import {
+  assertMoversListCompatible,
+  canPrefilterPriceChange24hOnMovers,
+  detectPageGenerationMismatch,
+  extractPageGeneration,
+  formatToolError,
+  type PageGenerationIdentity,
+} from './screening-semantics.js';
 
 /** Read from package.json so the handshake can never drift from the published version. */
 export const VERSION = (createRequire(import.meta.url)('../package.json') as { version: string })
@@ -350,21 +358,8 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
       );
       return { content: [{ type: 'text', text }] };
     } catch (err) {
-      const baseMessage =
-        err instanceof PredictefyError
-          ? `${err.code}: ${err.message}`
-          : err instanceof Error
-            ? err.message
-            : String(err);
-      // MCP has no response headers, so keep the parsed id in the visible error text.
-      const requestId =
-        typeof err === 'object' &&
-        err !== null &&
-        'requestId' in err &&
-        typeof err.requestId === 'string'
-          ? err.requestId
-          : null;
-      const message = requestId === null ? baseMessage : `${baseMessage} (requestId: ${requestId})`;
+      // MCP has no response headers, so keep typed error metadata in the visible error text.
+      const message = formatToolError(err);
       return { isError: true, content: [{ type: 'text', text: redactSecret(message, apiKey) }] };
     }
   }
@@ -451,6 +446,7 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
             code?: unknown;
             message?: unknown;
             retryable?: unknown;
+            reason?: unknown;
             requestId?: unknown;
             exchange?: unknown;
           };
@@ -459,7 +455,7 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
     if (response.ok && envelope?.success === true) return envelope as TraderEnvelope<T>;
 
     const detail = envelope?.error;
-    throw new PredictefyError({
+    const error = new PredictefyError({
       status: response.status,
       code: typeof detail?.code === 'string' ? detail.code : `HTTP_${response.status}`,
       message:
@@ -477,6 +473,10 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
       requestId: typeof detail?.requestId === 'string' ? detail.requestId : null,
       exchange: typeof detail?.exchange === 'string' ? detail.exchange : null,
     });
+    if (typeof detail?.reason === 'string' && detail.reason.trim() !== '') {
+      (error as PredictefyError & { reason?: string }).reason = detail.reason.trim();
+    }
+    throw error;
   }
 
   /** 2026-10-29: normalize a paged trader envelope.
@@ -677,8 +677,9 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
       'Filter by outcome probability delta over past 6h (candle history).',
     ),
     priceChange24h: priceFilterArg.describe(
-      'Filter by outcome probability delta over past 24h (candle history). With outcome=yes ' +
-        'and no max it runs on the API movers list, which does not take text or taxonomy filters.',
+      'Filter by outcome probability delta over past 24h (candle history). Always verified ' +
+        'locally on the requested outcome; with outcome=yes, no max, and movers-compatible ' +
+        'filters it also pre-filters with priceChange24hMin on the API movers list.',
     ),
     priceChange7d: priceFilterArg.describe(
       'Filter by outcome probability delta over past 7d (candle/official history).',
@@ -738,6 +739,7 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
     tool: 'search_markets' | 'screen_markets',
   ) => {
     const exchange = exchangeFor(args.venue);
+    assertMoversListCompatible(args, tool);
     // 2026-10-19 (terminal catalog): An ids batch defaults to one row per id on the server,
     // so an omitted limit stays omitted instead of falling back to the 20-row page default.
     const ids = args.ids?.split(',');
@@ -745,16 +747,12 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
       args.limit === undefined && ids !== undefined
         ? undefined
         : clampLimit(args.limit, MAX_LIST_LIMIT, 20);
-    // 2026-10-29: forward only the range bounds the server
-    // expresses EXACTLY. priceMin/priceMax filter the stored yes price and priceChange24hMin
-    // filters the representative (yes side) 24h delta, so those map. Every other outcome side,
-    // and the 24h maximum the route does not have, stays in the page walk below: a bound the
-    // server cannot express is never dropped and never misapplied.
+    // Forward priceMin/priceMax for stored YES price (binary yes_price on the server).
+    // Server-side priceChange24hMin uses selectRepresentativeOutcome, which picks the
+    // highest-priced leg on non-binary (>2 outcome) markets, so it may only act as a
+    // movers-compatible pre-filter and NEVER substitutes for local criteria.priceChange24h.
     const yesPrice = args.price?.outcome === 'yes' ? args.price : undefined;
-    const yesChange24h =
-      args.priceChange24h?.outcome === 'yes' && args.priceChange24h.max === undefined
-        ? args.priceChange24h
-        : undefined;
+    const yesChange24h = canPrefilterPriceChange24hOnMovers(args) ? args.priceChange24h : undefined;
     // A caller may send both forms; both are inclusive bounds, so the tighter one applies.
     const tighterMin = (first?: number, second?: number): number | undefined =>
       first === undefined ? second : second === undefined ? first : Math.max(first, second);
@@ -807,11 +805,11 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
     // 2026-10-16: the bounds the server cannot express run LOCALLY over rows the walk fetches.
     // The hosted POST /api/router/filterMarkets route is a "bulk" entitlement (a Free API key
     // gets a 403, which made these tools fail).
-    // 2026-10-29: only the residue lands here; price and
-    // priceChange24h join it only when the server form cannot express them exactly.
+    // priceChange24h always stays in local criteria so outcome='yes' requires a literal YES
+    // outcome and never admits non-binary representative outcomes.
     const criteria: MarketFilterCriteria = {};
     if (args.price !== undefined && yesPrice === undefined) criteria.price = args.price;
-    if (args.priceChange24h !== undefined && yesChange24h === undefined) {
+    if (args.priceChange24h !== undefined) {
       criteria.priceChange24h = args.priceChange24h;
     }
     if (args.priceChange1m) criteria.priceChange1m = args.priceChange1m;
@@ -835,6 +833,7 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
       let rowsScanned = 0;
       let unfilteredTotal: number | null = null;
       let pageMeta: Record<string, unknown> | undefined;
+      let baselineGeneration: PageGenerationIdentity | undefined;
       let exhausted = false;
       while (
         matched.length < matchLimit &&
@@ -846,14 +845,32 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
         // Same filters and order as the first page; only the offset and page size move.
         const page = await fetchMarketsFor(pageSize, nextOffset);
         pagesScanned += 1;
-        if (pageMeta === undefined && page.meta !== undefined) {
-          pageMeta = page.meta as Record<string, unknown>;
+        const rows = [...page];
+        const currentGeneration = extractPageGeneration(page.meta);
+        if (pagesScanned === 1) {
+          baselineGeneration = currentGeneration;
+          if (page.meta !== undefined) {
+            pageMeta = page.meta as Record<string, unknown>;
+          }
+        } else {
+          const mismatch = detectPageGenerationMismatch(baselineGeneration, currentGeneration, {
+            currentRowCount: rows.length,
+          });
+          if (mismatch !== null) {
+            throw new PredictefyError({
+              status: 409,
+              code: 'SNAPSHOT_CHANGED',
+              message:
+                `Page ${pagesScanned} returned a different snapshot generation (${mismatch}) ` +
+                'than page 1; retry the query from the beginning.',
+              retryable: true,
+            });
+          }
         }
         // page.total is the API's UNFILTERED total; the match count is never reported as it.
         if (unfilteredTotal === null && typeof page.page?.total === 'number') {
           unfilteredTotal = page.page.total;
         }
-        const rows = [...page];
         const room = LOCAL_FILTER_SCAN_CAP.maxRows - rowsScanned;
         const scanned = rows.length <= room ? rows : rows.slice(0, room);
         const matching = new Set<unknown>(filterMarkets(scanned, criteria));
@@ -1538,12 +1555,21 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
     {
       title: 'Get smart-money feed',
       description:
-        'Fetch ranked notable scored trades across venues, filtered by venue, wallet, market, ' +
-        'minimum score, category, or time window. Informational signals only.' +
+        'Fetch notable scored trades across venues ordered newest-first (ts DESC, not ranked by ' +
+        'score), filtered by venue, wallet, market, minimum trade score, category, or time ' +
+        'window. Informational signals only.' +
         TOP_CURSOR_SENTENCE,
       inputSchema: {
         venue: venueOptional,
-        minScore: z.number().optional().describe('Minimum wallet score from 0 to 100.'),
+        minScore: z
+          .number()
+          .int()
+          .min(0)
+          .max(100)
+          .optional()
+          .describe(
+            'Minimum trade score (integer from 0 to 100); filters trade score, not wallet score.',
+          ),
         market: z.string().optional().describe('Market id filter.'),
         wallet: z.string().optional().describe('Wallet address filter.'),
         category: z.string().optional().describe('Trader category filter, such as whale.'),

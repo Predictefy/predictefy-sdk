@@ -1,4 +1,18 @@
 import { createHmac } from 'node:crypto';
+import type {
+  DirectOrder,
+  OrderResult,
+  VenueDirectAdapter,
+} from '../direct-transport/direct-session.js';
+import type { MarketExecutionSpec } from '../direct-transport/market-spec.js';
+import type { VenueResponse } from '../direct-transport/warm-pool.js';
+import { validId } from '../direct-transport/wal-state.js';
+import {
+  check as directCheck,
+  nativeAddon as directNativeAddon,
+  receipt as directReceipt,
+  record as directRecord,
+} from '../direct-transport/adapters/shared.js';
 import {
   DirectExecutionOutcomeUnknownError,
   NotSupportedError,
@@ -824,5 +838,653 @@ export class GeminiTitanAccountClient {
       retryable: false,
       exchange: 'gemini',
     });
+  }
+}
+
+// --- Wave 3 Direct zero-hop adapter ---
+
+const MAX_GEMINI_PAYLOAD_BYTES = 64 * 1024;
+const HEX_SHA384_RE = /^[0-9a-f]{96}$/;
+const DIRECT_DECIMAL_RE = /^\d+(?:\.\d+)?$/;
+const GEMINI_API_KEY_RE = /^[!-~]{1,256}$/;
+const CANCEL_NON_TERMINAL_OR_REJECTED_STATUSES = new Set([
+  'pending',
+  'new',
+  'open',
+  'active',
+  'accepted',
+  'partially_filled',
+  'partially-filled',
+  'filled',
+  'rejected',
+]);
+
+export type GeminiDirectTimeInForce = 'good-til-cancel' | 'immediate-or-cancel' | 'fill-or-kill';
+
+export interface GeminiNativeAuthHeaders {
+  apiKey: string;
+  payload: string;
+  signature: string;
+}
+
+export interface GeminiNativeSigner {
+  readonly closed?: boolean;
+  signPayloadJson(payloadJson: string): GeminiNativeAuthHeaders;
+  verifySignature?(encodedPayload: string, signatureHex: string): boolean;
+  close(): void;
+}
+
+interface GeminiNativeAddonSurface {
+  ABI_VERSION: number;
+  RECORD_LEN: number;
+  GeminiSigner?: new (apiKey: string, apiSecret: string) => GeminiNativeSigner;
+  signGeminiPayload?: (
+    apiKey: string,
+    apiSecret: string,
+    payloadJson: string,
+  ) => GeminiNativeAuthHeaders;
+}
+
+export interface GeminiDirectAdapterOptions {
+  apiKey: string;
+  apiSecret?: string;
+  /** Optional Gemini master-key account name included in every signed private payload. */
+  account?: string;
+  origin?: string;
+  /**
+   * Native signer injection:
+   * - instance: borrowed for the lifetime of the adapter (not closed on adapter.close()).
+   * - false: force pure-Node HMAC-SHA384 fallback even when the native addon is installed.
+   * - undefined: auto-detect native `GeminiSigner` / `signGeminiPayload`, falling back to
+   *   pure-Node HMAC-SHA384 when absent.
+   */
+  signer?: GeminiNativeSigner | false;
+  nowMs?: () => number;
+  tif?: GeminiDirectTimeInForce;
+  makerOrCancel?: boolean;
+}
+
+function directGeminiId(value: unknown): value is string {
+  return validId(value) && value !== '.' && value !== '..' && !/\p{Cs}/u.test(value);
+}
+
+function directGeminiOrigin(raw = GEMINI_BASE_URL): string {
+  directCheck(typeof raw === 'string');
+  const url = new URL(raw);
+  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  directCheck(url.protocol === 'https:' || (loopback && url.protocol === 'http:'));
+  directCheck(raw === url.origin || raw === url.origin + '/');
+  return url.origin;
+}
+
+function parseNonNegDecimal(raw: unknown): { units: bigint; scale: number } {
+  directCheck(typeof raw === 'string' && raw.length <= 64 && DIRECT_DECIMAL_RE.test(raw));
+  const dot = raw.indexOf('.');
+  const scale = dot < 0 ? 0 : raw.length - dot - 1;
+  const units = BigInt(dot < 0 ? raw : raw.slice(0, dot) + raw.slice(dot + 1));
+  return { units, scale };
+}
+
+function compareNonNegDecimal(a: string, b: string): number {
+  const x = parseNonNegDecimal(a);
+  const y = parseNonNegDecimal(b);
+  const scale = Math.max(x.scale, y.scale);
+  const xu = x.units * 10n ** BigInt(scale - x.scale);
+  const yu = y.units * 10n ** BigInt(scale - y.scale);
+  return xu < yu ? -1 : xu > yu ? 1 : 0;
+}
+
+function addNonNegDecimal(a: string, b: string): string {
+  const x = parseNonNegDecimal(a);
+  const y = parseNonNegDecimal(b);
+  const scale = Math.max(x.scale, y.scale);
+  const sum = x.units * 10n ** BigInt(scale - x.scale) + y.units * 10n ** BigInt(scale - y.scale);
+  if (scale === 0) return sum.toString();
+  const digits = sum.toString().padStart(scale + 1, '0');
+  return `${digits.slice(0, -scale)}.${digits.slice(-scale)}`;
+}
+
+function isDecimalMultiple(value: string, step: string): boolean {
+  const v = parseNonNegDecimal(value);
+  const s = parseNonNegDecimal(step);
+  directCheck(s.units > 0n);
+  const scale = Math.max(v.scale, s.scale);
+  return (
+    (v.units * 10n ** BigInt(scale - v.scale)) % (s.units * 10n ** BigInt(scale - s.scale)) === 0n
+  );
+}
+
+function directGeminiOrderFields(
+  order: Readonly<DirectOrder>,
+  spec: MarketExecutionSpec,
+  salt: number,
+  tif: GeminiDirectTimeInForce,
+  makerOrCancel: boolean,
+): Record<string, unknown> {
+  directCheck(
+    directRecord(order) &&
+      directRecord(spec) &&
+      directGeminiId(order.id) &&
+      directGeminiId(order.marketId) &&
+      directGeminiId(order.outcomeId) &&
+      (order.side === 'buy' || order.side === 'sell') &&
+      Number.isSafeInteger(salt) &&
+      salt >= 0 &&
+      spec.version === 1 &&
+      spec.venue === 'gemini' &&
+      spec.marketId === order.marketId &&
+      spec.outcomeId === order.outcomeId &&
+      typeof order.price === 'number' &&
+      Number.isFinite(order.price) &&
+      order.price > 0 &&
+      order.price < 1 &&
+      typeof order.size === 'number' &&
+      Number.isFinite(order.size) &&
+      order.size > 0,
+  );
+  const marketSymbol = parseMarketId(order.marketId);
+  const { symbol, outcome } = parseOutcomeId(order.outcomeId);
+  directCheck(symbol === marketSymbol);
+
+  const tick = parseNonNegDecimal(spec.tickSize);
+  directCheck(tick.units > 0n && compareNonNegDecimal(spec.tickSize, '1') < 0);
+  const minSize = parseNonNegDecimal(spec.minOrderSize);
+  directCheck(minSize.units > 0n);
+
+  const priceStr = geminiPlainDecimal(order.price);
+  const quantityStr = geminiPlainDecimal(order.size);
+  directCheck(
+    isReceiptPrice(priceStr) &&
+      isDecimalMultiple(priceStr, spec.tickSize) &&
+      compareNonNegDecimal(quantityStr, spec.minOrderSize) >= 0,
+  );
+
+  return {
+    symbol,
+    orderType: 'limit',
+    side: order.side,
+    quantity: quantityStr,
+    price: priceStr,
+    outcome,
+    timeInForce: tif,
+    ...(makerOrCancel ? { makerOrCancel: true } : {}),
+  };
+}
+
+function parseDirectGeminiOrderId(value: unknown): string {
+  if (typeof value === 'number') {
+    directCheck(Number.isSafeInteger(value) && value > 0);
+    return String(value);
+  }
+  if (typeof value === 'string') {
+    return String(batchOrderId(value));
+  }
+  throw Error('Invalid venue response');
+}
+
+function parseDirectGeminiOrderReceipt(
+  body: Record<string, unknown>,
+  order?: Readonly<DirectOrder>,
+): OrderResult {
+  directCheck(body.error === undefined);
+  const expectedSymbol = order ? parseMarketId(order.marketId) : undefined;
+  const expectedOutcome = order ? parseOutcomeId(order.outcomeId) : undefined;
+  let expectedQtyStr: string | undefined;
+  let expectedPriceStr: string | undefined;
+  if (order) {
+    directCheck(
+      expectedSymbol === expectedOutcome?.symbol &&
+        (order.side === 'buy' || order.side === 'sell') &&
+        typeof order.price === 'number' &&
+        Number.isFinite(order.price) &&
+        order.price > 0 &&
+        order.price < 1 &&
+        typeof order.size === 'number' &&
+        Number.isFinite(order.size) &&
+        order.size > 0,
+    );
+    expectedPriceStr = geminiPlainDecimal(order.price);
+    expectedQtyStr = geminiPlainDecimal(order.size);
+    directCheck(
+      isReceiptPrice(expectedPriceStr) &&
+        expectedPriceStr.length <= 64 &&
+        isReceiptQuantity(expectedQtyStr) &&
+        expectedQtyStr.length <= 64,
+    );
+  }
+
+  const status = typeof body.status === 'string' ? body.status.toLowerCase() : '';
+  if (status === 'rejected') {
+    // Only a definitive rejection with no live orderId and zero fill evidence releases spend.
+    directCheck(body.orderId == null || body.orderId === '');
+    if (body.symbol !== undefined) {
+      directCheck(directGeminiId(body.symbol));
+      if (expectedSymbol !== undefined) directCheck(body.symbol === expectedSymbol);
+    }
+    if (body.side !== undefined) {
+      directCheck(body.side === 'buy' || body.side === 'sell');
+      if (order !== undefined) directCheck(body.side === order.side);
+    }
+    if (body.outcome !== undefined) {
+      directCheck(body.outcome === 'yes' || body.outcome === 'no');
+      if (expectedOutcome !== undefined) directCheck(body.outcome === expectedOutcome.outcome);
+    }
+    if (body.quantity !== undefined) {
+      directCheck(
+        isReceiptQuantity(body.quantity) &&
+          (body.quantity as string).length <= 64 &&
+          compareNonNegDecimal(body.quantity as string, '0') > 0,
+      );
+      if (expectedQtyStr !== undefined) {
+        directCheck(compareNonNegDecimal(body.quantity as string, expectedQtyStr) === 0);
+      }
+    }
+    if (body.price !== undefined) {
+      directCheck(isReceiptPrice(body.price) && (body.price as string).length <= 64);
+      if (expectedPriceStr !== undefined) {
+        directCheck(compareNonNegDecimal(body.price as string, expectedPriceStr) === 0);
+      }
+    }
+    if (body.filledQuantity !== undefined) {
+      directCheck(
+        isReceiptQuantity(body.filledQuantity) &&
+          compareNonNegDecimal(body.filledQuantity as string, '0') === 0,
+      );
+    }
+    if (body.remainingQuantity !== undefined) {
+      directCheck(
+        isReceiptQuantity(body.remainingQuantity) &&
+          compareNonNegDecimal(body.remainingQuantity as string, '0') === 0,
+      );
+    }
+    directCheck(body.avgExecutionPrice == null);
+    return { accepted: false };
+  }
+
+  const venueOrderId = parseDirectGeminiOrderId(body.orderId);
+  directCheck(
+    directGeminiId(body.symbol) &&
+      (expectedSymbol === undefined || body.symbol === expectedSymbol) &&
+      (body.side === 'buy' || body.side === 'sell') &&
+      (order === undefined || body.side === order.side) &&
+      (body.outcome === 'yes' || body.outcome === 'no') &&
+      (expectedOutcome === undefined || body.outcome === expectedOutcome.outcome) &&
+      (body.orderType === undefined || body.orderType === 'limit') &&
+      isReceiptQuantity(body.quantity) &&
+      (body.quantity as string).length <= 64 &&
+      compareNonNegDecimal(body.quantity as string, '0') > 0 &&
+      (expectedQtyStr === undefined ||
+        compareNonNegDecimal(body.quantity as string, expectedQtyStr) === 0) &&
+      isReceiptQuantity(body.filledQuantity) &&
+      (body.filledQuantity as string).length <= 64 &&
+      isReceiptPrice(body.price) &&
+      (body.price as string).length <= 64 &&
+      (expectedPriceStr === undefined ||
+        compareNonNegDecimal(body.price as string, expectedPriceStr) === 0) &&
+      typeof body.createdAt === 'string' &&
+      Number.isFinite(Date.parse(body.createdAt)),
+  );
+
+  const qtyStr = body.quantity as string;
+  const filledStr = body.filledQuantity as string;
+  const hasFill = compareNonNegDecimal(filledStr, '0') > 0;
+  const filledNum = Number(filledStr);
+  directCheck(
+    Number.isFinite(filledNum) &&
+      filledNum <= Number.MAX_SAFE_INTEGER &&
+      compareNonNegDecimal(filledStr, qtyStr) <= 0,
+  );
+  if (hasFill) directCheck(filledNum > 0);
+
+  let remainingStr: string | undefined;
+  if (body.remainingQuantity !== undefined) {
+    directCheck(
+      isReceiptQuantity(body.remainingQuantity) && (body.remainingQuantity as string).length <= 64,
+    );
+    remainingStr = body.remainingQuantity as string;
+    directCheck(compareNonNegDecimal(addNonNegDecimal(filledStr, remainingStr), qtyStr) <= 0);
+  }
+
+  let accepted: boolean;
+  switch (status) {
+    case 'pending':
+    case 'new':
+    case 'open':
+    case 'active':
+    case 'accepted':
+      accepted = true;
+      break;
+    case 'partially_filled':
+    case 'partially-filled':
+      directCheck(hasFill && compareNonNegDecimal(filledStr, expectedQtyStr ?? qtyStr) < 0);
+      accepted = true;
+      break;
+    case 'filled':
+      directCheck(
+        hasFill &&
+          compareNonNegDecimal(filledStr, qtyStr) === 0 &&
+          (remainingStr === undefined || compareNonNegDecimal(remainingStr, '0') === 0),
+      );
+      accepted = true;
+      break;
+    case 'cancelled':
+    case 'canceled':
+    case 'expired':
+      directCheck(remainingStr === undefined || compareNonNegDecimal(remainingStr, '0') === 0);
+      if (!hasFill && body.avgExecutionPrice != null) {
+        directCheck(compareNonNegDecimal(body.avgExecutionPrice as string, '0') === 0);
+      }
+      accepted = hasFill;
+      break;
+    default:
+      throw Error('Invalid venue response');
+  }
+
+  const result: OrderResult = { accepted, venueOrderId };
+  if (hasFill) {
+    // Limit price alone is not evidence of an execution price; require venue avgExecutionPrice.
+    directCheck(
+      isReceiptPrice(body.avgExecutionPrice) && (body.avgExecutionPrice as string).length <= 64,
+    );
+    const avgPriceStr = body.avgExecutionPrice as string;
+    const limitPriceStr = expectedPriceStr ?? (body.price as string);
+    const cmpLimit = compareNonNegDecimal(avgPriceStr, limitPriceStr);
+    const side = order?.side ?? body.side;
+    directCheck(side === 'buy' ? cmpLimit <= 0 : cmpLimit >= 0);
+    const avgPrice = Number(avgPriceStr);
+    directCheck(Number.isFinite(avgPrice) && avgPrice > 0 && avgPrice < 1);
+    result.fills = [{ fillId: venueOrderId, size: filledNum, price: avgPrice }];
+  }
+  return result;
+}
+
+/**
+ * Zero-hop Gemini Titan adapter for DirectSession. Uses native `GeminiSigner` (or
+ * `signGeminiPayload`) from `@predictefy/exec-core-node` when available, with pure-Node
+ * HMAC-SHA384 fallback when absent. Holds zero `#pending` state across transport errors.
+ */
+export class GeminiDirectAdapter implements VenueDirectAdapter {
+  readonly venue = 'gemini';
+  readonly origin: string;
+  readonly #now: () => number;
+  readonly #tif: GeminiDirectTimeInForce;
+  readonly #makerOrCancel: boolean;
+  #apiKey: string;
+  #secret?: Buffer;
+  #account?: string;
+  #native?: GeminiNativeSigner;
+  #nativeSignFn?: GeminiNativeAddonSurface['signGeminiPayload'];
+  #owned = false;
+  #lastNonce = 0;
+  #closed = false;
+
+  constructor(options: GeminiDirectAdapterOptions) {
+    try {
+      directCheck(directRecord(options));
+      const {
+        apiKey,
+        apiSecret,
+        account,
+        signer,
+        tif = 'good-til-cancel',
+        makerOrCancel = false,
+      } = options;
+      this.origin = directGeminiOrigin(options.origin);
+      this.#now = options.nowMs ?? Date.now;
+      directCheck(typeof this.#now === 'function');
+      directCheck(
+        tif === 'good-til-cancel' || tif === 'immediate-or-cancel' || tif === 'fill-or-kill',
+      );
+      this.#tif = tif;
+      directCheck(typeof makerOrCancel === 'boolean');
+      this.#makerOrCancel = makerOrCancel;
+      directCheck(typeof apiKey === 'string' && GEMINI_API_KEY_RE.test(apiKey));
+      this.#apiKey = apiKey;
+      if (account !== undefined) {
+        directCheck(
+          typeof account === 'string' &&
+            account.length > 0 &&
+            account.length <= 256 &&
+            account.trim() === account &&
+            !/[\p{Cc}\p{Cf}]/u.test(account),
+        );
+        this.#account = account;
+      }
+
+      if (signer !== undefined && signer !== false) {
+        directCheck(directRecord(signer) && typeof signer.signPayloadJson === 'function');
+        this.#native = signer;
+      } else {
+        directCheck(
+          typeof apiSecret === 'string' &&
+            apiSecret.length > 0 &&
+            apiSecret.length <= 1024 &&
+            !/[\r\n\0]/.test(apiSecret),
+        );
+        if (signer === false) {
+          this.#secret = Buffer.from(apiSecret, 'utf8');
+        } else {
+          const addon = directNativeAddon() as GeminiNativeAddonSurface | undefined;
+          if (typeof addon?.GeminiSigner === 'function') {
+            this.#native = new addon.GeminiSigner(apiKey, apiSecret);
+            this.#owned = true;
+          } else if (typeof addon?.signGeminiPayload === 'function') {
+            this.#nativeSignFn = addon.signGeminiPayload;
+            this.#secret = Buffer.from(apiSecret, 'utf8');
+          } else {
+            this.#secret = Buffer.from(apiSecret, 'utf8');
+          }
+        }
+      }
+    } catch {
+      this.close();
+      throw Error('Invalid Gemini credentials or options');
+    }
+  }
+
+  #nextNonce(): number {
+    const now = this.#now();
+    directCheck(Number.isSafeInteger(now) && now >= 0);
+    const next = Math.max(now, this.#lastNonce + 1);
+    directCheck(Number.isSafeInteger(next) && next > this.#lastNonce);
+    this.#lastNonce = next;
+    return next;
+  }
+
+  #signPayload(payloadJson: string): { encodedPayload: string; signature: string } {
+    directCheck(payloadJson.length > 0);
+    directCheck(Buffer.byteLength(payloadJson, 'utf8') <= MAX_GEMINI_PAYLOAD_BYTES);
+    const encodedPayload = Buffer.from(payloadJson, 'utf8').toString('base64');
+
+    if (this.#native) {
+      const out = this.#native.signPayloadJson(payloadJson);
+      directCheck(
+        directRecord(out) &&
+          out.apiKey === this.#apiKey &&
+          out.payload === encodedPayload &&
+          typeof out.signature === 'string' &&
+          HEX_SHA384_RE.test(out.signature),
+      );
+      return { encodedPayload, signature: out.signature };
+    }
+    if (this.#nativeSignFn) {
+      const out = this.#nativeSignFn(this.#apiKey, this.#secret!.toString('utf8'), payloadJson);
+      directCheck(
+        directRecord(out) &&
+          out.apiKey === this.#apiKey &&
+          out.payload === encodedPayload &&
+          typeof out.signature === 'string' &&
+          HEX_SHA384_RE.test(out.signature),
+      );
+      return { encodedPayload, signature: out.signature };
+    }
+    const signature = createHmac('sha384', this.#secret!).update(encodedPayload).digest('hex');
+    return { encodedPayload, signature };
+  }
+
+  #request(path: GeminiPrivatePath, fields: Record<string, unknown>) {
+    const payload = {
+      request: path,
+      nonce: this.#nextNonce(),
+      ...(this.#account !== undefined ? { account: this.#account } : {}),
+      ...fields,
+    };
+    const payloadJson = JSON.stringify(payload);
+    const { encodedPayload, signature } = this.#signPayload(payloadJson);
+    // WarmVenuePool forbids Content-Length headers; body is empty for Gemini header-signed POSTs.
+    return {
+      method: 'POST' as const,
+      path,
+      headers: {
+        'Content-Type': 'text/plain',
+        'X-GEMINI-APIKEY': this.#apiKey,
+        'X-GEMINI-PAYLOAD': encodedPayload,
+        'X-GEMINI-SIGNATURE': signature,
+        'Cache-Control': 'no-cache',
+      },
+      body: '',
+    };
+  }
+
+  signOrder(order: Readonly<DirectOrder>, spec: MarketExecutionSpec, salt: number) {
+    if (this.#closed) throw Error('Gemini adapter closed');
+    try {
+      const fields = directGeminiOrderFields(order, spec, salt, this.#tif, this.#makerOrCancel);
+      return this.#request(ORDER_PATH, fields);
+    } catch {
+      throw Error('Gemini order signing failed');
+    }
+  }
+
+  /**
+   * Parse a Gemini placement receipt. Relies solely on the per-request `order` pass-through
+   * (zero `#pending` state). Never swallows malformed JSON or non-2xx HTTP status.
+   */
+  parseOrder(response: VenueResponse, order?: Readonly<DirectOrder>): OrderResult {
+    const body = directReceipt(response);
+    try {
+      return parseDirectGeminiOrderReceipt(body, order);
+    } catch {
+      throw Error('Invalid venue response');
+    }
+  }
+
+  signCancel(venueOrderId: string) {
+    if (this.#closed) throw Error('Gemini adapter closed');
+    try {
+      const orderId = batchOrderId(venueOrderId);
+      return this.#request(CANCEL_ORDER_PATH, { orderId });
+    } catch {
+      throw Error('Gemini cancel signing failed');
+    }
+  }
+
+  /**
+   * Parse a Gemini cancel receipt. Never swallows malformed JSON, non-2xx error status, or
+   * unrecognized payloads: those throw `Error('Invalid venue response')`.
+   */
+  parseCancel(response: VenueResponse, venueOrderId?: string): boolean {
+    const body = directReceipt(response);
+    try {
+      const expectedOrderId =
+        venueOrderId === undefined ? undefined : String(batchOrderId(venueOrderId));
+      if (body.orderId !== undefined) {
+        const receiptOrderId = parseDirectGeminiOrderId(body.orderId);
+        if (expectedOrderId !== undefined) directCheck(receiptOrderId === expectedOrderId);
+      }
+      if (body.result !== undefined) directCheck(typeof body.result === 'string');
+      if (body.status !== undefined) directCheck(typeof body.status === 'string');
+
+      const hasResult = body.result !== undefined;
+      const result = hasResult ? (body.result as string).toLowerCase() : '';
+      const hasStatus = body.status !== undefined;
+      const status = hasStatus ? (body.status as string).toLowerCase() : '';
+      const hasError = body.error !== undefined;
+      const isCanceledStatus = status === 'canceled' || status === 'cancelled';
+
+      if (hasError) {
+        directCheck(
+          typeof body.error === 'string' &&
+            body.error.length > 0 &&
+            result !== 'ok' &&
+            !isCanceledStatus,
+        );
+        if (hasResult) directCheck(result === 'error' || result === 'failed');
+        if (hasStatus) directCheck(CANCEL_NON_TERMINAL_OR_REJECTED_STATUSES.has(status));
+        return false;
+      }
+
+      const checkConfirmedCancelFields = () => {
+        directCheck(
+          body.success !== false &&
+            body.ok !== false &&
+            body.canceled !== false &&
+            body.cancelled !== false,
+        );
+        if (body.remainingQuantity !== undefined) {
+          directCheck(
+            isReceiptQuantity(body.remainingQuantity) &&
+              (body.remainingQuantity as string).length <= 64 &&
+              compareNonNegDecimal(body.remainingQuantity as string, '0') === 0,
+          );
+        }
+        if (body.filledQuantity !== undefined) {
+          directCheck(
+            isReceiptQuantity(body.filledQuantity) && (body.filledQuantity as string).length <= 64,
+          );
+          if (
+            compareNonNegDecimal(body.filledQuantity as string, '0') === 0 &&
+            body.avgExecutionPrice != null
+          ) {
+            directCheck(compareNonNegDecimal(body.avgExecutionPrice as string, '0') === 0);
+          }
+        }
+      };
+
+      if (hasResult) {
+        if (result === 'ok') {
+          if (hasStatus) directCheck(isCanceledStatus);
+          checkConfirmedCancelFields();
+          return true;
+        }
+        if (result === 'error' || result === 'failed') {
+          if (hasStatus) directCheck(!isCanceledStatus);
+          return false;
+        }
+        throw Error('Invalid venue response');
+      }
+      if (hasStatus) {
+        if (isCanceledStatus) {
+          directCheck(body.orderId !== undefined);
+          checkConfirmedCancelFields();
+          return true;
+        }
+        if (CANCEL_NON_TERMINAL_OR_REJECTED_STATUSES.has(status)) {
+          return false;
+        }
+      }
+      throw Error('Invalid venue response');
+    } catch {
+      throw Error('Invalid venue response');
+    }
+  }
+
+  close() {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#apiKey = '';
+    this.#account = undefined;
+    this.#nativeSignFn = undefined;
+    this.#secret?.fill(0);
+    this.#secret = undefined;
+    const signer = this.#native;
+    this.#native = undefined;
+    const owned = this.#owned;
+    this.#owned = false;
+    try {
+      if (owned) signer?.close();
+    } catch {
+      throw Error('Gemini signer close failed');
+    }
   }
 }

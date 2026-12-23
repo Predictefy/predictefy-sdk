@@ -1,9 +1,9 @@
 // envelope.test.ts — {success, data, meta?, page?} unwrapping: methods return the
 // data directly, with page/meta/nextCursor accessible on list results.
 import { describe, it, expect } from '@jest/globals';
-import { Predictefy } from '../src/index.js';
+import { NetworkError, Predictefy } from '../src/index.js';
 import type { DiscrepancyLegMarket, UnifiedMarket } from '../src/types.js';
-import { fakeFetch, ok } from './helpers.js';
+import { fakeFetch, jsonResponse, ok } from './helpers.js';
 
 function client(fn: typeof fetch): Predictefy {
   return new Predictefy({ apiKey: 'pk_test', fetch: fn });
@@ -308,4 +308,353 @@ describe('envelope unwrapping', () => {
     const session = await c.billing.checkout({ packId: 'pro' });
     expect(session.url).toBe('https://checkout.stripe.com/s/2');
   });
+});
+
+describe('strict list envelope shape validation', () => {
+  const INVALID_LIST_DATA_CASES: Array<[string, Record<string, unknown>]> = [
+    ['null data', { success: true, data: null }],
+    ['missing data', { success: true }],
+    ['plain object data', { success: true, data: {} }],
+    ['string data', { success: true, data: 'oops' }],
+    ['number data', { success: true, data: 42 }],
+    ['boolean data', { success: true, data: true }],
+  ];
+
+  const INVALID_OBJECT_FIELD_CASES: Array<[string, unknown]> = [
+    ['null', null],
+    ['array', []],
+    ['string', 'bad'],
+    ['number', 123],
+    ['boolean', false],
+  ];
+
+  const expectedInvalidResponse = {
+    status: 200,
+    code: 'INVALID_RESPONSE',
+    retryable: false,
+  };
+
+  it.each(INVALID_LIST_DATA_CASES)(
+    'fetchMarkets rejects %s with typed NetworkError(INVALID_RESPONSE)',
+    async (_label, body) => {
+      const { fn } = fakeFetch(jsonResponse(body));
+      const err = await client(fn)
+        .polymarket.fetchMarkets()
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NetworkError);
+      expect(err).toMatchObject(expectedInvalidResponse);
+    },
+  );
+
+  it.each(INVALID_OBJECT_FIELD_CASES)(
+    'fetchMarkets rejects malformed page (%s) with NetworkError(INVALID_RESPONSE)',
+    async (_label, badPage) => {
+      const { fn } = fakeFetch(jsonResponse({ success: true, data: [], page: badPage }));
+      const err = await client(fn)
+        .polymarket.fetchMarkets()
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NetworkError);
+      expect(err).toMatchObject(expectedInvalidResponse);
+    },
+  );
+
+  it.each(INVALID_OBJECT_FIELD_CASES)(
+    'fetchMarkets rejects malformed meta (%s) with NetworkError(INVALID_RESPONSE)',
+    async (_label, badMeta) => {
+      const { fn } = fakeFetch(jsonResponse({ success: true, data: [], meta: badMeta }));
+      const err = await client(fn)
+        .polymarket.fetchMarkets()
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NetworkError);
+      expect(err).toMatchObject(expectedInvalidResponse);
+    },
+  );
+
+  it('fetchMarkets preserves legitimate empty arrays and null nextCursor', async () => {
+    const { fn } = fakeFetch(
+      jsonResponse({
+        success: true,
+        data: [],
+        page: { limit: 10, offset: 0, total: 0, hasMore: false, nextCursor: null },
+        nextCursor: null,
+      }),
+    );
+    const markets = await client(fn).polymarket.fetchMarkets();
+    expect(Array.isArray(markets)).toBe(true);
+    expect(markets).toHaveLength(0);
+    expect(markets.page?.total).toBe(0);
+    expect(markets.nextCursor).toBeUndefined();
+  });
+
+  it.each(INVALID_LIST_DATA_CASES)(
+    'fetchTrades rejects %s with typed NetworkError(INVALID_RESPONSE)',
+    async (_label, body) => {
+      const { fn } = fakeFetch(jsonResponse(body));
+      const err = await client(fn)
+        .polymarket.fetchTrades('o-1')
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NetworkError);
+      expect(err).toMatchObject(expectedInvalidResponse);
+    },
+  );
+
+  it.each(INVALID_LIST_DATA_CASES)(
+    'fetchOHLCV rejects %s with typed NetworkError(INVALID_RESPONSE)',
+    async (_label, body) => {
+      const { fn } = fakeFetch(jsonResponse(body));
+      const err = await client(fn)
+        .kalshi.fetchOHLCV({ outcomeId: 'o-1', resolution: '1h' })
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NetworkError);
+      expect(err).toMatchObject(expectedInvalidResponse);
+    },
+  );
+
+  it.each(INVALID_OBJECT_FIELD_CASES)(
+    'fetchOHLCV rejects malformed meta (%s) with NetworkError(INVALID_RESPONSE)',
+    async (_label, badMeta) => {
+      const { fn } = fakeFetch(jsonResponse({ success: true, data: [], meta: badMeta }));
+      const err = await client(fn)
+        .kalshi.fetchOHLCV({ outcomeId: 'o-1', resolution: '1h' })
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NetworkError);
+      expect(err).toMatchObject(expectedInvalidResponse);
+    },
+  );
+
+  it('fetchOHLCV accepts legitimate empty array', async () => {
+    const { fn } = fakeFetch(ok([]));
+    const candles = await client(fn).kalshi.fetchOHLCV({ outcomeId: 'o-1', resolution: '1h' });
+    expect(Array.isArray(candles)).toBe(true);
+    expect(candles).toHaveLength(0);
+    expect(candles.meta).toBeUndefined();
+  });
+
+  it('feeds.fetchOHLCV rejects non-array data with NetworkError(INVALID_RESPONSE)', async () => {
+    const { fn } = fakeFetch(jsonResponse({ success: true, data: {} }));
+    const err = await client(fn)
+      .feeds.fetchOHLCV({ feed: 'binance', symbol: 'BTC/USDT', timeframe: '1h' })
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(NetworkError);
+    expect(err).toMatchObject(expectedInvalidResponse);
+  });
+
+  it.each(INVALID_LIST_DATA_CASES)(
+    'fetchOrderBook range mode (since+until) rejects %s with NetworkError(INVALID_RESPONSE)',
+    async (_label, body) => {
+      const { fn } = fakeFetch(jsonResponse(body));
+      const err = await client(fn)
+        .kalshi.fetchOrderBook({
+          outcomeId: 'KX-YES',
+          since: '2026-08-08T10:00:00.000Z',
+          until: '2026-08-08T11:00:00.000Z',
+        })
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NetworkError);
+      expect(err).toMatchObject(expectedInvalidResponse);
+    },
+  );
+
+  it.each(INVALID_OBJECT_FIELD_CASES)(
+    'fetchOrderBook range mode rejects malformed meta (%s) with NetworkError(INVALID_RESPONSE)',
+    async (_label, badMeta) => {
+      const { fn } = fakeFetch(jsonResponse({ success: true, data: [], meta: badMeta }));
+      const err = await client(fn)
+        .kalshi.fetchOrderBook({
+          outcomeId: 'KX-YES',
+          since: '2026-08-08T10:00:00.000Z',
+          until: '2026-08-08T11:00:00.000Z',
+        })
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NetworkError);
+      expect(err).toMatchObject(expectedInvalidResponse);
+    },
+  );
+
+  it('fetchOrderBook range mode accepts legitimate empty array', async () => {
+    const { fn } = fakeFetch(ok([]));
+    const books = await client(fn).kalshi.fetchOrderBook({
+      outcomeId: 'KX-YES',
+      since: '2026-08-08T10:00:00.000Z',
+      until: '2026-08-08T11:00:00.000Z',
+    });
+    expect(Array.isArray(books)).toBe(true);
+    expect(books).toHaveLength(0);
+  });
+
+  it.each([
+    ['null data', { success: true, data: null }],
+    ['missing data', { success: true }],
+    ['array data', { success: true, data: [] }],
+    ['string data', { success: true, data: 'oops' }],
+    ['number data', { success: true, data: 42 }],
+  ] as Array<[string, Record<string, unknown>]>)(
+    'fetchOrderBook single mode rejects %s with NetworkError(INVALID_RESPONSE)',
+    async (_label, body) => {
+      const { fn } = fakeFetch(jsonResponse(body));
+      const err = await client(fn)
+        .polymarket.fetchOrderBook('o-1')
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NetworkError);
+      expect(err).toMatchObject(expectedInvalidResponse);
+    },
+  );
+
+  it('fetchOrderBook single mode keeps live books backward-compatible and attaches valid archive meta', async () => {
+    const book = { bids: [{ price: 0.4, size: 10 }], asks: [{ price: 0.6, size: 5 }] };
+    const archiveMeta = {
+      snapshotTs: '2026-08-08T10:00:00.000Z',
+      provenance: { source: 'archive' },
+      gapsInWindow: 0,
+    };
+    const { fn } = fakeFetch(ok({ ...book }), ok({ ...book }, { meta: archiveMeta }));
+    const c = client(fn).polymarket;
+
+    const live = await c.fetchOrderBook('o-1');
+    expect(live).toEqual(book);
+    expect('meta' in live).toBe(false);
+
+    const archived = await c.fetchOrderBook({
+      outcomeId: 'o-1',
+      at: '2026-08-08T10:00:00.000Z',
+    });
+    expect(archived.bids).toEqual(book.bids);
+    expect((archived as unknown as { meta?: unknown }).meta).toEqual(archiveMeta);
+  });
+
+  it('fetchOrderBook single mode rejects malformed meta with NetworkError(INVALID_RESPONSE)', async () => {
+    const { fn } = fakeFetch(
+      jsonResponse({ success: true, data: { bids: [], asks: [] }, meta: 'bad' }),
+    );
+    const err = await client(fn)
+      .polymarket.fetchOrderBook({ outcomeId: 'o-1', at: '2026-08-08T10:00:00.000Z' })
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(NetworkError);
+    expect(err).toMatchObject(expectedInvalidResponse);
+  });
+
+  it('sibling list helpers reject malformed envelopes with NetworkError(INVALID_RESPONSE)', async () => {
+    const cases: Array<() => Promise<unknown>> = [
+      () => {
+        const { fn } = fakeFetch(jsonResponse({ success: true, data: null }));
+        return client(fn).kalshi.fetchSparklines(['o-1']);
+      },
+      () => {
+        const { fn } = fakeFetch(jsonResponse({ success: true, data: {} }));
+        return client(fn).fetchBookEvents({
+          venue: 'kalshi',
+          outcomeId: 'KX-YES',
+          since: '2026-08-08T10:00:00.000Z',
+          until: '2026-08-08T11:00:00.000Z',
+        });
+      },
+      () => {
+        const { fn } = fakeFetch(jsonResponse({ success: true, data: 'oops' }));
+        return client(fn).listPaperOrders();
+      },
+      () => {
+        const { fn } = fakeFetch(jsonResponse({ success: true, data: null, meta: {} }));
+        return client(fn).fetchSportsCompetitions();
+      },
+      () => {
+        const { fn } = fakeFetch(jsonResponse({ success: true, data: [], meta: null, page: {} }));
+        return client(fn).fetchSportsScreen();
+      },
+      () => {
+        const { fn } = fakeFetch(jsonResponse({ success: true, data: [], meta: {}, page: null }));
+        return client(fn).fetchSportsScreen();
+      },
+      () => {
+        const { fn } = fakeFetch(jsonResponse({ success: true, data: {} }));
+        return new Predictefy({
+          apiKey: 'pk_test',
+          execBaseUrl: 'https://exec.test',
+          fetch: fn,
+        }).exec.listConditionalOrders();
+      },
+    ];
+
+    for (const run of cases) {
+      const err = await run().catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NetworkError);
+      expect(err).toMatchObject(expectedInvalidResponse);
+    }
+  });
+
+  const INVALID_CURSOR_CASES: Array<[string, unknown]> = [
+    ['number', 123],
+    ['boolean', true],
+    ['object', {}],
+    ['array', []],
+  ];
+
+  it.each(INVALID_CURSOR_CASES)(
+    'listPaperOrders rejects malformed meta.nextCursor (%s) with NetworkError(INVALID_RESPONSE)',
+    async (_label, badCursor) => {
+      const { fn } = fakeFetch(
+        jsonResponse({ success: true, data: [], meta: { total: 1, nextCursor: badCursor } }),
+      );
+      const err = await client(fn)
+        .listPaperOrders()
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NetworkError);
+      expect(err).toMatchObject({
+        ...expectedInvalidResponse,
+        message: 'unexpected meta.nextCursor cursor in API response',
+      });
+    },
+  );
+
+  it.each([
+    ['null', { total: 0, nextCursor: null }, undefined],
+    ['omitted', { total: 0 }, undefined],
+    ['string', { total: 2, nextCursor: 'cur-2' }, 'cur-2'],
+  ] as Array<[string, Record<string, unknown>, string | undefined]>)(
+    'listPaperOrders preserves legitimate %s meta.nextCursor',
+    async (_label, meta, expectedCursor) => {
+      const { fn } = fakeFetch(jsonResponse({ success: true, data: [], meta }));
+      const page = await client(fn).listPaperOrders();
+      expect(page.nextCursor).toBe(expectedCursor);
+    },
+  );
+
+  it.each(INVALID_CURSOR_CASES)(
+    'fetchBookEvents rejects malformed meta.cursor (%s) with NetworkError(INVALID_RESPONSE)',
+    async (_label, badCursor) => {
+      const { fn } = fakeFetch(
+        jsonResponse({ success: true, data: [], meta: { truncated: true, cursor: badCursor } }),
+      );
+      const err = await client(fn)
+        .fetchBookEvents({
+          venue: 'kalshi',
+          outcomeId: 'KX-YES',
+          since: '2026-08-08T10:00:00.000Z',
+          until: '2026-08-08T11:00:00.000Z',
+        })
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NetworkError);
+      expect(err).toMatchObject({
+        ...expectedInvalidResponse,
+        message: 'unexpected meta.cursor cursor in API response',
+      });
+    },
+  );
+
+  it.each([
+    ['null', { truncated: false, cursor: null }, undefined],
+    ['omitted', { truncated: false }, undefined],
+    ['string', { truncated: true, cursor: 'events-2' }, 'events-2'],
+  ] as Array<[string, Record<string, unknown>, string | undefined]>)(
+    'fetchBookEvents preserves legitimate %s meta.cursor',
+    async (_label, meta, expectedCursor) => {
+      const { fn } = fakeFetch(jsonResponse({ success: true, data: [], meta }));
+      const page = await client(fn).fetchBookEvents({
+        venue: 'kalshi',
+        outcomeId: 'KX-YES',
+        since: '2026-08-08T10:00:00.000Z',
+        until: '2026-08-08T11:00:00.000Z',
+      });
+      expect(page.nextCursor).toBe(expectedCursor);
+    },
+  );
 });

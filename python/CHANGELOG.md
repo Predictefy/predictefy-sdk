@@ -5,6 +5,47 @@ and Deprecations first, with a sunset date when one is set, or says None.
 
 ## Unreleased
 
+## 1.0.0b21 (2026-12-23)
+
+Released in lockstep with `@predictefy/sdk` 1.0.0-beta.21.
+
+### Breaking Changes
+
+- List methods now raise `NetworkError` (`INVALID_RESPONSE`) when a response has a missing or
+  non-array `data`, or a `page` or `meta` that is not an object. Before, a missing or empty `data`
+  value was returned as an empty list.
+
+### Deprecations
+
+None.
+
+### Added
+
+- Direct execution adapters for nine venues in `predictefy.direct` (`PolymarketDirectAdapter`,
+  `KalshiDirectAdapter`, `PolymarketUsDirectAdapter`, `GeminiDirectAdapter`, `SxbetDirectAdapter`,
+  `HyperliquidDirectAdapter`, `LimitlessDirectAdapter`, `OpinionDirectAdapter`, and
+  `PredictfunDirectAdapter`). They sign locally, with
+  an optional native signer.
+- `DirectSession` and `DirectWal` in `predictefy.direct` run direct orders with a crash-safe local
+  order journal.
+- `MarketSpecCache` in `predictefy.direct` verifies Ed25519-signed market specs and rejects older
+  versions of a spec it has already seen. It can use an optional native verifier.
+- `DropCopyBatcher` and `AsyncDropCopyBatcher` in `predictefy.direct.drop_copy` report your direct
+  orders and fills to Predictefy in batches.
+- `PolymarketMaxPusdApprovalRequiredError` (HTTP 409, code `POLYMARKET_MAX_PUSD_APPROVAL_REQUIRED`),
+  exported from `predictefy`. It is raised when Polymarket refuses a direct order until your wallet
+  approves an unlimited pUSD allowance. The SDK never sends or widens an approval for you.
+- Funding steps from `build_funding_steps` now carry an optional `skipIfMaxApproved` field. It is
+  `True` only on finite Polymarket pUSD approvals. Skip such a step when the wallet's allowance for that
+  spender is already `uint256.max`, because signing it would replace the max approval.
+- Optional `refreshing` field on `PmScannerPageBase`, accepted by `classify_pm_scanner_body`. It
+  marks an empty scanner page whose data is being refreshed.
+
+### Changed
+
+- README documents the nine Direct adapters and corrects plan names and scanner wording.
+- The backtest fee notes link to PredictStreet's new documentation site, `docs.predictstreet.com`.
+
 ## 1.0.0b20 (2026-12-19)
 
 Released in lockstep with `@predictefy/sdk` 1.0.0-beta.20.

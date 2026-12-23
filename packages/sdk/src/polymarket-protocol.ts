@@ -9,6 +9,7 @@ export type PolymarketProtocolRejectionReason =
   | 'unmatched_outcomes'
   | 'duplicate_binding'
   | 'v2_data_disabled'
+  | 'v2_invalid_identity'
   | 'v1_to_v2'
   | 'catalog_evidence_missing';
 export type PolymarketIdentity =
@@ -25,6 +26,7 @@ export function isPolymarketProtocolRejection(reason: string): boolean {
   return (
     reason === 'v1_to_v2' ||
     reason === 'v2_data_disabled' ||
+    reason === 'v2_invalid_identity' ||
     reason === 'unsupported_version' ||
     reason === 'missing_version_with_positions'
   );
@@ -65,13 +67,16 @@ export function selectPolymarketIdentity(raw: {
   if (
     !Array.isArray(labels) ||
     labels.length === 0 ||
-    !labels.every((label): label is string => typeof label === 'string' && label.trim().length > 0)
+    !Array.from(labels).every(
+      (label): label is string => typeof label === 'string' && label.trim().length > 0,
+    )
   )
     return { ok: false, reason: 'invalid_outcomes' };
+  // Array.from turns sparse holes into undefined, which every() would otherwise skip.
   // Retain the established v1 trimming behavior, without ever coercing a number.
   if (
     !Array.isArray(ids) ||
-    !ids.every((id): id is string => typeof id === 'string' && /^\d+$/.test(id.trim()))
+    !Array.from(ids).every((id): id is string => typeof id === 'string' && /^\d+$/.test(id.trim()))
   )
     return { ok: false, reason: 'invalid_ids' };
   if (ids.length !== labels.length) return { ok: false, reason: 'unmatched_outcomes' };

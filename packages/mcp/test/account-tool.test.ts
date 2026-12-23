@@ -36,7 +36,7 @@ describe('get_account owner-authenticated resources', () => {
     });
     expect(text).toBe(
       `ACCOUNTS_UNSUPPORTED: ${message}; configure venueCredentials.${venue} ` +
-        'to enable local owner-authenticated account reads',
+        'to enable local owner-authenticated account reads (status: 400, retryable: false)',
     );
   });
 
@@ -55,7 +55,7 @@ describe('get_account owner-authenticated resources', () => {
     expect(isError).toBe(true);
     expect(rig.calls).toHaveLength(0);
     expect(text).toBe(
-      'VENUE_ADDRESS_REQUIRED: polymarket address is required for this account read',
+      'VENUE_ADDRESS_REQUIRED: polymarket address is required for this account read (status: 0, retryable: false)',
     );
     expect(text).not.toContain('pass accountId "owner"');
   });

@@ -276,15 +276,207 @@ describe('exec_quote — pure read preview (no exec-service call, no state)', ()
     });
     expect(isError).toBe(false);
     const payload = json as {
-      data: { executionPrice: number; notionalUsd: number; indicative: boolean };
+      data: {
+        executionPrice: number;
+        notionalUsd: number;
+        indicative: boolean;
+        bookAsOf: string | null;
+        bookCached: boolean;
+        bookSynthetic: boolean;
+      };
     };
     expect(payload.data.executionPrice).toBe(0.6);
     expect(payload.data.notionalUsd).toBeCloseTo(30); // 0.6 * 50
     expect(payload.data.indicative).toBe(true);
+    expect(payload.data.bookAsOf).toBeNull();
+    expect(payload.data.bookCached).toBe(false);
+    expect(payload.data.bookSynthetic).toBe(false);
     // The exec service is NEVER called for a quote (pure read).
     expect(calls).toHaveLength(0);
     // Two reads calls (book + execution price), no more.
     expect(rig.calls).toHaveLength(2);
+  });
+
+  it('preserves live bookAsOf, bookCached:false, and bookProvenance on a fresh book', async () => {
+    const { client } = fakeExec();
+    const liveAsOf = '2026-12-21T03:10:00.000Z';
+    rig = await connect(
+      [
+        ok({
+          bids: [{ price: 0.4, size: 100 }],
+          asks: [{ price: 0.6, size: 100 }],
+          asOf: liveAsOf,
+          provenance: { source: 'venue-rest' },
+          sourceMetadata: { synthetic: false, cached: false },
+        }),
+        ok({ price: 0.6, filledAmount: 50, fullyFilled: true }),
+      ],
+      { enableTrade: true, execClient: client },
+    );
+    const { json, isError } = await callTool(rig.client, 'exec_quote', {
+      venue: 'polymarket',
+      outcomeId: 'oc-yes',
+      side: 'buy',
+      size: 50,
+    });
+    expect(isError).toBe(false);
+    const payload = json as {
+      note: string;
+      data: {
+        bookAsOf: string | null;
+        bookCached: boolean;
+        bookSynthetic: boolean;
+        bookProvenance?: { source?: string };
+      };
+    };
+    expect(payload.data.bookAsOf).toBe(liveAsOf);
+    expect(payload.data.bookCached).toBe(false);
+    expect(payload.data.bookSynthetic).toBe(false);
+    expect(payload.data.bookProvenance).toEqual({ source: 'venue-rest' });
+    expect(payload.note).toContain('live book depth');
+  });
+
+  it('surfaces bookAsOf and bookCached:true for cached and rate-limit fallback books', async () => {
+    const { client } = fakeExec();
+    const staleAsOf = '2026-12-21T03:09:05.000Z';
+    for (const book of [
+      {
+        bids: [{ price: 0.4, size: 100 }],
+        asks: [{ price: 0.6, size: 100 }],
+        asOf: staleAsOf,
+        provenance: { source: 'venue-rest' },
+        sourceMetadata: { synthetic: false, cached: true },
+      },
+      {
+        bids: [{ price: 0.4, size: 100 }],
+        asks: [{ price: 0.6, size: 100 }],
+        asOf: staleAsOf,
+        cached: true,
+        provenance: { source: 'venue-rest' },
+      },
+    ]) {
+      rig = await connect([ok(book), ok({ price: 0.6, filledAmount: 50, fullyFilled: true })], {
+        enableTrade: true,
+        execClient: client,
+      });
+      const { json, isError } = await callTool(rig.client, 'exec_quote', {
+        venue: 'polymarket',
+        outcomeId: 'oc-yes',
+        side: 'buy',
+        size: 50,
+      });
+      expect(isError).toBe(false);
+      const payload = json as {
+        note: string;
+        data: {
+          bookAsOf: string | null;
+          bookCached: boolean;
+          bookSynthetic: boolean;
+          bookProvenance?: { source?: string };
+        };
+      };
+      expect(payload.data.bookAsOf).toBe(staleAsOf);
+      expect(payload.data.bookCached).toBe(true);
+      expect(payload.data.bookSynthetic).toBe(false);
+      expect(payload.data.bookProvenance).toEqual({ source: 'venue-rest' });
+      expect(payload.note).toContain('cached order book snapshot');
+      await rig.close();
+      rig = undefined;
+    }
+  });
+
+  it('surfaces bookSynthetic:true and qualifies note for synthetic and cached+synthetic books', async () => {
+    const { client } = fakeExec();
+    const synthAsOf = '2026-12-21T03:11:00.000Z';
+    for (const { book, expectCached, expectedSnippet } of [
+      {
+        book: {
+          bids: [{ price: 0.4, size: 100 }],
+          asks: [{ price: 0.6, size: 100 }],
+          asOf: synthAsOf,
+          provenance: { source: 'emulated' },
+          sourceMetadata: { synthetic: true, cached: false },
+        },
+        expectCached: false,
+        expectedSnippet: 'synthetic/indicative order book',
+      },
+      {
+        book: {
+          bids: [{ price: 0.4, size: 100 }],
+          asks: [{ price: 0.6, size: 100 }],
+          asOf: synthAsOf,
+          provenance: { source: 'emulated' },
+          sourceMetadata: { synthetic: true, cached: true },
+        },
+        expectCached: true,
+        expectedSnippet: 'cached synthetic/indicative order book snapshot',
+      },
+      {
+        book: {
+          bids: [{ price: 0.4, size: 100 }],
+          asks: [{ price: 0.6, size: 100 }],
+          asOf: synthAsOf,
+          synthetic: true,
+        },
+        expectCached: false,
+        expectedSnippet: 'synthetic/indicative order book',
+      },
+    ]) {
+      rig = await connect([ok(book), ok({ price: 0.6, filledAmount: 50, fullyFilled: true })], {
+        enableTrade: true,
+        execClient: client,
+      });
+      const { json, isError } = await callTool(rig.client, 'exec_quote', {
+        venue: 'polymarket',
+        outcomeId: 'oc-yes',
+        side: 'buy',
+        size: 50,
+      });
+      expect(isError).toBe(false);
+      const payload = json as {
+        note: string;
+        data: {
+          bookAsOf: string | null;
+          bookCached: boolean;
+          bookSynthetic: boolean;
+        };
+      };
+      expect(payload.data.bookAsOf).toBe(synthAsOf);
+      expect(payload.data.bookCached).toBe(expectCached);
+      expect(payload.data.bookSynthetic).toBe(true);
+      expect(payload.note).toContain(expectedSnippet);
+      expect(payload.note).not.toContain('from live book depth');
+      await rig.close();
+      rig = undefined;
+    }
+  });
+
+  it.each([
+    { label: 'price > 1', quote: { price: 1.5, filledAmount: 25, fullyFilled: true } },
+    { label: 'filledAmount > size', quote: { price: 0.6, filledAmount: 50, fullyFilled: true } },
+    {
+      label: 'fullyFilled:true with partial fill',
+      quote: { price: 0.6, filledAmount: 10, fullyFilled: true },
+    },
+    {
+      label: 'fullyFilled:false with full fill',
+      quote: { price: 0.6, filledAmount: 25, fullyFilled: false },
+    },
+  ])('rejects inconsistent upstream quote ($label) fail-closed', async ({ quote }) => {
+    const { client, calls } = fakeExec();
+    rig = await connect(
+      [ok({ bids: [{ price: 0.4, size: 100 }], asks: [{ price: 0.6, size: 100 }] }), ok(quote)],
+      { enableTrade: true, execClient: client },
+    );
+    const { isError, text } = await callTool(rig.client, 'exec_quote', {
+      venue: 'polymarket',
+      outcomeId: 'oc-yes',
+      side: 'buy',
+      size: 25,
+    });
+    expect(isError).toBe(true);
+    expect(text).toMatch(/exec_quote/);
+    expect(calls).toHaveLength(0);
   });
 
   it('rejects a non-positive size before any upstream call', async () => {

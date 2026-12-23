@@ -305,6 +305,19 @@ describe('hosted funding-step builder', () => {
             chainId: 137 as const,
           },
         },
+        {
+          index: 3,
+          id: 'approve_pusd_to_exchange' as const,
+          kind: 'erc20_approve' as const,
+          description: 'Approve the finite pUSD amount.',
+          skipIfMaxApproved: true as const,
+          unsignedTransaction: {
+            to: OWNER,
+            data: '0x1234',
+            value: '0x0' as const,
+            chainId: 137 as const,
+          },
+        },
       ],
     };
     const { fn, calls } = fakeFetch(ok(data));
@@ -326,6 +339,8 @@ describe('hosted funding-step builder', () => {
       recipient: OWNER,
     });
     expect(result).toEqual(data);
+    // Typed access: only the pUSD approval tells the caller to skip it when max is approved.
+    expect(result.steps.map((step) => step.skipIfMaxApproved)).toEqual([undefined, true]);
   });
 
   it('retains the Hyperliquid branch and its existing helper alias', async () => {

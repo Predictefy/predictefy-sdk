@@ -5,6 +5,25 @@ Changes and Deprecations first, with a sunset date when one is set, or says None
 
 ## Unreleased
 
+## 1.0.0-beta.21 (2026-12-23)
+
+Requires `@predictefy/sdk` 1.0.0-beta.21.
+
+### Breaking Changes
+
+None.
+
+### Deprecations
+
+None.
+
+### Added
+
+- `predictefy traders smart-money` now supports `--min-score <n>` (integer 0 to 100),
+  `--market <id>`, `--wallet <address>`, `--category <cat>` (`bot`, `whale`, `smart`, `fresh`,
+  `fish`), `--window <window>` (`day`, `week`, `month`, `all`), and `--cursor <token>` for paging.
+  The README has matching examples.
+
 ## 1.0.0-beta.20 (2026-12-19)
 
 Requires `@predictefy/sdk` 1.0.0-beta.20.

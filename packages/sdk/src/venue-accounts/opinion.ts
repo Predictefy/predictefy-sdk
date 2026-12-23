@@ -1,4 +1,26 @@
-import { TypedDataEncoder, getAddress, isAddress, verifyTypedData } from 'ethers';
+import {
+  SigningKey,
+  TypedDataEncoder,
+  computeAddress,
+  getAddress,
+  isAddress,
+  recoverAddress,
+  verifyTypedData,
+} from 'ethers';
+import {
+  check as directCheck,
+  nativeAddon as directNativeAddon,
+  receipt as directReceipt,
+} from '../direct-transport/adapters/shared.js';
+import type {
+  DirectOrder,
+  OrderResult,
+  VenueDirectAdapter,
+} from '../direct-transport/direct-session.js';
+import type { Fill } from '../direct-transport/direct-wal.js';
+import type { MarketExecutionSpec } from '../direct-transport/market-spec.js';
+import { validId } from '../direct-transport/wal-state.js';
+import type { VenueResponse } from '../direct-transport/warm-pool.js';
 import {
   DirectExecutionOutcomeUnknownError,
   NetworkError,
@@ -22,6 +44,7 @@ import { equalCanonicalJson } from './canonical-json.js';
 import {
   INTENT_DECIMAL_SCALE,
   parseIntentDecimal,
+  plainDecimal,
   respectsLimit,
   type IntentDecimal,
 } from './lossless-decimal.js';
@@ -1390,5 +1413,1098 @@ export class OpinionAccountClient {
       retryable: response.status === 429 || response.status >= 500,
       exchange: 'opinion',
     });
+  }
+}
+
+// --- Wave 3 Direct zero-hop adapter ---
+
+const OPINION_DIRECT_ORIGIN = new URL(OPINION_OPENAPI_URL).origin;
+const OPINION_DIRECT_BASE_PATH = new URL(OPINION_OPENAPI_URL).pathname;
+const OPINION_DIRECT_ORDER_PATH = `${OPINION_DIRECT_BASE_PATH}${OPINION_ORDER_PATH}`;
+const OPINION_DIRECT_CANCEL_PATH = `${OPINION_DIRECT_BASE_PATH}${OPINION_CANCEL_PATH}`;
+const OPINION_API_KEY_RE = /^[!-~]{1,256}$/;
+const PRIVATE_KEY_HEX_RE = /^(?:0x)?[0-9a-fA-F]{64}$/;
+const DIRECT_DECIMAL_RE = /^\d+(?:\.\d+)?$/;
+const POSITIVE_INT_RE = /^[1-9]\d*$/;
+const SECP256K1_HALF_N = 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0n;
+const MAX_DECIMAL_STR_LEN = 64;
+const DIRECT_RECONCILE_TOLERANCE_UNITS = 1_000_000_000_000n; // 1e-6 at 1e18 scale
+
+const OPINION_STATUS_CODE_TO_BUCKET: Readonly<
+  Record<number, 'open' | 'filled' | 'canceled' | 'expired' | 'rejected'>
+> = {
+  1: 'open',
+  2: 'filled',
+  3: 'canceled',
+  4: 'expired',
+  5: 'rejected',
+};
+const OPINION_STATUS_OPEN = new Set(['pending', 'open', 'new', 'active', 'accepted', 'live']);
+const OPINION_STATUS_PARTIAL = new Set([
+  'partially_filled',
+  'partially-filled',
+  'partiallyfilled',
+  'partially filled',
+  'partial',
+]);
+const OPINION_STATUS_FILLED = new Set(['finished', 'filled', 'matched']);
+const OPINION_STATUS_CANCELED = new Set(['canceled', 'cancelled']);
+const OPINION_STATUS_EXPIRED = new Set(['expired']);
+const OPINION_STATUS_REJECTED = new Set(['rejected', 'failed', 'invalid']);
+
+export interface OpinionCtfDomain {
+  name: string;
+  version: string;
+  chainId: number;
+  verifyingContract: string;
+}
+
+export interface OpinionCtfOrderInput {
+  salt: string;
+  maker: string;
+  signer: string;
+  taker: string;
+  tokenId: string;
+  makerAmount: string;
+  takerAmount: string;
+  expiration: string;
+  nonce: string;
+  feeRateBps: string;
+  side: 0 | 1;
+  signatureType: 0 | 2;
+}
+
+export interface OpinionCtfSignOutput {
+  digest: string;
+  signature: string;
+  signer: string;
+}
+
+export interface OpinionCtfNativeSigner {
+  readonly closed?: boolean;
+  readonly address?: string;
+  signOrder(domain: OpinionCtfDomain, order: OpinionCtfOrderInput): OpinionCtfSignOutput;
+  close(): void;
+}
+
+interface OpinionNativeAddonSurface {
+  ABI_VERSION: number;
+  RECORD_LEN: number;
+  CtfOrderSigner?: new (secretKey: Uint8Array) => OpinionCtfNativeSigner;
+}
+
+export interface OpinionDirectAdapterOptions {
+  apiKey: string;
+  privateKeyHex: string;
+  /** Controlling EOA address; derived from privateKeyHex when omitted, verified when supplied. */
+  address?: string;
+  /** Funds-holding Safe maker for signatureType 2; must differ from the signer address. */
+  safeAddress?: string;
+  signatureType?: 0 | 2;
+  /** Exchange domain address; must belong to OPINION_KNOWN_EXCHANGES. */
+  exchangeAddress?: string;
+  /** Defaults to https://openapi.opinion.trade (origin of OPINION_OPENAPI_URL). */
+  origin?: string;
+  /** Optional taker restriction; defaults to ZERO_ADDRESS. */
+  taker?: string;
+  /** Order expiration in unix seconds (non-negative safe integer, default 0). */
+  expirationSeconds?: number;
+  /** Optional wall-clock source in milliseconds; defaults to Date.now. */
+  nowMs?: () => number;
+  /**
+   * Native signer injection:
+   * - instance: borrowed for the lifetime of the adapter (not closed on adapter.close()).
+   * - false: force ethers SigningKey fallback even when @predictefy/exec-core-node is installed.
+   * - undefined: auto-discover ABI-validated CtfOrderSigner, falling back to ethers when absent.
+   */
+  nativeSigner?: OpinionCtfNativeSigner | false;
+  /** Default postOnly flag for signed limit orders (default false). */
+  postOnly?: boolean;
+}
+
+interface ScaledNonNeg {
+  units: bigint;
+  scale: number;
+}
+
+function isOpinionDirectId(value: unknown): value is string {
+  return validId(value) && value !== '.' && value !== '..' && !/\p{Cs}/u.test(value);
+}
+
+function directOpinionOrigin(raw = OPINION_DIRECT_ORIGIN): string {
+  directCheck(typeof raw === 'string');
+  const url = new URL(raw);
+  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  directCheck(url.protocol === 'https:' || (loopback && url.protocol === 'http:'));
+  directCheck(raw === url.origin || raw === url.origin + '/');
+  return url.origin;
+}
+
+function parseNonNegDecimalStr(raw: unknown): ScaledNonNeg {
+  directCheck(
+    typeof raw === 'string' && raw.length <= MAX_DECIMAL_STR_LEN && DIRECT_DECIMAL_RE.test(raw),
+  );
+  const dot = raw.indexOf('.');
+  const scale = dot < 0 ? 0 : raw.length - dot - 1;
+  const units = BigInt(dot < 0 ? raw : raw.slice(0, dot) + raw.slice(dot + 1));
+  return { units, scale };
+}
+
+function compareScaledNonNeg(a: ScaledNonNeg, b: ScaledNonNeg): number {
+  const scale = Math.max(a.scale, b.scale);
+  const au = a.units * 10n ** BigInt(scale - a.scale);
+  const bu = b.units * 10n ** BigInt(scale - b.scale);
+  return au < bu ? -1 : au > bu ? 1 : 0;
+}
+
+function addScaledNonNeg(a: ScaledNonNeg, b: ScaledNonNeg): ScaledNonNeg {
+  const scale = Math.max(a.scale, b.scale);
+  return {
+    units: a.units * 10n ** BigInt(scale - a.scale) + b.units * 10n ** BigInt(scale - b.scale),
+    scale,
+  };
+}
+
+function mulScaledNonNeg(a: ScaledNonNeg, b: ScaledNonNeg): ScaledNonNeg {
+  return { units: a.units * b.units, scale: a.scale + b.scale };
+}
+
+function isDecimalMultipleStr(value: string, step: string): boolean {
+  const v = parseNonNegDecimalStr(value);
+  const s = parseNonNegDecimalStr(step);
+  directCheck(s.units > 0n);
+  const scale = Math.max(v.scale, s.scale);
+  return (
+    (v.units * 10n ** BigInt(scale - v.scale)) % (s.units * 10n ** BigInt(scale - s.scale)) === 0n
+  );
+}
+
+function opinionDirectPlainDecimal(value: number): string {
+  directCheck(typeof value === 'number' && Number.isFinite(value) && value > 0);
+  const text = plainDecimal(value);
+  directCheck(text.length <= MAX_DECIMAL_STR_LEN && DIRECT_DECIMAL_RE.test(text));
+  return text;
+}
+
+function scaledCloseWithinTolerance(a: ScaledNonNeg, b: ScaledNonNeg): boolean {
+  const scale = Math.max(a.scale, b.scale, 18);
+  const au = a.units * 10n ** BigInt(scale - a.scale);
+  const bu = b.units * 10n ** BigInt(scale - b.scale);
+  const diff = au >= bu ? au - bu : bu - au;
+  const tol = DIRECT_RECONCILE_TOLERANCE_UNITS * 10n ** BigInt(scale - 18);
+  return diff <= tol;
+}
+
+function scaledToSafePositiveNumber(val: ScaledNonNeg): number {
+  const scalePow = 10n ** BigInt(val.scale);
+  const raw =
+    val.scale === 0
+      ? val.units.toString()
+      : `${(val.units / scalePow).toString()}.${(val.units % scalePow).toString().padStart(val.scale, '0')}`;
+  const num = Number(raw);
+  directCheck(Number.isFinite(num) && num > 0 && num <= Number.MAX_SAFE_INTEGER);
+  return num;
+}
+
+function scaledRatioToPrice(numerator: ScaledNonNeg, denominator: ScaledNonNeg): number {
+  directCheck(numerator.units > 0n && denominator.units > 0n);
+  const precision = 12;
+  const scale = Math.max(numerator.scale, denominator.scale);
+  const num = numerator.units * 10n ** BigInt(scale - numerator.scale + precision);
+  const den = denominator.units * 10n ** BigInt(scale - denominator.scale);
+  const scaled = (num + den / 2n) / den;
+  const value = Number(scaled) / 10 ** precision;
+  directCheck(Number.isFinite(value) && value > 0 && value < 1);
+  return value;
+}
+
+function parsePositiveMarketId(value: unknown): number {
+  if (typeof value === 'number') {
+    directCheck(Number.isSafeInteger(value) && value > 0);
+    return value;
+  }
+  if (typeof value === 'string' && POSITIVE_INT_RE.test(value)) {
+    const parsed = Number(value);
+    directCheck(Number.isSafeInteger(parsed) && parsed > 0 && String(parsed) === value);
+    return parsed;
+  }
+  throw Error('Invalid venue data');
+}
+
+function writePrivateKeyHex(hex: string, target: Uint8Array): void {
+  directCheck(typeof hex === 'string' && PRIVATE_KEY_HEX_RE.test(hex));
+  const raw = hex.startsWith('0x') || hex.startsWith('0X') ? hex.slice(2) : hex;
+  for (let i = 0; i < 32; i++) {
+    target[i] = Number.parseInt(raw.slice(i * 2, i * 2 + 2), 16);
+  }
+}
+
+function assertCanonicalLowSSignature(signature: string): void {
+  directCheck(typeof signature === 'string' && SIGNATURE_RE.test(signature));
+  const s = BigInt(`0x${signature.slice(66, 130)}`);
+  const v = Number.parseInt(signature.slice(130, 132), 16);
+  directCheck(s > 0n && s <= SECP256K1_HALF_N && (v === 27 || v === 28));
+}
+
+function parseOpinionStatusBucket(
+  data: Record<string, unknown>,
+): 'open' | 'partial' | 'filled' | 'canceled' | 'expired' | 'rejected' {
+  const hasCode = data.status !== undefined;
+  const hasEnum = data.statusEnum !== undefined;
+  directCheck(hasCode || hasEnum);
+
+  let codeBucket: 'open' | 'filled' | 'canceled' | 'expired' | 'rejected' | undefined;
+  if (hasCode) {
+    directCheck(typeof data.status === 'number' && Number.isSafeInteger(data.status));
+    codeBucket = OPINION_STATUS_CODE_TO_BUCKET[data.status];
+    directCheck(codeBucket !== undefined);
+  }
+
+  let enumBucket: 'open' | 'partial' | 'filled' | 'canceled' | 'expired' | 'rejected' | undefined;
+  if (hasEnum) {
+    directCheck(typeof data.statusEnum === 'string' && data.statusEnum.trim().length > 0);
+    const label = data.statusEnum.trim().toLowerCase();
+    if (OPINION_STATUS_OPEN.has(label)) enumBucket = 'open';
+    else if (OPINION_STATUS_PARTIAL.has(label)) enumBucket = 'partial';
+    else if (OPINION_STATUS_FILLED.has(label)) enumBucket = 'filled';
+    else if (OPINION_STATUS_CANCELED.has(label)) enumBucket = 'canceled';
+    else if (OPINION_STATUS_EXPIRED.has(label)) enumBucket = 'expired';
+    else if (OPINION_STATUS_REJECTED.has(label)) enumBucket = 'rejected';
+    else throw Error('Invalid venue response');
+  }
+
+  if (codeBucket !== undefined && enumBucket !== undefined) {
+    if (codeBucket === 'open' && enumBucket === 'partial') {
+      return 'partial';
+    }
+    directCheck(codeBucket === enumBucket);
+  }
+  return enumBucket ?? codeBucket!;
+}
+
+function parseOpinionSide(data: Record<string, unknown>): 'buy' | 'sell' | undefined {
+  const hasCode = data.side !== undefined;
+  const hasEnum = data.sideEnum !== undefined;
+  if (!hasCode && !hasEnum) return undefined;
+
+  let codeSide: 'buy' | 'sell' | undefined;
+  if (hasCode) {
+    directCheck(data.side === 1 || data.side === 2);
+    codeSide = data.side === 1 ? 'buy' : 'sell';
+  }
+
+  let enumSide: 'buy' | 'sell' | undefined;
+  if (hasEnum) {
+    directCheck(typeof data.sideEnum === 'string');
+    const label = data.sideEnum.trim().toLowerCase();
+    directCheck(label === 'buy' || label === 'sell');
+    enumSide = label;
+  }
+
+  if (codeSide !== undefined && enumSide !== undefined) {
+    directCheck(codeSide === enumSide);
+  }
+  return enumSide ?? codeSide;
+}
+
+function parseOpinionOutcomeSide(data: Record<string, unknown>): 'yes' | 'no' | undefined {
+  const hasCode = data.outcomeSide !== undefined;
+  const hasEnum = data.outcomeSideEnum !== undefined;
+  const hasOutcome = data.outcome !== undefined;
+  if (!hasCode && !hasEnum && !hasOutcome) return undefined;
+
+  let codeOutcome: 'yes' | 'no' | undefined;
+  if (hasCode) {
+    directCheck(data.outcomeSide === 1 || data.outcomeSide === 2);
+    codeOutcome = data.outcomeSide === 1 ? 'yes' : 'no';
+  }
+
+  let enumOutcome: 'yes' | 'no' | undefined;
+  if (hasEnum) {
+    directCheck(typeof data.outcomeSideEnum === 'string');
+    const label = data.outcomeSideEnum.trim().toLowerCase();
+    directCheck(label === 'yes' || label === 'no');
+    enumOutcome = label;
+  }
+
+  let outcomeLabel: 'yes' | 'no' | undefined;
+  if (hasOutcome) {
+    directCheck(typeof data.outcome === 'string' && data.outcome.trim().length > 0);
+    const label = data.outcome.trim().toLowerCase();
+    if (label === 'yes' || label === 'no') {
+      outcomeLabel = label;
+    }
+  }
+
+  if (codeOutcome !== undefined && enumOutcome !== undefined) {
+    directCheck(codeOutcome === enumOutcome);
+  }
+  const resolved = enumOutcome ?? codeOutcome;
+  if (resolved !== undefined && outcomeLabel !== undefined) {
+    directCheck(resolved === outcomeLabel);
+  }
+  return resolved ?? outcomeLabel;
+}
+
+function validateOpinionTradingMethod(data: Record<string, unknown>): void {
+  if (data.tradingMethod !== undefined) {
+    directCheck(data.tradingMethod === 2);
+  }
+  if (data.tradingMethodEnum !== undefined) {
+    directCheck(
+      typeof data.tradingMethodEnum === 'string' &&
+        data.tradingMethodEnum.trim().toLowerCase() === 'limit',
+    );
+  }
+}
+
+function validateOpinionEnvelopeCodes(body: Record<string, unknown>): number {
+  const hasErrno = body.errno !== undefined;
+  const hasCode = body.code !== undefined;
+  directCheck(hasErrno || hasCode);
+  let errnoVal: number | undefined;
+  if (hasErrno) {
+    directCheck(typeof body.errno === 'number' && Number.isSafeInteger(body.errno));
+    errnoVal = body.errno;
+  }
+  let codeVal: number | undefined;
+  if (hasCode) {
+    directCheck(typeof body.code === 'number' && Number.isSafeInteger(body.code));
+    codeVal = body.code;
+  }
+  if (errnoVal !== undefined && codeVal !== undefined) {
+    directCheck(errnoVal === codeVal);
+  }
+  if (body.errmsg !== undefined) directCheck(typeof body.errmsg === 'string');
+  if (body.msg !== undefined) directCheck(typeof body.msg === 'string');
+  return errnoVal ?? codeVal!;
+}
+
+function parseOpinionTrades(
+  rawTrades: unknown,
+  venueOrderId: string,
+  side: 'buy' | 'sell',
+  limitPrice: ScaledNonNeg,
+  filledShares: ScaledNonNeg,
+  filledAmount: ScaledNonNeg | undefined,
+): Fill[] {
+  directCheck(Array.isArray(rawTrades));
+  const len = rawTrades.length;
+  directCheck(len > 0);
+  const fills: Fill[] = [];
+  const seenFillIds = new Set<string>();
+  let totalShares: ScaledNonNeg = { units: 0n, scale: 0 };
+  let totalNotional: ScaledNonNeg = { units: 0n, scale: 0 };
+  const oneScaled: ScaledNonNeg = { units: 1n, scale: 0 };
+  const zeroScaled: ScaledNonNeg = { units: 0n, scale: 0 };
+
+  for (let i = 0; i < len; i++) {
+    // Reject sparse arrays explicitly.
+    directCheck(Object.hasOwn(rawTrades, i));
+    const entry = asRecord(rawTrades[i]);
+    directCheck(entry !== null);
+
+    const shares = parseNonNegDecimalStr(entry.shares);
+    directCheck(shares.units > 0n);
+
+    const hasPrice = entry.price !== undefined;
+    const hasAmount = entry.amount !== undefined;
+    directCheck(hasPrice || hasAmount);
+
+    let tradePriceNum: number;
+    let tradeNotional: ScaledNonNeg;
+    if (hasPrice && hasAmount) {
+      const price = parseNonNegDecimalStr(entry.price);
+      const amount = parseNonNegDecimalStr(entry.amount);
+      directCheck(price.units > 0n && compareScaledNonNeg(price, oneScaled) < 0);
+      directCheck(amount.units > 0n);
+      const expectedAmount = mulScaledNonNeg(shares, price);
+      directCheck(scaledCloseWithinTolerance(amount, expectedAmount));
+      const cmpLimit = compareScaledNonNeg(price, limitPrice);
+      directCheck(side === 'buy' ? cmpLimit <= 0 : cmpLimit >= 0);
+      tradePriceNum = scaledToSafePositiveNumber(price);
+      tradeNotional = amount;
+    } else if (hasPrice) {
+      const price = parseNonNegDecimalStr(entry.price);
+      directCheck(price.units > 0n && compareScaledNonNeg(price, oneScaled) < 0);
+      const cmpLimit = compareScaledNonNeg(price, limitPrice);
+      directCheck(side === 'buy' ? cmpLimit <= 0 : cmpLimit >= 0);
+      tradePriceNum = scaledToSafePositiveNumber(price);
+      tradeNotional = mulScaledNonNeg(shares, price);
+    } else {
+      const amount = parseNonNegDecimalStr(entry.amount);
+      directCheck(amount.units > 0n);
+      const limitNotional = mulScaledNonNeg(shares, limitPrice);
+      const cmpLimit = compareScaledNonNeg(amount, limitNotional);
+      directCheck(side === 'buy' ? cmpLimit <= 0 : cmpLimit >= 0);
+      tradePriceNum = scaledRatioToPrice(amount, shares);
+      tradeNotional = amount;
+    }
+    directCheck(tradePriceNum > 0 && tradePriceNum < 1);
+
+    const rawId = entry.tradeNo ?? entry.txHash ?? entry.id;
+    let fillId: string;
+    if (rawId !== undefined) {
+      directCheck(isOpinionDirectId(rawId));
+      fillId = rawId;
+    } else {
+      fillId = `${venueOrderId}:${i}`;
+    }
+    directCheck(!seenFillIds.has(fillId));
+    seenFillIds.add(fillId);
+
+    totalShares = addScaledNonNeg(totalShares, shares);
+    totalNotional = addScaledNonNeg(totalNotional, tradeNotional);
+    fills.push({ fillId, size: scaledToSafePositiveNumber(shares), price: tradePriceNum });
+  }
+
+  directCheck(compareScaledNonNeg(totalShares, zeroScaled) > 0);
+  directCheck(compareScaledNonNeg(totalShares, filledShares) === 0);
+  if (filledAmount !== undefined) {
+    // Positive filled shares require strictly positive reported notional before tolerance checks.
+    directCheck(filledAmount.units > 0n);
+    directCheck(scaledCloseWithinTolerance(totalNotional, filledAmount));
+  }
+  const weightedLimit = mulScaledNonNeg(totalShares, limitPrice);
+  const cmpWeighted = compareScaledNonNeg(totalNotional, weightedLimit);
+  directCheck(side === 'buy' ? cmpWeighted <= 0 : cmpWeighted >= 0);
+  scaledRatioToPrice(totalNotional, totalShares);
+  return fills;
+}
+
+function parseDirectOpinionOrderReceipt(
+  body: Record<string, unknown>,
+  order?: Readonly<DirectOrder>,
+): OrderResult {
+  const envelopeCode = validateOpinionEnvelopeCodes(body);
+  directCheck(envelopeCode === 0);
+  directCheck(body.error === undefined);
+  directCheck(body.errmsg === undefined || body.errmsg === '');
+  directCheck(body.msg === undefined || body.msg === '');
+
+  const result = asRecord(body.result);
+  directCheck(result !== null);
+  const data = asRecord(result.orderData);
+  directCheck(data !== null);
+
+  let expectedMarketId: number | undefined;
+  let expectedPrice: ScaledNonNeg | undefined;
+  let expectedSize: ScaledNonNeg | undefined;
+  let expectedTokenId: string | null = null;
+  let expectedOutcomeSide: 'yes' | 'no' | undefined;
+  if (order !== undefined) {
+    directCheck(
+      asRecord(order) !== null &&
+        isOpinionDirectId(order.id) &&
+        isOpinionDirectId(order.marketId) &&
+        isOpinionDirectId(order.outcomeId) &&
+        (order.side === 'buy' || order.side === 'sell'),
+    );
+    expectedMarketId = parsePositiveMarketId(order.marketId);
+    expectedPrice = parseNonNegDecimalStr(opinionDirectPlainDecimal(order.price));
+    expectedSize = parseNonNegDecimalStr(opinionDirectPlainDecimal(order.size));
+    directCheck(
+      expectedPrice.units > 0n &&
+        compareScaledNonNeg(expectedPrice, { units: 1n, scale: 0 }) < 0 &&
+        expectedSize.units > 0n,
+    );
+    expectedTokenId = positiveTokenId(order.outcomeId);
+    const normalizedOutcome = order.outcomeId.toLowerCase();
+    if (normalizedOutcome === 'yes' || normalizedOutcome === 'no') {
+      expectedOutcomeSide = normalizedOutcome;
+    }
+  }
+
+  const bucket = parseOpinionStatusBucket(data);
+  const zeroScaled: ScaledNonNeg = { units: 0n, scale: 0 };
+  const oneScaled: ScaledNonNeg = { units: 1n, scale: 0 };
+
+  validateOpinionTradingMethod(data);
+  const echoedOutcomeSide = parseOpinionOutcomeSide(data);
+  if (echoedOutcomeSide !== undefined && expectedOutcomeSide !== undefined) {
+    directCheck(echoedOutcomeSide === expectedOutcomeSide);
+  }
+
+  if (data.tokenId !== undefined) {
+    const tokenId = positiveTokenId(data.tokenId);
+    directCheck(tokenId !== null);
+    if (expectedTokenId !== null) directCheck(tokenId === expectedTokenId);
+  }
+
+  const echoedMarketId =
+    data.marketId !== undefined ? parsePositiveMarketId(data.marketId) : undefined;
+  if (echoedMarketId !== undefined && expectedMarketId !== undefined) {
+    directCheck(echoedMarketId === expectedMarketId);
+  }
+  const echoedSide = parseOpinionSide(data);
+  if (echoedSide !== undefined && order !== undefined) {
+    directCheck(echoedSide === order.side);
+  }
+  const echoedPrice = data.price !== undefined ? parseNonNegDecimalStr(data.price) : undefined;
+  if (echoedPrice !== undefined) {
+    directCheck(echoedPrice.units > 0n && compareScaledNonNeg(echoedPrice, oneScaled) < 0);
+    if (expectedPrice !== undefined) {
+      directCheck(compareScaledNonNeg(echoedPrice, expectedPrice) === 0);
+    }
+  }
+  const echoedOrderShares =
+    data.orderShares !== undefined ? parseNonNegDecimalStr(data.orderShares) : undefined;
+  if (echoedOrderShares !== undefined) {
+    directCheck(echoedOrderShares.units > 0n);
+    if (expectedSize !== undefined) {
+      directCheck(compareScaledNonNeg(echoedOrderShares, expectedSize) === 0);
+    }
+  }
+  const echoedFilledShares =
+    data.filledShares !== undefined ? parseNonNegDecimalStr(data.filledShares) : undefined;
+  const echoedFilledAmount =
+    data.filledAmount !== undefined ? parseNonNegDecimalStr(data.filledAmount) : undefined;
+
+  if (bucket === 'rejected') {
+    // Only a definitive rejection with no live orderId and zero fill evidence releases spend.
+    directCheck(data.orderId == null || data.orderId === '');
+    if (echoedFilledShares !== undefined) {
+      directCheck(compareScaledNonNeg(echoedFilledShares, zeroScaled) === 0);
+    }
+    if (echoedFilledAmount !== undefined) {
+      directCheck(compareScaledNonNeg(echoedFilledAmount, zeroScaled) === 0);
+    }
+    if (data.trades !== undefined) {
+      directCheck(Array.isArray(data.trades) && data.trades.length === 0);
+    }
+    return { accepted: false };
+  }
+
+  directCheck(data.error === undefined);
+  directCheck(isOpinionDirectId(data.orderId));
+  const venueOrderId = data.orderId;
+  directCheck(
+    echoedMarketId !== undefined &&
+      echoedSide !== undefined &&
+      echoedPrice !== undefined &&
+      echoedOrderShares !== undefined &&
+      echoedFilledShares !== undefined,
+  );
+  if (expectedOutcomeSide !== undefined) {
+    directCheck(echoedOutcomeSide === expectedOutcomeSide);
+  }
+  directCheck(compareScaledNonNeg(echoedFilledShares, echoedOrderShares) <= 0);
+
+  const hasFill = compareScaledNonNeg(echoedFilledShares, zeroScaled) > 0;
+  if (!hasFill) {
+    if (echoedFilledAmount !== undefined) {
+      directCheck(compareScaledNonNeg(echoedFilledAmount, zeroScaled) === 0);
+    }
+    if (data.trades !== undefined) {
+      directCheck(Array.isArray(data.trades) && data.trades.length === 0);
+    }
+  }
+
+  let accepted: boolean;
+  switch (bucket) {
+    case 'open':
+      directCheck(compareScaledNonNeg(echoedFilledShares, echoedOrderShares) < 0);
+      accepted = true;
+      break;
+    case 'partial':
+      directCheck(hasFill && compareScaledNonNeg(echoedFilledShares, echoedOrderShares) < 0);
+      accepted = true;
+      break;
+    case 'filled':
+      directCheck(hasFill && compareScaledNonNeg(echoedFilledShares, echoedOrderShares) === 0);
+      accepted = true;
+      break;
+    case 'canceled':
+    case 'expired':
+      directCheck(compareScaledNonNeg(echoedFilledShares, echoedOrderShares) < 0);
+      accepted = hasFill;
+      break;
+  }
+
+  if (!hasFill) {
+    return { accepted, venueOrderId };
+  }
+
+  const side = order?.side ?? echoedSide;
+  const limitPrice = expectedPrice ?? echoedPrice;
+  if (data.trades !== undefined) {
+    const fills = parseOpinionTrades(
+      data.trades,
+      venueOrderId,
+      side,
+      limitPrice,
+      echoedFilledShares,
+      echoedFilledAmount,
+    );
+    return { accepted, venueOrderId, fills };
+  }
+
+  // Limit price alone is not evidence of an execution price; require positive filledAmount.
+  directCheck(echoedFilledAmount !== undefined && echoedFilledAmount.units > 0n);
+  const limitNotional = mulScaledNonNeg(echoedFilledShares, limitPrice);
+  const cmpLimit = compareScaledNonNeg(echoedFilledAmount, limitNotional);
+  directCheck(side === 'buy' ? cmpLimit <= 0 : cmpLimit >= 0);
+  const avgPrice = scaledRatioToPrice(echoedFilledAmount, echoedFilledShares);
+  return {
+    accepted,
+    venueOrderId,
+    fills: [
+      {
+        fillId: venueOrderId,
+        size: scaledToSafePositiveNumber(echoedFilledShares),
+        price: avgPrice,
+      },
+    ],
+  };
+}
+
+const OPINION_CANCEL_BOOL_KEYS = ['canceled', 'cancelled', 'success', 'ok'] as const;
+
+function readStrictCancelBoolFlags(record: Record<string, unknown>): {
+  hasTrue: boolean;
+  hasFalse: boolean;
+} {
+  let hasTrue = false;
+  let hasFalse = false;
+  for (const key of OPINION_CANCEL_BOOL_KEYS) {
+    const value = record[key];
+    if (value !== undefined) {
+      directCheck(typeof value === 'boolean');
+      if (value) hasTrue = true;
+      else hasFalse = true;
+    }
+  }
+  return { hasTrue, hasFalse };
+}
+
+function parseDirectOpinionCancelReceipt(
+  body: Record<string, unknown>,
+  venueOrderId?: string,
+): boolean {
+  const expectedOrderId =
+    venueOrderId === undefined
+      ? undefined
+      : (() => {
+          directCheck(isOpinionDirectId(venueOrderId));
+          return venueOrderId;
+        })();
+
+  const envelopeCode = validateOpinionEnvelopeCodes(body);
+  const bodyFlags = readStrictCancelBoolFlags(body);
+  let result: Record<string, unknown> | undefined;
+  if (body.result !== undefined) {
+    const parsedResult = asRecord(body.result);
+    directCheck(parsedResult !== null);
+    result = parsedResult;
+  }
+
+  let resultBool: boolean | undefined;
+  let statusBucket: ReturnType<typeof parseOpinionStatusBucket> | undefined;
+  const resultFlags =
+    result !== undefined ? readStrictCancelBoolFlags(result) : { hasTrue: false, hasFalse: false };
+  if (result !== undefined) {
+    if (result.orderId !== undefined) {
+      directCheck(isOpinionDirectId(result.orderId));
+      if (expectedOrderId !== undefined) directCheck(result.orderId === expectedOrderId);
+    }
+    if (result.result !== undefined) {
+      directCheck(typeof result.result === 'boolean');
+      resultBool = result.result;
+    }
+    if (result.status !== undefined || result.statusEnum !== undefined) {
+      statusBucket = parseOpinionStatusBucket(result);
+    }
+  }
+  const anyTrueFlag = bodyFlags.hasTrue || resultFlags.hasTrue;
+  const anyFalseFlag = bodyFlags.hasFalse || resultFlags.hasFalse;
+  const isCanceledStatus = statusBucket === 'canceled';
+
+  const hasErrorText =
+    body.error !== undefined ||
+    (result !== undefined && result.error !== undefined) ||
+    (typeof body.errmsg === 'string' && body.errmsg.length > 0) ||
+    (typeof body.msg === 'string' && body.msg.length > 0) ||
+    (result !== undefined && typeof result.errmsg === 'string' && result.errmsg.length > 0) ||
+    (result !== undefined && typeof result.msg === 'string' && result.msg.length > 0);
+
+  if (envelopeCode !== 0) {
+    // Non-zero venue error cannot coexist with confirmed-cancel signals.
+    directCheck(resultBool !== true && !isCanceledStatus && !anyTrueFlag);
+    throw Error('Invalid venue response');
+  }
+
+  if (result === null || result === undefined) {
+    throw Error('Invalid venue response');
+  }
+
+  if (resultBool === true) {
+    directCheck(!hasErrorText && !anyFalseFlag);
+    if (statusBucket !== undefined) directCheck(isCanceledStatus);
+    // Require explicit orderId match on cancellation confirmation.
+    directCheck(isOpinionDirectId(result.orderId));
+    if (expectedOrderId !== undefined) directCheck(result.orderId === expectedOrderId);
+    return true;
+  }
+
+  if (resultBool === false) {
+    directCheck(!isCanceledStatus && !anyTrueFlag);
+    return false;
+  }
+
+  throw Error('Invalid venue response');
+}
+
+/**
+ * Zero-hop Opinion CTF Exchange adapter for DirectSession.
+ * Auto-discovers ABI-validated native `CtfOrderSigner` from `@predictefy/exec-core-node`
+ * for EOA orders (`signatureType: 0`), with `ethers` SigningKey fallback when unavailable
+ * or for Safe orders (`signatureType: 2`). Zeroizes key bytes on close and immediately
+ * after transferring ownership to a native signer.
+ */
+export class OpinionDirectAdapter implements VenueDirectAdapter {
+  readonly venue = 'opinion';
+  readonly origin: string;
+  readonly #address: string;
+  readonly #maker: string;
+  readonly #taker: string;
+  readonly #exchangeAddress: string;
+  readonly #signatureType: 0 | 2;
+  readonly #expirationSeconds: number;
+  readonly #postOnly: boolean;
+  readonly #now: () => number;
+  #apiKey: string;
+  #key = new Uint8Array(32);
+  #native?: OpinionCtfNativeSigner;
+  #owned = false;
+  #closed = false;
+
+  constructor(options: OpinionDirectAdapterOptions) {
+    try {
+      directCheck(asRecord(options) !== null);
+      const {
+        apiKey,
+        privateKeyHex,
+        address,
+        safeAddress,
+        signatureType = 0,
+        exchangeAddress = OPINION_CTF_EXCHANGE,
+        taker = ZERO_ADDRESS,
+        expirationSeconds = 0,
+        nativeSigner,
+        postOnly = false,
+      } = options;
+      this.origin = directOpinionOrigin(options.origin);
+      this.#now = options.nowMs ?? Date.now;
+      directCheck(typeof this.#now === 'function');
+      directCheck(typeof apiKey === 'string' && OPINION_API_KEY_RE.test(apiKey));
+      this.#apiKey = apiKey;
+      directCheck(typeof postOnly === 'boolean');
+      this.#postOnly = postOnly;
+      directCheck(Number.isSafeInteger(expirationSeconds) && expirationSeconds >= 0);
+      this.#expirationSeconds = expirationSeconds;
+
+      writePrivateKeyHex(privateKeyHex, this.#key);
+      const derivedAddress = getAddress(computeAddress(new SigningKey(this.#key)));
+      if (address !== undefined) {
+        directCheck(typeof address === 'string' && isAddress(address));
+        directCheck(getAddress(address) === derivedAddress);
+      }
+      this.#address = derivedAddress;
+
+      directCheck(signatureType === 0 || signatureType === 2);
+      this.#signatureType = signatureType;
+      if (signatureType === 2) {
+        directCheck(typeof safeAddress === 'string' && isAddress(safeAddress));
+        const maker = getAddress(safeAddress);
+        directCheck(maker.toLowerCase() !== this.#address.toLowerCase());
+        this.#maker = maker;
+      } else {
+        directCheck(safeAddress === undefined);
+        this.#maker = this.#address;
+      }
+
+      directCheck(typeof taker === 'string' && isAddress(taker));
+      this.#taker = getAddress(taker);
+
+      directCheck(typeof exchangeAddress === 'string' && isAddress(exchangeAddress));
+      const canonicalExchange = getAddress(exchangeAddress);
+      directCheck(
+        OPINION_KNOWN_EXCHANGES.some(
+          (known) => known.toLowerCase() === canonicalExchange.toLowerCase(),
+        ),
+      );
+      this.#exchangeAddress = canonicalExchange;
+
+      if (nativeSigner !== undefined && nativeSigner !== false) {
+        // CtfOrderSigner supports self-funded EOA (signatureType 0) only.
+        directCheck(signatureType === 0);
+        this.#validateNativeSigner(nativeSigner);
+        this.#native = nativeSigner;
+        this.#owned = false;
+        this.#key.fill(0);
+      } else if (nativeSigner === undefined && signatureType === 0) {
+        const addon: OpinionNativeAddonSurface | undefined = directNativeAddon();
+        if (
+          addon !== undefined &&
+          addon.ABI_VERSION === 1 &&
+          addon.RECORD_LEN === 192 &&
+          typeof addon.CtfOrderSigner === 'function'
+        ) {
+          const keyCopy = new Uint8Array(32);
+          keyCopy.set(this.#key);
+          let created: OpinionCtfNativeSigner;
+          try {
+            created = new addon.CtfOrderSigner(keyCopy);
+          } finally {
+            keyCopy.fill(0);
+          }
+          this.#native = created;
+          this.#owned = true;
+          this.#validateNativeSigner(created);
+          this.#key.fill(0);
+        }
+      }
+    } catch {
+      this.close();
+      throw Error('Invalid Opinion credentials or options');
+    }
+  }
+
+  #validateNativeSigner(signer: OpinionCtfNativeSigner): void {
+    directCheck(
+      asRecord(signer) !== null &&
+        typeof signer.signOrder === 'function' &&
+        typeof signer.close === 'function' &&
+        (signer.closed === undefined || signer.closed === false),
+    );
+    if (signer.address !== undefined) {
+      directCheck(typeof signer.address === 'string' && isAddress(signer.address));
+      directCheck(getAddress(signer.address) === this.#address);
+    }
+  }
+
+  signOrder(order: Readonly<DirectOrder>, spec: MarketExecutionSpec, salt: number) {
+    if (this.#closed) throw Error('Opinion adapter closed');
+    try {
+      directCheck(
+        asRecord(order) !== null &&
+          asRecord(spec) !== null &&
+          isOpinionDirectId(order.id) &&
+          isOpinionDirectId(order.marketId) &&
+          isOpinionDirectId(order.outcomeId) &&
+          (order.side === 'buy' || order.side === 'sell') &&
+          Number.isSafeInteger(salt) &&
+          salt >= 0 &&
+          spec.version === 1 &&
+          spec.venue === 'opinion' &&
+          spec.marketId === order.marketId &&
+          spec.outcomeId === order.outcomeId &&
+          (spec.exchangeContract === null ||
+            (typeof spec.exchangeContract === 'string' &&
+              isAddress(spec.exchangeContract) &&
+              getAddress(spec.exchangeContract) === this.#exchangeAddress)),
+      );
+      const marketId = parsePositiveMarketId(order.marketId);
+      const orderTokenId = positiveTokenId(order.outcomeId);
+      const hasExtraTokenId = spec.extra !== undefined && spec.extra.tokenId !== undefined;
+      let tokenId: string | null;
+      if (hasExtraTokenId) {
+        const extraTokenId = positiveTokenId(spec.extra?.tokenId);
+        directCheck(extraTokenId !== null);
+        // Reject when order.outcomeId is already a numeric token ID that conflicts with spec.extra.tokenId.
+        if (orderTokenId !== null) {
+          directCheck(extraTokenId === orderTokenId);
+        } else {
+          directCheck(!/^\d+$/.test(order.outcomeId));
+        }
+        tokenId = extraTokenId;
+      } else {
+        tokenId = orderTokenId;
+      }
+      directCheck(tokenId !== null);
+
+      const priceStr = opinionDirectPlainDecimal(order.price);
+      const sizeStr = opinionDirectPlainDecimal(order.size);
+      const tick = parseNonNegDecimalStr(spec.tickSize);
+      directCheck(tick.units > 0n && compareScaledNonNeg(tick, { units: 1n, scale: 0 }) < 0);
+      const minSize = parseNonNegDecimalStr(spec.minOrderSize);
+      directCheck(minSize.units > 0n);
+      directCheck(
+        compareScaledNonNeg(parseNonNegDecimalStr(priceStr), { units: 1n, scale: 0 }) < 0 &&
+          isDecimalMultipleStr(priceStr, spec.tickSize) &&
+          compareScaledNonNeg(parseNonNegDecimalStr(sizeStr), minSize) >= 0,
+      );
+
+      const sizeIntent = parseIntentDecimal(sizeStr);
+      const priceIntent = parseIntentDecimal(priceStr);
+      directCheck(sizeIntent !== null && priceIntent !== null);
+      directCheck(sizeIntent.units !== null && priceIntent.units !== null);
+      // Reject sub-6-decimal prices so rounding can never inflate signed share quantities.
+      const priceQuantum = INTENT_DECIMAL_SCALE / 1_000_000n;
+      directCheck(priceIntent.units % priceQuantum === 0n);
+      const isBuy = order.side === 'buy';
+      const legs = losslessOpinionAmounts(isBuy, sizeIntent, priceIntent);
+      const signedShares = BigInt(isBuy ? legs.takerAmount : legs.makerAmount);
+      const signedCollateral = BigInt(isBuy ? legs.makerAmount : legs.takerAmount);
+      directCheck(signedShares > 0n && signedShares <= sizeIntent.units);
+      directCheck(signedCollateral * INTENT_DECIMAL_SCALE === priceIntent.units * signedShares);
+      directCheck(respectsLimit(isBuy, priceIntent.units, legs));
+
+      const domain: OpinionCtfDomain = {
+        name: OPINION_DOMAIN_NAME,
+        version: OPINION_DOMAIN_VERSION,
+        chainId: OPINION_CHAIN_ID,
+        verifyingContract: this.#exchangeAddress,
+      };
+      const ctfOrder: OpinionCtfOrderInput = {
+        salt: String(salt),
+        maker: this.#maker,
+        signer: this.#address,
+        taker: this.#taker,
+        tokenId,
+        makerAmount: legs.makerAmount,
+        takerAmount: legs.takerAmount,
+        expiration: String(this.#expirationSeconds),
+        nonce: '0',
+        feeRateBps: '0',
+        side: isBuy ? 0 : 1,
+        signatureType: this.#signatureType,
+      };
+      const message = orderMessage({
+        ...ctfOrder,
+        side: isBuy ? '0' : '1',
+        signatureType: this.#signatureType === 0 ? '0' : '2',
+      });
+      const digest = TypedDataEncoder.hash(domain, ETHERS_OPINION_ORDER_TYPES, message);
+
+      let signature: string;
+      if (this.#native) {
+        directCheck(this.#native.closed === undefined || this.#native.closed === false);
+        const signed = this.#native.signOrder(domain, ctfOrder);
+        if (this.#closed) throw Error('Opinion adapter closed');
+        directCheck(
+          asRecord(signed) !== null &&
+            typeof signed.digest === 'string' &&
+            DIGEST_RE.test(signed.digest) &&
+            signed.digest.toLowerCase() === digest.toLowerCase() &&
+            typeof signed.signer === 'string' &&
+            isAddress(signed.signer) &&
+            getAddress(signed.signer) === this.#address,
+        );
+        signature = signed.signature;
+      } else {
+        if (this.#closed) throw Error('Opinion adapter closed');
+        signature = new SigningKey(this.#key).sign(digest).serialized;
+        if (this.#closed) throw Error('Opinion adapter closed');
+      }
+
+      assertCanonicalLowSSignature(signature);
+      directCheck(recoverAddress(digest, signature) === this.#address);
+
+      const nowMs = this.#now();
+      if (this.#closed) throw Error('Opinion adapter closed');
+      directCheck(Number.isSafeInteger(nowMs) && nowMs > 0);
+      const timestamp = Math.floor(nowMs / 1_000);
+      directCheck(Number.isSafeInteger(timestamp) && timestamp > 0);
+
+      const body = JSON.stringify({
+        salt: ctfOrder.salt,
+        topicId: marketId,
+        maker: ctfOrder.maker,
+        signer: ctfOrder.signer,
+        taker: ctfOrder.taker,
+        tokenId: ctfOrder.tokenId,
+        makerAmount: ctfOrder.makerAmount,
+        takerAmount: ctfOrder.takerAmount,
+        expiration: ctfOrder.expiration,
+        nonce: ctfOrder.nonce,
+        feeRateBps: ctfOrder.feeRateBps,
+        side: String(ctfOrder.side),
+        signatureType: String(ctfOrder.signatureType),
+        signature,
+        sign: signature,
+        contractAddress: '',
+        currencyAddress: OPINION_USDT_BSC,
+        price: priceStr,
+        tradingMethod: 2,
+        timestamp,
+        safeRate: '0',
+        orderExpTime: ctfOrder.expiration,
+        postOnly: this.#postOnly,
+      });
+
+      if (this.#closed) throw Error('Opinion adapter closed');
+      return {
+        method: 'POST' as const,
+        path: OPINION_DIRECT_ORDER_PATH,
+        headers: {
+          accept: 'application/json',
+          'content-type': 'application/json',
+          apikey: this.#apiKey,
+        },
+        body,
+      };
+    } catch (error) {
+      if (this.#closed) throw Error('Opinion adapter closed');
+      throw error instanceof Error && error.message === 'Opinion adapter closed'
+        ? error
+        : Error('Opinion order signing failed');
+    }
+  }
+
+  parseOrder(response: VenueResponse, order?: Readonly<DirectOrder>): OrderResult {
+    const body = directReceipt(response);
+    try {
+      return parseDirectOpinionOrderReceipt(body, order);
+    } catch {
+      throw Error('Invalid venue response');
+    }
+  }
+
+  signCancel(venueOrderId: string) {
+    if (this.#closed) throw Error('Opinion adapter closed');
+    try {
+      directCheck(isOpinionDirectId(venueOrderId));
+      const body = JSON.stringify({ orderId: venueOrderId });
+      if (this.#closed) throw Error('Opinion adapter closed');
+      return {
+        method: 'POST' as const,
+        path: OPINION_DIRECT_CANCEL_PATH,
+        headers: {
+          accept: 'application/json',
+          'content-type': 'application/json',
+          apikey: this.#apiKey,
+        },
+        body,
+      };
+    } catch {
+      if (this.#closed) throw Error('Opinion adapter closed');
+      throw Error('Opinion cancel signing failed');
+    }
+  }
+
+  parseCancel(response: VenueResponse, venueOrderId?: string): boolean {
+    const body = directReceipt(response);
+    try {
+      return parseDirectOpinionCancelReceipt(body, venueOrderId);
+    } catch {
+      throw Error('Invalid venue response');
+    }
+  }
+
+  close(): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#apiKey = '';
+    this.#key.fill(0);
+    const signer = this.#native;
+    this.#native = undefined;
+    const owned = this.#owned;
+    this.#owned = false;
+    try {
+      if (owned && typeof signer?.close === 'function') signer.close();
+    } catch {
+      throw Error('Opinion signer close failed');
+    }
   }
 }

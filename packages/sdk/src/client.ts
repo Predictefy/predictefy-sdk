@@ -367,13 +367,46 @@ export interface PredictefyOptions {
   webSocket?: WebSocketCtor;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function invalidResponseError(message = 'unexpected list response body from API'): NetworkError {
+  return new NetworkError({
+    status: 200,
+    code: 'INVALID_RESPONSE',
+    message,
+    retryable: false,
+  });
+}
+
+function optionalCursor(value: unknown, field: string): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'string') {
+    throw invalidResponseError(`unexpected ${field} cursor in API response`);
+  }
+  return value;
+}
+
 /** Unwrap {success,data,meta?,page?}: return data with page/meta/nextCursor attached. */
 function unwrapList<T>(env: SuccessEnvelope<T[]>): PageOf<T> {
+  if (!Array.isArray(env.data)) throw invalidResponseError();
+  if (env.page !== undefined && !isPlainObject(env.page)) throw invalidResponseError();
+  if (env.meta !== undefined && !isPlainObject(env.meta)) throw invalidResponseError();
   const out = env.data as PageOf<T>;
   if (env.page !== undefined) out.page = env.page;
   if (env.meta !== undefined) out.meta = env.meta;
   const next = env.nextCursor ?? env.page?.nextCursor;
   if (typeof next === 'string') out.nextCursor = next;
+  return out;
+}
+
+/** Unwrap {success,data,meta?} for list routes with route-specific meta. */
+function unwrapArrayWithMeta<T, M>(env: SuccessEnvelope<T[], M>): T[] & { meta?: M } {
+  if (!Array.isArray(env.data)) throw invalidResponseError();
+  if (env.meta !== undefined && !isPlainObject(env.meta)) throw invalidResponseError();
+  const out = env.data as T[] & { meta?: M };
+  if (env.meta !== undefined) out.meta = env.meta;
   return out;
 }
 
@@ -602,19 +635,24 @@ function assertCloseBoundsApplied(
  *  `nextCursor` is dropped rather than kept as null, so `if (page.nextCursor)` reads the
  *  same way it does on every other paged verb in this client. */
 function paperPage<T>(env: SuccessEnvelope<T[], PaperListMeta>): PaperPage<T> {
+  if (!Array.isArray(env.data)) throw invalidResponseError();
+  if (env.meta !== undefined && !isPlainObject(env.meta)) throw invalidResponseError();
   const page: PaperPage<T> = { data: env.data };
-  if (env.meta?.nextCursor != null) page.nextCursor = env.meta.nextCursor;
+  const nextCursor = optionalCursor(env.meta?.nextCursor, 'meta.nextCursor');
+  if (nextCursor !== undefined) page.nextCursor = nextCursor;
   if (typeof env.meta?.total === 'number') page.total = env.meta.total;
   return page;
 }
 
 // WHY (2026-09-23, L12): Sports list metadata is required and carries degraded state.
 function sportsList<T, M>(env: SuccessEnvelope<T[], M>): SportsListOf<T, M> {
-  return Object.assign(env.data, { meta: env.meta! });
+  if (!Array.isArray(env.data) || !isPlainObject(env.meta)) throw invalidResponseError();
+  return Object.assign(env.data, { meta: env.meta as M });
 }
 
 // WHY (2026-09-23, L12): Sports pages have no offset/total and end with a null wire cursor.
 function sportsPage<T>(env: SuccessEnvelope<T[], SportsScreenMeta>): SportsPageOf<T> {
+  if (!isPlainObject(env.page)) throw invalidResponseError();
   const out: SportsPageOf<T> = Object.assign(sportsList(env), { page: env.page as SportsPage });
   if (typeof env.nextCursor === 'string') out.nextCursor = env.nextCursor;
   return out;
@@ -1857,6 +1895,8 @@ export class ExecClient {
     );
     // Narrowed here as well: a server that does not yet honor the query parameter returns
     // every mode, and a caller who ASKED for one mode must never be handed another.
+    if (!Array.isArray(response.data)) throw invalidResponseError();
+    if (response.meta !== undefined && !isPlainObject(response.meta)) throw invalidResponseError();
     const rows = response.data;
     const page = (
       fireMode === undefined ? rows : rows.filter((order) => order.fireMode === fireMode)
@@ -2239,9 +2279,7 @@ export class ExchangeClient {
       { query: params },
     );
     // History provenance is load-bearing and has a route-specific bare-string shape.
-    const candles = response.data as PriceCandleSeries;
-    if (response.meta !== undefined) candles.meta = response.meta;
-    return candles;
+    return unwrapArrayWithMeta(response);
   }
 
   /** POST /api/{exchange}/fetchSparklines — closes for up to 50 outcomes over one trailing
@@ -2258,9 +2296,7 @@ export class ExchangeClient {
       this.path('fetchSparklines'),
       { body: { args } },
     );
-    const batch = response.data as SparklineBatch;
-    if (response.meta !== undefined) batch.meta = response.meta;
-    return batch;
+    return unwrapArrayWithMeta(response);
   }
 
   /** GET /api/{exchange}/fetchOrderBook — live depth without archive selectors;
@@ -2278,16 +2314,29 @@ export class ExchangeClient {
     params: FetchOrderBookParams | string,
   ): Promise<OrderBook | ArchivedOrderBookSeries> {
     const query = typeof params === 'string' ? { outcomeId: params } : params;
+    const isRange = query.since !== undefined && query.until !== undefined;
     const response = await this.http.request<OrderBook | OrderBook[], ArchivedOrderBookSeriesMeta>(
       'GET',
       this.path('fetchOrderBook'),
       { query },
     );
-    if (!Array.isArray(response.data)) return response.data;
-    // Range metadata is load-bearing: without it callers cannot detect a capped window.
-    const books = response.data as ArchivedOrderBookSeries;
-    if (response.meta !== undefined) books.meta = response.meta;
-    return books;
+    if (isRange) {
+      // Range metadata is load-bearing: without it callers cannot detect a capped window.
+      return unwrapArrayWithMeta(
+        response as SuccessEnvelope<OrderBook[], ArchivedOrderBookSeriesMeta>,
+      );
+    }
+    if (!isPlainObject(response.data)) {
+      throw invalidResponseError('unexpected response body from API');
+    }
+    const book = response.data as OrderBook;
+    if (response.meta !== undefined) {
+      if (!isPlainObject(response.meta)) {
+        throw invalidResponseError('unexpected response body from API');
+      }
+      return Object.assign(book, { meta: response.meta });
+    }
+    return book;
   }
 
   /** POST /api/{exchange}/fetchOrderBooks — batch books, keyed by outcome id. */
@@ -2781,11 +2830,11 @@ export class FeedsClient {
   /** GET /api/feeds/:feed/fetchOHLCV — OHLCV tuples [openTime,open,high,low,close,volume]. */
   async fetchOHLCV(params: FeedOHLCVParams): Promise<FeedOHLCV[]> {
     const { feed, symbol, timeframe, since, limit } = params;
-    return (
-      await this.http.request<FeedOHLCV[]>('GET', this.path(feed, 'fetchOHLCV'), {
-        query: { symbol, timeframe, since, limit },
-      })
-    ).data;
+    const response = await this.http.request<FeedOHLCV[]>('GET', this.path(feed, 'fetchOHLCV'), {
+      query: { symbol, timeframe, since, limit },
+    });
+    if (!Array.isArray(response.data)) throw invalidResponseError();
+    return response.data;
   }
 
   /** GET /api/feeds/:feed/fetchOrderBook — permanent capability gap.
@@ -3811,12 +3860,12 @@ export class Predictefy {
       '/v1/history/books/events',
       { query: params },
     );
-    const page = response.data as PageOf<BookEvent>;
-    if (response.meta !== undefined) page.meta = response.meta;
+    const page = unwrapArrayWithMeta(response) as PageOf<BookEvent>;
     // This route names its cursor `meta.cursor`, so unwrapList would leave `nextCursor`
     // unset on a page that actually has one. Lifted here so `if (page.nextCursor)` reads
     // the same way it does on every other paged verb in this client.
-    if (response.meta?.cursor !== undefined) page.nextCursor = response.meta.cursor;
+    const cursor = optionalCursor(response.meta?.cursor, 'meta.cursor');
+    if (cursor !== undefined) page.nextCursor = cursor;
     return page;
   }
 

@@ -45,6 +45,43 @@ ranking was captured. Each event can still show more recent market counts and vo
 
 ## Change history
 
+### 2026-12-23: TypeScript SDK, CLI, MCP and Python SDK beta release
+
+#### Breaking Changes
+
+- TypeScript SDK: `buildApprovalTx` throws `ValidationError` for a `marketSpender` that is not a
+  verified exchange for the venue. Before, it was ignored on venues with a default spender.
+- TypeScript and Python SDKs: list methods fail with `NetworkError` (`INVALID_RESPONSE`) on
+  malformed responses instead of passing them through or returning an empty list.
+- CLI: none.
+- MCP: `get_smart_money` requires an integer `minScore` from 0 to 100. `search_markets` and
+  `screen_markets` reject price-mover sorts and filters that cannot be combined, and fail with
+  retryable `409 SNAPSHOT_CHANGED` if the market data changes between pages. `exec_quote` and
+  `get_execution_price` return an error for invalid sizes or malformed price data.
+
+#### Deprecations
+
+None.
+
+#### Other changes
+
+- TypeScript and Python SDKs: add Direct execution adapters for nine venues: Polymarket, Kalshi,
+  Polymarket US, Gemini, SX Bet, Hyperliquid, Limitless, Opinion, and Predict.fun. Both also add
+  `MarketSpecCache` to verify signed market specs and `DropCopyBatcher` to report direct orders and
+  fills. Python adds `DirectSession` and the crash-safe `DirectWal` order journal.
+- TypeScript and Python SDKs: prepare for Polymarket rejecting finite pUSD approvals from
+  2026-12-29 15:00 UTC. Finite pUSD funding steps carry `skipIfMaxApproved: true`, TypeScript
+  `buildApprovalTx` results carry a `warning`, and Python adds
+  `PolymarketMaxPusdApprovalRequiredError`.
+- TypeScript SDK: Kalshi batch items that return `order_in_progress` have status `unknown` instead
+  of `rejected`, because the original order is still pending.
+- Python SDK: scanner pages accept the optional `refreshing` field.
+- CLI: `predictefy traders smart-money` adds `--min-score`, `--market`, `--wallet`, `--category`,
+  `--window`, and `--cursor`.
+- MCP: `exec_quote` returns the age and origin of the order book it used, shortened lists keep their
+  `meta` fields, and tool errors show more detail. `server.json` lists the hosted server at
+  `https://mcp.predictefy.com/mcp`.
+
 ### 2026-12-19: TypeScript SDK, CLI, MCP and Python SDK beta release
 
 #### Breaking Changes

@@ -103,6 +103,49 @@ class NetworkError(PredictefyError):
     """Transport-level failure (the HTTP client threw) or an unparseable response body."""
 
 
+# Verified pUSD spenders on Polygon, keyed by the signed order's neg_risk flag.
+POLYMARKET_PUSD_SPENDERS = {
+    False: ("0xE111180000d2663C0091e4f400237545B87B996B",),
+    True: ("0xe2222d279d744050d28e00520010520000310F59", "0xd91E80cF2E7be2e162c6513ceD06f1dD0dA35296"),
+}
+
+
+class PolymarketMaxPusdApprovalRequiredError(PredictefyError):
+    """409: Polymarket refused a direct order until the wallet approves max pUSD.
+
+    The SDK never sends or widens an approval. Authorize ``token_address`` for each of
+    ``spenders`` from your own wallet, then place a new order.
+
+    ``spenders`` holds only contracts verified from the signed order. When it is empty, confirm
+    the spender for the order before you authorize anything.
+    """
+
+    token_address = "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB"
+    token_symbol = "pUSD"
+    chain_id = 137
+    requires_explicit_wallet_authorization = True
+
+    def __init__(self, *, spenders: tuple[str, ...] = ()) -> None:
+        self.spenders = spenders
+        target = (
+            f"Polymarket requires an explicit max-pUSD wallet approval for pUSD "
+            f"({self.token_address}) on Polygon (chain {self.chain_id})"
+        )
+        #: Wallet guidance that is safe to show to the user as is.
+        self.prompt = (
+            f"{target} for spender(s) {', '.join(spenders)}. Predictefy never silently broadens "
+            "finite approvals; authorize the pUSD allowance directly in your wallet before retrying."
+            if spenders else
+            f"{target}, but the order's exchange is unknown, so no spender is verified. Predictefy "
+            "never silently broadens finite approvals; confirm the spender for this order before "
+            "authorizing any pUSD allowance in your wallet."
+        )
+        super().__init__(
+            status=409, code="POLYMARKET_MAX_PUSD_APPROVAL_REQUIRED", message=self.prompt,
+            retryable=False, exchange="polymarket",
+        )
+
+
 # 404-family codes the reads funnel emits (plus any venue-propagated NOT_FOUND).
 NOT_FOUND_CODES = frozenset(
     {

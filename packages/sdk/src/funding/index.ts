@@ -18,7 +18,11 @@ import {
 import { HttpClient } from '../http.js';
 import { resolveFetch } from '../venue-accounts/shared.js';
 import { sxbetApiVersion } from '../venue-accounts/sxbet-version.js';
-import { fundingRegistryEntry } from './registry.js';
+import {
+  fundingRegistryEntry,
+  POLYMARKET_NEX_FINITE_APPROVAL_WARNING,
+  selectableSpenders,
+} from './registry.js';
 import type {
   BridgeQuote,
   BridgeQuoteParams,
@@ -56,7 +60,11 @@ import type {
 } from './types.js';
 
 export * from './types.js';
-export { FUNDING_REGISTRY, fundingRegistryEntry } from './registry.js';
+export {
+  FUNDING_REGISTRY,
+  fundingRegistryEntry,
+  POLYMARKET_NEX_FINITE_APPROVAL_WARNING,
+} from './registry.js';
 export {
   POLYMARKET_APPROVAL_CONTRACTS,
   POLYMARKET_MAX_PUSD_APPROVAL_ERROR_CODE,
@@ -406,7 +414,12 @@ export class FundingClient {
     ).data;
   }
 
-  /** Build a finite unsigned ERC-20 approve transaction for local wallet signing. */
+  /**
+   * Build a finite unsigned ERC-20 approve transaction for local wallet signing. Never unlimited.
+   * WARNING: Polymarket NEX rejects finite pUSD approvals from 2026-12-29 15:00 UTC, and signing
+   * one overwrites an existing max approval for the same spender. Polymarket results carry
+   * `warning` (POLYMARKET_NEX_FINITE_APPROVAL_WARNING); show it before asking for a signature.
+   */
   buildApprovalTx(params: BuildApprovalTxParams): UnsignedApprovalTx {
     const funding = fundingRegistryEntry(params.venue);
     if (!funding) throw unsupported(`funding is not supported for unknown venue ${params.venue}`);
@@ -424,7 +437,23 @@ export class FundingClient {
     if (dynamic && !params.marketSpender) {
       throw validation(`${funding.approval.spender} approval requires marketSpender`);
     }
-    const spender = dynamic ? params.marketSpender! : funding.approval.spender;
+    let spender = dynamic ? params.marketSpender! : funding.approval.spender;
+    // A caller-chosen spender must be on the verified list, so a phished address is never approved.
+    const selectable = selectableSpenders(params.venue);
+    if (selectable && params.marketSpender !== undefined) {
+      const wanted = checkedAddress(params.marketSpender, 'marketSpender').toLowerCase();
+      const verified = selectable.find((address) => address.toLowerCase() === wanted);
+      if (!verified) throw validation('marketSpender is not a verified exchange for this venue');
+      spender = verified;
+    } else if (!dynamic && params.marketSpender !== undefined) {
+      // Refuse a different spender, so the caller never signs an approval they did not ask for.
+      const wanted = checkedAddress(params.marketSpender, 'marketSpender').toLowerCase();
+      if (wanted !== spender.toLowerCase()) {
+        throw validation(
+          `marketSpender must match the fixed ${params.venue} spender ${spender}, or be omitted`,
+        );
+      }
+    }
     if (params.venue === 'polymarket' && isPolymarketMaxPusdAmountRequest(params.amount)) {
       // Derive the exchange from the spender this approval was built for, so the prompt names
       // only verified contracts; an unknown spender gets a prompt that recommends none.
@@ -442,12 +471,16 @@ export class FundingClient {
     }
     const units = parseUnits(params.amount, funding.collateral.decimals);
     const amountWord = units.toString(16).padStart(64, '0');
-    return {
+    const tx: UnsignedApprovalTx = {
       to: funding.collateral.address,
       data: `0x${APPROVE_SELECTOR}${addressWord(spender, 'spender')}${amountWord}`,
       value: '0x0',
       chainId: funding.chainId,
     };
+    if (params.venue !== 'polymarket') return tx;
+    // Non-enumerable: the serialized transaction stays identical to the server builder's, and
+    // the text is never forwarded to a wallet as an unknown transaction field.
+    return Object.defineProperty(tx, 'warning', { value: POLYMARKET_NEX_FINITE_APPROVAL_WARNING });
   }
 
   /**

@@ -241,8 +241,9 @@ export function registerSportsTools(server: McpServer, deps: SportsToolDeps): vo
       title: 'Compare sports prices across venues',
       description:
         'GET /v1/sports/screen: a cross-venue sports price comparison grid. best is the cheapest ' +
-        'executable price net of known venue fees; catalog and stale cells never win. An unknown ' +
-        'fee ranks on gross and sets edgeOnGross.' +
+        'executable price net of known venue fees; catalog, stale, and sub-minimum cells never win. ' +
+        'Unknown fees fall back to gross and set edgeOnGross only when no verified-net live quote ' +
+        'is available.' +
         definitions +
         ' meta.degraded means some cells come from an older snapshot. If truncated, lower limit ' +
         'or pass fewer venues. The screen has a second switch, independent of catalogue reads.' +
