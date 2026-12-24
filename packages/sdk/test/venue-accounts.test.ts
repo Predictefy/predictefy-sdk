@@ -416,7 +416,7 @@ describe('kalshi account reader', () => {
     });
 
     const signed = calls[0]!;
-    expect(signed.url).toBe('https://external-api.kalshi.com/trade-api/v2/portfolio/balance');
+    expect(signed.url).toBe('https://external-api-read.kalshi.com/trade-api/v2/portfolio/balance');
     expect(signed.headers['KALSHI-ACCESS-KEY']).toBe('kalshi-key-id');
     expect(signed.headers['KALSHI-ACCESS-TIMESTAMP']).toBe('1700000000000');
     expect(

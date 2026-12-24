@@ -8,6 +8,7 @@ import {
   PredictefyError,
   ValidationError,
 } from '../src/index.js';
+import type { ExecVenueCapability } from '../src/index.js';
 import { apiError, fakeFetch, ok, parseUrl } from './helpers.js';
 
 const KEY = 'pk_test_operation_coverage';
@@ -254,7 +255,7 @@ describe('enterprise SQL', () => {
 
 describe('execution venue discovery', () => {
   it('uses the isolated execution origin and unwraps the armed venue capabilities', async () => {
-    const venues = [
+    const venues: ExecVenueCapability[] = [
       {
         venue: 'polymarket',
         build: true,
@@ -263,7 +264,32 @@ describe('execution venue discovery', () => {
         modify: false,
         redeem: true,
         approveAgent: false,
-        gating: { armed: true as const, artifactBounds: true, geoRestricted: true },
+        conditional: { native: false, hosted: false, client: true },
+        gating: { armed: true, artifactBounds: true, geoRestricted: true },
+        orderTypes: {
+          types: ['GTC', 'GTD'],
+          timeInForce: [],
+          postOnly: false,
+          reduceOnly: false,
+          makerOrCancel: false,
+        },
+        readiness: { buildable: true },
+        requirements: {
+          lanes: ['hosted'],
+          reason: null,
+          credentials: [
+            {
+              field: 'walletSigner',
+              kind: 'wallet_signer',
+              description: 'Signs the order in the caller process.',
+              acquisition: 'Connect an eligible wallet.',
+            },
+          ],
+          funding: { custody: 'self', asset: 'pUSD', chain: 'polygon', note: 'Hold pUSD.' },
+          geo: null,
+          onboardingUrl: 'https://polymarket.com',
+          guideUrl: '/guides/trading/polymarket',
+        },
       },
     ];
     const { fn, calls } = fakeFetch(ok(venues));

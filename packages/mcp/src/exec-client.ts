@@ -292,7 +292,8 @@ export interface HttpExecClientOptions {
   /** The execution service origin (MCP_EXEC_BASE_URL). Validated fail-closed at construction. */
   baseUrl: string;
   /** The API key, sent as `Authorization: Bearer …` so the exec service can enforce the
-   *  `trade` scope + spend caps. The MCP never fabricates scope — it forwards the key. */
+   *  `trade` scope + spend caps (GET /v1/exec/venues is the exception: a `read` key works).
+   *  The MCP never fabricates scope, it forwards the key. */
   apiKey?: string;
   /** Optional operator host allowlist (MCP_EXEC_ALLOWED_HOSTS). Empty/undefined = any
    *  well-formed, non-metadata http(s) host. */

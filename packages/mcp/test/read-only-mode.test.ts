@@ -67,6 +67,7 @@ const READ_ONLY_TOOLS = [
   'run_sql',
   'screen_markets',
   'search_markets',
+  'trade_doctor',
 ];
 
 const PAPER_TOOLS = [
@@ -123,12 +124,14 @@ async function toolNames(current: Rig): Promise<string[]> {
 }
 
 describe('read-only mode tool surface', () => {
-  it('registers exactly the 48 read-only tools with readOnly: true', async () => {
+  it('registers exactly the 49 read-only tools with readOnly: true', async () => {
     rig = await connect([], { readOnly: true });
     expect(await toolNames(rig)).toEqual(READ_ONLY_TOOLS);
-    // The README and CHANGELOG state this count and name the two account reads it keeps.
-    expect(READ_ONLY_TOOLS).toHaveLength(48);
-    expect(READ_ONLY_TOOLS).toEqual(expect.arrayContaining(['get_account', 'get_usage']));
+    // The README and CHANGELOG state this count and name the account and setup reads it keeps.
+    expect(READ_ONLY_TOOLS).toHaveLength(49);
+    expect(READ_ONLY_TOOLS).toEqual(
+      expect.arrayContaining(['get_account', 'get_usage', 'trade_doctor']),
+    );
   });
 
   it('drops all 10 trade tools, all 9 paper tools, and the 3 webhook and billing tools', async () => {

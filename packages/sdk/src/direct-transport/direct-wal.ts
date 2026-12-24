@@ -16,9 +16,13 @@ import { serialize, deserialize } from 'node:v8';
 import { MAX_SEQ32 } from '../direct/direct-engine.js';
 import {
   apply,
+  checkFinalFills,
   emptyState,
+  isIdUsed,
   orderKey,
   parseRecord,
+  restoreCheckpoint,
+  sameFill,
   type Entry,
   type WalRecord,
   type WalState,
@@ -150,7 +154,7 @@ function replay(fd: number): WalState {
     }
     if (kind === SNAPSHOT) {
       if (offset !== 0) throw Error('Unexpected WAL checkpoint');
-      state = deserialize(body) as WalState;
+      state = restoreCheckpoint(deserialize(body) as WalState);
     } else {
       const { seq, record } = deserialize(body) as { seq: number; record: Entry };
       if (seq !== state.lastSeq + 1) throw Error('WAL sequence gap');
@@ -243,6 +247,19 @@ export class DirectWal {
     return this.state.reservations.has(orderKey(leaseId, id));
   }
 
+  /** True for an open order's ID and for any ID that was ever dispatched. */
+  isIdUsed(leaseId: string, id: string) {
+    this.ready();
+    return isIdUsed(this.state, leaseId, id);
+  }
+
+  /** Frees an ended order's unfilled hold once its journaled fills equal the venue's final size. */
+  reconcile(leaseId: string, id: string, finalFilledSize: number) {
+    this.ready();
+    if (checkFinalFills(this.state, { leaseId, id }, finalFilledSize))
+      this.commit({ type: 'release', leaseId, id });
+  }
+
   nextDropCopy() {
     this.ready();
     const event = this.state.unflushedDropCopies[0];
@@ -253,9 +270,19 @@ export class DirectWal {
     return this.commit({ type: 'flushed', through });
   }
 
+  /** Returns the sequence. A redelivered fill returns its original sequence and writes nothing. */
   append(record: WalRecord) {
     this.ready();
-    return this.commit(parseRecord(structuredClone(record)));
+    const parsed = parseRecord(structuredClone(record));
+    if (parsed.type === 'reserve' && isIdUsed(this.state, parsed.leaseId, parsed.id))
+      throw Error('Client order ID already used');
+    if (parsed.type === 'fill') {
+      const sent = this.state.sentOrders.get(orderKey(parsed.leaseId, parsed.id));
+      const known = sent?.fills.get(parsed.fillId);
+      if (known && !sameFill(known, parsed)) throw Error('Conflicting fill for order');
+      if (known) return known.seq;
+    }
+    return this.commit(parsed);
   }
 
   private commit(record: Entry) {

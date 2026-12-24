@@ -410,7 +410,7 @@ export interface PortfolioResponse {
 // Paper trading (/v1/paper/*) — a simulated per-account trading surface. Live for
 // every account BY PLAN since 2026-09-11 (the beta allowlist was emptied; the per-plan
 // cap is on open orders), the paper-trading switch is now only the service switch, and
-// every route still needs `trade`.
+// every route accepts a personal `read` or `trade` key and rejects organization keys.
 // ---------------------------------------------------------------------------
 
 export type PaperOrderStatus =
@@ -712,7 +712,9 @@ export interface ClobOrderSignature {
   signature: string;
 }
 
-export interface ExecBuildOrderParams {
+/** Order fields shared by every venue. Your own named order interface satisfies this type as it
+ *  is; `buildOrder`, `precheckOrder` and `createOrder` accept it with its venue fields. */
+export interface ExecOrderInput {
   venue: string;
   /** Optional override; otherwise the SDK generates one UUID for this POST call. */
   idempotencyKey?: string;
@@ -722,6 +724,10 @@ export interface ExecBuildOrderParams {
    *  action. Scale orders are not yet enabled on the hosted API; a request that carries `orders`
    *  is refused until they are. */
   orders?: ExecMultiOrderLeg[];
+}
+
+/** An order with open-ended venue fields, for code that assembles the build body dynamically. */
+export interface ExecBuildOrderParams extends ExecOrderInput {
   [key: string]: unknown;
 }
 
@@ -1197,6 +1203,46 @@ export interface ExecVenueOrderTypes {
   };
 }
 
+/** One credential or signing capability the caller needs before trading a venue. */
+export interface ExecVenueCredentialRequirement {
+  field: string;
+  kind:
+    | 'venue_api_key'
+    | 'venue_api_secret'
+    | 'venue_api_passphrase'
+    | 'session_token'
+    | 'oauth_client_pair'
+    | 'wallet_signer'
+    | 'access_token'
+    | 'none';
+  description: string;
+  /** How the caller obtains this credential without giving Predictefy custody. */
+  acquisition: string;
+}
+
+/** Where trading funds live for a venue, and in which asset. */
+export interface ExecVenueFundingRequirement {
+  custody: 'venue' | 'self' | 'none';
+  asset: string;
+  chain: string | null;
+  note: string;
+}
+
+/** What a caller must set up before trading a venue. */
+export interface ExecVenueTradingRequirements {
+  /** Hosted execution services available for this venue. */
+  lanes: 'hosted'[];
+  /** Why `lanes` is empty; null when a hosted service exists. */
+  reason: 'venue_api_agreement_pending' | 'venue_darked' | 'client_signed_only' | null;
+  credentials: ExecVenueCredentialRequirement[];
+  funding: ExecVenueFundingRequirement;
+  /** Eligibility summary, or null when no verified summary exists. */
+  geo: string | null;
+  onboardingUrl: string | null;
+  /** Path of the venue's trading guide on the Predictefy docs site. */
+  guideUrl: string;
+}
+
 export interface ExecVenueCapability {
   venue: string;
   build: boolean;
@@ -1215,6 +1261,13 @@ export interface ExecVenueCapability {
   gating: ExecVenueGating;
   orderTypes: ExecVenueOrderTypes;
   readiness: ExecVenueReadiness;
+  /** Credentials, funding and onboarding for this venue; null when none are recorded. */
+  requirements: ExecVenueTradingRequirements | null;
+}
+
+/** The permissions on the calling API key, from GET /v1/auth/scopes. */
+export interface AuthScopes {
+  scopes: string[];
 }
 
 // ---------------------------------------------------------------------------

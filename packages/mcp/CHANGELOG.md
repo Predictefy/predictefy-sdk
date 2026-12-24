@@ -5,6 +5,34 @@ Changes and Deprecations first, with a sunset date when one is set, or says None
 
 ## Unreleased
 
+## 1.0.0-beta.22 (2026-12-24)
+
+Requires `@predictefy/sdk` 1.0.0-beta.22.
+
+### Breaking Changes
+
+None.
+
+### Deprecations
+
+None.
+
+### Added
+
+- `trade_doctor` checks your trading setup in one read-only call: API key scopes, enabled execution
+  venues, which local credentials are set, and the next step for each venue. It is available by
+  default and in read-only mode (now 49 tools), but not on the hosted server.
+
+### Changed
+
+- Paper trading tool descriptions and errors now say which keys work: a personal key with the `read`
+  or `trade` scope. Errors for a rejected key, a missing scope, or an organization key now say how to
+  fix it.
+- The `exec_venues` description now says that a `read` or `trade` key can list venues. Preparing and
+  submitting real orders still needs `trade`.
+- The README now states that `MCP_EXEC_BASE_URL` defaults to `https://exec.predictefy.com`. The
+  default itself has not changed.
+
 ## 1.0.0-beta.21 (2026-12-23)
 
 Requires `@predictefy/sdk` 1.0.0-beta.21.

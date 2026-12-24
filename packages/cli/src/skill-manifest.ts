@@ -22,9 +22,11 @@ Set \`PREDICTEFY_API_KEY\` or use \`predictefy config init\`. Never put secrets 
 
 ## JSON contract
 
-For a one-request API command, \`--json\` writes the API response bytes unchanged. Success is \`{success:true,data:...}\`; API failure is \`{success:false,error:...}\` on stdout with exit 1. Do not wrap or rename fields. \`status\` is the API's documented raw-JSON exception. \`webhooks listen --json\` is the streaming exception: one delivery object per newline. Composite and local commands do not accept \`--json\` because they have no single API envelope.
+For a one-request API command, \`--json\` writes the API response bytes unchanged. Success is \`{success:true,data:...}\`; API failure is \`{success:false,error:...}\` on stdout with exit 1. Do not wrap or rename fields. \`status\` is the API's documented raw-JSON exception. \`webhooks listen --json\` is the streaming exception: one delivery object per newline. \`trade doctor --json\` prints one combined JSON report with three fields: \`scopes\`, \`venues\`, and \`issues\`. Other composite and local commands do not accept \`--json\` because they have no single API response to print.
 
 ## Trading safety
+
+Run \`predictefy trade doctor --json\` first. It is read-only and reports key scopes, enabled venues, which credentials are set, and the next step for each venue. An entry in \`issues\` means that part is unknown, not that no venue is available.
 
 ALWAYS run \`trade buy\` or \`trade sell\` to create a persisted unsigned preview. Show its complete artifact and digest to the user. Submit only with the exact command the preview prints: \`trade submit <executionId> --side buy|sell --artifact-digest <digest> --yes\`. Never rebuild between review and signing. Signing keys and venue API credentials belong only in environment variables; never put them in arguments, config, logs, or chat. Venue credentials use \`PREDICTEFY_VENUE_CRED_<VENUE>_<FIELD>\`.
 
@@ -53,7 +55,7 @@ Which venues can trade is decided at runtime by the server venue registry, not b
 - \`billing checkout|subscribe|portal\` — these print a Stripe URL; the CLI never takes payment details
 - \`sql "<query>"\` (needs an API key with the \`sql\` scope), \`mappings <venue:marketId...>\`
 - \`webhooks create\`, \`webhooks list\`, \`webhooks delete\`, \`webhooks rotate\`, \`webhooks listen\`
-- \`trade buy\`, \`trade sell\`, \`trade submit\`, \`trade cancel\`, \`trade modify\`, \`trade status\`
+- \`trade buy\`, \`trade sell\`, \`trade submit\`, \`trade cancel\`, \`trade modify\`, \`trade status\`, \`trade doctor\`
 - \`exec venues|orders|trades|positions|balance\`
 - \`watch orderbook|trades|price|feed-ticker|arbitrage\` — streams until Ctrl-C; \`--raw\` emits NDJSON
 

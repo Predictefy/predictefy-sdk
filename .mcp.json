@@ -4,7 +4,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "@predictefy/mcp@1.0.0-beta.21",
+        "@predictefy/mcp@1.0.0-beta.22",
         "--read-only"
       ],
       "env": {

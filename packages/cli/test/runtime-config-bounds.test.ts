@@ -322,6 +322,21 @@ describe('execBaseUrl validates the execution origin', () => {
     await runCli(['exec', 'venues'], deps);
     expect(created?.execBaseUrl).toBe('https://exec.test');
   });
+
+  it('opts out of the hosted default when no origin is configured', async () => {
+    const { client } = mockSdk();
+    let created: PredictefyOptions | undefined;
+    const { deps } = harness(client, {
+      env: { PREDICTEFY_API_KEY: 'pfy_test_key' },
+      createClient: (options) => {
+        created = options;
+        return client;
+      },
+    });
+    await runCli(['feeds', 'list'], deps);
+    expect(created).toBeDefined();
+    expect(created?.execBaseUrl).toBeNull();
+  });
 });
 
 describe('installSkill requires an absolute home', () => {

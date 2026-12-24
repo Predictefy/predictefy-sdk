@@ -111,9 +111,10 @@ def test_invalid_transitions_and_stale_salts_are_atomic(tmp_path):
             wal.append(INTENT)
         wal.append(replace(INTENT, type="reject"))
         for salt in (RESERVE.salt, RESERVE.salt - 1, 4 << 32):
-            with pytest.raises(WalError):
-                wal.append(replace(RESERVE, salt=salt))
-        assert wal.append(replace(RESERVE, salt=RESERVE.salt + 1)) == 4
+            with pytest.raises(WalError, match="salt"):
+                wal.append(replace(RESERVE, id="again", order=replace(ORDER, id="again"), salt=salt))
+        again = replace(RESERVE, id="again", order=replace(ORDER, id="again"), salt=RESERVE.salt + 1)
+        assert wal.append(again) == 4
         assert wal.recover().last_salt_by_lease == {KEY[0]: RESERVE.salt + 1}
 
 
@@ -217,6 +218,8 @@ def test_place_fill_cancel_provenance_and_close(runtime, tmp_path):
     assert session.cancel_order("v1")
     assert rt.venue.pending[1][KEY].type == "cancel"
     assert rt.venue.requests == [(Venue.origin, "/orders"), (Venue.origin, "/v1")]
+    assert rt.wal.recover().reservations[KEY].type == "terminal"
+    session.reconcile_order(ORDER.id, 0.1)
     assert not rt.wal.recover().reservations
     assert not rt.bodies and rt.copies.stats().queued == 5
     assert session.flush_drop_copies()
@@ -257,7 +260,7 @@ def test_rejection_releases_exposure_and_replays_unconfirmed_copies(tmp_path):
     with resumed.session:
         assert resumed.session.flush_drop_copies()
         assert [body["events"][0] for body in resumed.bodies] == original
-        assert resumed.session.place_order(ORDER).accepted
+        assert resumed.session.place_order(replace(ORDER, id="again")).accepted
         assert resumed.venue.salts == [(3 << 32) + 1]
     with DirectWal(path) as wal:
         assert not wal.recover().unflushed_drop_copies
@@ -350,6 +353,9 @@ def test_partial_cancel_releases_only_unfilled_hold_after_restart(tmp_path):
         assert session.cancel_order("v1")
     resumed = Runtime(path)
     with resumed.session as session:
+        with pytest.raises(DirectSessionError, match="cap"):
+            session.place_order(replace(ORDER, id="unreconciled", price=0.6, size=1))
+        session.reconcile_order(ORDER.id, 2)
         with pytest.raises(DirectSessionError, match="cap"):
             session.place_order(replace(ORDER, id="too-big", price=0.61, size=1))
         assert session.place_order(replace(ORDER, id="exact", price=0.6, size=1)).accepted
@@ -473,8 +479,9 @@ def test_crash_during_signing_preserves_last_salt_and_releases_unsent_hold(tmp_p
         assert rt.session.place_order(ORDER).accepted
         assert rt.venue.salts == [last]
         assert rt.session.cancel_order("v1")
+        rt.session.reconcile_order(ORDER.id, 0)
         with pytest.raises(DirectSessionError, match="exhausted"):
-            rt.session.place_order(ORDER)
+            rt.session.place_order(replace(ORDER, id="next"))
         assert rt.venue.salts == [last]
 
 
@@ -515,7 +522,8 @@ def test_lease_identity_cannot_change_on_reopen(tmp_path):
     with rt.session:
         rt.session.place_order(ORDER)
     with DirectWal(path) as wal, pytest.raises(WalError, match="identity"):
-        wal.append(replace(RESERVE, account_ref="other", salt=RESERVE.salt + 1))
+        order = replace(ORDER, id="again")
+        wal.append(replace(RESERVE, id=order.id, order=order, account_ref="other", salt=RESERVE.salt + 1))
 
 
 def test_failed_enqueue_cannot_mask_ack_or_skip_a_copy(runtime, monkeypatch):

@@ -71,8 +71,12 @@ describe('hosted remote allowlist constants', () => {
     expect([...HOSTED_REMOTE_TOOLS].sort()).toEqual(HOSTED_REMOTE_TOOLS);
   });
 
-  it('holds run_sql and get_funding out, and no write-family tool in', () => {
-    expect([...HOSTED_REMOTE_HELD_TOOLS].sort()).toEqual(['get_funding', 'run_sql']);
+  it('holds run_sql, get_funding and trade_doctor out, and no write-family tool in', () => {
+    expect([...HOSTED_REMOTE_HELD_TOOLS].sort()).toEqual([
+      'get_funding',
+      'run_sql',
+      'trade_doctor',
+    ]);
     for (const name of [...HOSTED_REMOTE_HELD_TOOLS, ...WRITE_FAMILY]) {
       expect(HOSTED_REMOTE_TOOLS).not.toContain(name);
     }
@@ -83,7 +87,7 @@ describe('hosted remote allowlist constants', () => {
     expect(() => (HOSTED_REMOTE_TOOLS as string[]).push('run_sql')).toThrow();
   });
 
-  it('equals the read-only surface minus the two held tools', async () => {
+  it('equals the read-only surface minus the three held tools', async () => {
     const rig: Rig = await connect([], { readOnly: true });
     cleanups.push(rig.close);
     const readOnly = (await rig.client.listTools()).tools.map((tool) => tool.name);
@@ -151,6 +155,6 @@ describe('toolFilter on createMcpServer', () => {
     cleanups.push(rig.close);
     const baseline = (await rig.client.listTools()).tools.map((tool) => tool.name).sort();
     expect((await listedTools(withFilter)).map((tool) => tool.name).sort()).toEqual(baseline);
-    expect(baseline).toHaveLength(48);
+    expect(baseline).toHaveLength(49);
   });
 });

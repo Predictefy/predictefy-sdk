@@ -1,7 +1,7 @@
 // remote-tools.ts - the hosted remote MCP tool surface.
 //
-// The hosted server at https://mcp.predictefy.com/mcp exposes exactly 46 read tools: the 48 tools
-// of read-only mode minus run_sql and get_funding, which are held at launch. Trade, paper,
+// The hosted server at https://mcp.predictefy.com/mcp exposes exactly 46 read tools: the 49 tools
+// of read-only mode minus run_sql, get_funding and trade_doctor, which are held out. Trade, paper,
 // webhook, billing and other account-mutation tools never register, because read-only mode drops
 // them and the allowlist below rejects them again.
 //
@@ -61,10 +61,12 @@ export const HOSTED_REMOTE_TOOLS: readonly string[] = Object.freeze([
   'search_markets',
 ]);
 
-/** Read tools held out of the hosted launch at launch. */
+/** Read tools held out of the hosted surface. trade_doctor reads the local environment, which a
+ *  hosted server does not have. */
 export const HOSTED_REMOTE_HELD_TOOLS: readonly string[] = Object.freeze([
   'get_funding',
   'run_sql',
+  'trade_doctor',
 ]);
 
 /** The exact size of the hosted surface. Changing it is a deliberate, reviewed decision. */

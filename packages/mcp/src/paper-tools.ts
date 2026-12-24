@@ -6,9 +6,10 @@
 //
 // ALWAYS ON (registered beside the platform tools, never behind MCP_ENABLE_TRADE): a paper tool
 // cannot reach a venue or move a cent, so that flag would gate nothing. The API decides who may
-// use them per call: every route needs a key carrying the `trade` scope, and the plan gate
-// carries the per-plan cap on simultaneously open orders. A refusal is re-thrown with a note
-// NAMING the scope, the plan, or the next call (PAPER_ERROR_HINTS) instead of an opaque 403/404.
+// use them per call: every route needs a personal key with the `read` or `trade` scope
+// (organization keys are refused), and the plan gate carries the per-plan cap on simultaneously
+// open orders. A refusal is re-thrown with a note NAMING the key, the plan, or the next call
+// (PAPER_ERROR_HINTS) instead of an opaque 401/403/404.
 //
 // GUARD — why this is LIGHTER than trade-tools' exec_submit (deliberate, not an oversight):
 // exec_submit previews unless `confirm: true` because a confirmed call relays a real signed
@@ -63,13 +64,21 @@ const ORDER_STATUSES = [
   'rejected',
 ] as const;
 
+/** The key rule the API enforces on every /v1/paper route. One string, so the tool descriptions
+ *  and the refusal notes cannot drift apart or push a user to mint a real-money `trade` key. */
+const PAPER_KEY_RULE =
+  'Paper trading needs a personal API key with the `read` or `trade` scope; organization keys ' +
+  'are refused. Only real-money orders need the `trade` scope.';
+
 /** What an agent can DO about the refusals this family returns. The shared runner already
  *  prints `CODE: message (requestId: …)`; each note adds the fact the wire envelope leaves
- *  implicit — which key scope, which plan gate, or which tool to call next. */
+ *  implicit: which key works, which plan gate, or which tool to call next. */
 const PAPER_ERROR_HINTS: Record<string, string> = {
+  UNAUTHORIZED: `check that PREDICTEFY_API_KEY holds a current key. ${PAPER_KEY_RULE}`,
   SCOPE_MISSING:
-    'every paper tool needs an API key carrying the `trade` scope — a read-only key can never ' +
-    'place even a simulated order. Enable trades on the key in the console.',
+    `${PAPER_KEY_RULE} Create a new personal key in the console (every new key can read). ` +
+    'GET /v1/auth/scopes lists the scopes this key has.',
+  ORG_KEY_NOT_ALLOWED: `switch PREDICTEFY_API_KEY to a personal key. ${PAPER_KEY_RULE}`,
   PLAN_REQUIRED:
     "this account's plan does not currently grant paper trading; the message above names the " +
     'minimum plan. Plans differ only in how many paper orders may be open at once.',
@@ -160,7 +169,7 @@ export function registerPaperTools(server: McpServer, deps: PaperToolDeps): void
         'this never 404s for an entitled caller. `reserved` is a HOLD inside `cash` (open buy ' +
         'orders plus their fees), so FREE cash is `cash - reserved`. `equity` is cash plus the ' +
         'marked value of open positions, and is null when any position cannot be marked — an ' +
-        'honest null, never a guessed number. Needs an API key with the `trade` scope.',
+        `honest null, never a guessed number. ${PAPER_KEY_RULE}`,
       annotations: READ_ONLY,
     },
     async () => run(async () => capPayload(await deps.api.paperAccount())),
@@ -230,7 +239,7 @@ export function registerPaperTools(server: McpServer, deps: PaperToolDeps): void
         'sell may not exceed the size you hold and have not already offered (no shorting). ' +
         'Refusals name themselves: PAPER_WORKING_ORDER_CAP (plan cap on simultaneously open ' +
         'orders), PAPER_INSUFFICIENT_CASH, PAPER_MARKET_CLOSED, and PAPER_NO_LIVE_BOOK when no ' +
-        'live book is captured for the outcome.',
+        `live book is captured for the outcome. ${PAPER_KEY_RULE}`,
       inputSchema: {
         venue: venueRequired,
         marketId: z.string().describe('Unified market id (from search_markets / get_market).'),

@@ -2,7 +2,7 @@
 // parity-tools.test.ts: every tool is a THIN mapping onto the hosted /v1/paper/* routes (exact
 // paths, methods, bodies and query params, clamps applied AT THE WIRE), required-arg validation
 // that never lets a bad call reach the upstream, and the refusals an agent must be able to act
-// on (the `trade` scope, the plan gate, the plan's open-order cap). Zero network (injected
+// on (the key scope and key type, the plan gate, the plan's open-order cap). Zero network (injected
 // fetch). The guard split is pinned here too: only paper_reset_account previews — placing and
 // cancelling a SIMULATED order needs no confirm step because nothing is at risk.
 import { describe, it, expect, afterEach } from '@jest/globals';
@@ -88,7 +88,30 @@ async function expectRejected(
   }
 }
 
+/** Paper trading must never push a user to mint a real-money `trade` key. */
+function expectNoTradeOnlyClaim(text: string): void {
+  expect(text).not.toMatch(/read-only key can never|enable trades/i);
+  // Outside the "`read` or `trade`" pair, `trade` may only be named for real-money orders.
+  const rest = text
+    .replaceAll('`read` or `trade` scope', '')
+    .replaceAll('Only real-money orders need the `trade` scope', '');
+  expect(rest).not.toContain('`trade`');
+}
+
 describe('paper tool surface', () => {
+  it('describes the key as personal with read or trade, never trade only', async () => {
+    rig = await connect();
+    const { tools } = await rig.client.listTools();
+    for (const tool of tools.filter((t) => t.name.startsWith('paper_'))) {
+      expectNoTradeOnlyClaim(tool.description ?? '');
+    }
+    for (const name of ['paper_account', 'paper_place_order']) {
+      const description = tools.find((tool) => tool.name === name)?.description;
+      expect(description).toContain('personal API key with the `read` or `trade` scope');
+      expect(description).toContain('organization keys are refused');
+    }
+  });
+
   it('registers all nine paper tools on the UNGATED surface', async () => {
     rig = await connect(); // trade tools OFF: paper never rides the MCP_ENABLE_TRADE gate
     const { tools } = await rig.client.listTools();
@@ -461,14 +484,31 @@ describe('paper refusals surface something an agent can act on', () => {
     expect(text).toContain('requestId: mcp-test-request-id');
   });
 
-  it('SCOPE_MISSING names the trade scope the key must carry', async () => {
-    rig = await connect([
-      apiError(403, 'SCOPE_MISSING', 'API key is missing a required scope for this route'),
-    ]);
+  // The three refusals that are about the KEY, with the messages the API really sends.
+  it.each([
+    [401, 'UNAUTHORIZED', 'missing or invalid API key', 'PREDICTEFY_API_KEY'],
+    [
+      403,
+      'SCOPE_MISSING',
+      'API key is missing the "read" scope this route requires.',
+      'GET /v1/auth/scopes',
+    ],
+    [
+      403,
+      'ORG_KEY_NOT_ALLOWED',
+      'paper trading requires a personal API key; organization keys are not allowed',
+      'organization keys are refused',
+    ],
+  ])('%s %s says a personal read or trade key is enough', async (status, code, message, extra) => {
+    rig = await connect([apiError(status, code, message)]);
     const { text, isError } = await callTool(rig.client, 'paper_positions');
     expect(isError).toBe(true);
-    expect(text).toContain('SCOPE_MISSING');
-    expect(text).toContain('`trade` scope');
+    expect(text).toContain(`${code}: ${message}`);
+    expect(text).toContain('personal API key with the `read` or `trade` scope');
+    expect(text).toContain(extra);
+    expect(text).toContain(`status: ${status}`);
+    expect(text).toContain('requestId: mcp-test-request-id');
+    expectNoTradeOnlyClaim(text);
   });
 
   it('ROUTE_NOT_FOUND points at the API origin rather than looking like a bug', async () => {

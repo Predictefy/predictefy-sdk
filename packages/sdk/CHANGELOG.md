@@ -5,6 +5,56 @@ Changes and Deprecations first, with a sunset date when one is set, or says None
 
 ## Unreleased
 
+## 1.0.0-beta.22 (2026-12-24)
+
+Released in lockstep with `@predictefy/cli`, `@predictefy/mcp` and `predictefy` 1.0.0b22.
+
+### Breaking Changes
+
+None.
+
+### Deprecations
+
+None.
+
+### Changed
+
+- `client.exec` now works by default on the hosted API: an omitted `execBaseUrl` uses the hosted
+  execution service instead of throwing `EXEC_BASE_URL_REQUIRED`. Venue-direct `client.accounts`
+  trading that builds orders through Predictefy uses the same default. A custom `baseUrl` still
+  gets no default. Pass `execBaseUrl` as `null` to keep execution off.
+- `buildOrder`, `precheckOrder`, and `createOrder` accept your own named order interfaces without a
+  cast. The shared fields are exported as `ExecOrderInput`.
+- Venue-direct Kalshi account reads now use Kalshi's dedicated read hosts. Orders and cancels stay on
+  the trading hosts, and a custom `baseUrl` still serves both. `KalshiAccountClient` accepts an
+  optional `readBaseUrl`.
+- Kalshi write errors now include the venue's detail text, such as `post only cross`. Your
+  credentials and signed request headers are removed from that text.
+- The README and method comments now state which keys work. `client.exec.execListVenues()` and every
+  paper trading method accept a `read` or `trade` key. Paper trading needs a personal key, and real
+  orders still need `trade`.
+- `validateOrderBatch` accepts an optional `venue` and returns `bad_side` for a malformed `side`, or
+  for a missing one on Kalshi. A sell without a `venue` counts the larger of `price` and `1 - price`.
+
+### Fixed
+
+- `validateOrderBatch` with `venue: 'kalshi'` and `DirectEngine.validateSignedBatch` on a Kalshi lease now
+  count a sell at `size * (1 - price)`, the collateral it can lock. Before, selling 1,000 YES at $0.01
+  used $10 of a budget instead of $990.
+
+### Added
+
+- `client.paper` groups the paper trading methods under short names, such as `client.paper.place`.
+  You still supply the idempotency key.
+- `client.bet.prepare` previews a real-money order. It never signs or submits, and a successful
+  preview does not guarantee that the venue will accept the order.
+- `client.auth.scopes()` returns the permissions on the calling API key.
+- `ExecVenueCapability` now includes `requirements`: the credentials, funding, and onboarding each
+  venue needs.
+- Kalshi request signing now accepts Ed25519 private keys, Kalshi's default for new API keys, as well
+  as RSA keys. This covers `client.accounts.kalshi` and `KalshiDirectAdapter`. The key type
+  is detected from the PEM, and any other key type is refused. Earlier releases need an RSA key.
+
 ## 1.0.0-beta.21 (2026-12-23)
 
 Released in lockstep with `@predictefy/cli`, `@predictefy/mcp` and `predictefy` 1.0.0b21.

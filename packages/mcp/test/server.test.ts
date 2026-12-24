@@ -80,6 +80,7 @@ const EXPECTED_TOOLS = [
   'run_sql',
   'screen_markets',
   'search_markets',
+  'trade_doctor',
 ];
 
 // The ONLY ungated tools that write. Every one touches nothing but the caller's OWN account

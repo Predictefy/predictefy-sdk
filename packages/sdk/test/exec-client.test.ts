@@ -35,7 +35,7 @@ function client(fn: typeof fetch): Predictefy {
 }
 
 describe('exec client configuration', () => {
-  it('exports the hosted execution origin without making it an implicit default', () => {
+  it('exports the hosted execution origin', () => {
     expect(PREDICTEFY_EXEC_BASE_URL).toBe('https://exec.predictefy.com');
   });
 

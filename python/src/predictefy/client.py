@@ -112,11 +112,12 @@ from .volume_reporter import SdkVolumeReporter
 #: when callers pass it explicitly through ``base_url``.
 DEFAULT_BASE_URL = "https://data.predictefy.com"
 
-#: The hosted Predictefy execution service. Pass it explicitly as ``exec_base_url``: the
-#: reads API deliberately does NOT proxy execution, so ``client.exec`` stays unreachable
-#: until a caller opts in. Legacy Railway host:
-#: https://execution-production-745f.up.railway.app remains supported the same way.
+#: The hosted Predictefy execution service. It is the default ``exec_base_url`` only while
+#: ``base_url`` is the hosted ``DEFAULT_BASE_URL``; the reads API does NOT proxy execution.
 PREDICTEFY_EXEC_BASE_URL = "https://exec.predictefy.com"
+
+#: Marks an omitted ``exec_base_url``, so an explicit ``None`` can mean "keep execution off".
+_EXEC_BASE_URL_OMITTED: Any = object()
 
 #: The 16 product venues served by the hosted API (plus ``router``, the all-venues union).
 #: Smarkets went dark on 2026-09-02 (not served; the API answers 404 EXCHANGE_NOT_AVAILABLE) and
@@ -620,9 +621,9 @@ class FetchPortfolioParams(TypedDict, total=False):
 
 
 # -- Paper trading (/v1/paper/*) ---------------------------------------------
-# A simulated per-account trading surface, `trade`-scoped like live execution and
-# DARK during the beta: an account that is not enrolled receives the same 404
-# ROUTE_NOT_FOUND an unmounted route returns.
+# A simulated per-account trading surface, open to a personal key with the `read` or
+# `trade` scope (real-money execution stays `trade`-only). A 404 ROUTE_NOT_FOUND
+# means the operator has switched paper trading off.
 
 PaperOrderSide = Literal["buy", "sell"]
 PaperOrderTif = Literal["GTC", "IOC", "FOK"]
@@ -2902,9 +2903,86 @@ class ExecVenueConditional(TypedDict):
     client: bool
 
 
-class ExecVenueCapability(TypedDict):
-    """One lane from ``list_venues`` — a missing lane is not executable on this deployment."""
+class ExecVenueCredentialRequirement(TypedDict):
+    """One credential or signing capability the caller needs before trading a venue."""
 
+    field: str
+    kind: Literal[
+        "venue_api_key", "venue_api_secret", "venue_api_passphrase", "session_token",
+        "oauth_client_pair", "wallet_signer", "access_token", "none",
+    ]
+    description: str
+    #: How the caller obtains this credential without giving Predictefy custody.
+    acquisition: str
+
+
+class ExecVenueFundingRequirement(TypedDict):
+    """Where trading funds live for a venue, and in which asset."""
+
+    custody: Literal["venue", "self", "none"]
+    asset: str
+    chain: Optional[str]
+    note: str
+
+
+class ExecVenueTradingRequirements(TypedDict):
+    """What a caller must set up before trading a venue."""
+
+    #: Hosted execution services available for this venue.
+    lanes: list[Literal["hosted"]]
+    #: Why ``lanes`` is empty; None when a hosted service exists.
+    reason: Optional[
+        Literal["venue_api_agreement_pending", "venue_darked", "client_signed_only"]
+    ]
+    credentials: list[ExecVenueCredentialRequirement]
+    funding: ExecVenueFundingRequirement
+    #: Eligibility summary, or None when no verified summary exists.
+    geo: Optional[str]
+    onboardingUrl: Optional[str]
+    #: Path of the venue's trading guide on the Predictefy docs site.
+    guideUrl: str
+
+
+class _RequiredExecVenueReadiness(TypedDict):
+    buildable: bool
+
+
+class ExecVenueReadiness(_RequiredExecVenueReadiness, total=False):
+    """Whether the server can build an order for a venue right now."""
+
+    #: Present only when ``buildable`` is False because a runtime precondition failed.
+    reason: Literal["contract_check_unavailable", "contracts_changed", "no_verified_markets"]
+
+
+class ExecVenueClientEchoed(TypedDict):
+    """Predict.fun only: what client-echoed SDK orders accept."""
+
+    types: list[str]
+    isPostOnly: bool
+    isFillOrKill: bool
+
+
+class _RequiredExecVenueOrderTypes(TypedDict):
+    types: list[str]
+    timeInForce: list[str]
+    postOnly: bool
+    reduceOnly: bool
+    makerOrCancel: bool
+
+
+class ExecVenueOrderTypes(_RequiredExecVenueOrderTypes, total=False):
+    """Order types and options the build accepts, in the venue's own casing."""
+
+    #: Polymarket only: the accepted ``signatureType`` values.
+    signatureTypes: list[int]
+    #: Predict.fun plain LIMIT builds only.
+    isPostOnly: bool
+    #: Predict.fun plain MARKET builds only.
+    isFillOrKill: bool
+    clientEchoed: ExecVenueClientEchoed
+
+
+class _RequiredExecVenueCapability(TypedDict):
     venue: str
     build: bool
     submit: bool
@@ -2914,6 +2992,19 @@ class ExecVenueCapability(TypedDict):
     approveAgent: bool
     conditional: ExecVenueConditional
     gating: ExecVenueGating
+    orderTypes: ExecVenueOrderTypes
+    readiness: ExecVenueReadiness
+    #: Credentials, funding and onboarding; None when none are recorded for this venue.
+    requirements: Optional[ExecVenueTradingRequirements]
+
+
+class ExecVenueCapability(_RequiredExecVenueCapability, total=False):
+    """One venue row from ``list_venues``. A missing venue is not executable on this deployment."""
+
+    #: Present only when this venue serves batch cancel for 1 to 20 owned executions.
+    cancelMany: bool
+    #: ``caller-signed`` means you sign the venue request with a key you hold. Absent means hosted.
+    submissionAuth: Literal["caller-signed", "hosted"]
 
 
 class ExecutionCollateral(TypedDict):
@@ -3252,6 +3343,9 @@ class ExecClient:
     unsigned artifact, you sign it with your own wallet/tooling, and ``submit_order`` carries
     the resulting signature — or the caller's own transient venue credentials, exactly as the
     route contract defines them — back to the server.
+
+    Every route needs the ``trade`` scope, except the :meth:`list_venues` route, which
+    also accepts ``read``. Execution stays non-custodial with either key.
     """
 
     def __init__(self, http: HttpClient) -> None:
@@ -3277,7 +3371,11 @@ class ExecClient:
         )
 
     def list_venues(self) -> list[ExecVenueCapability]:
-        """GET /v1/exec/venues — the lanes armed on this deployment (``trade`` scope)."""
+        """GET /v1/exec/venues: Lists available trading venues and the execution features each supports.
+
+        Works with an API key that has the ``read`` or ``trade`` scope. This list moves no
+        money. Preparing and submitting real orders still needs ``trade``.
+        """
         return self._http.request("GET", "/v1/exec/venues")["data"]
 
     def build_order(
@@ -4053,14 +4151,146 @@ class FundingClient:
         return self._http.request("GET", "/v1/bridge/status", query=params)
 
 
+class AuthScopes(TypedDict):
+    """The permissions on the calling API key, from GET /v1/auth/scopes."""
+
+    scopes: list[str]
+
+
+class AuthClient:
+    """``client.auth``: what the calling API key is allowed to do."""
+
+    def __init__(self, http: HttpClient) -> None:
+        self._http = http
+
+    def scopes(self) -> AuthScopes:
+        """GET /v1/auth/scopes: the key's permissions, such as ``read`` and ``trade``."""
+        return self._http.request("GET", "/v1/auth/scopes")["data"]
+
+
+class PaperClient:
+    """``client.paper``: practice trading against real books, with simulated money.
+
+    Each method is a short name for the matching paper method on :class:`Predictefy`.
+    Needs a personal API key (organization keys are refused) with the ``read`` or
+    ``trade`` scope.
+    """
+
+    def __init__(self, client: Predictefy) -> None:
+        self._client = client
+
+    def account(self) -> JsonDict:
+        """The simulated cash account, created on first use. Same as ``paper_account``."""
+        return self._client.paper_account()
+
+    def reset(self, initial_cash: Optional[float] = None) -> JsonDict:
+        """Restart the simulation, keeping fills. Same as ``reset_paper_account``."""
+        return self._client.reset_paper_account(initial_cash)
+
+    def place(
+        self,
+        venue: str,
+        market_id: str,
+        outcome_id: str,
+        side: PaperOrderSide,
+        price: float,
+        size: float,
+        *,
+        idempotency_key: str,
+        tif: Optional[PaperOrderTif] = None,
+        expires_at: Optional[str] = None,
+        client_order_id: Optional[str] = None,
+    ) -> JsonDict:
+        """Place a simulated order. Same as ``place_paper_order``.
+
+        ``idempotency_key`` is required and never generated for you, so reuse the SAME key
+        when you retry.
+        """
+        return self._client.place_paper_order(
+            venue,
+            market_id,
+            outcome_id,
+            side,
+            price,
+            size,
+            idempotency_key=idempotency_key,
+            tif=tif,
+            expires_at=expires_at,
+            client_order_id=client_order_id,
+        )
+
+    def orders(
+        self,
+        *,
+        status: Optional[PaperOrderStatus] = None,
+        venue: Optional[str] = None,
+        limit: Optional[int] = None,
+        cursor: Optional[str] = None,
+    ) -> PageList[JsonDict]:
+        """Your simulated orders, newest first. Same as ``list_paper_orders``."""
+        return self._client.list_paper_orders(
+            status=status, venue=venue, limit=limit, cursor=cursor
+        )
+
+    def order(self, order_id: str) -> JsonDict:
+        """One simulated order with its fills. Same as ``get_paper_order``."""
+        return self._client.get_paper_order(order_id)
+
+    def cancel(self, order_id: str) -> JsonDict:
+        """Cancel a working simulated order. Same as ``cancel_paper_order``."""
+        return self._client.cancel_paper_order(order_id)
+
+    def fills(
+        self, *, limit: Optional[int] = None, cursor: Optional[str] = None
+    ) -> PageList[JsonDict]:
+        """Your simulated fills, newest first. Same as ``list_paper_fills``."""
+        return self._client.list_paper_fills(limit=limit, cursor=cursor)
+
+    def positions(self) -> list[JsonDict]:
+        """Your simulated positions. Same as ``paper_positions``."""
+        return self._client.paper_positions()
+
+    def portfolio(self) -> JsonDict:
+        """The account, its positions and their totals. Same as ``paper_portfolio``."""
+        return self._client.paper_portfolio()
+
+
+class BetClient:
+    """``client.bet``: check a real-money order before you commit to it. Preview-only.
+
+    To trade, build, sign and submit explicitly through ``client.exec``.
+    """
+
+    def __init__(self, client: Predictefy) -> None:
+        self._client = client
+
+    def prepare(
+        self,
+        venue: str,
+        params: Mapping[str, Any],
+        *,
+        idempotency_key: Optional[str] = None,
+    ) -> ExecPrecheckResult:
+        """Check whether Predictefy can build a dry-run preview of this order.
+
+        Nothing is stored, signed or submitted, and a successful preview does not guarantee that
+        the venue will accept the order. Same as ``exec.precheck_order``: a refusal is returned
+        as ``{"ok": False, "refusal": ...}``; a transport failure raises.
+        """
+        # ``exec`` is read here, not in __init__, because it raises while no origin is set.
+        return self._client.exec.precheck_order(venue, params, idempotency_key=idempotency_key)
+
+
 class Predictefy:
     """The hosted Predictefy Unified Data API client (synchronous).
 
     Args:
         api_key: API key. Falls back to the ``PREDICTEFY_API_KEY`` environment variable.
         base_url: API origin (default: the hosted production API).
-        exec_base_url: Execution-service origin. Pass ``PREDICTEFY_EXEC_BASE_URL`` to opt in
-            to ``client.exec``; there is no env fallback and no reads-API proxy.
+        exec_base_url: Execution-service origin. Defaults to ``PREDICTEFY_EXEC_BASE_URL`` when
+            ``base_url`` is the hosted default. A custom ``base_url`` gets no default, so your
+            API key never reaches an origin you did not choose. Pass ``None`` to turn
+            ``client.exec`` off.
         retry_on_429: Auto-retry GET requests once on 429, honoring Retry-After (default True).
             POSTs (batch books, execution price, checkout, every execution route) are never
             auto-retried.
@@ -4074,7 +4304,7 @@ class Predictefy:
         *,
         api_key: Optional[str] = None,
         base_url: str = DEFAULT_BASE_URL,
-        exec_base_url: Optional[str] = None,
+        exec_base_url: Optional[str] = _EXEC_BASE_URL_OMITTED,
         retry_on_429: bool = True,
         transport: Optional[httpx.BaseTransport] = None,
         sleep: Optional[Any] = None,
@@ -4090,7 +4320,12 @@ class Predictefy:
             "timeout": timeout,
         }
         self._http = HttpClient(base_url=base_url, **self._http_options)
-        self._exec_base_url = exec_base_url
+        # Hosted reads imply hosted execution. Only an omitted value defaults: ``None`` opts out,
+        # and a custom ``base_url`` never sends the API key to the hosted execution origin.
+        if exec_base_url is _EXEC_BASE_URL_OMITTED:
+            hosted = base_url.rstrip("/") == DEFAULT_BASE_URL
+            exec_base_url = PREDICTEFY_EXEC_BASE_URL if hosted else None
+        self._exec_base_url: Optional[str] = exec_base_url
         self._exec_http: Optional[HttpClient] = None
         self._exec_client: Optional[ExecClient] = None
         self._exchanges: dict[str, ExchangeClient] = {}
@@ -4124,6 +4359,12 @@ class Predictefy:
         #: The all-venues union — narrowed to only the verbs the server accepts for router.
         self.router = RouterClient(self.exchange("router"))
         self.billing = BillingClient(self._http)
+        #: Permissions on the calling API key.
+        self.auth = AuthClient(self._http)
+        #: Practice trading with simulated money.
+        self.paper = PaperClient(self)
+        #: Preview a real-money order without building, signing or submitting it.
+        self.bet = BetClient(self)
         self.webhooks = WebhooksClient(self._http)
         #: Hosted account reads only; local credential lanes are intentionally separate.
         self.account = AccountClient(self._http)
@@ -4142,10 +4383,11 @@ class Predictefy:
 
     @property
     def exec(self) -> ExecClient:
-        """Execution over the isolated execution service — requires ``exec_base_url``.
+        """Execution over the isolated execution service. Ready by default on the hosted API.
 
         The reads API deliberately does NOT proxy execution, so this raises
-        ``EXEC_BASE_URL_REQUIRED`` until a caller opts in with an execution origin.
+        ``EXEC_BASE_URL_REQUIRED`` when ``exec_base_url`` is ``None``, or when a custom
+        ``base_url`` has none.
         """
         if not self._exec_base_url:
             raise PredictefyError(
@@ -4183,10 +4425,11 @@ class Predictefy:
 
     # -- Paper trading (/v1/paper/*) ------------------------------------------
     # The same order parameters as live execution, filled by the paper engine against
-    # real books, settling no money. Every route needs the ``trade`` scope. Live for
-    # every account BY PLAN since 2026-09-11 (the beta allowlist was emptied; the only
-    # per-plan difference is the cap on open orders, and a full allowance answers
-    # 409 PAPER_WORKING_ORDER_CAP). A 404 now means the operator kill-switch alone.
+    # real books, settling no money. Every route takes a personal key with the ``read``
+    # or ``trade`` scope. Live for every account BY PLAN since 2026-09-11 (the beta
+    # allowlist was emptied; the only per-plan difference is the cap on open orders, and
+    # a full allowance answers 409 PAPER_WORKING_ORDER_CAP). A 404 now means the
+    # operator kill-switch alone.
 
     def paper_account(self) -> JsonDict:
         """GET /v1/paper/account — the simulated cash account, created on first touch.

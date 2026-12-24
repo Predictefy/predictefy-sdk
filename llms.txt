@@ -19,13 +19,13 @@ Five integration paths are live, and all of them use the same API key:
 
 - **REST API:** `https://data.predictefy.com`. Needs only an API key. Steps 1 to 4 below.
 - **TypeScript SDK:** `npm install @predictefy/sdk`.
-- **Python SDK:** `pip install predictefy`.
+- **Python SDK:** `pip install --pre predictefy` (Python 3.10+; `--pre` allows the beta releases).
 - **CLI:** `npm install --global @predictefy/cli`, which installs the `predictefy` binary.
 - **MCP server:** `npx -y @predictefy/mcp`, for Claude Desktop or any MCP-compatible client.
 
 The packages are on beta version lines: pin the exact version shown on npm or PyPI. The client
 source is public under the MIT license at https://github.com/Predictefy/predictefy-sdk. See
-"SDKs and MCP" below for the client details.
+"SDKs and MCP" below for the client details. To place live orders, follow "Go-live quickstart" below.
 
 ### 1. Get an API key
 
@@ -288,6 +288,104 @@ within 10 seconds for browser clients. Keys in the URL are deliberately unsuppor
   the first one is charged when the subscription is accepted — `INSUFFICIENT_CREDITS` then
   refuses the subscription without closing the socket.
 
+## Go-live quickstart: Polymarket and Kalshi
+
+Data and live orders use two different hosts. The same API key works on both:
+
+| Host | Use it for |
+| --- | --- |
+| `https://data.predictefy.com` | Market data, cross-venue matching, price and trade history, paper trading (`/v1/paper/*`), and `GET /v1/auth/scopes` |
+| `https://exec.predictefy.com` | Live orders only: `GET /v1/exec/venues` and every `/v1/exec/{venue}/orders/...` route |
+
+**1. Check that you are ready.** These two calls are read-only and work with a `read` key:
+
+```sh
+curl -s https://data.predictefy.com/v1/auth/scopes -H "Authorization: Bearer $PREDICTEFY_API_KEY"
+curl -s https://exec.predictefy.com/v1/exec/venues -H "Authorization: Bearer $PREDICTEFY_API_KEY"
+```
+
+Continue only if `scopes` includes `trade` and your venue's row has `readiness.buildable: true`.
+The same check with the SDKs (`npm install @predictefy/sdk`, or `pip install --pre predictefy`):
+
+```ts
+import { Predictefy } from '@predictefy/sdk';
+
+const client = new Predictefy({
+  apiKey: process.env.PREDICTEFY_API_KEY,
+  execBaseUrl: 'https://exec.predictefy.com',
+});
+const { scopes } = await client.auth.scopes();
+const venues = await client.exec.execListVenues();
+for (const { venue, readiness, submissionAuth } of venues) {
+  if (venue !== 'polymarket' && venue !== 'kalshi') continue;
+  console.log(venue, scopes.includes('trade') && readiness.buildable, submissionAuth ?? 'hosted');
+}
+```
+
+```python
+import os
+from predictefy import Predictefy
+
+client = Predictefy(
+    api_key=os.environ["PREDICTEFY_API_KEY"],
+    exec_base_url="https://exec.predictefy.com",
+)
+scopes = client.auth.scopes()["scopes"]
+for row in client.exec.list_venues():
+    if row["venue"] in ("polymarket", "kalshi"):
+        ready = "trade" in scopes and row["readiness"]["buildable"]
+        print(row["venue"], ready, row.get("submissionAuth", "hosted"))
+```
+
+If your installed SDK has no `client.auth`, upgrade it or use the first `curl` call. Python needs 3.10
+or newer: an older Python makes pip report `No matching distribution found`. Keep `--pre` while the
+SDK is a `1.0.0-beta` pre-release.
+
+**2. Follow the write rules.**
+
+- **Key:** live orders and previews need a key with the `trade` scope. Create one at
+  https://portal.predictefy.com/keys and select **Allow this key to place trades**. Paper trading
+  also works with a personal `read` key.
+- **`Idempotency-Key` header:** every build, submit and cancel needs one. Use a new UUID for each
+  operation, and reuse the same UUID only to retry that operation. The SDKs create one when you omit
+  it, so pass your own (`idempotencyKey` or `idempotency_key`) if you may retry.
+
+| Step | Route on `https://exec.predictefy.com` | TypeScript | Python |
+| --- | --- | --- | --- |
+| Preview | `POST /v1/exec/{venue}/orders/build` with `dryRun: true` | `client.exec.precheckOrder` | `client.exec.precheck_order` |
+| Build | `POST /v1/exec/{venue}/orders/build` | `client.exec.buildOrder` | `client.exec.build_order` |
+| Submit | `POST /v1/exec/{venue}/orders/submit` with the `executionId` | `client.exec.submitOrder` | `client.exec.submit_order` |
+| Cancel | `POST /v1/exec/{venue}/orders/{executionId}/cancel`, then submit the new `executionId` it returns | `client.exec.buildCancel`, then `client.exec.submitOrder` | `client.exec.build_cancel`, then `client.exec.submit_order` |
+
+**3. Set up your venue.** Predictefy never holds your funds or stores your private keys.
+
+Polymarket ([guide](https://docs.predictefy.com/guides/trading/polymarket/)):
+
+- **Wallet:** a Polygon EOA signs. It can also control a Safe that holds the funds: pass the Safe as
+  `funder` with `signatureType: 2`.
+- **Funds:** hold pUSD on Polygon. You can wrap USDC.e into pUSD first.
+- **Approvals:** approve a limited pUSD amount that covers your orders, and approve outcome tokens
+  (CTF) before you sell. Use only the [listed spender addresses](https://docs.predictefy.com/guides/accounts/#polymarket-trading-approvals).
+  Polymarket changes its pUSD approval rule on 2026-12-29, so read that page before you trade.
+- **Sign:** check the built order, then sign its EIP-712 data in your own process. Submit
+  `signature`, `owner`, and your Polymarket `apiKey`, `apiSecret` and `apiPassphrase`. In TypeScript,
+  `client.exec.buildSignSubmit` does the build, sign and submit steps with your signer.
+
+Kalshi ([guide](https://docs.predictefy.com/guides/trading/kalshi/)):
+
+- **Account:** a verified Kalshi account funded in USD. It needs no crypto wallet or token approval.
+- **Credentials:** a Kalshi API key ID and its RSA or Ed25519 private key.
+- **Sign:** if the Kalshi row says `submissionAuth: "caller-signed"`, your key never leaves your
+  machine. Call `GET /v1/exec/kalshi/orders/{executionId}/caller-auth-request`, sign
+  `timestamp + METHOD + path`, then submit with the `KALSHI-ACCESS-KEY`, `KALSHI-ACCESS-TIMESTAMP`
+  and `KALSHI-ACCESS-SIGNATURE` headers. In TypeScript, `client.exec.submitKalshiCallerSigned` does
+  this. In Python, get the request with `client.exec.caller_auth_request`, then send the signed
+  submit over HTTP.
+- **Otherwise:** without that value, a hosted submit takes `apiKeyId` and an RSA `privateKeyPem` for
+  that one request. To keep the key on your machine, use `client.accounts.kalshi` in TypeScript.
+
+A status of `acked` means the order was relayed to the venue, not that it filled.
+
 ## Execution
 
 Execution is a **separate, isolated, non-custodial service** — not the reads API, which never
@@ -431,9 +529,9 @@ The TypeScript client is ESM with bundled types on Node `>=20.19 <21 || >=22.12`
 `client.router.fetchMarkets(…)`, `client.exchange('hyperliquid').fetchTrades(…)`), throws typed
 errors (`UnauthorizedError`, `InsufficientCreditsError`, `NotSupportedError`,
 `RateLimitedError`, `PlatformUnavailableError`), and keeps execution behind an explicit
-`execBaseUrl`. The Python client (`pip install predictefy`) needs Python 3.10+. Its REST client is synchronous,
+`execBaseUrl`. The Python client (`pip install --pre predictefy`) needs Python 3.10+. Its REST client is synchronous,
 `AsyncPredictefyStream` adds async WebSocket streams, and it has three runtime dependencies (`httpx`, `websockets`, `orjson`),
-with snake_case method names (`client.polymarket.fetch_markets(…)`). The MCP server (`npx -y @predictefy/mcp`) exposes 60 tools by default: 51 read/intelligence/platform tools plus 9 paper tools for simulated orders. The 10 execution/collateral tools are off by default; set `MCP_ENABLE_TRADE=true` or `1` to enable them (70 tools in total). Unset or `MCP_ENABLE_TRADE=false` disables those tools. No tool both builds and submits an order.
+with snake_case method names (`client.polymarket.fetch_markets(…)`). The MCP server (`npx -y @predictefy/mcp`) exposes 61 tools by default: 52 read/intelligence/platform tools plus 9 paper tools for simulated orders. The 10 execution/collateral tools are off by default; set `MCP_ENABLE_TRADE=true` or `1` to enable them (71 tools in total). Unset or `MCP_ENABLE_TRADE=false` disables those tools. No tool both builds and submits an order.
 
 The REST API needs none of these packages — the HTTP endpoints work with only an API key.
 
@@ -462,7 +560,7 @@ Predictefy's contract is capability-honest. Preserve that when you summarize:
 - [API reference](https://docs.predictefy.com/api/): the complete endpoint contract, generated from the OpenAPI spec.
 - [TypeScript SDK](https://docs.predictefy.com/guides/sdk/): typed client surface and error classes.
 - [Python SDK](https://docs.predictefy.com/guides/python-sdk/): synchronous client and CLI.
-- [MCP server](https://docs.predictefy.com/guides/mcp/): the 60 default tools (51 read/intelligence/platform plus 9 paper tools), 10 execution/collateral tools (70 tools in total), and their guardrails.
+- [MCP server](https://docs.predictefy.com/guides/mcp/): the 61 default tools (52 read/intelligence/platform plus 9 paper tools), 10 execution/collateral tools (71 tools in total), and their guardrails.
 - [Trading & execution](https://docs.predictefy.com/guides/trading/): signing flow, per-venue status, spend caps.
 - [Accounts & funding](https://docs.predictefy.com/guides/accounts/): account reads, credential boundary, bridge helpers.
 - [Historical data](https://docs.predictefy.com/guides/history/): OHLCV parameters, candle provenance, coverage depth.

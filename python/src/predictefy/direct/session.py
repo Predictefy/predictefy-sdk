@@ -30,7 +30,8 @@ from .wal import (
     DropCopy,
     Fill,
     WalRecord,
-    _notional,
+    _collateral,
+    _id_used,
     _positive,
     _valid_fill,
     _valid_id,
@@ -278,14 +279,14 @@ class DirectSession:
             now = self._guard(order)
             _check_spec(spec, lease.venue, order, now)
             state = self._wal.snapshot()
-            if (lease.lease_id, order.id) in state.reservations:
-                raise DirectSessionError("Duplicate order")
+            if _id_used(state, (lease.lease_id, order.id)):
+                raise DirectSessionError("Duplicate order: client order ID already used")
             reserved = sum(
-                _notional(r.order) for r in state.reservations.values()
+                _collateral(r.order, r.venue) for r in state.reservations.values()
                 if r.lease_id == lease.lease_id and r.order is not None
             )
             spent = state.closed_notional_by_lease.get(lease.lease_id, Fraction(0))
-            if spent + reserved + _notional(order) > Fraction(str(lease.exposure_slice)):
+            if spent + reserved + _collateral(order, lease.venue) > Fraction(str(lease.exposure_slice)):
                 raise DirectSessionError("Lease cap exceeded")
             last = state.last_salt_by_lease.get(lease.lease_id)
             salt = lease.lease_tag << 32 if last is None else last + 1
@@ -327,13 +328,17 @@ class DirectSession:
             return result
 
     def record_fill(self, order_id: str, fill: Fill) -> None:
-        """Journal a later venue fill even while placement is halted."""
+        """Journal a later venue fill, even while placement is halted or after a cancel."""
         with self._lock:
             self._wal.append(WalRecord("fill", self._lease.lease_id, order_id, self._time(), fill=fill))
             self._enqueue()
 
     def cancel_order(self, venue_order_id: str) -> bool:
-        """Allow risk-reducing cancels during placement halts."""
+        """Allow risk-reducing cancels during placement halts.
+
+        A confirmed cancel keeps the order's full hold, because the venue can still report earlier
+        fills. Call reconcile_order with the final filled size to free the unfilled part.
+        """
         with self._lock:
             self._ready()
             if not _valid_id(venue_order_id) or self._adapter.venue != self._lease.venue:
@@ -362,6 +367,34 @@ class DirectSession:
             self._wal.append(WalRecord(kind, *ref, self._time()))
             self._enqueue()
             return canceled
+
+    def reconcile_order(self, order_id: str, final_filled_size: float) -> None:
+        """Free the unfilled part of an ended order's hold.
+
+        Call it only after the venue reports the order as canceled, expired or filled, with the total
+        filled size from that report. It raises and keeps the hold until record_fill has journaled
+        exactly that size.
+        """
+        with self._lock:
+            self._ready()
+            ref = self._lease.lease_id, order_id
+            state = self._wal.snapshot()
+            held = state.reservations.get(ref) or state.closed.get(ref)
+            if held is None or held.order is None or held.type in ("reserve", "intent"):
+                raise DirectSessionError("Missing acknowledged order")
+            zero = type(final_filled_size) in (int, float) and final_filled_size == 0
+            if not (zero or _positive(final_filled_size)) or final_filled_size > held.order.size:
+                raise DirectSessionError("Invalid final filled size")
+            final = Fraction(str(final_filled_size))
+            fills = state.seen_fills.get(ref, {}).values()
+            if sum(Fraction(str(fill.size)) for fill, _ in fills) != final:
+                raise DirectSessionError("Recorded fills do not match the final filled size")
+            if ref in state.closed:
+                return
+            if held.type != "terminal":  # The venue ended the order without a confirmed cancel here.
+                self._wal.append(WalRecord("terminal", *ref, self._time()))
+            self._wal.append(WalRecord("reconciled", *ref, self._time()))
+            self._enqueue()
 
     def close(self) -> None:
         with self._lock:

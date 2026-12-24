@@ -12,6 +12,12 @@ Changes and Deprecations first, or says there are none.
 
 ## Unreleased
 
+### Venue quality tiers
+
+**Not available yet.** `GET /v1/venues/metrics` will add an optional `venueQuality` object with
+`qualityTier` and `qualityTierLabel` for each returned venue. Existing fields do not change. See
+[Venue quality tiers](https://docs.predictefy.com/reference/venues/#venue-quality-tiers) for the current list.
+
 ### Matched pairs without prices
 
 **Not available yet.** Listing pairs with missing prices via `includeUnpricedPairs` is pending
@@ -44,6 +50,53 @@ or mixed-status lists sorted by volume. `meta.closedEventPack.captureTime` will 
 ranking was captured. Each event can still show more recent market counts and volumes.
 
 ## Change history
+
+### 2026-12-24: TypeScript SDK, CLI, MCP and Python SDK beta release
+
+#### Breaking Changes
+
+- REST API: paper trading refuses organization keys with `403 ORG_KEY_NOT_ALLOWED`. Use a personal
+  key.
+- Python SDK: `DirectSession.cancel_order` keeps the order's full budget held, because an earlier fill
+  can still arrive. To free the unfilled part, call `reconcile_order(order_id, final_filled_size)`
+  with the total filled size from the venue's final order status.
+- Python SDK: `DirectSession.place_order` refuses an order ID that it already sent to the venue. Use a
+  new ID for every order.
+- TypeScript SDK, CLI and MCP: none.
+
+#### Deprecations
+
+None.
+
+#### Other changes
+
+- REST API: `GET /v1/auth/scopes` returns the permissions on the calling API key and costs 0 credits.
+  `403 SCOPE_MISSING` errors now say how to fix the key.
+- REST API: paper trading and `GET /v1/exec/venues` accept a key with the `read` or `trade` scope.
+  Real orders still need `trade`. Paper orders, cancels, and account resets share one rate limit
+  across all your keys.
+- TypeScript and Python SDKs: `client.exec` works by default on the hosted API. A custom API origin
+  still gets no default. To keep execution off, pass `execBaseUrl: null` in TypeScript or
+  `exec_base_url=None` in Python.
+- TypeScript and Python SDKs: add `client.auth.scopes()`, short paper trading names under
+  `client.paper`, and `client.bet.prepare`, which previews a real-money order without signing or
+  submitting it. A successful preview does not guarantee that the venue will accept the order.
+- TypeScript and Python SDKs: `ExecVenueCapability` includes `requirements`, the credentials,
+  funding, and onboarding each venue needs.
+- TypeScript SDK: `buildOrder`, `precheckOrder`, and `createOrder` accept your own named order
+  interfaces without a cast.
+- TypeScript SDK: Kalshi account reads use Kalshi's dedicated read hosts, while orders and cancels
+  stay on the trading hosts. Kalshi write errors include the venue's detail text.
+- TypeScript and Python SDKs: Direct execution budget checks count a Kalshi sell at
+  `size * (1 - price)`, the collateral it can lock. Before, selling 1,000 YES at $0.01 used $10 of a
+  budget instead of $990. In TypeScript, pass `venue: 'kalshi'` to `validateOrderBatch`. A sell
+  without a `venue` counts the larger of `price` and `1 - price`.
+- Python SDK: `DirectSession.record_fill` accepts a fill that arrives after a cancel and counts it
+  against the budget.
+- CLI: `predictefy trade doctor` checks your API key scopes, enabled execution venues, and which
+  credentials are set, then gives the next step for each venue. It is read-only.
+- MCP: `trade_doctor` runs the same check. It is available by default and in read-only mode, but not
+  on the hosted server. Paper trading errors now say which key to use.
 
 ### 2026-12-23: TypeScript SDK, CLI, MCP and Python SDK beta release
 

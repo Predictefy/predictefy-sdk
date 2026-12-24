@@ -1,0 +1,1329 @@
+[
+  {
+    "name": "credentialed EVM venue, everything set",
+    "scopes": ["read", "trade"],
+    "names": [
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_KEY",
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_SECRET"
+    ],
+    "evmPrivateKey": true,
+    "row": {
+      "venue": "polymarket",
+      "submit": true,
+      "gating": {
+        "armed": true,
+        "geoRestricted": false,
+        "artifactBounds": true
+      },
+      "readiness": {
+        "buildable": true
+      },
+      "requirements": {
+        "credentials": [
+          {
+            "field": "walletSigner",
+            "kind": "wallet_signer",
+            "description": "RAW_TEXT",
+            "acquisition": "RAW_TEXT"
+          },
+          {
+            "field": "apiKey",
+            "kind": "venue_api_key"
+          },
+          {
+            "field": "apiSecret",
+            "kind": "venue_api_secret"
+          }
+        ],
+        "guideUrl": "/guides/trading/polymarket"
+      }
+    },
+    "expected": {
+      "venue": "polymarket",
+      "armed": true,
+      "buildable": true,
+      "credentials": "present",
+      "wallet_signer": "present",
+      "approvals": "unknown",
+      "funding": "unknown",
+      "nextStep": {
+        "code": "CONFIRM_APPROVALS_AND_FUNDING",
+        "url": "https://docs.predictefy.com/guides/trading/polymarket"
+      }
+    }
+  },
+  {
+    "name": "underscored slug never reads the similarly named venue, and one missing field is missing",
+    "scopes": ["read", "trade"],
+    "names": [
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_SECRET_KEY",
+      "PREDICTEFY_VENUE_CRED_POLYMARKETUS_KEY_ID"
+    ],
+    "evmPrivateKey": true,
+    "row": {
+      "venue": "polymarket_us",
+      "submit": true,
+      "gating": {
+        "armed": true,
+        "geoRestricted": false,
+        "artifactBounds": true
+      },
+      "readiness": {
+        "buildable": true
+      },
+      "requirements": {
+        "credentials": [
+          {
+            "field": "keyId",
+            "kind": "venue_api_key"
+          },
+          {
+            "field": "secretKey",
+            "kind": "venue_api_secret"
+          }
+        ],
+        "guideUrl": "/guides/trading/polymarket-us"
+      }
+    },
+    "expected": {
+      "venue": "polymarket_us",
+      "armed": true,
+      "buildable": true,
+      "credentials": "missing",
+      "wallet_signer": "unknown",
+      "approvals": "unknown",
+      "funding": "unknown",
+      "nextStep": {
+        "code": "SET_VENUE_CREDENTIALS",
+        "url": "https://docs.predictefy.com/guides/trading/polymarket-us"
+      }
+    }
+  },
+  {
+    "name": "wallet-only venue without a signing key",
+    "scopes": ["read", "trade"],
+    "names": [],
+    "evmPrivateKey": false,
+    "row": {
+      "venue": "hyperliquid",
+      "submit": true,
+      "gating": {
+        "armed": true,
+        "geoRestricted": false,
+        "artifactBounds": true
+      },
+      "readiness": {
+        "buildable": true
+      },
+      "requirements": {
+        "credentials": [
+          {
+            "field": "walletSigner",
+            "kind": "wallet_signer"
+          }
+        ],
+        "guideUrl": "/guides/trading/hyperliquid"
+      }
+    },
+    "expected": {
+      "venue": "hyperliquid",
+      "armed": true,
+      "buildable": true,
+      "credentials": "present",
+      "wallet_signer": "missing",
+      "approvals": "unknown",
+      "funding": "unknown",
+      "nextStep": {
+        "code": "SET_WALLET_SIGNER",
+        "url": "https://docs.predictefy.com/guides/trading/hyperliquid"
+      }
+    }
+  },
+  {
+    "name": "client pair only mints the access token that submit takes",
+    "scopes": ["trade"],
+    "names": ["PREDICTEFY_VENUE_CRED_NOVIG_CALLER_ACCESS_TOKEN"],
+    "evmPrivateKey": true,
+    "row": {
+      "venue": "novig",
+      "submit": true,
+      "gating": {
+        "armed": true,
+        "geoRestricted": false,
+        "artifactBounds": true
+      },
+      "readiness": {
+        "buildable": true
+      },
+      "requirements": {
+        "credentials": [
+          {
+            "field": "oauthClientPair",
+            "kind": "oauth_client_pair"
+          },
+          {
+            "field": "callerAccessToken",
+            "kind": "access_token"
+          }
+        ],
+        "guideUrl": "/guides/trading/novig"
+      }
+    },
+    "expected": {
+      "venue": "novig",
+      "armed": true,
+      "buildable": true,
+      "credentials": "present",
+      "wallet_signer": "unknown",
+      "approvals": "unknown",
+      "funding": "unknown",
+      "nextStep": {
+        "code": "REVIEW_VENUE_SETUP",
+        "url": "https://docs.predictefy.com/guides/trading/novig"
+      }
+    }
+  },
+  {
+    "name": "caller-signed venue: a device-held key cannot be seen",
+    "scopes": ["trade"],
+    "names": [],
+    "evmPrivateKey": true,
+    "row": {
+      "venue": "kalshi",
+      "submit": true,
+      "submissionAuth": "caller-signed",
+      "gating": {
+        "armed": true,
+        "geoRestricted": true,
+        "artifactBounds": true
+      },
+      "readiness": {
+        "buildable": true
+      },
+      "requirements": {
+        "credentials": [],
+        "guideUrl": "/guides/trading/kalshi"
+      }
+    },
+    "expected": {
+      "venue": "kalshi",
+      "armed": true,
+      "buildable": true,
+      "credentials": "unknown",
+      "wallet_signer": "unknown",
+      "approvals": "unknown",
+      "funding": "unknown",
+      "nextStep": {
+        "code": "CHECK_VENUE_ELIGIBILITY",
+        "url": "https://docs.predictefy.com/guides/trading/kalshi"
+      }
+    }
+  },
+  {
+    "name": "null requirements stay unknown",
+    "scopes": "unknown",
+    "names": ["PREDICTEFY_VENUE_CRED_XO_API_KEY"],
+    "evmPrivateKey": true,
+    "row": {
+      "venue": "xo",
+      "submit": true,
+      "gating": {
+        "armed": true,
+        "artifactBounds": true
+      },
+      "readiness": {
+        "buildable": true
+      },
+      "requirements": null
+    },
+    "expected": {
+      "venue": "xo",
+      "armed": true,
+      "buildable": true,
+      "credentials": "unknown",
+      "wallet_signer": "present",
+      "approvals": "unknown",
+      "funding": "unknown",
+      "nextStep": {
+        "code": "VERIFY_API_KEY_SCOPES",
+        "url": "https://portal.predictefy.com/keys"
+      }
+    }
+  },
+  {
+    "name": "read-only key",
+    "scopes": ["read"],
+    "names": [],
+    "evmPrivateKey": false,
+    "row": {
+      "venue": "xo",
+      "submit": true,
+      "gating": {
+        "armed": true,
+        "artifactBounds": true
+      },
+      "readiness": {
+        "buildable": true
+      },
+      "requirements": null
+    },
+    "expected": {
+      "venue": "xo",
+      "armed": true,
+      "buildable": true,
+      "credentials": "unknown",
+      "wallet_signer": "missing",
+      "approvals": "unknown",
+      "funding": "unknown",
+      "nextStep": {
+        "code": "ADD_TRADE_SCOPE",
+        "url": "https://portal.predictefy.com/keys"
+      }
+    }
+  },
+  {
+    "name": "not buildable, and an off-site guide path is not followed",
+    "scopes": ["read", "trade"],
+    "names": [],
+    "evmPrivateKey": false,
+    "row": {
+      "venue": "rain",
+      "submit": true,
+      "gating": {
+        "armed": true,
+        "artifactBounds": true
+      },
+      "readiness": {
+        "buildable": false,
+        "reason": "RAW_TEXT"
+      },
+      "requirements": {
+        "guideUrl": "//evil.example/x"
+      }
+    },
+    "expected": {
+      "venue": "rain",
+      "armed": true,
+      "buildable": false,
+      "credentials": "unknown",
+      "wallet_signer": "unknown",
+      "approvals": "unknown",
+      "funding": "unknown",
+      "nextStep": {
+        "code": "VENUE_NOT_BUILDABLE",
+        "url": "https://docs.predictefy.com/guides/trading/"
+      }
+    }
+  },
+  {
+    "name": "a string armed flag and a numeric buildable flag are invalid",
+    "scopes": ["trade"],
+    "names": [],
+    "evmPrivateKey": false,
+    "row": {
+      "venue": "constructor",
+      "submit": true,
+      "gating": {
+        "armed": "true",
+        "artifactBounds": true
+      },
+      "readiness": {
+        "buildable": 1e308
+      },
+      "requirements": []
+    },
+    "expected": null
+  },
+  {
+    "name": "unknown scopes never reach the final step",
+    "scopes": "unknown",
+    "names": [
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_KEY",
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_SECRET"
+    ],
+    "evmPrivateKey": true,
+    "row": {
+      "venue": "polymarket",
+      "submit": true,
+      "gating": {
+        "armed": true,
+        "geoRestricted": false,
+        "artifactBounds": true
+      },
+      "readiness": {
+        "buildable": true
+      },
+      "requirements": {
+        "credentials": [
+          {
+            "field": "walletSigner",
+            "kind": "wallet_signer",
+            "description": "RAW_TEXT",
+            "acquisition": "RAW_TEXT"
+          },
+          {
+            "field": "apiKey",
+            "kind": "venue_api_key"
+          },
+          {
+            "field": "apiSecret",
+            "kind": "venue_api_secret"
+          }
+        ],
+        "guideUrl": "/guides/trading/polymarket"
+      }
+    },
+    "expected": {
+      "venue": "polymarket",
+      "armed": true,
+      "buildable": true,
+      "credentials": "present",
+      "wallet_signer": "present",
+      "approvals": "unknown",
+      "funding": "unknown",
+      "nextStep": {
+        "code": "VERIFY_API_KEY_SCOPES",
+        "url": "https://portal.predictefy.com/keys"
+      }
+    }
+  },
+  {
+    "name": "disarmed venue",
+    "scopes": ["read", "trade"],
+    "names": [
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_KEY",
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_SECRET"
+    ],
+    "evmPrivateKey": true,
+    "row": {
+      "venue": "polymarket",
+      "submit": true,
+      "gating": {
+        "armed": false,
+        "geoRestricted": false,
+        "artifactBounds": true
+      },
+      "readiness": {
+        "buildable": true
+      },
+      "requirements": {
+        "credentials": [
+          {
+            "field": "walletSigner",
+            "kind": "wallet_signer",
+            "description": "RAW_TEXT",
+            "acquisition": "RAW_TEXT"
+          },
+          {
+            "field": "apiKey",
+            "kind": "venue_api_key"
+          },
+          {
+            "field": "apiSecret",
+            "kind": "venue_api_secret"
+          }
+        ],
+        "guideUrl": "/guides/trading/polymarket"
+      }
+    },
+    "expected": {
+      "venue": "polymarket",
+      "armed": false,
+      "buildable": true,
+      "credentials": "present",
+      "wallet_signer": "present",
+      "approvals": "unknown",
+      "funding": "unknown",
+      "nextStep": {
+        "code": "VENUE_NOT_ARMED",
+        "url": "https://docs.predictefy.com/guides/trading/polymarket"
+      }
+    }
+  },
+  {
+    "name": "absent geoRestricted is not a clearance",
+    "scopes": ["read", "trade"],
+    "names": [
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_KEY",
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_SECRET"
+    ],
+    "evmPrivateKey": true,
+    "row": {
+      "venue": "polymarket",
+      "submit": true,
+      "gating": {
+        "armed": true,
+        "artifactBounds": true
+      },
+      "readiness": {
+        "buildable": true
+      },
+      "requirements": {
+        "credentials": [
+          {
+            "field": "walletSigner",
+            "kind": "wallet_signer",
+            "description": "RAW_TEXT",
+            "acquisition": "RAW_TEXT"
+          },
+          {
+            "field": "apiKey",
+            "kind": "venue_api_key"
+          },
+          {
+            "field": "apiSecret",
+            "kind": "venue_api_secret"
+          }
+        ],
+        "guideUrl": "/guides/trading/polymarket"
+      }
+    },
+    "expected": {
+      "venue": "polymarket",
+      "armed": true,
+      "buildable": true,
+      "credentials": "present",
+      "wallet_signer": "present",
+      "approvals": "unknown",
+      "funding": "unknown",
+      "nextStep": {
+        "code": "CHECK_VENUE_ELIGIBILITY",
+        "url": "https://docs.predictefy.com/guides/trading/polymarket"
+      }
+    }
+  },
+  {
+    "name": "null requirements need a setup review",
+    "scopes": ["read", "trade"],
+    "names": [
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_KEY",
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_SECRET"
+    ],
+    "evmPrivateKey": true,
+    "row": {
+      "venue": "polymarket",
+      "submit": true,
+      "gating": {
+        "armed": true,
+        "geoRestricted": false,
+        "artifactBounds": true
+      },
+      "readiness": {
+        "buildable": true
+      },
+      "requirements": null
+    },
+    "expected": {
+      "venue": "polymarket",
+      "armed": true,
+      "buildable": true,
+      "credentials": "unknown",
+      "wallet_signer": "present",
+      "approvals": "unknown",
+      "funding": "unknown",
+      "nextStep": {
+        "code": "REVIEW_VENUE_SETUP",
+        "url": "https://docs.predictefy.com/guides/trading/"
+      }
+    }
+  },
+  {
+    "name": "a row with only a venue is invalid",
+    "scopes": ["read", "trade"],
+    "names": [
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_KEY",
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_SECRET"
+    ],
+    "evmPrivateKey": true,
+    "row": {
+      "venue": "polymarket"
+    },
+    "expected": null
+  },
+  {
+    "name": "a string geoRestricted is invalid",
+    "scopes": ["read", "trade"],
+    "names": [
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_KEY",
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_SECRET"
+    ],
+    "evmPrivateKey": true,
+    "row": {
+      "venue": "polymarket",
+      "submit": true,
+      "gating": {
+        "armed": true,
+        "geoRestricted": "true",
+        "artifactBounds": true
+      },
+      "readiness": {
+        "buildable": true
+      },
+      "requirements": {
+        "credentials": [
+          {
+            "field": "walletSigner",
+            "kind": "wallet_signer",
+            "description": "RAW_TEXT",
+            "acquisition": "RAW_TEXT"
+          },
+          {
+            "field": "apiKey",
+            "kind": "venue_api_key"
+          },
+          {
+            "field": "apiSecret",
+            "kind": "venue_api_secret"
+          }
+        ],
+        "guideUrl": "/guides/trading/polymarket"
+      }
+    },
+    "expected": null
+  },
+  {
+    "name": "a null geoRestricted is invalid",
+    "scopes": ["read", "trade"],
+    "names": [
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_KEY",
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_SECRET"
+    ],
+    "evmPrivateKey": true,
+    "row": {
+      "venue": "polymarket",
+      "submit": true,
+      "gating": {
+        "armed": true,
+        "geoRestricted": null,
+        "artifactBounds": true
+      },
+      "readiness": {
+        "buildable": true
+      },
+      "requirements": {
+        "credentials": [
+          {
+            "field": "walletSigner",
+            "kind": "wallet_signer",
+            "description": "RAW_TEXT",
+            "acquisition": "RAW_TEXT"
+          },
+          {
+            "field": "apiKey",
+            "kind": "venue_api_key"
+          },
+          {
+            "field": "apiSecret",
+            "kind": "venue_api_secret"
+          }
+        ],
+        "guideUrl": "/guides/trading/polymarket"
+      }
+    },
+    "expected": null
+  },
+  {
+    "name": "missing gating is invalid",
+    "scopes": ["read", "trade"],
+    "names": [
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_KEY",
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_SECRET"
+    ],
+    "evmPrivateKey": true,
+    "row": {
+      "venue": "polymarket",
+      "submit": true,
+      "readiness": {
+        "buildable": true
+      },
+      "requirements": {
+        "credentials": [
+          {
+            "field": "walletSigner",
+            "kind": "wallet_signer",
+            "description": "RAW_TEXT",
+            "acquisition": "RAW_TEXT"
+          },
+          {
+            "field": "apiKey",
+            "kind": "venue_api_key"
+          },
+          {
+            "field": "apiSecret",
+            "kind": "venue_api_secret"
+          }
+        ],
+        "guideUrl": "/guides/trading/polymarket"
+      }
+    },
+    "expected": null
+  },
+  {
+    "name": "missing readiness is invalid",
+    "scopes": ["read", "trade"],
+    "names": [
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_KEY",
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_SECRET"
+    ],
+    "evmPrivateKey": true,
+    "row": {
+      "venue": "polymarket",
+      "submit": true,
+      "gating": {
+        "armed": true,
+        "geoRestricted": false,
+        "artifactBounds": true
+      },
+      "requirements": {
+        "credentials": [
+          {
+            "field": "walletSigner",
+            "kind": "wallet_signer",
+            "description": "RAW_TEXT",
+            "acquisition": "RAW_TEXT"
+          },
+          {
+            "field": "apiKey",
+            "kind": "venue_api_key"
+          },
+          {
+            "field": "apiSecret",
+            "kind": "venue_api_secret"
+          }
+        ],
+        "guideUrl": "/guides/trading/polymarket"
+      }
+    },
+    "expected": null
+  },
+  {
+    "name": "submission turned off blocks a fully configured venue",
+    "scopes": ["read", "trade"],
+    "names": [
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_KEY",
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_SECRET"
+    ],
+    "evmPrivateKey": true,
+    "row": {
+      "venue": "polymarket",
+      "submit": false,
+      "gating": {
+        "armed": true,
+        "geoRestricted": false,
+        "artifactBounds": true
+      },
+      "readiness": {
+        "buildable": true
+      },
+      "requirements": {
+        "credentials": [
+          {
+            "field": "walletSigner",
+            "kind": "wallet_signer",
+            "description": "RAW_TEXT",
+            "acquisition": "RAW_TEXT"
+          },
+          {
+            "field": "apiKey",
+            "kind": "venue_api_key"
+          },
+          {
+            "field": "apiSecret",
+            "kind": "venue_api_secret"
+          }
+        ],
+        "guideUrl": "/guides/trading/polymarket"
+      }
+    },
+    "expected": {
+      "venue": "polymarket",
+      "armed": true,
+      "buildable": true,
+      "credentials": "present",
+      "wallet_signer": "present",
+      "approvals": "unknown",
+      "funding": "unknown",
+      "nextStep": {
+        "code": "VENUE_SUBMIT_DISABLED",
+        "url": "https://docs.predictefy.com/guides/trading/polymarket"
+      }
+    }
+  },
+  {
+    "name": "missing artifact bounds block a fully configured venue",
+    "scopes": ["read", "trade"],
+    "names": [
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_KEY",
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_SECRET"
+    ],
+    "evmPrivateKey": true,
+    "row": {
+      "venue": "polymarket",
+      "submit": true,
+      "gating": {
+        "armed": true,
+        "geoRestricted": false,
+        "artifactBounds": false
+      },
+      "readiness": {
+        "buildable": true
+      },
+      "requirements": {
+        "credentials": [
+          {
+            "field": "walletSigner",
+            "kind": "wallet_signer",
+            "description": "RAW_TEXT",
+            "acquisition": "RAW_TEXT"
+          },
+          {
+            "field": "apiKey",
+            "kind": "venue_api_key"
+          },
+          {
+            "field": "apiSecret",
+            "kind": "venue_api_secret"
+          }
+        ],
+        "guideUrl": "/guides/trading/polymarket"
+      }
+    },
+    "expected": {
+      "venue": "polymarket",
+      "armed": true,
+      "buildable": true,
+      "credentials": "present",
+      "wallet_signer": "present",
+      "approvals": "unknown",
+      "funding": "unknown",
+      "nextStep": {
+        "code": "VENUE_ARTIFACT_BOUNDS_DISABLED",
+        "url": "https://docs.predictefy.com/guides/trading/polymarket"
+      }
+    }
+  },
+  {
+    "name": "missing artifact bounds are named as the cause of a venue that cannot build",
+    "scopes": ["read", "trade"],
+    "names": [
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_KEY",
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_SECRET"
+    ],
+    "evmPrivateKey": true,
+    "row": {
+      "venue": "polymarket",
+      "submit": true,
+      "gating": {
+        "armed": true,
+        "geoRestricted": false,
+        "artifactBounds": false
+      },
+      "readiness": {
+        "buildable": false
+      },
+      "requirements": {
+        "credentials": [
+          {
+            "field": "walletSigner",
+            "kind": "wallet_signer",
+            "description": "RAW_TEXT",
+            "acquisition": "RAW_TEXT"
+          },
+          {
+            "field": "apiKey",
+            "kind": "venue_api_key"
+          },
+          {
+            "field": "apiSecret",
+            "kind": "venue_api_secret"
+          }
+        ],
+        "guideUrl": "/guides/trading/polymarket"
+      }
+    },
+    "expected": {
+      "venue": "polymarket",
+      "armed": true,
+      "buildable": false,
+      "credentials": "present",
+      "wallet_signer": "present",
+      "approvals": "unknown",
+      "funding": "unknown",
+      "nextStep": {
+        "code": "VENUE_ARTIFACT_BOUNDS_DISABLED",
+        "url": "https://docs.predictefy.com/guides/trading/polymarket"
+      }
+    }
+  },
+  {
+    "name": "an absent artifactBounds is invalid",
+    "scopes": ["read", "trade"],
+    "names": [
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_KEY",
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_SECRET"
+    ],
+    "evmPrivateKey": true,
+    "row": {
+      "venue": "polymarket",
+      "submit": true,
+      "gating": {
+        "armed": true,
+        "geoRestricted": false
+      },
+      "readiness": {
+        "buildable": true
+      },
+      "requirements": {
+        "credentials": [
+          {
+            "field": "walletSigner",
+            "kind": "wallet_signer",
+            "description": "RAW_TEXT",
+            "acquisition": "RAW_TEXT"
+          },
+          {
+            "field": "apiKey",
+            "kind": "venue_api_key"
+          },
+          {
+            "field": "apiSecret",
+            "kind": "venue_api_secret"
+          }
+        ],
+        "guideUrl": "/guides/trading/polymarket"
+      }
+    },
+    "expected": null
+  },
+  {
+    "name": "an absent submit flag is invalid",
+    "scopes": ["read", "trade"],
+    "names": [
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_KEY",
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_SECRET"
+    ],
+    "evmPrivateKey": true,
+    "row": {
+      "venue": "polymarket",
+      "gating": {
+        "armed": true,
+        "geoRestricted": false,
+        "artifactBounds": true
+      },
+      "readiness": {
+        "buildable": true
+      },
+      "requirements": {
+        "credentials": [
+          {
+            "field": "walletSigner",
+            "kind": "wallet_signer",
+            "description": "RAW_TEXT",
+            "acquisition": "RAW_TEXT"
+          },
+          {
+            "field": "apiKey",
+            "kind": "venue_api_key"
+          },
+          {
+            "field": "apiSecret",
+            "kind": "venue_api_secret"
+          }
+        ],
+        "guideUrl": "/guides/trading/polymarket"
+      }
+    },
+    "expected": null
+  },
+  {
+    "name": "a string submit flag is invalid",
+    "scopes": ["read", "trade"],
+    "names": [
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_KEY",
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_SECRET"
+    ],
+    "evmPrivateKey": true,
+    "row": {
+      "venue": "polymarket",
+      "submit": "false",
+      "gating": {
+        "armed": true,
+        "geoRestricted": false,
+        "artifactBounds": true
+      },
+      "readiness": {
+        "buildable": true
+      },
+      "requirements": {
+        "credentials": [
+          {
+            "field": "walletSigner",
+            "kind": "wallet_signer",
+            "description": "RAW_TEXT",
+            "acquisition": "RAW_TEXT"
+          },
+          {
+            "field": "apiKey",
+            "kind": "venue_api_key"
+          },
+          {
+            "field": "apiSecret",
+            "kind": "venue_api_secret"
+          }
+        ],
+        "guideUrl": "/guides/trading/polymarket"
+      }
+    },
+    "expected": null
+  },
+  {
+    "name": "a null artifactBounds is invalid",
+    "scopes": ["read", "trade"],
+    "names": [
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_KEY",
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_SECRET"
+    ],
+    "evmPrivateKey": true,
+    "row": {
+      "venue": "polymarket",
+      "submit": true,
+      "gating": {
+        "armed": true,
+        "geoRestricted": false,
+        "artifactBounds": null
+      },
+      "readiness": {
+        "buildable": true
+      },
+      "requirements": {
+        "credentials": [
+          {
+            "field": "walletSigner",
+            "kind": "wallet_signer",
+            "description": "RAW_TEXT",
+            "acquisition": "RAW_TEXT"
+          },
+          {
+            "field": "apiKey",
+            "kind": "venue_api_key"
+          },
+          {
+            "field": "apiSecret",
+            "kind": "venue_api_secret"
+          }
+        ],
+        "guideUrl": "/guides/trading/polymarket"
+      }
+    },
+    "expected": null
+  },
+  {
+    "name": "omitted credentials stay unknown",
+    "scopes": ["read", "trade"],
+    "names": [
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_KEY",
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_SECRET"
+    ],
+    "evmPrivateKey": true,
+    "row": {
+      "venue": "polymarket",
+      "submit": true,
+      "gating": {
+        "armed": true,
+        "geoRestricted": false,
+        "artifactBounds": true
+      },
+      "readiness": {
+        "buildable": true
+      },
+      "requirements": {
+        "guideUrl": "/guides/trading/polymarket"
+      }
+    },
+    "expected": {
+      "venue": "polymarket",
+      "armed": true,
+      "buildable": true,
+      "credentials": "unknown",
+      "wallet_signer": "present",
+      "approvals": "unknown",
+      "funding": "unknown",
+      "nextStep": {
+        "code": "REVIEW_VENUE_SETUP",
+        "url": "https://docs.predictefy.com/guides/trading/polymarket"
+      }
+    }
+  },
+  {
+    "name": "a null credential entry is invalid",
+    "scopes": ["read", "trade"],
+    "names": [
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_KEY",
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_SECRET"
+    ],
+    "evmPrivateKey": true,
+    "row": {
+      "venue": "polymarket",
+      "submit": true,
+      "gating": {
+        "armed": true,
+        "geoRestricted": false,
+        "artifactBounds": true
+      },
+      "readiness": {
+        "buildable": true
+      },
+      "requirements": {
+        "credentials": [null],
+        "guideUrl": "/guides/trading/polymarket"
+      }
+    },
+    "expected": null
+  },
+  {
+    "name": "a string credential entry is invalid",
+    "scopes": ["read", "trade"],
+    "names": [
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_KEY",
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_SECRET"
+    ],
+    "evmPrivateKey": true,
+    "row": {
+      "venue": "polymarket",
+      "submit": true,
+      "gating": {
+        "armed": true,
+        "geoRestricted": false,
+        "artifactBounds": true
+      },
+      "readiness": {
+        "buildable": true
+      },
+      "requirements": {
+        "credentials": ["apiKey"],
+        "guideUrl": "/guides/trading/polymarket"
+      }
+    },
+    "expected": null
+  },
+  {
+    "name": "a numeric credential entry is invalid",
+    "scopes": ["read", "trade"],
+    "names": [
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_KEY",
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_SECRET"
+    ],
+    "evmPrivateKey": true,
+    "row": {
+      "venue": "polymarket",
+      "submit": true,
+      "gating": {
+        "armed": true,
+        "geoRestricted": false,
+        "artifactBounds": true
+      },
+      "readiness": {
+        "buildable": true
+      },
+      "requirements": {
+        "credentials": [1e308],
+        "guideUrl": "/guides/trading/polymarket"
+      }
+    },
+    "expected": null
+  },
+  {
+    "name": "a nested array credential entry is invalid",
+    "scopes": ["read", "trade"],
+    "names": [
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_KEY",
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_SECRET"
+    ],
+    "evmPrivateKey": true,
+    "row": {
+      "venue": "polymarket",
+      "submit": true,
+      "gating": {
+        "armed": true,
+        "geoRestricted": false,
+        "artifactBounds": true
+      },
+      "readiness": {
+        "buildable": true
+      },
+      "requirements": {
+        "credentials": [[]],
+        "guideUrl": "/guides/trading/polymarket"
+      }
+    },
+    "expected": null
+  },
+  {
+    "name": "one bad entry among valid ones is invalid",
+    "scopes": ["read", "trade"],
+    "names": [
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_KEY",
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_SECRET"
+    ],
+    "evmPrivateKey": true,
+    "row": {
+      "venue": "polymarket",
+      "submit": true,
+      "gating": {
+        "armed": true,
+        "geoRestricted": false,
+        "artifactBounds": true
+      },
+      "readiness": {
+        "buildable": true
+      },
+      "requirements": {
+        "credentials": [
+          {
+            "field": "apiKey",
+            "kind": "venue_api_key"
+          },
+          null
+        ],
+        "guideUrl": "/guides/trading/polymarket"
+      }
+    },
+    "expected": null
+  },
+  {
+    "name": "a blank credential field is invalid",
+    "scopes": ["read", "trade"],
+    "names": [
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_KEY",
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_SECRET"
+    ],
+    "evmPrivateKey": true,
+    "row": {
+      "venue": "polymarket",
+      "submit": true,
+      "gating": {
+        "armed": true,
+        "geoRestricted": false,
+        "artifactBounds": true
+      },
+      "readiness": {
+        "buildable": true
+      },
+      "requirements": {
+        "credentials": [
+          {
+            "field": " ",
+            "kind": "venue_api_key"
+          }
+        ],
+        "guideUrl": "/guides/trading/polymarket"
+      }
+    },
+    "expected": null
+  },
+  {
+    "name": "a credential without a kind is invalid",
+    "scopes": ["read", "trade"],
+    "names": [
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_KEY",
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_SECRET"
+    ],
+    "evmPrivateKey": true,
+    "row": {
+      "venue": "polymarket",
+      "submit": true,
+      "gating": {
+        "armed": true,
+        "geoRestricted": false,
+        "artifactBounds": true
+      },
+      "readiness": {
+        "buildable": true
+      },
+      "requirements": {
+        "credentials": [
+          {
+            "field": "apiKey"
+          }
+        ],
+        "guideUrl": "/guides/trading/polymarket"
+      }
+    },
+    "expected": null
+  },
+  {
+    "name": "a null credential list is invalid",
+    "scopes": ["read", "trade"],
+    "names": [
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_KEY",
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_SECRET"
+    ],
+    "evmPrivateKey": true,
+    "row": {
+      "venue": "polymarket",
+      "submit": true,
+      "gating": {
+        "armed": true,
+        "geoRestricted": false,
+        "artifactBounds": true
+      },
+      "readiness": {
+        "buildable": true
+      },
+      "requirements": {
+        "credentials": null,
+        "guideUrl": "/guides/trading/polymarket"
+      }
+    },
+    "expected": null
+  },
+  {
+    "name": "a credential object instead of a list is invalid",
+    "scopes": ["read", "trade"],
+    "names": [
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_KEY",
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_SECRET"
+    ],
+    "evmPrivateKey": true,
+    "row": {
+      "venue": "polymarket",
+      "submit": true,
+      "gating": {
+        "armed": true,
+        "geoRestricted": false,
+        "artifactBounds": true
+      },
+      "readiness": {
+        "buildable": true
+      },
+      "requirements": {
+        "credentials": {},
+        "guideUrl": "/guides/trading/polymarket"
+      }
+    },
+    "expected": null
+  },
+  {
+    "name": "a string requirements value is invalid",
+    "scopes": ["read", "trade"],
+    "names": [
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_KEY",
+      "PREDICTEFY_VENUE_CRED_POLYMARKET_API_SECRET"
+    ],
+    "evmPrivateKey": true,
+    "row": {
+      "venue": "polymarket",
+      "submit": true,
+      "gating": {
+        "armed": true,
+        "geoRestricted": false,
+        "artifactBounds": true
+      },
+      "readiness": {
+        "buildable": true
+      },
+      "requirements": "none"
+    },
+    "expected": null
+  }
+]

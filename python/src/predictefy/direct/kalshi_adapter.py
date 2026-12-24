@@ -1,4 +1,4 @@
-"""Local Kalshi RSA-PSS authentication and legacy or event-book orders."""
+"""Local Kalshi RSA-PSS or Ed25519 authentication and legacy or event-book orders."""
 from __future__ import annotations
 
 import base64
@@ -9,9 +9,11 @@ from urllib.parse import quote, urlencode
 
 from ..native_signer import (
     _KALSHI_KEY_ID_RE,
+    _is_ed25519_pem,
     _kalshi_crypto,
     _kalshi_message,
-    _load_rsa_private_key,
+    _load_kalshi_private_key,
+    _sign_kalshi_message,
     _validate_kalshi_headers,
     _wipe,
 )
@@ -36,7 +38,7 @@ class KalshiDirectAdapter(CachedSigner):
     """Use order_api='events' for the event book. The legacy path is the compatibility default."""
 
     venue = "kalshi"
-    __slots__ = ("_key_id", "_key", "_crypto", "_events", "_path", "_outcomes")
+    __slots__ = ("_key_id", "_key", "_ed25519", "_crypto", "_events", "_path", "_outcomes")
 
     def __init__(
         self, *, api_key_id: str, private_key_pem: str | bytes,
@@ -64,11 +66,14 @@ class KalshiDirectAdapter(CachedSigner):
             check(type(private_key) in (str, bytes) and len(private_key) <= 16384)
             raw = private_key.encode() if isinstance(private_key, str) else private_key
             pem = bytearray(raw.replace(b"\\n", b"\n"))
+            self._ed25519 = _is_ed25519_pem(pem)
+            if self._ed25519 and signer is None:
+                signer = False  # The optional native module loads RSA keys only.
             self._load(signer, "KalshiSigner", "sign_request", pem)
             if self._native is None:
                 self._crypto = _kalshi_crypto()
                 if self._crypto is not None:
-                    self._key = _load_rsa_private_key(self._crypto, pem)
+                    self._key = _load_kalshi_private_key(self._crypto, pem)
         except Exception:
             self.close()
             raise
@@ -81,17 +86,13 @@ class KalshiDirectAdapter(CachedSigner):
         unsigned_path = path.partition("?")[0]
         if self._native is not None:
             raw = self._native.sign_request(self._key_id, timestamp, method, unsigned_path)
-            verified = _validate_kalshi_headers(raw, self._key_id, str(timestamp))
+            verified = _validate_kalshi_headers(raw, self._key_id, str(timestamp), self._ed25519)
             if verified is None:
                 raise ValueError
             headers = verified[0]
         else:
-            hashes, padding, _, _ = self._crypto
-            sig = self._key.sign(
-                _kalshi_message(str(timestamp), method, unsigned_path),
-                padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=32),
-                hashes.SHA256(),
-            )
+            message = _kalshi_message(str(timestamp), method, unsigned_path)
+            sig = _sign_kalshi_message(self._crypto, self._key, message)
             headers = {
                 "KALSHI-ACCESS-KEY": self._key_id, "KALSHI-ACCESS-TIMESTAMP": str(timestamp),
                 "KALSHI-ACCESS-SIGNATURE": base64.b64encode(sig).decode(),

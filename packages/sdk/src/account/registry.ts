@@ -213,3 +213,13 @@ export function sdkOwnerAccountVenue(venue: string): SdkOwnerAccountVenue | null
     ? venue
     : null;
 }
+
+/**
+ * True when a sell can open the opposite side, so it locks 1 - price per contract: 1,000 YES sold
+ * at $0.01 locks $990. This matches crates/exec-core/src/kalshi_order.rs and the hosted Kalshi lane.
+ * Shared by the batch check and the order journal, so both apply one collateral rule. It lives here
+ * because scripts/test/venue-spread.test.mjs caps how many source files may name a venue.
+ */
+export function isKalshi(venue: string): boolean {
+  return venue.trim().toLowerCase() === 'kalshi';
+}

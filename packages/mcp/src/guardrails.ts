@@ -503,6 +503,15 @@ export async function withTimeout<T>(
   }
 }
 
+/** Run one of several parallel reads so it stops shortly before the tool deadline: one hung
+ *  upstream then fails alone, and the tool can still answer with what the others returned. */
+export function runWithinBudget<T>(work: () => Promise<T>): Promise<T> {
+  const remaining = remainingToolTimeMs();
+  const bound = Math.max(1, remaining - Math.min(REFETCH_MARGIN_MS, remaining / 4));
+  const controller = new AbortController();
+  return withTimeout(refetchSignalStorage.run(controller.signal, work), bound, controller);
+}
+
 /** Sleep that rejects as soon as `signal` fires (or immediately if it already
  *  has) — injected as the SDK's retry sleep so a timed-out tool call can never
  *  wake up and fire a late 429 retry. */

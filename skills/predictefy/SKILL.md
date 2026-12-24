@@ -116,10 +116,10 @@ serve. Check venue coverage first.
 
 | Package           | Registry | Version           |
 | ----------------- | -------- | ----------------- |
-| `@predictefy/sdk` | npm      | `1.0.0-beta.21` |
-| `@predictefy/mcp` | npm      | `1.0.0-beta.21` |
-| `@predictefy/cli` | npm      | `1.0.0-beta.21` |
-| `predictefy`      | PyPI     | `1.0.0b21`  |
+| `@predictefy/sdk` | npm      | `1.0.0-beta.22` |
+| `@predictefy/mcp` | npm      | `1.0.0-beta.22` |
+| `@predictefy/cli` | npm      | `1.0.0-beta.22` |
+| `predictefy`      | PyPI     | `1.0.0b22`  |
 
 Because these are beta lines the versions move; pin an exact one rather than tracking `latest`.
 This block is time-sensitive — verify before relying on it:
@@ -254,7 +254,7 @@ Trader intelligence lives under `/v1/traders/…` rather than `/api/{exchange}/�
 `/v1/traders/{venue}/wallets/{address}`, and
 `/v1/traders/{venue}/markets/{marketId}/holders`.
 
-The full operation inventory (all 131 public operations, with parameters and response schemas) is at
+The full operation inventory (all 132 public operations, with parameters and response schemas) is at
 [https://docs.predictefy.com/api/](https://docs.predictefy.com/api/), generated from the OpenAPI contract. Treat that as
 authoritative over this summary.
 
@@ -342,13 +342,14 @@ submits none of them, and no balance moves through the API.
 
 ### MCP server
 
-`@predictefy/mcp` runs over stdio and registers **60 tools** by default.
+`@predictefy/mcp` runs over stdio and registers **61 tools** by default.
 These include paper trading and two account management tools (`manage_webhook` and
 `create_billing_session`). Ten execution and collateral tools are off by default.
 Set `MCP_ENABLE_TRADE=true` or `1` to enable them. Unset or `false` leaves them off.
 
 If your agent only needs market data, use `--read-only` or set `MCP_READ_ONLY=true` (or `1`).
-This registers only the 48 read-only tools (market-data reads plus `get_account` and `get_usage`).
+This registers only the 49 read-only tools (market-data reads plus `get_account`, `get_usage`, and
+`trade_doctor`, which reports what a trading setup still needs).
 It drops all trade tools, paper-trading tools, `get_webhooks`, `manage_webhook`, and
 `create_billing_session`. The server refuses to start if trade mode is also enabled.
 
@@ -359,7 +360,7 @@ For an onboarding connection, pin the package and disable the trade tools:
   "mcpServers": {
     "predictefy": {
       "command": "npx",
-      "args": ["-y", "@predictefy/mcp@1.0.0-beta.21"],
+      "args": ["-y", "@predictefy/mcp@1.0.0-beta.22"],
       "env": {
         "PREDICTEFY_API_KEY": "pk_live_your_key_here",
         "MCP_ENABLE_TRADE": "false",

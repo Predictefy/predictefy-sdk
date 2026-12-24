@@ -52,7 +52,9 @@ class Fill:
 class WalRecord:
     """Reserve carries the unsigned order. Later records reference (lease_id, id)."""
 
-    type: Literal["reserve", "intent", "ack", "reject", "fill", "cancel", "cancel_reject", "terminal"]
+    type: Literal[
+        "reserve", "intent", "ack", "reject", "fill", "cancel", "cancel_reject", "terminal", "reconciled",
+    ]
     lease_id: str
     id: str
     timestamp_ms: int
@@ -81,6 +83,8 @@ class WalState:
     lease_bindings: dict[str, tuple[str, str]] = field(default_factory=dict)
     seen_fills: dict[_Key, dict[str, tuple[Fill, int]]] = field(default_factory=dict)
     closed_notional_by_lease: dict[str, Fraction] = field(default_factory=dict)
+    # Dispatched orders with no hold left. They are never removed, so an ID always means one order.
+    closed: dict[_Key, WalRecord] = field(default_factory=dict)
 
     @property
     def pending_intents(self) -> dict[_Key, WalRecord]:
@@ -144,24 +148,45 @@ def _validate(r: WalRecord) -> None:
 
 _PREVIOUS = {
     "intent": ("reserve",), "ack": ("intent",), "reject": ("intent",),
-    "fill": ("ack", "cancel"), "cancel": ("ack",), "cancel_reject": ("cancel",),
-    "terminal": ("reserve", "ack", "cancel"),
+    "fill": ("ack", "cancel", "terminal", "reconciled"), "cancel": ("ack",), "cancel_reject": ("cancel",),
+    "terminal": ("reserve", "ack", "cancel"), "reconciled": ("terminal",),
 }
 
 
-def _notional(order: DirectOrder | Fill) -> Fraction:
-    return Fraction(str(order.price)) * Fraction(str(order.size))
+def _collateral(order: DirectOrder, venue: str | None, fill: Fill | None = None) -> Fraction:
+    """Exact USD the whole order can lock, or the part of it that one fill used.
+
+    A Kalshi sell can open the opposite side, so it locks 1 - price per contract: 1,000 YES sold at
+    $0.01 locks $990. This matches crates/exec-core/src/kalshi_order.rs and the hosted Kalshi lane.
+    The price belongs to the order's own outcome, so YES and NO follow the same rule.
+    """
+    size = Fraction(str((fill or order).size))
+    if venue == "kalshi" and order.side == "sell":
+        # Fills stay at the limit price, so they consume exactly what the order reserved.
+        price = Fraction(str(order.price))
+        # A price of 1 or more has no positive complement, so it keeps the full price.
+        return size * (1 - price if price < 1 else price)
+    return size * Fraction(str((fill or order).price))
 
 
 def _close_order(state: WalState, key: _Key) -> None:
-    del state.reservations[key]
+    held = state.reservations.pop(key)
     if state.filled.pop(key, None) is not None:
-        # Open orders hold their full limit notional. Only executions survive closure.
+        assert held.order
+        # Open orders hold their full collateral. Only executions survive closure.
         totals = state.closed_notional_by_lease
         totals[key[0]] = sum(
-            (_notional(fill) for fill, _ in state.seen_fills[key].values()),
+            (_collateral(held.order, held.venue, fill) for fill, _ in state.seen_fills[key].values()),
             totals.get(key[0], Fraction(0)),
         )
+
+
+def _id_used(state: WalState, key: _Key) -> bool:
+    """Only an order that was never dispatched gives its ID back. The check covers every lease."""
+    return key in state.reservations or any(
+        k[1] == key[1] and r.type != "reserve"
+        for orders in (state.reservations, state.closed) for k, r in orders.items()
+    )
 
 
 def _apply(state: WalState, seq: int, r: WalRecord) -> int | None:
@@ -174,11 +199,20 @@ def _apply(state: WalState, seq: int, r: WalRecord) -> int | None:
         binding = r.venue, r.account_ref
         if state.lease_bindings.get(r.lease_id, binding) != binding:
             raise WalError("Inconsistent lease identity")
-        if held or (last is not None and (r.salt <= last or r.salt >> 32 != last >> 32)):
+        reused = held is not None and held.type == "terminal"
+        if (held and not reused) or (last is not None and (r.salt <= last or r.salt >> 32 != last >> 32)):
             raise WalError("Duplicate order or invalid salt")
         state.lease_bindings[r.lease_id] = binding
         state.last_salt_by_lease[r.lease_id] = r.salt
+        # Only replay gets here with a used ID, from a journal written before reuse was refused.
+        if reused:
+            assert held and held.order
+            # A late fill can no longer be matched to the first order, so its full hold stays spent.
+            totals = state.closed_notional_by_lease
+            totals[r.lease_id] = totals.get(r.lease_id, Fraction(0)) + _collateral(held.order, held.venue)
+        state.filled.pop(key, None)
         state.seen_fills.pop(key, None)
+        state.closed.pop(key, None)
         state.reservations[key] = r
         return None
     if r.fill is not None:
@@ -187,6 +221,7 @@ def _apply(state: WalState, seq: int, r: WalRecord) -> int | None:
             if previous[0] != r.fill:
                 raise WalError("Conflicting fill for order")
             return previous[1]
+        held = held or state.closed.get(key)
     if held is None or held.type not in _PREVIOUS.get(r.type, ()):
         raise WalError("Invalid WAL transition")
     resolved = replace(
@@ -196,19 +231,33 @@ def _apply(state: WalState, seq: int, r: WalRecord) -> int | None:
     filled = state.filled.get(key, Decimal(0))
     if r.type == "fill":
         assert r.fill and held.order
+        late = held.type == "reconciled"
         with localcontext() as ctx:
             ctx.prec = 40
+            if late:  # Closing the order dropped its running total.
+                filled = sum((Decimal(str(f.size)) for f, _ in state.seen_fills.get(key, {}).values()), filled)
             filled += Decimal(str(r.fill.size))
         size = Decimal(str(held.order.size))
         if not held.venue_order_id or filled > size:
             raise WalError("Invalid fill for order")
         state.seen_fills.setdefault(key, {})[r.fill.fill_id] = (r.fill, seq)
-        state.filled[key] = filled
-        if filled == size:
-            _close_order(state, key)
-    elif r.type in ("reject", "terminal"):
+        if late:
+            # Reconciliation already freed this part of the hold, so the fill is new spend.
+            totals = state.closed_notional_by_lease
+            totals[r.lease_id] = (totals.get(r.lease_id, Fraction(0))
+                                  + _collateral(held.order, held.venue, r.fill))
+        else:
+            state.filled[key] = filled
+            if filled == size:
+                _close_order(state, key)
+                state.closed[key] = resolved
+    elif r.type == "terminal" and held.type == "reserve":  # Signing failed before dispatch.
         _close_order(state, key)
-        if held.type == "reserve":  # Signing failed before dispatch.
+        return None
+    elif r.type in ("reject", "reconciled"):
+        _close_order(state, key)
+        state.closed[key] = resolved
+        if r.type == "reconciled":  # The terminal record already reported this order as ended.
             return None
     elif r.type == "cancel_reject":
         resolved = replace(resolved, type="ack")
@@ -216,6 +265,7 @@ def _apply(state: WalState, seq: int, r: WalRecord) -> int | None:
     else:
         if r.type == "cancel" and not held.venue_order_id:
             raise WalError("Missing venue order")
+        # A terminal order keeps its full hold until its final fills are reconciled.
         state.reservations[key] = resolved
     state.unflushed_drop_copies.append(DropCopy(seq, resolved, filled))
     return None
@@ -303,7 +353,7 @@ class DirectWal:
                 s.last_seq, dict(s.last_salt_by_lease), dict(s.reservations),
                 dict(s.filled), list(s.unflushed_drop_copies), dict(s.lease_bindings),
                 {key: dict(fills) for key, fills in s.seen_fills.items()},
-                dict(s.closed_notional_by_lease),
+                dict(s.closed_notional_by_lease), dict(s.closed),
             )
 
     def recover(self) -> WalState:
@@ -332,6 +382,8 @@ class DirectWal:
         with self._lock:
             self._ready()
             _validate(record)
+            if record.type == "reserve" and _id_used(self._state, (record.lease_id, record.id)):
+                raise WalError("Duplicate order: client order ID already used")
             return self._commit(record)
 
     def mark_flushed(self, through: int) -> int:

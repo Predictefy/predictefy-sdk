@@ -47,7 +47,7 @@ Guides:
 > the beta line moves; repository users can also install the local package.
 
 ```bash
-pip install predictefy
+pip install --pre predictefy  # --pre: the SDK is a 1.0.0-beta pre-release; needs Python 3.10+
 ```
 
 ## Quickstart
@@ -296,7 +296,7 @@ Pass `api_key`, or set the `PREDICTEFY_API_KEY` environment variable. The key is
 client = Predictefy(
     api_key="pk_...",
     base_url="https://data.predictefy.com",  # the default
-    exec_base_url=None,  # opt in to client.exec; execution is a separate service
+    # exec_base_url defaults to the hosted execution service; pass None to turn client.exec off
     retry_on_429=True,  # auto-retry a GET once on 429 (honoring Retry-After) unless the envelope says retryable: false
 )
 ```
@@ -359,8 +359,12 @@ never retries against it. POSTs (batch books, execution price, checkout) are nev
 ## Execution — pre-signed artifacts only
 
 Execution lives on a **separate service**, and the reads API deliberately does not proxy it.
-Opt in with `exec_base_url`; without it, `client.exec` raises `EXEC_BASE_URL_REQUIRED`. Every
-execution route needs an API key with the `trade` scope.
+On the hosted API, `client.exec` is ready by default. If you set a custom `base_url`, pass
+`exec_base_url` too: there is no default, so your API key never reaches an origin you did not
+choose. Pass `exec_base_url=None` to turn `client.exec` off; it then raises
+`EXEC_BASE_URL_REQUIRED`. `exec.list_venues()` works with a key that has the `read` or `trade`
+scope. Every other execution route needs the `trade` scope.
+`client.auth.scopes()` returns the permissions on your key as `{"scopes": [...]}`.
 
 > **The hosted execution client never signs orders.** It never accepts, transports, or derives a
 > private key, mnemonic, or seed. `build_*` returns the venue-shaped **unsigned** artifact.
@@ -369,9 +373,9 @@ execution route needs an API key with the `trade` scope.
 > that single request exactly as the route contract defines, and are never persisted.
 
 ```python
-from predictefy import Predictefy, PREDICTEFY_EXEC_BASE_URL
+from predictefy import Predictefy
 
-client = Predictefy(api_key="pk_...", exec_base_url=PREDICTEFY_EXEC_BASE_URL)
+client = Predictefy(api_key="pk_...")
 
 client.exec.list_venues()                      # venues available for execution
 
@@ -396,6 +400,7 @@ client.exec.submit_order("polymarket", {
 | `exec.list_venues()`                                                     | `GET /v1/exec/venues`                       |
 | `exec.build_order(venue, params)`                                        | `POST /v1/exec/{venue}/orders/build`        |
 | `exec.precheck_order(venue, params)`                                     | same route with `dryRun` (persists nothing) |
+| `bet.prepare(venue, params)`                                             | short name for `exec.precheck_order`        |
 | `exec.submit_order(venue, params)`                                       | `POST /v1/exec/{venue}/orders/submit`       |
 | `exec.fetch_order(venue, execution_id)`                                  | `GET /v1/exec/{venue}/orders/{executionId}` |
 | `exec.build_cancel(venue, execution_id, params=None)`                    | `POST .../orders/{executionId}/cancel`      |
@@ -419,7 +424,8 @@ venue without a caller-signed path raises `NotSupportedError`.
 
 `precheck_order` returns `{"ok": True, "result": preview}` when the builder accepts the market,
 or `{"ok": False, "refusal": error}` for a typed server refusal; a transport failure still
-raises, because no decision arrived. A cancel or modify build returns **its own** new
+raises, because no decision arrived. `bet.prepare` behaves the same way. Neither submits an order,
+and a passing preview does not guarantee that the venue will accept it. A cancel or modify build returns **its own** new
 `executionId` — sign and submit that one, not the target order's. `acked` means the venue
 accepted and relayed the artifact, not that it is resting or filled: confirm with `fetch_order`
 or `refresh_order_status`. `fetch_positions` discloses a fills-derived fallback as
@@ -435,7 +441,7 @@ with no hosted execution hop. Pass an adapter as `adapter` to `DirectSession` (f
 | Adapter                     | Venue           | Import path                    | Native signer (`predictefy_exec_core`)      | Fallback (`native_signer=False` or unavailable)                       | Key credentials                                                                                                                      |
 | --------------------------- | --------------- | ------------------------------ | ------------------------------------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | `PolymarketDirectAdapter`   | `polymarket`    | `predictefy.direct`            | `PolymarketSigner` (Polygon `chain_id=137`) | Deterministic Python secp256k1 signing                                | `address`, `private_key_hex`, `api_key`, `api_secret`, `api_passphrase` (optional `funder`, `signature_type` 1 or 2)                 |
-| `KalshiDirectAdapter`       | `kalshi`        | `predictefy.direct`            | `KalshiSigner`                              | Optional `cryptography` (RSA-PSS)                                     | `api_key_id`, `private_key_pem` (optional `order_api="events"`, default `"legacy"`)                                                  |
+| `KalshiDirectAdapter`       | `kalshi`        | `predictefy.direct`            | `KalshiSigner` (RSA keys only)              | Optional `cryptography` (RSA-PSS); required for Ed25519 signing       | `api_key_id`, `private_key_pem` (optional `order_api="events"`, default `"legacy"`)                                                  |
 | `PolymarketUsDirectAdapter` | `polymarket_us` | `predictefy.direct`            | `PolymarketUsSigner`                        | Optional `cryptography` (Ed25519)                                     | `api_key_id`, `api_secret_key`                                                                                                       |
 | `GeminiDirectAdapter`       | `gemini`        | `predictefy.direct`            | `GeminiSigner`                              | Python stdlib HMAC-SHA384                                             | `api_key`, `api_secret` (optional `account`, `time_in_force`, `maker_or_cancel`)                                                     |
 | `SxbetDirectAdapter`        | `sxbet`         | `predictefy.direct`            | `SxbetSigner`                               | Deterministic Python secp256k1 (EIP-712)                              | `private_key_hex`, `api_key` (optional `address`, `chain_id`, `verifying_contract`, `base_token`, `time_in_force`, `expiry_seconds`) |
@@ -458,6 +464,9 @@ to force the local fallback, or pass a prebuilt signer instance.
   treating a cancel as final.
 - `KalshiDirectAdapter` and `PolymarketUsDirectAdapter` raise `RuntimeError` if neither
   `predictefy_exec_core` nor the optional `cryptography` package is available.
+- For Kalshi Ed25519 keys, install `cryptography`. The native signer loads RSA keys only, so
+  `KalshiDirectAdapter` signs Ed25519 requests with `cryptography` even when the native signer is
+  installed.
 - Pure-Python secp256k1 fallbacks use variable-time integer arithmetic. Prefer the native Rust
   signer for sensitive workloads.
 
@@ -556,7 +565,8 @@ Predictefy already streams: the same order parameters as live execution, no venu
 real funds involved. Live on every plan since 2026-09-11, and the only per-plan difference is how many
 paper orders may rest at once (Free 10, Advanced 50, Pro 200, Enterprise uncapped). A
 full allowance returns `409 PAPER_WORKING_ORDER_CAP` naming the cap and your plan. Every route
-needs an API key with the `trade` scope, which new keys do not carry by default.
+needs a personal API key with the `read` or `trade` scope, and organization keys are refused.
+New keys carry `read` by default, so they can paper trade.
 
 ```python
 from predictefy import Predictefy
@@ -582,7 +592,9 @@ portfolio = client.paper_portfolio()
 retry into a second order, so reuse the same one and the stored order comes back instead. An
 outcome with no live captured book is refused with `409 PAPER_NO_LIVE_BOOK` rather than rested
 against stale prices. The rest of the family is `paper_account`, `reset_paper_account`,
-`get_paper_order`, `cancel_paper_order`, `list_paper_fills`, and `paper_positions`. See
+`get_paper_order`, `cancel_paper_order`, `list_paper_fills`, and `paper_positions`. The same calls
+have short names under `client.paper`: `account`, `reset`, `place`, `orders`, `order`, `cancel`,
+`fills`, `positions`, and `portfolio`. See
 [Paper trading](https://docs.predictefy.com/guides/paper-trading/) for the fill model, what it
 deliberately does not simulate, and the full error table.
 

@@ -2,9 +2,12 @@
 export {
   Predictefy,
   ExchangeClient,
+  AuthClient,
+  BetClient,
   BillingClient,
   ExecClient,
   FeedsClient,
+  PaperClient,
   WebhooksClient,
   DEFAULT_BASE_URL,
   DEFAULT_STREAM_URL,

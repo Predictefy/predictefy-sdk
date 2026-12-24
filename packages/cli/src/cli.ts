@@ -230,7 +230,8 @@ export async function runCli(argv: string[], dependencies: CliDependencies = {})
     makeClient({
       apiKey: (await key()) ?? '',
       // Validated before the SDK exists: this origin receives the API key and signed orders.
-      execBaseUrl: execBaseUrl(env),
+      // null, not undefined: without PREDICTEFY_EXEC_BASE_URL the SDK must not pick a default.
+      execBaseUrl: execBaseUrl(env) ?? null,
       fetch: capture.fetch,
       userAgent,
       ...(dependencies.webSocket ? { webSocket: dependencies.webSocket } : {}),
@@ -294,6 +295,9 @@ export async function runCli(argv: string[], dependencies: CliDependencies = {})
     noJson,
     stdout,
     stderr,
+    setExitCode: (code) => {
+      actionExitCode = code;
+    },
     env,
     home,
     ...(dependencies.signal ? { signal: dependencies.signal } : {}),

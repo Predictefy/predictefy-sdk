@@ -29,7 +29,7 @@ export interface PolymarketVenueCredentials {
 export interface KalshiVenueCredentials {
   /** Kalshi API key id supplied by the SDK user. Never sent to Predictefy. */
   apiKeyId: string;
-  /** Kalshi RSA private key PEM supplied by the SDK user. Never leaves this process. */
+  /** Kalshi Ed25519 or RSA private key PEM supplied by the SDK user. Never leaves this process. */
   privateKeyPem: string;
 }
 

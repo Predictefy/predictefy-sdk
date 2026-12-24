@@ -1,13 +1,13 @@
 import type { ActiveLease, DirectEngine } from '../direct/direct-engine.js';
 import type { KillSwitchState } from '../direct/kill-switch.js';
 import { addScaled, compareScaled } from '../direct/scaled-decimal.js';
-import { validateOrderBatch } from '../direct/batch-order-bounds.js';
+import { openingCollateral, validateOrderBatch } from '../direct/batch-order-bounds.js';
 import { verifiedSpec, type MarketSpecProvider, type MarketExecutionSpec } from './market-spec.js';
 import type { WarmVenuePool, VenueRequest, VenueResponse } from './warm-pool.js';
 import type { DirectWal, DropCopy, Fill, Reservation } from './direct-wal.js';
-import { notional, validFill, validId } from './wal-state.js';
+import { validFill, validId } from './wal-state.js';
 
-export type DirectOrder = Omit<Reservation, 'type' | 'leaseId' | 'salt'>;
+export type DirectOrder = Omit<Reservation, 'type' | 'leaseId' | 'salt' | 'venue'>;
 export interface OrderResult {
   accepted: boolean;
   venueOrderId?: string;
@@ -135,9 +135,13 @@ export class DirectSession {
     const { leaseId, venue, exposureSlice } = this.lease;
     if (this.closed) throw Error('Session closed');
     const orders = structuredClone(input);
-    const check = validateOrderBatch(orders, { maxGrossNotional: exposureSlice });
+    const check = validateOrderBatch(orders, { maxGrossNotional: exposureSlice, venue });
     if (!check.ok)
-      throw Error(check.code === 'duplicate_id' ? 'Invalid or duplicate order' : check.code);
+      throw Error(
+        check.code === 'duplicate_id' || check.code === 'bad_side'
+          ? 'Invalid or duplicate order'
+          : check.code,
+      );
     let gross = wal.leaseState(leaseId).reserved;
     const seen = new Set<string>();
     const plans = orders.map((raw) => {
@@ -147,15 +151,15 @@ export class DirectSession {
         seen.has(id) ||
         !validId(marketId) ||
         !validId(outcomeId) ||
-        (side !== 'buy' && side !== 'sell') ||
-        wal.hasReservation(leaseId, id)
+        (side !== 'buy' && side !== 'sell')
       )
         throw Error('Invalid or duplicate order');
+      if (wal.isIdUsed(leaseId, id)) throw Error('Client order ID already used');
       seen.add(id);
       this.guard(marketId);
       const order = Object.freeze({ id, marketId, outcomeId, side, size, price });
       const spec = verifiedSpec(marketSpecs, venue, order, this.now());
-      gross = addScaled(gross, notional(order));
+      gross = addScaled(gross, openingCollateral(order, venue));
       return { order, spec, issued: spec.issuedAtMs, expires: spec.expiresAtMs };
     });
     // DirectEngine reserves the entire slice. Subdivide it synchronously, including replayed holds.
@@ -165,7 +169,7 @@ export class DirectSession {
     try {
       const salts = plans.map(({ order }) => {
         const salt = engine.allocateSalt();
-        wal.append({ ...order, type: 'reserve', leaseId, salt });
+        wal.append({ ...order, type: 'reserve', leaseId, venue, salt });
         reserved.push(order.id);
         return salt;
       });
@@ -214,13 +218,17 @@ export class DirectSession {
     return result;
   }
 
-  /** Accept later fills from a venue feed even while placement is halted. */
+  /** Accept later fills from a venue feed, even while placement is halted or after a cancel. */
   recordFill(id: string, fill: Fill) {
     const { fillId, price, size } = fill;
     this.opts.wal.append({ type: 'fill', leaseId: this.lease.leaseId, id, fillId, price, size });
     this.schedule();
   }
 
+  /**
+   * A confirmed cancel keeps the order's full hold, because the venue can still report earlier
+   * fills. Call reconcileOrder with the final filled size to free the unfilled part.
+   */
   async cancelOrder(venueOrderId: string): Promise<boolean> {
     const { engine, adapter, pool } = this.opts;
     const { venue, accountId } = this.lease;
@@ -237,6 +245,15 @@ export class DirectSession {
     } catch {
       throw Error('Cancellation failed');
     }
+  }
+
+  /**
+   * Frees the unfilled part of an ended order's hold. Call it only after the venue reports the
+   * order as canceled, expired or filled, with the total filled size from that report. It throws
+   * and keeps the hold until recordFill has journaled exactly that size.
+   */
+  reconcileOrder(id: string, finalFilledSize: number) {
+    this.opts.wal.reconcile(this.lease.leaseId, id, finalFilledSize);
   }
 
   close() {

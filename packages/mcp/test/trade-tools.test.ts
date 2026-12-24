@@ -736,6 +736,14 @@ describe('exec lifecycle reads', () => {
     expect((json as { data: Array<{ venue: string }> }).data[0]!.venue).toBe('polymarket');
   });
 
+  it('exec_venues description does not claim the trade scope is required', async () => {
+    const { client } = fakeExec();
+    rig = await connect([], { enableTrade: true, execClient: client });
+    const tool = (await rig.client.listTools()).tools.find((t) => t.name === 'exec_venues');
+    expect(tool?.description).toContain('works with a `read` or `trade` API key');
+    expect(tool?.description).not.toMatch(/requires an API key with the `trade` scope/i);
+  });
+
   it('exec_orders kind=order fetches one execution by id', async () => {
     const { client, calls } = fakeExec();
     rig = await connect([], { enableTrade: true, execClient: client });

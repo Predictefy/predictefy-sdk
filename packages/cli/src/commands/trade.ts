@@ -32,6 +32,7 @@ import {
 } from '../args.js';
 import { formatTable } from '../output.js';
 import { defined, requiredVenue, type CommandContext } from './context.js';
+import { registerTradeDoctor } from './trade-doctor.js';
 
 /** The signer the CLI builds from the local EVM key. ONE key, BOTH local signing paths:
  *  callable as an ExecSigner for Hyperliquid L1 artifacts, and a ClobTypedDataSigner for
@@ -284,6 +285,11 @@ export function registerTrade(context: CommandContext, deps: TradeDependencies):
     );
   });
 
+  registerTradeDoctor(
+    context,
+    trade,
+    (venue) => venue === HYPERLIQUID || Boolean(CLOB_SIGNING_ENVELOPES[venue]),
+  );
   registerExec(context, deps);
 }
 

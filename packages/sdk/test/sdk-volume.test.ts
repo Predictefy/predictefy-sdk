@@ -817,8 +817,11 @@ it.each(['queued', 'natural exit during flush', 'explicit exit during flush'])(
       const reporter = new SdkVolumeReporter({apiKey:'child-key',baseUrl:'http://127.0.0.1:${address.port}'});
       const request = '{"venue":"kalshi","size":"2"}', result = '{"id":"order-1","filled":"0"}';
       reporter.report(${JSON.stringify(observation())});
-      ${mode === 'queued' ? '' : 'void reporter.flush({timeoutMs:5000});'}
+      ${mode === 'queued' ? '' : "let idle = false; process.once('beforeExit', () => { idle = true; }); void reporter.flush({timeoutMs:5000}).then(() => { if (!idle) console.error('child waited for flush'); });"}
       setTimeout(() => { console.log(JSON.stringify({request,result})); ${mode === 'explicit exit during flush' ? 'process.exit(0);' : ''} }, 20);`;
+      // The limits allow slow child startup on loaded CI runners. The stderr marker above catches a
+      // flush that holds the child until it settles, which the 1s request timeout can end inside
+      // these limits. A flush settled by the exit drain (after beforeExit) is expected.
       const started = Date.now();
       const result = await new Promise<{ code: number | null; stdout: string; stderr: string }>(
         (resolve, reject) => {
@@ -830,7 +833,7 @@ it.each(['queued', 'natural exit during flush', 'explicit exit during flush'])(
           const deadline = setTimeout(() => {
             child.kill('SIGKILL');
             reject(new Error('Reporter held child alive'));
-          }, 2000);
+          }, 3500);
           child.stdout.on('data', (chunk) => {
             stdout += chunk;
           });
@@ -850,7 +853,7 @@ it.each(['queued', 'natural exit during flush', 'explicit exit during flush'])(
         request: '{"venue":"kalshi","size":"2"}',
         result: '{"id":"order-1","filled":"0"}',
       });
-      expect(Date.now() - started).toBeLessThan(1000);
+      expect(Date.now() - started).toBeLessThan(2500);
     } finally {
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));

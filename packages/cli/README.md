@@ -12,9 +12,9 @@ Install the Predictefy Agent Skill for AI coding agents (Claude Code, Codex, Cur
 npx skills add docs.predictefy.com
 ```
 
-Predictefy provides an MCP server exposing **60 default tools**: **51 read, intelligence, and platform
+Predictefy provides an MCP server exposing **61 default tools**: **52 read, intelligence, and platform
 tools** across **16 served prediction-market venues** (tracking indicative price discrepancies), plus
-**9 paper tools**. Opting into **10 guardrailed execution tools** gives **70 tools** in total.
+**9 paper tools**. Opting into **10 guardrailed execution tools** gives **71 tools** in total.
 Connect chat clients with `npx -y @predictefy/mcp` using a free
 API key from [portal.predictefy.com/keys](https://portal.predictefy.com/keys). Alternatively, paste
 `https://docs.predictefy.com/llms.txt` into your LLM for instant context.
@@ -101,10 +101,10 @@ An API error envelope is written to stdout unchanged and exits 1:
 { "success": false, "error": { "code": "NOT_SUPPORTED", "message": "...", "retryable": false } }
 ```
 
-`status` is the API's documented raw-JSON exception. `webhooks listen --json` is the streaming exception and writes one delivery object per line (NDJSON). Composite, local, and streaming commands (`venues`, `doctor`, `config`, `skill`, and `watch`) reject `--json` because there is no single API envelope to pass through honestly. `watch` has its own machine mode, `--raw`.
+`status` is the API's documented raw-JSON exception. `webhooks listen --json` is the streaming exception and writes one delivery object per line (NDJSON). Composite, local, and streaming commands (`venues`, `doctor`, `config`, `skill`, and `watch`) reject `--json` because they have no single API response to print. `trade doctor --json` prints one combined JSON report with three fields: `scopes`, `venues`, and `issues`. `watch` has its own machine mode, `--raw`.
 
 - Exit 0: success.
-- Exit 1: API, transport, config, or doctor-check failure.
+- Exit 1: API, transport, config, or doctor-check failure, including any `trade doctor` issue.
 - Exit 2: command usage error.
 
 Errors use stderr, except an API envelope requested with `--json`, which uses stdout.
@@ -114,7 +114,7 @@ Errors use stderr, except an API envelope requested with `--json`, which uses st
 All venue-aware commands accept `--venue <slug>`. The default is `router`. There are no per-venue command namespaces.
 
 The venue-scoped verbs require an explicit `--venue` and exit 2 without one: every `accounts` and
-`trade` verb, `funding requirements` and `funding steps`, every `exec` verb except `exec venues`,
+`trade` verb except `trade doctor`, `funding requirements` and `funding steps`, every `exec` verb except `exec venues`,
 and the market-scoped `watch` verbs. The `router` default is a catalog aggregate, not an account
 and not an execution route, so there is nothing honest for it to address.
 
@@ -730,7 +730,7 @@ set of verbs:
 3. `PREDICTEFY_EVM_PRIVATE_KEY`, for `trade buy`, `trade sell`, `trade submit`, `trade cancel`, and `trade modify`,
    **including an unsigned preview**. A preview is built for your account, so the CLI reads the key
    to derive its address and puts that address in the build body; nothing is signed and nothing is
-   sent. `exec *` and `trade status` never read the key.
+   sent. `exec *` and `trade status` never read the key, and `trade doctor` only checks whether it is set.
 
 ```toml
 [trading]
@@ -767,6 +767,27 @@ source. It also requires the real `Exchange` domain and refuses actions outside 
 
 A venue with no pinned envelope and no native path fails with a message naming what is supported,
 and nothing is signed or sent.
+
+Run `predictefy trade doctor` to see what your setup still needs before trading. It is read-only and
+needs neither the trading opt-in nor a signing key:
+
+```bash
+predictefy trade doctor
+predictefy trade doctor --json
+```
+
+It reports your API key scopes and one row for each venue the execution service has enabled: `armed`,
+`buildable`, `credentials`, `wallet_signer`, `approvals`, `funding`, and a `nextStep` code with a link.
+`present` means the environment variable is set, not that the credential works. `approvals` and
+`funding` are always `unknown`, because the command does not check them. It never prints a secret value
+or your wallet address.
+
+If something cannot be read, the command still prints the rest, adds a code under `issues`, and exits 1.
+It also exits 1 when a venue refuses submission: the issue is `VENUE_SUBMIT_DISABLED` or
+`VENUE_ARTIFACT_BOUNDS_DISABLED` and names the venue. You cannot fix either one from your setup.
+Without `PREDICTEFY_EXEC_BASE_URL` it prints your scopes and the issue `EXEC_BASE_URL_REQUIRED`.
+`--json` prints one combined JSON report with three fields:
+`{ "scopes": [], "venues": [], "issues": [] }`. `scopes` is `"unknown"` when it cannot be read.
 
 **Always preview first.** The default builds and prints the unsigned artifact plus its notional and
 fee bounds. It signs nothing and submits nothing:

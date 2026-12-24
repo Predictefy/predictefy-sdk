@@ -5,6 +5,25 @@ Changes and Deprecations first, with a sunset date when one is set, or says None
 
 ## Unreleased
 
+## 1.0.0-beta.22 (2026-12-24)
+
+Requires `@predictefy/sdk` 1.0.0-beta.22.
+
+### Breaking Changes
+
+None.
+
+### Deprecations
+
+None.
+
+### Added
+
+- `predictefy trade doctor` checks your trading setup in one read-only command: API key scopes,
+  enabled execution venues, which credentials are set, and the next step for each venue. It needs no
+  trading opt-in or signing key, and supports `--json`. It exits 1 if it reports any issue. Set
+  `PREDICTEFY_EXEC_BASE_URL` to include the venue checks.
+
 ## 1.0.0-beta.21 (2026-12-23)
 
 Requires `@predictefy/sdk` 1.0.0-beta.21.

@@ -54,7 +54,11 @@ import {
   incentivesFilter,
   REWARDS_MARKET_DESCRIPTION,
 } from './data-tools.js';
-import { registerPlatformTools } from './platform-tools.js';
+import {
+  registerPlatformTools,
+  tradingEnvPresence,
+  type TradingEnvPresence,
+} from './platform-tools.js';
 import { registerPaperTools } from './paper-tools.js';
 import { assertModesCompatible, parseCliArgs, parseReadOnlyEnv } from './read-only-mode.js';
 import {
@@ -110,8 +114,8 @@ export interface PredictefyMcpOptions {
   /** 2026-09-14 launch hardening: trade tools default off. Explicit true enables them;
    *  otherwise MCP_ENABLE_TRADE=true/1 can opt in when this option is omitted. */
   enableTrade?: boolean;
-  /** 2026-12-15 (P1-2): opt-in read-only mode. True registers only the 48 read tools (market
-   *  data plus the get_account and get_usage reads): no trade, paper_*, webhook or billing tools. When omitted, MCP_READ_ONLY=true/1 can opt in.
+  /** 2026-12-15 (P1-2): opt-in read-only mode. True registers only the 49 read tools (market
+   *  data plus the get_account, get_usage and trade_doctor reads): no trade, paper_*, webhook or billing tools. When omitted, MCP_READ_ONLY=true/1 can opt in.
    *  Read-only mode with trade mode enabled refuses to start (read-only-mode.ts). */
   readOnly?: boolean;
   /** 2026-12-15 (P2 #129 hosted remote): optional registration filter. A tool whose name it
@@ -133,6 +137,9 @@ export interface PredictefyMcpOptions {
   evmPrivateKey?: string;
   /** PREDICTEFY_VENUE_CRED_<VENUE>_<FIELD> entries merged into locally signed submits. */
   venueCredentialEnv?: Record<string, string>;
+  /** Which trading variables are set, for trade_doctor: names and a boolean, never values.
+   *  Ignored when evmPrivateKey or venueCredentialEnv is supplied: those are reported instead. */
+  tradingEnv?: TradingEnvPresence;
 }
 
 /** Build options from the documented env vars (the `predictefy-mcp` bin path).
@@ -168,6 +175,7 @@ export function optionsFromEnv(env: NodeJS.ProcessEnv = process.env): Predictefy
     options.evmPrivateKey = evmPrivateKey;
     options.venueCredentialEnv = venueCredentialEnv(env);
   }
+  options.tradingEnv = tradingEnvPresence(env);
   return options;
 }
 
@@ -315,6 +323,8 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
   const api = new Predictefy({
     apiKey,
     baseUrl: options.baseUrl ?? process.env.PREDICTEFY_API_URL,
+    // The trade tools use their own validated execution client, so this one never gets an origin.
+    execBaseUrl: null,
     fetch: signalFetch,
     sleep: (ms) => abortableSleep(ms, requestSignal()),
     userAgent: USER_AGENT,
@@ -1622,12 +1632,59 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
   // Board #81: the Phase 3 feeds (neg-risk, logical, opposing-bids) and the futures-hedge calculator.
   registerPmScannerPhase3Tools(server, { run, api });
   registerDataTools(server, { run, api, apiMaxOffset });
-  // 2026-12-15 (P1-2): read-only mode keeps get_usage but drops the webhook and billing tools.
-  registerPlatformTools(server, { run, api, accountManagement: !readOnly });
+  // trade_doctor's execution client. It is built on first use, so a bad MCP_EXEC_BASE_URL cannot
+  // stop a server that has trading off, and it never falls back to the hosted execution service
+  // when the reads origin is custom, because that would send the API key to another deployment.
+  let doctorExec = options.execClient;
+  const getExec = (): ExecClient => {
+    if (doctorExec) return doctorExec;
+    const configured = options.execBaseUrl ?? process.env.MCP_EXEC_BASE_URL;
+    const hosted = readsBaseUrl === DEFAULT_BASE_URL ? DEFAULT_EXEC_BASE_URL : undefined;
+    const origin = (configured ?? hosted)?.trim();
+    if (!origin) {
+      throw Object.assign(new Error('MCP_EXEC_BASE_URL is required'), {
+        code: 'EXEC_BASE_URL_REQUIRED',
+      });
+    }
+    try {
+      doctorExec = createHttpExecClient({
+        baseUrl: origin,
+        apiKey,
+        allowedHosts: options.execAllowedHosts && new Set(options.execAllowedHosts),
+        fetch: signalFetch,
+        userAgent: USER_AGENT,
+      });
+    } catch {
+      throw Object.assign(new Error('MCP_EXEC_BASE_URL is invalid'), {
+        code: 'EXEC_BASE_URL_INVALID',
+      });
+    }
+    return doctorExec;
+  };
+  // Local signing reads only these two options, so when a caller supplies either one, trade_doctor
+  // reports on them instead of the environment. Only names and a boolean are kept, never values.
+  const suppliedSigning =
+    options.evmPrivateKey !== undefined || options.venueCredentialEnv !== undefined;
+  const tradingEnv = suppliedSigning
+    ? tradingEnvPresence({
+        ...options.venueCredentialEnv,
+        PREDICTEFY_EVM_PRIVATE_KEY: options.evmPrivateKey,
+      })
+    : (options.tradingEnv ?? tradingEnvPresence(process.env));
+  // 2026-12-15 (P1-2): read-only mode keeps get_usage and trade_doctor but drops the webhook and
+  // billing tools.
+  registerPlatformTools(server, {
+    run,
+    api,
+    accountManagement: !readOnly,
+    getExec,
+    tradingEnv,
+  });
   // Paper trading joins them rather than the trade gate: a simulated order reaches no venue and
-  // moves no money, so MCP_ENABLE_TRADE would gate nothing. Availability is the API's call — the
-  // `trade` scope on the key plus the plan's open-order cap — and a refusal surfaces as a tool
-  // error naming the scope or the plan (paper-tools.ts). Read-only mode drops all nine.
+  // moves no money, so MCP_ENABLE_TRADE would gate nothing. Availability is the API's call: a
+  // personal key with the `read` or `trade` scope, plus the plan's open-order cap. A refusal
+  // surfaces as a tool error naming the scope or the plan (paper-tools.ts). Read-only mode drops
+  // all nine.
   if (!readOnly) registerPaperTools(server, { run, api });
 
   // Execution still requires a trade-scoped key and uses the isolated HTTP service.

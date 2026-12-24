@@ -54,6 +54,9 @@ _KALSHI_MIN_RSA_BITS = 2048
 _KALSHI_MAX_RSA_BITS = 4096
 _KALSHI_MIN_SIG_BYTES = _KALSHI_MIN_RSA_BITS // 8  # 256 (RSA-2048)
 _KALSHI_MAX_SIG_BYTES = _KALSHI_MAX_RSA_BITS // 8  # 512 (RSA-4096)
+_KALSHI_ED25519_SIG_BYTES = 64
+_PKCS8_PEM_RE = re.compile(rb"-{5}BEGIN PRIVATE KEY-{5}([A-Za-z0-9+/=\s]+)-{5}END PRIVATE KEY-{5}")
+_ED25519_OID = bytes.fromhex("2b6570")  # DER contents of the object identifier 1.3.101.112
 _KALSHI_KEY_ID_RE = re.compile(r"\A[\x21-\x7e]{1,256}\Z")
 _KALSHI_METHOD_RE = re.compile(r"\A[A-Z]+\Z")
 _KALSHI_PATH_RE = re.compile(r"\A/[\x21-\x7e]*\Z")
@@ -487,7 +490,9 @@ def sign_polymarket_order(
         _wipe(key)
 
 
-# Kalshi RSA-PSS SHA-256 request signing (mirrors crates/exec-core-py sign_kalshi_request).
+# Kalshi request signing. RSA keys use RSA-PSS SHA-256 (mirrors crates/exec-core-py
+# sign_kalshi_request); Ed25519 keys sign the message itself and always use Python, because the
+# native module loads RSA keys only.
 def _validate_kalshi_params(key_id: object, timestamp_ms: object, method: object, path: object) -> str:
     if (
         type(key_id) is not str
@@ -574,7 +579,7 @@ def _decode_standard_b64(value: object) -> bytes | None:
 
 
 def _validate_kalshi_headers(
-    raw: object, expected_key_id: str, expected_timestamp: str
+    raw: object, expected_key_id: str, expected_timestamp: str, ed25519: bool = False
 ) -> tuple[dict[str, str], bytes] | None:
     if not isinstance(raw, Mapping) or set(raw.keys()) != set(_KALSHI_HEADER_NAMES):
         return None
@@ -586,7 +591,12 @@ def _validate_kalshi_headers(
     if access_key != expected_key_id or timestamp != expected_timestamp:
         return None
     sig_bytes = _decode_standard_b64(signature)
-    if sig_bytes is None or not (_KALSHI_MIN_SIG_BYTES <= len(sig_bytes) <= _KALSHI_MAX_SIG_BYTES):
+    if sig_bytes is None:
+        return None
+    if ed25519:
+        if len(sig_bytes) != _KALSHI_ED25519_SIG_BYTES:
+            return None
+    elif not (_KALSHI_MIN_SIG_BYTES <= len(sig_bytes) <= _KALSHI_MAX_SIG_BYTES):
         return None
     return (
         {
@@ -609,17 +619,60 @@ def _kalshi_crypto() -> Any:
         padding = importlib.import_module("cryptography.hazmat.primitives.asymmetric.padding")
         rsa = importlib.import_module("cryptography.hazmat.primitives.asymmetric.rsa")
         ser = importlib.import_module("cryptography.hazmat.primitives.serialization")
+        ed = importlib.import_module("cryptography.hazmat.primitives.asymmetric.ed25519")
     except ImportError:
         return None
-    return hashes, padding, rsa, ser
+    return hashes, padding, rsa, ser, ed
 
 
-def _load_rsa_private_key(crypto: Any, pem_buf: bytearray) -> Any:
-    _hashes, _padding, rsa, ser = crypto
+def _normalized_kalshi_pem(pem_buf: bytearray) -> bytes:
     raw = bytes(pem_buf)
     if b"\\n" in raw and b"\n" not in raw:
         raw = raw.replace(b"\\n", b"\n")
-    key = ser.load_pem_private_key(raw, password=None)
+    return raw
+
+
+def _der_contents(der: bytes, start: int, end: int, tag: int) -> tuple[int, int]:
+    """Bounds of the contents of the DER element at ``start``, which must fit before ``end``."""
+    if end - start < 2 or der[start] != tag:
+        raise ValueError("unexpected DER element")
+    size, body = der[start + 1], start + 2
+    if size >= 0x80:  # Long form: the low bits count the length bytes that follow.
+        count = size & 0x7F
+        if not 1 <= count <= 4 or end - body < count:
+            raise ValueError("unsupported DER length")
+        size = int.from_bytes(der[body : body + count], "big")
+        if size < 0x80 or size >> (8 * (count - 1)) == 0:
+            raise ValueError("non-canonical DER length")
+        body += count
+    if size > end - body:
+        raise ValueError("truncated DER element")
+    return body, body + size
+
+
+def _is_ed25519_pem(pem_buf: bytearray) -> bool:
+    """Read the PKCS#8 algorithm id. Works without cryptography, so routing never depends on it."""
+    match = _PKCS8_PEM_RE.search(_normalized_kalshi_pem(pem_buf))
+    if match is None:
+        return False
+    try:
+        der = base64.b64decode(b"".join(match[1].split()), validate=True)
+        # PKCS#8 is SEQUENCE { INTEGER version, SEQUENCE { OID algorithm, ... }, key, ... }.
+        start, end = _der_contents(der, 0, len(der), 0x30)
+        _, version_end = _der_contents(der, start, end, 0x02)
+        start, end = _der_contents(der, version_end, end, 0x30)
+        start, end = _der_contents(der, start, end, 0x06)
+    except ValueError:
+        return False
+    return der[start:end] == _ED25519_OID
+
+
+def _load_kalshi_private_key(crypto: Any, pem_buf: bytearray) -> Any:
+    """Load an Ed25519 key or a 2048 to 4096 bit RSA key. Every other key type is refused."""
+    _hashes, _padding, rsa, ser, ed = crypto
+    key = ser.load_pem_private_key(_normalized_kalshi_pem(pem_buf), password=None)
+    if isinstance(key, ed.Ed25519PrivateKey):
+        return key
     if (
         not isinstance(key, rsa.RSAPrivateKey)
         or not (_KALSHI_MIN_RSA_BITS <= key.key_size <= _KALSHI_MAX_RSA_BITS)
@@ -628,17 +681,20 @@ def _load_rsa_private_key(crypto: Any, pem_buf: bytearray) -> Any:
     return key
 
 
+def _sign_kalshi_message(crypto: Any, private_key: Any, message: bytes) -> bytes:
+    hashes, padding, _rsa, _ser, ed = crypto
+    if isinstance(private_key, ed.Ed25519PrivateKey):
+        return bytes(private_key.sign(message))
+    pss = padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=hashes.SHA256.digest_size)
+    return bytes(private_key.sign(message, pss, hashes.SHA256()))
+
+
 def _cryptography_kalshi_sign(
     crypto: Any, pem_buf: bytearray, key_id: str, timestamp_ms: int, method: str, path: str
 ) -> dict[str, str]:
-    hashes, padding, _rsa, _ser = crypto
-    private_key = _load_rsa_private_key(crypto, pem_buf)
+    private_key = _load_kalshi_private_key(crypto, pem_buf)
     timestamp_str = str(timestamp_ms)
-    sig = private_key.sign(
-        _kalshi_message(timestamp_str, method, path),
-        padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=hashes.SHA256.digest_size),
-        hashes.SHA256(),
-    )
+    sig = _sign_kalshi_message(crypto, private_key, _kalshi_message(timestamp_str, method, path))
     return {
         KALSHI_ACCESS_KEY_HEADER: key_id,
         KALSHI_ACCESS_TIMESTAMP_HEADER: timestamp_str,
@@ -649,9 +705,9 @@ def _cryptography_kalshi_sign(
 def _verify_kalshi_rsa_pss(
     crypto: Any, pem_buf: bytearray, message: bytes, signature_bytes: bytes
 ) -> bool:
-    hashes, padding, _rsa, _ser = crypto
+    hashes, padding, _rsa, _ser, _ed = crypto
     try:
-        private_key = _load_rsa_private_key(crypto, pem_buf)
+        private_key = _load_kalshi_private_key(crypto, pem_buf)
         private_key.public_key().verify(
             signature_bytes,
             message,
@@ -682,7 +738,7 @@ def _python_sign_kalshi(
             )  # fmt: skip
     finally:
         _wipe(pem_call)
-    validated = _validate_kalshi_headers(raw, key_id, timestamp_str)
+    validated = _validate_kalshi_headers(raw, key_id, timestamp_str, _is_ed25519_pem(pem_buf))
     if validated is None:
         raise NativeSignerError("PYTHON_SIGNER_FAILED", mode=mode, backend="python")
     return validated
@@ -718,14 +774,21 @@ def sign_kalshi_request(
     require_native: bool = False, metrics: NativeSignerMetrics | None = None,
     on_shadow_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> SignedKalshiHeadersResult:  # fmt: skip
-    """Signs a Kalshi REST request using RSA-PSS SHA-256 and returns KALSHI-ACCESS-* headers."""
+    """Signs a Kalshi REST request and returns the KALSHI-ACCESS-* headers.
+
+    RSA keys use RSA-PSS SHA-256. Ed25519 keys sign the message itself, always in Python: the native
+    module loads RSA keys only, so ``require_native`` refuses an Ed25519 key.
+    """
     m, stats = _mode(mode), metrics or METRICS
     if require_native and m == "off":
         raise NativeSignerError("NATIVE_DISABLED", field=MODE_ENV, mode=m)
     timestamp_str = _validate_kalshi_params(key_id, timestamp_ms, method, path)
     pem_buf = _copy_kalshi_pem(pem, m)
     try:
-        if m == "off":
+        ed25519 = _is_ed25519_pem(pem_buf)
+        if ed25519 and require_native:
+            raise NativeSignerError("NATIVE_UNAVAILABLE", mode=m, backend="native")
+        if m == "off" or ed25519:
             crypto = _kalshi_crypto() if python_signer is None else None
             headers, _ = _python_sign_kalshi(
                 pem_buf, key_id, timestamp_ms, method, path, timestamp_str, python_signer, crypto, m

@@ -48,7 +48,7 @@ Install the Predictefy Agent Skill for AI coding agents (Claude Code, Codex, Cur
 npx skills add docs.predictefy.com
 ```
 
-Predictefy provides an MCP server exposing **70 tools**: **60 default tools**, being **51 read, intelligence, and platform
+Predictefy provides an MCP server exposing **71 tools**: **61 default tools**, being **52 read, intelligence, and platform
 tools** across **16 available prediction-market venues** (treating price gaps as indicative price
 discrepancies) plus **9 paper tools** for simulated orders, and **10 guardrailed execution tools**
 that stay off until you opt in. Connect your client in one line with
@@ -64,8 +64,8 @@ Guides:
 
 ## Quickstart
 
-> **Release status:** `@predictefy/sdk@1.0.0-beta.21` is published on npm. The current
-> Python SDK release is `predictefy==1.0.0b21` on PyPI.
+> **Release status:** `@predictefy/sdk@1.0.0-beta.22` is published on npm. The current
+> Python SDK release is `predictefy==1.0.0b22` on PyPI.
 
 ```ts
 import Predictefy from '@predictefy/sdk';
@@ -775,19 +775,20 @@ Things that will bite you, all enforced by the SDK rather than left to the venue
 
 ## Public execution API
 
-`client.exec` talks to the isolated public execution service. Your API key must have the
-`trade` scope. Pass `PREDICTEFY_EXEC_BASE_URL` explicitly; importing the constant does not
-turn execution on or change the default reads origin.
+`client.exec` talks to the isolated public execution service. `client.exec.execListVenues()`
+(`GET /v1/exec/venues`) works with an API key that has the `read` or `trade` scope. Every other
+execution route, including building and submitting live orders, needs the `trade` scope. On the
+hosted API `client.exec` is ready by default. If you set a custom `baseUrl`, pass `execBaseUrl` too:
+there is no default, so your API key never reaches an origin you did not choose.
+Pass `execBaseUrl: null` to turn `client.exec` off; it then throws `EXEC_BASE_URL_REQUIRED`.
+`client.auth.scopes()` returns the permissions on your key as `{ scopes: string[] }`.
 
 This example is runnable with a trade-scoped key and performs an account-scoped read only:
 
 ```ts
-import { Predictefy, PREDICTEFY_EXEC_BASE_URL } from '@predictefy/sdk';
+import { Predictefy } from '@predictefy/sdk';
 
-const client = new Predictefy({
-  apiKey: process.env.PREDICTEFY_API_KEY,
-  execBaseUrl: PREDICTEFY_EXEC_BASE_URL,
-});
+const client = new Predictefy({ apiKey: process.env.PREDICTEFY_API_KEY });
 
 const armedVenues = await client.exec.execListVenues();
 const openOrders = await client.exec.fetchOpenOrders({ venue: 'hyperliquid' });
@@ -801,9 +802,10 @@ is signed only in your process; Predictefy holds no user signing keys. The SDK a
 on their result; inspect them for pre-signing advisories. With `dryRun: true`, `buildOrder` returns
 a non-persisted preview discriminated by `dryRun: true`, with no `executionId` or `status`.
 
-Use `precheckOrder(params: ExecPrecheckOrderParams): Promise<ExecPrecheckOrderResult>` as the
-official per-market executability check before signing. It forces `dryRun: true` and returns a
-discriminated passing preview or the typed server refusal instead of throwing that refusal:
+Use `precheckOrder(params)` as the official per-market executability check before signing.
+`client.bet.prepare(params)` is a short name for the same preview. It forces `dryRun: true` and returns a
+discriminated passing preview or the typed server refusal instead of throwing that refusal. It submits
+nothing, and a passing preview does not guarantee that the venue will accept the order:
 
 ```ts
 const order = { venue: 'predictstreet', asset, isBuy: true, price: 0.42, size: 10, owner };
@@ -843,7 +845,7 @@ Support:
 | Polymarket    | Public positions/value plus CLOB owner reads. `createOrder` intent-binds and locally signs a server-built V2 artifact, then submits venue-direct. Credentials are keyed by explicit account + verified signer; `fetchOrder`/`cancelOrder` require that account context. Keys and credentials never transit Predictefy. Source-ready; eligible-wallet live lifecycle pass pending.                                                               |
 | Opinion       | `createOrder` intent-binds and locally signs a server-built BNB EIP-712 artifact, then submits directly under the caller's user API key. `fetchOrder` and `cancelOrder` require explicit user-key context. Safe mode uses the Safe as maker and its controlling EOA as signer. Source-ready; one eligible lifecycle pass pending.                                                                                                               |
 | predict.fun   | `createOrder` intent-binds and locally signs a server-built BNB EIP-712 artifact, verifies the requested token against the venue's named market outcomes, then submits directly under the caller's API key and JWT. `fetchOrder` reads by order hash. Full cancellation is unsupported because it requires a caller-signed and broadcast on-chain transaction.                                                                                  |
-| Kalshi        | User-key portfolio balance/orders/fills/positions via direct RSA-PSS signed Kalshi API calls. `createOrder`/`cancelOrder`/`amendOrder` and the batched `batchCreateOrders`/`batchCancelOrders` sign in-process; batch outcomes are reported per request item, so a partial batch is never collapsed. Kalshi documents no batch cap; the only ceiling is our own labeled bound.                                                                  |
+| Kalshi        | User-key portfolio balance/orders/fills/positions via direct Kalshi API calls signed with your Ed25519 or RSA key. `createOrder`/`cancelOrder`/`amendOrder` and the batched `batchCreateOrders`/`batchCancelOrders` sign in-process; batch outcomes are reported per request item, so a partial batch is never collapsed. Kalshi documents no batch cap; the only ceiling is our own labeled bound.                                             |
 | Rain          | Client-side Arbitrum USDT/USDC approval + market-buy/limit-buy/limit-sell transactions. Market-sell is unsupported; limit orders can be canceled with the returned ID.                                                                                                                                                                                                                                                                          |
 | Gemini        | Titan writes plus active/history orders, current/settled positions, and aggregate fills via direct empty-body REST requests signed in-process with HMAC-SHA384. Balance remains `NotSupportedError`.                                                                                                                                                                                                                                            |
 | Smarkets      | Session-login `createOrder`/`cancelOrder` via direct Smarkets REST; MFA accounts throw `NotSupportedError`. `amount` is caller risk: back stake on buy, lay liability on sell; quantity is floored per side. Market orders are IOC at buy 9999/sell 1. Full-account credentials; handle with care.                                                                                                                                              |
@@ -1035,8 +1037,9 @@ Pass that cursor to a new walk with the same selectors to continue.
 Predictefy already streams: the same order parameters as live execution, no venue call, and no
 real funds involved. The family is live on every plan, and the only per-plan difference is how many
 paper orders may rest at once: a full allowance returns `409 PAPER_WORKING_ORDER_CAP` naming the
-cap and your plan. Every call needs an API key with the `trade` scope, which new keys do not
-carry by default.
+cap and your plan. Every call works with a personal API key that has the `read` scope, which every
+new key carries. A personal key with only the `trade` scope also works. Organization keys return
+`403 ORG_KEY_NOT_ALLOWED`. Placing real orders still needs the `trade` scope.
 
 ```ts
 const order = await client.placePaperOrder({
@@ -1053,6 +1056,9 @@ const order = await client.placePaperOrder({
 const working = await client.listPaperOrders({ status: 'open' });
 const portfolio = await client.paperPortfolio();
 ```
+
+The same calls have short names under `client.paper`: `account`, `reset`, `place`, `orders`, `order`,
+`cancel`, `fills`, `positions`, and `portfolio`.
 
 `idempotencyKey` is required and is never minted for you — a fresh per-retry key would turn a
 retry into a second order, so reuse the same one and the stored order comes back instead. An
@@ -1195,8 +1201,8 @@ The platform client also exposes `fetchClusters`, `fetchCluster`, `fetchDiscrepa
 `fetchSportsCompetitions`, `fetchSportsTeams`, `fetchSportsFixtures`, `fetchSportsFixture`,
 `compareFixturePrices`, `fetchSportsLaunches`, the paper-trading family
 (`paperAccount`, `resetPaperAccount`, `placePaperOrder`, `listPaperOrders`, `getPaperOrder`,
-`cancelPaperOrder`, `listPaperFills`, `paperPositions`, `paperPortfolio` — all `trade` scope),
-and `executeSql` (enterprise `sql` scope). Namespaced operations include
+`cancelPaperOrder`, `listPaperFills`, `paperPositions`, `paperPortfolio`; all work with a
+personal `read` or `trade` key), and `executeSql` (enterprise `sql` scope). Namespaced operations include
 `billing.checkout`, `billing.claimCheckout`, `billing.createBillingPortalSession`,
 `exec.execListVenues`, and `funding.buildFundingSteps`. `feeds.feedFetchOrderBook`
 intentionally calls the permanent 501 route and surfaces `NotSupportedError`; reference feeds

@@ -8,7 +8,7 @@ Polymarket US, Myriad, Gemini, Rain, PredictFun, SX Bet, Pascal, XO Market, PRED
 PredictStreet, Novig). Smarkets is implemented but not served on this deployment, with no agreement:
 every `/api/smarkets/…` read answers `404 EXCHANGE_NOT_AVAILABLE`, so it is not served here.
 
-> **Release status:** `@predictefy/mcp@1.0.0-beta.21` is published on npm. `npx -y @predictefy/mcp`
+> **Release status:** `@predictefy/mcp@1.0.0-beta.22` is published on npm. `npx -y @predictefy/mcp`
 > tracks `latest`, which moves while the beta line moves: pin an exact version in a client config.
 
 It is a thin client over the **hosted** Predictefy API via `@predictefy/sdk` — it holds no
@@ -16,7 +16,7 @@ database connections — and it reaches **every REST capability family**: catalo
 cross-market intelligence, Trader Intelligence, Data Feeds, accounts, funding, platform
 singletons, enterprise SQL, webhooks, and billing.
 
-The default surface is **60 tools**: 51 read, intelligence and platform tools plus 9 paper-trading tools, spanning catalog, books, history, cross-market intelligence,
+The default surface is **61 tools**: 52 read, intelligence and platform tools plus 9 paper-trading tools, spanning catalog, books, history, cross-market intelligence,
 Trader Intelligence, Data Feeds, accounts, funding, platform singletons, enterprise SQL, webhooks,
 and billing — including two account-scoped writes (`manage_webhook`, `create_billing_session`) that
 touch only the caller's own account through the caller's own key. Both are annotated as writes
@@ -36,10 +36,10 @@ Install the Predictefy Agent Skill for AI coding agents (Claude Code, Codex, Cur
 npx skills add docs.predictefy.com
 ```
 
-Predictefy's MCP server exposes **70 tools**: **51 read, intelligence, and platform tools** plus **9 paper-trading tools** across
+Predictefy's MCP server exposes **71 tools**: **52 read, intelligence, and platform tools** plus **9 paper-trading tools** across
 **16 served prediction-market venues** (treating price gaps as indicative price discrepancies), plus
 **10 guardrailed execution tools** when explicitly enabled with `MCP_ENABLE_TRADE=true` or `1`. Run `npx -y @predictefy/mcp` with a free API key from
-[portal.predictefy.com/keys](https://portal.predictefy.com/keys). Pass `--read-only` / `MCP_READ_ONLY=true` to register only **48 read-only tools** (zero trading, paper-trading, webhook, or billing surfaces); this restricts which tools are registered and does not replace `PREDICTEFY_API_KEY` authentication. For a zero-install option, the live hosted endpoint `https://mcp.predictefy.com/mcp` exposes **46 read tools** with `Authorization: Bearer pk_...` authentication.
+[portal.predictefy.com/keys](https://portal.predictefy.com/keys). Pass `--read-only` / `MCP_READ_ONLY=true` to register only **49 read-only tools** (zero trading, paper-trading, webhook, or billing surfaces); this restricts which tools are registered and does not replace `PREDICTEFY_API_KEY` authentication. For a zero-install option, the live hosted endpoint `https://mcp.predictefy.com/mcp` exposes **46 read tools** with `Authorization: Bearer pk_...` authentication.
 For prompt-based context without tool calls, paste `https://docs.predictefy.com/llms.txt` into your LLM.
 
 Guides:
@@ -82,15 +82,15 @@ claude mcp add predictefy -e PREDICTEFY_API_KEY=pk_your_key_here -- npx -y @pred
 - **Read-only (default):** use a `read`-scoped `PREDICTEFY_API_KEY` with `MCP_ENABLE_TRADE` unset
   or `false`.
 - **Read-only mode (opt-in, zero trading or write surfaces):** add `--read-only` to the args, or
-  set `MCP_READ_ONLY=true` (or `1`). Only the **48 read-only tools** register: market-data,
+  set `MCP_READ_ONLY=true` (or `1`). Only the **49 read-only tools** register: market-data,
   sports, cross-venue intelligence, Trader Intelligence, Data Feeds, PM Scanner, `run_sql`,
-  `get_funding`, `get_account`, and `get_usage`. All 10 trade tools, all 9 `paper_*` tools,
+  `get_funding`, `get_account`, `get_usage`, and `trade_doctor`. All 10 trade tools, all 9 `paper_*` tools,
   `get_webhooks`, `manage_webhook`, and `create_billing_session` are omitted. An empty, blank,
   or unrecognized `MCP_READ_ONLY` value, or a typo of `--read-only`, refuses to start. If trade
   mode is also enabled (`MCP_ENABLE_TRADE=true` or `1`, or `enableTrade: true`), the server
   refuses to start. Programmatic callers pass `createMcpServer({ readOnly: true })`.
   (The live hosted remote endpoint `https://mcp.predictefy.com/mcp` below exposes **46 read
-  tools**: this same read-only set minus `run_sql` and `get_funding`, requiring
+  tools**: this same read-only set minus `run_sql`, `get_funding`, and `trade_doctor`, requiring
   `Authorization: Bearer pk_...`.)
 
 ```json
@@ -109,8 +109,9 @@ claude mcp add predictefy -e PREDICTEFY_API_KEY=pk_your_key_here -- npx -y @pred
 }
 ```
 
-- **Paper trading:** use a `trade`-scoped `PREDICTEFY_API_KEY` with `MCP_ENABLE_TRADE` unset or
-  `false` to use the 9 always-on paper tools without registering execution tools.
+- **Paper trading:** use a personal `PREDICTEFY_API_KEY` with the `read` or `trade` scope, and leave
+  `MCP_ENABLE_TRADE` unset or `false`, to use the 9 paper tools without registering execution tools.
+  Organization keys cannot paper trade. Read-only mode (`--read-only`) removes the paper tools.
 - **Opt-in local-signed live trading:** set a `trade`-scoped `PREDICTEFY_API_KEY`,
   `MCP_ENABLE_TRADE=true` (or `1`), and `PREDICTEFY_EVM_PRIVATE_KEY` in the local MCP process
   environment, plus optional env-only `PREDICTEFY_VENUE_CRED_<VENUE>_<FIELD>` variables matching
@@ -137,18 +138,18 @@ claude mcp add predictefy -e PREDICTEFY_API_KEY=pk_your_key_here -- npx -y @pred
 
 ## Environment
 
-| Variable                                | Default                       | Purpose                                                                                                                                                                                                                                                                                                                                                               |
-| --------------------------------------- | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `PREDICTEFY_API_KEY`                    | —                             | API key sent as `Authorization: Bearer …`.                                                                                                                                                                                                                                                                                                                            |
-| `PREDICTEFY_API_URL`                    | `https://data.predictefy.com` | Hosted API origin override.                                                                                                                                                                                                                                                                                                                                           |
-| `PREDICTEFY_MCP_TIMEOUT_MS`             | `15000`                       | Per-tool-call time budget (ms).                                                                                                                                                                                                                                                                                                                                       |
-| `PREDICTEFY_API_MAX_OFFSET`             | `10000`                       | The API's direct-offset cap; `page.resumeOffset` stays within it. Must match the API's maximum offset setting when self-hosting. An integer from 1000 to 1000000; any other value refuses to start.                                                                                                                                                                   |
-| `MCP_ENABLE_TRADE`                      | `false`                       | Trade and collateral-artifact tools default off. Only `true` or `1` registers the ten gated tools; unset, `false`, and other values keep them off.                                                                                                                                                                                                                    |
-| `MCP_READ_ONLY`                         | `false`                       | Opt-in read-only mode, the same as the `--read-only` flag. `true` or `1` registers only the 48 read-only tools, which include the `get_account` and `get_usage` reads: no trade, `paper_*`, webhook or billing tools. `false`, `0` and unset leave it off. An empty or blank value refuses to start, as does any other value or combining it with `MCP_ENABLE_TRADE`. |
-| `MCP_EXEC_BASE_URL`                     | —                             | Origin of the **isolated** execution service (hosted: `https://exec.predictefy.com`; required for `exec_prepare`/`exec_submit`). Validated fail-closed: well-formed `http(s)`, never a cloud-metadata / link-local address. Carries credentials — point it **only** at the trusted exec service.                                                                      |
-| `MCP_EXEC_ALLOWED_HOSTS`                | — (any non-metadata host)     | Optional comma-separated host allowlist for `MCP_EXEC_BASE_URL` (stricter mode).                                                                                                                                                                                                                                                                                      |
-| `PREDICTEFY_EVM_PRIVATE_KEY`            | unset                         | Optional env-only EVM private key for local in-process signing. Activates only when `MCP_ENABLE_TRADE=true` or `1`; when unset, `exec_prepare` and `exec_submit` stay in manual external-signature mode. Never accepted as a tool input or echoed in output.                                                                                                          |
-| `PREDICTEFY_VENUE_CRED_<VENUE>_<FIELD>` | unset                         | Optional env-only venue credentials attached on local-signed `exec_submit` calls (matching CLI naming, e.g. `PREDICTEFY_VENUE_CRED_POLYMARKET_API_KEY`). Never accepted as a tool input and redacted from all tool output.                                                                                                                                            |
+| Variable                                | Default                       | Purpose                                                                                                                                                                                                                                                                                                                                                                               |
+| --------------------------------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `PREDICTEFY_API_KEY`                    | -                             | API key sent as `Authorization: Bearer …`.                                                                                                                                                                                                                                                                                                                                            |
+| `PREDICTEFY_API_URL`                    | `https://data.predictefy.com` | Hosted API origin override.                                                                                                                                                                                                                                                                                                                                                           |
+| `PREDICTEFY_MCP_TIMEOUT_MS`             | `15000`                       | Per-tool-call time budget (ms).                                                                                                                                                                                                                                                                                                                                                       |
+| `PREDICTEFY_API_MAX_OFFSET`             | `10000`                       | The API's direct-offset cap; `page.resumeOffset` stays within it. Must match the API's maximum offset setting when self-hosting. An integer from 1000 to 1000000; any other value refuses to start.                                                                                                                                                                                   |
+| `MCP_ENABLE_TRADE`                      | `false`                       | Trade and collateral-artifact tools default off. Only `true` or `1` registers the ten gated tools; unset, `false`, and other values keep them off.                                                                                                                                                                                                                                    |
+| `MCP_READ_ONLY`                         | `false`                       | Opt-in read-only mode, the same as the `--read-only` flag. `true` or `1` registers only the 49 read-only tools, which include the `get_account`, `get_usage` and `trade_doctor` reads: no trade, `paper_*`, webhook or billing tools. `false`, `0` and unset leave it off. An empty or blank value refuses to start, as does any other value or combining it with `MCP_ENABLE_TRADE`. |
+| `MCP_EXEC_BASE_URL`                     | `https://exec.predictefy.com` | Execution service origin. When unset, `exec_*` tools send your API key, signed orders and venue credentials to Predictefy's hosted service, even with a custom `PREDICTEFY_API_URL`. Set it to use your own trusted service: a valid `http(s)` URL, never a cloud-metadata or link-local address. `trade_doctor` differs (see its notes below).                                       |
+| `MCP_EXEC_ALLOWED_HOSTS`                | - (any non-metadata host)     | Optional comma-separated host allowlist for `MCP_EXEC_BASE_URL` (stricter mode).                                                                                                                                                                                                                                                                                                      |
+| `PREDICTEFY_EVM_PRIVATE_KEY`            | unset                         | Optional env-only EVM private key for local in-process signing. Activates only when `MCP_ENABLE_TRADE=true` or `1`; when unset, `exec_prepare` and `exec_submit` stay in manual external-signature mode. Never accepted as a tool input or echoed in output.                                                                                                                          |
+| `PREDICTEFY_VENUE_CRED_<VENUE>_<FIELD>` | unset                         | Optional env-only venue credentials attached on local-signed `exec_submit` calls (matching CLI naming, e.g. `PREDICTEFY_VENUE_CRED_POLYMARKET_API_KEY`). Never accepted as a tool input and redacted from all tool output.                                                                                                                                                            |
 
 ## Tools
 
@@ -296,16 +297,17 @@ in a separate PR stacked on the server PR.
 
 ### Accounts, funding, and platform
 
-| Tool                     | What it does                                                                                       | Server-side caps     |
-| ------------------------ | -------------------------------------------------------------------------------------------------- | -------------------- |
-| `get_account`            | Venue account resources — `kind`: capabilities, snapshot, balances, positions, open-orders, fills. | max 100 rows         |
-| `get_funding`            | Funding/bridge INFO — `kind`: requirements, bridge-status. Artifact-bearing reads are gated.       | 50KB response budget |
-| `get_platform_metadata`  | `kind`: portfolio (public address valuation), mappings, venue-metrics.                             | 100 mapping pairs    |
-| `run_sql`                | One read-only SQL statement. Needs an API key with the `sql` scope (enforced server-side).         | 50KB response budget |
-| `get_usage`              | API account behind the key: credit balance, period usage and ledger, not a venue wallet.           | max 100 rows         |
-| `get_webhooks`           | This account's webhook endpoints (`kind=endpoints`) or one endpoint's deliveries.                  | max 100 rows         |
-| `manage_webhook`         | **Write.** `action=create` / `action=delete` / `action=rotate`. All need `confirm:true`.           | —                    |
-| `create_billing_session` | **Write.** Opens a Stripe session URL — `kind`: checkout, subscribe, portal. Buys nothing itself.  | —                    |
+| Tool                     | What it does                                                                                                                                | Server-side caps     |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------- | -------------------- |
+| `get_account`            | Venue account resources, `kind`: capabilities, snapshot, balances, positions, open-orders, fills.                                           | max 100 rows         |
+| `get_funding`            | Funding/bridge INFO, `kind`: requirements, bridge-status. Artifact-bearing reads are gated.                                                 | 50KB response budget |
+| `get_platform_metadata`  | `kind`: portfolio (public address valuation), mappings, venue-metrics.                                                                      | 100 mapping pairs    |
+| `run_sql`                | One read-only SQL statement. Needs an API key with the `sql` scope (enforced server-side).                                                  | 50KB response budget |
+| `get_usage`              | API account behind the key: credit balance, period usage and ledger, not a venue wallet.                                                    | max 100 rows         |
+| `trade_doctor`           | Read-only trading setup check: API key scopes, enabled execution venues, which local credentials are set, and the next step for each venue. | None                 |
+| `get_webhooks`           | This account's webhook endpoints (`kind=endpoints`) or one endpoint's deliveries.                                                           | max 100 rows         |
+| `manage_webhook`         | **Write.** `action=create` / `action=delete` / `action=rotate`. All need `confirm:true`.                                                    | -                    |
+| `create_billing_session` | **Write.** Opens a Stripe session URL, `kind`: checkout, subscribe, portal. Buys nothing itself.                                            | -                    |
 
 `manage_webhook` and `create_billing_session` are the only non-execution tools that write. Both
 touch **only the caller's own account through the caller's own key**, and both are annotated
@@ -314,15 +316,31 @@ hidden behind a read-only hint. `manage_webhook` **previews create, delete, and 
 `confirm: true`, so an accidental call cannot register, delete, or rotate an endpoint.
 Create and rotate return the signing secret ONCE.
 
+`trade_doctor` takes no arguments and needs no signing key. For each venue the execution service has
+enabled, it returns `armed`, `buildable`, `credentials`, `wallet_signer`, `approvals`, `funding` and
+`nextStep` (a fixed code and a link):
+
+- `present` means the environment variable is set. It does not prove the credential works.
+- `approvals` and `funding` are always `unknown`, because the tool does not check them.
+- `issues` lists anything it could not read. An empty venue list with an issue does not mean that no
+  venue is available.
+- A venue that refuses submission gets a `VENUE_SUBMIT_DISABLED` or `VENUE_ARTIFACT_BOUNDS_DISABLED`
+  issue that names the venue. You cannot fix either one from your setup.
+- With a custom `PREDICTEFY_API_URL`, set `MCP_EXEC_BASE_URL` too. Otherwise the tool skips the venue
+  check, so your API key is not sent to the hosted execution service.
+- It never returns a secret value or a wallet address.
+
 The Stripe **webhook callback** route is deliberately not exposed: it is an inbound provider
 callback with no client meaning (the TypeScript SDK omits it too).
 
 ## Execution and collateral (separately gated)
 
 A guardrailed **10-tool execution and collateral surface** is off by default as of 2026-09-14.
-Set `MCP_ENABLE_TRADE=true` or `1` to register it alongside the 60 default tools.
+Set `MCP_ENABLE_TRADE=true` or `1` to register it alongside the 61 default tools.
 New API keys default to `read`; opt into trading for the key in the console before using
-trade-scoped execution routes. `MCP_ENABLE_TRADE=false` disables the gated tools.
+trade-scoped execution routes. `exec_venues`, `exec_quote`, `prepare_funding`, and
+`get_funding_artifacts` also work with a `read` key; the rest need the `trade` scope.
+`MCP_ENABLE_TRADE=false` disables the gated tools.
 They reach the **isolated** execution service
 (a separate origin from the reads API — hard rule 7) over HTTP, never in-process, and follows the
 mandated **split** (search / quote / prepare / submit — **no one-shot spend**).
@@ -335,7 +353,7 @@ One honest caveat: `get_funding kind=bridge-status` relays the bridge provider's
 
 | Tool                    | What it does                                                                                                                    | Guardrail                                                                                                                        |
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| `exec_venues`           | Which venues are armed right now (build/submit/cancel/modify per venue).                                                        | Read-only; `trade` scope                                                                                                         |
+| `exec_venues`           | Which venues are armed right now (build/submit/cancel/modify per venue).                                                        | Read-only; `read` or `trade` scope                                                                                               |
 | `exec_quote`            | Preview VWAP fill price + notional against the live book. Pure read, no state.                                                  | Nothing built/signed/submitted; indicative                                                                                       |
 | `exec_prepare`          | Build an **UNSIGNED** venue order via the exec service (`artifactDigest` + optional `localSignerAvailable`/`localSignerOwner`). | `trade` scope + server-side spend caps; server holds no key                                                                      |
 | `exec_submit`           | Relay an externally signed order, or sign locally in-process when configured and `signature` is omitted.                        | **Dry-run by default** (`confirm:true` to submit); `trade` scope; idempotency key; verifies `artifactDigest` + `/v1/exec/venues` |
@@ -369,7 +387,8 @@ One honest caveat: `get_funding kind=bridge-status` relays the bridge provider's
 - **Dry-run default:** `exec_submit` submits nothing unless `confirm` is exactly `true`.
 - **Server-side enforcement:** the execution service enforces the `trade` scope, per-order + daily
   spend caps, idempotency, and artifact bounds; the MCP forwards the key and **surfaces** those
-  errors honestly (a read-only key gets `SCOPE_MISSING`; an over-cap order gets `SPEND_CAP_EXCEEDED`).
+  errors honestly (a read-only key gets `SCOPE_MISSING` on every execution route except
+  `GET /v1/exec/venues`; an over-cap order gets `SPEND_CAP_EXCEEDED`).
 
 ## Guardrails (all enforced server-side, tested)
 
@@ -504,7 +523,7 @@ mode are unchanged. See the
 [MCP server guide for Polymarket and Kalshi](https://docs.predictefy.com/guides/mcp-polymarket-kalshi/)
 for client setup details.
 
-- **Tools:** exactly 46 read tools, the read-only set without `run_sql` and `get_funding`. No
+- **Tools:** exactly 46 read tools, the read-only set without `run_sql`, `get_funding` and `trade_doctor`. No
   trade, `paper_*`, webhook or billing tool registers, and the server checks the exact set on
   every request.
 - **Auth:** each `POST /mcp` must send `Authorization: Bearer <API key>`. The key is forwarded to

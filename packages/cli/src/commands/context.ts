@@ -22,6 +22,8 @@ export interface CommandContext {
   noJson: (command: Command, name: string) => void;
   stdout: (text: string) => void;
   stderr: (text: string) => void;
+  /** Set the exit code of a command that prints its own report instead of throwing. */
+  setExitCode: (code: number) => void;
   env: NodeJS.ProcessEnv;
   home: string;
   /** Abort signal for long-lived commands (tests inject; otherwise SIGINT-backed). */

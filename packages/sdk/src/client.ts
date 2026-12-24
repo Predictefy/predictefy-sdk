@@ -205,6 +205,7 @@ import type {
   EventFilterCriteria,
   ExecAckOrderParams,
   ExecAccountReadParams,
+  AuthScopes,
   ExecBuildOrderParams,
   ExecBuildOrderResult,
   ExecCallerAuthRequest,
@@ -237,7 +238,7 @@ import type {
   ExecListParams,
   ExecModifyOrderParams,
   ExecPosition,
-  ExecPrecheckOrderParams,
+  ExecOrderInput,
   ExecPrecheckOrderResult,
   ExecRefreshOrderStatusParams,
   ExecReservationDTO,
@@ -308,10 +309,8 @@ export const DEFAULT_BASE_URL = 'https://data.predictefy.com';
  *  Feeds watch* reference tickers). A SEPARATE origin from the REST API. */
 export const DEFAULT_STREAM_URL = 'wss://stream.predictefy.com/v1/stream';
 
-/** The hosted Predictefy execution service. Pass this explicitly as `execBaseUrl`;
- *  execution never falls back to the reads API or becomes an implicit default.
- *  Legacy Railway host: https://exec.predictefy.com remains
- *  supported when callers pass it explicitly through `execBaseUrl`. */
+/** The hosted Predictefy execution service. It is the default `execBaseUrl` only while `baseUrl`
+ *  is the hosted `DEFAULT_BASE_URL`; execution never falls back to the reads API. */
 export const PREDICTEFY_EXEC_BASE_URL = 'https://exec.predictefy.com';
 const STREAM_MAX_SUBS_PER_CONN = 50;
 
@@ -320,9 +319,10 @@ export interface PredictefyOptions {
   apiKey?: string;
   /** API origin (default: the hosted production API). */
   baseUrl?: string;
-  /** Execution service origin. Pass `PREDICTEFY_EXEC_BASE_URL` to opt in to the hosted
-   *  service; there is deliberately no implicit default and reads does not proxy exec. */
-  execBaseUrl?: string;
+  /** Execution service origin. Defaults to the hosted `PREDICTEFY_EXEC_BASE_URL` when `baseUrl` is
+   *  the hosted default. A custom `baseUrl` gets no default, so your API key never reaches an
+   *  origin you did not choose. Pass `null` to turn `client.exec` off. */
+  execBaseUrl?: string | null;
   /**
    * Venue credentials for direct client-side account access and trading.
    * These credentials are never sent to Predictefy reads, stream, or exec origins.
@@ -1139,7 +1139,7 @@ export class ExecClient {
   constructor(private readonly http: HttpClient) {}
 
   /** GET /v1/exec/venues — armed venues from the isolated execution service.
-   *  Requires an API key with the `trade` scope. */
+   *  Accepts an API key with the `read` or `trade` scope. */
   async execListVenues(): Promise<ExecVenueCapability[]> {
     return (await this.http.request<ExecVenueCapability[]>('GET', '/v1/exec/venues')).data;
   }
@@ -1173,20 +1173,20 @@ export class ExecClient {
   }
 
   /** Build an unsigned persisted execution, or a non-persisted preview when `dryRun` is true. */
-  async buildOrder(
-    params: ExecBuildOrderParams & { dryRun: true; orders: ExecMultiOrderLeg[] },
+  async buildOrder<P extends ExecOrderInput & { dryRun: true; orders: ExecMultiOrderLeg[] }>(
+    params: P,
   ): Promise<ExecDryRunGroupBuildResult>;
-  async buildOrder(
-    params: ExecBuildOrderParams & { dryRun?: false; orders: ExecMultiOrderLeg[] },
+  async buildOrder<P extends ExecOrderInput & { dryRun?: false; orders: ExecMultiOrderLeg[] }>(
+    params: P,
   ): Promise<ExecOrderGroupResult>;
-  async buildOrder(
-    params: ExecBuildOrderParams & { dryRun: true; orders?: undefined },
+  async buildOrder<P extends ExecOrderInput & { dryRun: true; orders?: undefined }>(
+    params: P,
   ): Promise<ExecDryRunBuildResult>;
-  async buildOrder(
-    params: ExecBuildOrderParams & { dryRun?: false; orders?: undefined },
+  async buildOrder<P extends ExecOrderInput & { dryRun?: false; orders?: undefined }>(
+    params: P,
   ): Promise<ExecExecutionResult>;
-  async buildOrder(params: ExecBuildOrderParams): Promise<ExecBuildOrderResult>;
-  async buildOrder(params: ExecBuildOrderParams): Promise<ExecBuildOrderResult> {
+  async buildOrder<P extends ExecOrderInput>(params: P): Promise<ExecBuildOrderResult>;
+  async buildOrder(params: ExecOrderInput): Promise<ExecBuildOrderResult> {
     const { venue, idempotencyKey: key, ...body } = params;
     return this.postResult<ExecutionDTO | ExecDryRunBuild | ExecDryRunGroupBuild>(
       venue,
@@ -1201,7 +1201,9 @@ export class ExecClient {
    * Typed server refusals are returned; transport failures still throw because no decision arrived.
    * @see https://docs.predictefy.com/guides/trading/#precheck-market-executability
    */
-  async precheckOrder(params: ExecPrecheckOrderParams): Promise<ExecPrecheckOrderResult> {
+  async precheckOrder<P extends ExecOrderInput & { dryRun?: never }>(
+    params: P,
+  ): Promise<ExecPrecheckOrderResult> {
     try {
       // dryRun is forced here, so the result is a preview even when `orders` is present. The
       // overload set cannot prove that from a spread params object, hence the explicit narrow.
@@ -1295,18 +1297,18 @@ export class ExecClient {
    * returns a typed no-op without reading a balance or signing a transfer. Build warnings remain
    * on the result; the signer still receives only `unsigned`.
    */
-  async createOrder(
-    params: ExecBuildOrderParams & { dryRun: true },
+  async createOrder<P extends ExecOrderInput & { dryRun: true }>(
+    params: P,
     signer: ExecSigner,
     options?: ExecCreateOrderOptions,
   ): Promise<ExecDryRunBuildResult>;
-  async createOrder(
-    params: ExecBuildOrderParams & { dryRun?: false },
+  async createOrder<P extends ExecOrderInput & { dryRun?: false }>(
+    params: P,
     signer: ExecSigner,
     options?: ExecCreateOrderOptions,
   ): Promise<ExecExecutionResult>;
-  async createOrder(
-    params: ExecBuildOrderParams,
+  async createOrder<P extends ExecOrderInput>(
+    params: P,
     signer: ExecSigner,
     options?: ExecCreateOrderOptions,
   ): Promise<ExecCreateOrderResult>;
@@ -2741,6 +2743,99 @@ export type RouterClient = Pick<
   | 'filterEvents'
 >;
 
+/** `client.paper`: practice trading against real books, with simulated money. Each method is a
+ *  short name for the matching paper method on `Predictefy`. */
+export class PaperClient {
+  // ES private, so JSON.stringify(client) never walks back into its own parent.
+  readonly #client: Predictefy;
+
+  constructor(client: Predictefy) {
+    this.#client = client;
+  }
+
+  /** The simulated cash account, created on first use. Same as `paperAccount`. */
+  async account(): Promise<PaperAccount> {
+    return this.#client.paperAccount();
+  }
+
+  /** Restart the simulation and keep fills as history. Same as `resetPaperAccount`. */
+  async reset(params: PaperAccountResetParams = {}): Promise<PaperAccount> {
+    return this.#client.resetPaperAccount(params);
+  }
+
+  /** Place a simulated order. Same as `placePaperOrder`: `idempotencyKey` is required and never
+   *  generated for you, so reuse the SAME key when you retry. */
+  async place(params: PlacePaperOrderParams): Promise<PaperOrder> {
+    return this.#client.placePaperOrder(params);
+  }
+
+  /** Your simulated orders, newest first. Same as `listPaperOrders`. */
+  async orders(params: PaperOrdersParams = {}): Promise<PaperPage<PaperOrder>> {
+    return this.#client.listPaperOrders(params);
+  }
+
+  /** One simulated order with its fills. Same as `getPaperOrder`. */
+  async order(orderId: string): Promise<PaperOrder> {
+    return this.#client.getPaperOrder(orderId);
+  }
+
+  /** Cancel a working simulated order. Same as `cancelPaperOrder`. */
+  async cancel(orderId: string): Promise<PaperOrder> {
+    return this.#client.cancelPaperOrder(orderId);
+  }
+
+  /** Your simulated fills, newest first. Same as `listPaperFills`. */
+  async fills(params: PaperListParams = {}): Promise<PaperPage<PaperFill>> {
+    return this.#client.listPaperFills(params);
+  }
+
+  /** Your simulated positions. Same as `paperPositions`. */
+  async positions(): Promise<PaperPosition[]> {
+    return this.#client.paperPositions();
+  }
+
+  /** The account, its positions and their totals in one call. Same as `paperPortfolio`. */
+  async portfolio(): Promise<PaperPortfolio> {
+    return this.#client.paperPortfolio();
+  }
+}
+
+/** `client.bet`: check a real-money order before you commit to it. It is preview-only. To trade,
+ *  build, sign and submit explicitly through `client.exec`. */
+export class BetClient {
+  // Read on each call, because `client.exec` throws while no execution origin is set.
+  readonly #exec: () => ExecClient;
+
+  constructor(exec: () => ExecClient) {
+    this.#exec = exec;
+  }
+
+  /** Check whether Predictefy can build a dry-run preview of this order. Nothing is submitted, and
+   *  a successful preview does not guarantee that the venue will accept the order. Same as
+   *  `client.exec.precheckOrder`: a refusal is returned as `{ ok: false, refusal }`, and a
+   *  transport failure throws. */
+  async prepare<P extends ExecOrderInput & { dryRun?: never }>(
+    params: P,
+  ): Promise<ExecPrecheckOrderResult> {
+    // Dry run of POST /v1/exec/:venue/orders/build: nothing is stored, signed or submitted.
+    return this.#exec().precheckOrder(params);
+  }
+}
+
+/** `client.auth`: what the calling API key is allowed to do. */
+export class AuthClient {
+  readonly #http: HttpClient;
+
+  constructor(http: HttpClient) {
+    this.#http = http;
+  }
+
+  /** GET /v1/auth/scopes: the permissions on the calling API key, such as `read` and `trade`. */
+  async scopes(): Promise<AuthScopes> {
+    return (await this.#http.request<AuthScopes>('GET', '/v1/auth/scopes')).data;
+  }
+}
+
 /** Credit purchasing (Stripe Checkout). */
 export class BillingClient {
   constructor(private readonly http: HttpClient) {}
@@ -3224,6 +3319,12 @@ export class Predictefy {
   /** The all-venues union — typed to only the verbs the server accepts for router. */
   readonly router: RouterClient;
   readonly billing: BillingClient;
+  /** Permissions on the calling API key. */
+  readonly auth: AuthClient;
+  /** Practice trading with simulated money. */
+  readonly paper: PaperClient;
+  /** Preview a real-money order without building, signing or submitting it. */
+  readonly bet: BetClient;
   /** Data Feeds REST namespace (Binance/Chainlink reference prices). */
   readonly feeds: FeedsClient;
   /** Developer webhook-endpoint management (account-scoped CRUD). */
@@ -3244,7 +3345,7 @@ export class Predictefy {
   private readonly http: HttpClient;
   /** Kept for the NDJSON replay path, which builds its own request off the same origin. */
   private readonly baseUrl: string;
-  private readonly execBaseUrl?: string;
+  private readonly execBaseUrl?: string | null;
   private readonly retryOn429?: boolean;
   private readonly fetchFn?: typeof fetch;
   private readonly sleepFn?: (ms: number) => Promise<void>;
@@ -3265,7 +3366,6 @@ export class Predictefy {
       options.apiKey ??
       (typeof process !== 'undefined' ? process.env.PREDICTEFY_API_KEY : undefined);
     this.#apiKey = apiKey;
-    this.execBaseUrl = options.execBaseUrl;
     this.retryOn429 = options.retryOn429;
     this.fetchFn = options.fetch;
     this.sleepFn = options.sleep;
@@ -3273,6 +3373,12 @@ export class Predictefy {
     this.streamUrl = options.streamUrl ?? DEFAULT_STREAM_URL;
     this.webSocketCtor = options.webSocket;
     this.baseUrl = options.baseUrl ?? DEFAULT_BASE_URL;
+    // Hosted reads imply hosted execution. Only an omitted value defaults: `null` opts out, and a
+    // custom `baseUrl` never sends the API key to the hosted execution origin.
+    this.execBaseUrl =
+      options.execBaseUrl === undefined && this.baseUrl.replace(/\/+$/, '') === DEFAULT_BASE_URL
+        ? PREDICTEFY_EXEC_BASE_URL
+        : options.execBaseUrl;
     this.volumeReporter = new SdkVolumeReporter({
       apiKey,
       baseUrl: this.baseUrl,
@@ -3306,6 +3412,9 @@ export class Predictefy {
     this.novig = this.exchange('novig');
     this.router = this.exchange('router');
     this.billing = new BillingClient(this.http);
+    this.auth = new AuthClient(this.http);
+    this.paper = new PaperClient(this);
+    this.bet = new BetClient(() => this.exec);
     this.feeds = new FeedsClient(this.http);
     this.webhooks = new WebhooksClient(this.http);
     this.funding = new FundingClient(this.http, options.fetch);
@@ -3363,7 +3472,8 @@ export class Predictefy {
   }
 
   /** Exchange-style trading/account API over the isolated execution service.
-   *  Requires `execBaseUrl`; the reads API deliberately does NOT proxy execution. */
+   *  Ready by default on the hosted API. Throws `EXEC_BASE_URL_REQUIRED` when `execBaseUrl` is
+   *  `null`, or when a custom `baseUrl` has none; the reads API does NOT proxy execution. */
   get exec(): ExecClient {
     if (!this.execBaseUrl) {
       throw new PredictefyError({
@@ -3415,7 +3525,8 @@ export class Predictefy {
   // ── Paper trading (/v1/paper/*) ───────────────────────────────────────────────
   // A simulated per-account trading surface: the same order parameters as live
   // execution, filled by the paper engine against real books, settling no money.
-  // Every route needs the `trade` scope. Live for every account by plan since 2026-09-11
+  // Every route accepts a personal API key with the `read` or `trade` scope and rejects
+  // organization keys. Live for every account by plan since 2026-09-11
   // (per-plan cap on open orders; 403 PLAN_REQUIRED only if a plan ever loses access);
   // 404 ROUTE_NOT_FOUND is reserved for the service switch when paper trading is off.
 

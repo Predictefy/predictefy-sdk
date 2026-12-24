@@ -369,7 +369,8 @@ export function registerTradeTools(server: McpServer, deps: TradeToolDeps): void
         'List the venues whose EXECUTION paths are armed right now, with per-venue ' +
         'build/submit/cancel/modify/redeem flags and gating notes. Call this BEFORE exec_prepare: ' +
         'a venue can serve catalog and book data yet have no trading route, and paths are armed ' +
-        'and switched off over time. Requires an API key with the `trade` scope.',
+        'and switched off over time. This list (GET /v1/exec/venues) works with a `read` or `trade` ' +
+        'API key; preparing and submitting real-money orders requires `trade`.',
       annotations: READ_ONLY,
     },
     async () => deps.run(async () => capPayload(await requireExec(deps.exec).listVenues())),

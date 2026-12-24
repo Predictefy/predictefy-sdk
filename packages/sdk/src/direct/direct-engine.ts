@@ -308,7 +308,8 @@ export class DirectEngine {
         }
         maxGrossNotional = requestedCap;
       }
-      return validateOrderBatch(orders, { maxBatch, maxGrossNotional });
+      // The lease decides the venue. Caller bounds cannot relax its collateral rule.
+      return validateOrderBatch(orders, { maxBatch, maxGrossNotional, venue: this.lease.venue });
     } catch {
       return { ok: false, code: 'bad_bounds' };
     }

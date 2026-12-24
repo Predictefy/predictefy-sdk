@@ -148,6 +148,49 @@
           "armed": true,
           "artifactBounds": true,
           "geoRestricted": true
+        },
+        "cancelMany": true,
+        "orderTypes": {
+          "types": [
+            "GTC",
+            "GTD"
+          ],
+          "timeInForce": [],
+          "postOnly": false,
+          "reduceOnly": false,
+          "makerOrCancel": false,
+          "signatureTypes": [
+            0,
+            1,
+            2
+          ]
+        },
+        "readiness": {
+          "buildable": false,
+          "reason": "contract_check_unavailable"
+        },
+        "requirements": {
+          "lanes": [
+            "hosted"
+          ],
+          "reason": null,
+          "credentials": [
+            {
+              "field": "walletSigner",
+              "kind": "wallet_signer",
+              "description": "Polygon EOA that signs the complete CLOB order in the caller process.",
+              "acquisition": "Connect an eligible Polymarket wallet; Proxy and Safe makers still use an EOA signer."
+            }
+          ],
+          "funding": {
+            "custody": "self",
+            "asset": "pUSD",
+            "chain": "polygon",
+            "note": "Hold pUSD in the EOA, Proxy, or Safe and approve the applicable V2 CTF exchange."
+          },
+          "geo": "Restricted jurisdictions apply; submit from a connection eligible under Polymarket policy.",
+          "onboardingUrl": "https://polymarket.com",
+          "guideUrl": "/guides/trading/polymarket"
         }
       },
       {
@@ -167,7 +210,25 @@
           "armed": true,
           "artifactBounds": true,
           "geoRestricted": false
-        }
+        },
+        "orderTypes": {
+          "types": [
+            "limit",
+            "trigger"
+          ],
+          "timeInForce": [
+            "Alo",
+            "Ioc",
+            "Gtc"
+          ],
+          "postOnly": false,
+          "reduceOnly": true,
+          "makerOrCancel": false
+        },
+        "readiness": {
+          "buildable": true
+        },
+        "requirements": null
       }
     ]
   },

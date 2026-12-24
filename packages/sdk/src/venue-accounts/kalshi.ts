@@ -1,7 +1,6 @@
 import {
   constants,
   createPrivateKey,
-  createSign,
   randomUUID,
   sign as cryptoSign,
   type KeyObject,
@@ -59,7 +58,51 @@ import type { SdkVolumeReporter } from '../volume-reporter.js';
 import { lowerStringField, recordArray, stringField } from '../account/normalize-shared.js';
 import { buildQuery, fetchVenueJson, orderWrite, resolveFetch } from './shared.js';
 
+// Kalshi REST hosts. From 2026-12-24 Kalshi serves every GET from a dedicated read host, while
+// POST, PUT and DELETE stay on the trading host (docs.kalshi.com changelog, VW-20261223-1).
+// packages/execution/src/lanes/kalshi/official.ts keeps the same mapping because the two packages share no code.
+
+const PROD_READ_HOST = 'external-api-read.kalshi.com';
+const DEMO_READ_HOST = 'external-api-read.demo.kalshi.co';
+const READ_HOST_BY_TRADING_HOST = new Map([
+  ['external-api.kalshi.com', PROD_READ_HOST],
+  ['api.elections.kalshi.com', PROD_READ_HOST],
+  ['external-api.demo.kalshi.co', DEMO_READ_HOST],
+  ['demo-api.kalshi.co', DEMO_READ_HOST],
+]);
+const TRADING_HOST_BY_READ_HOST = new Map([
+  [PROD_READ_HOST, 'external-api.kalshi.com'],
+  [DEMO_READ_HOST, 'external-api.demo.kalshi.co'],
+]);
+
 const DEFAULT_KALSHI_BASE_URL = 'https://external-api.kalshi.com';
+
+/** Swap a known Kalshi hostname. Any other value, such as a test server or proxy, is unchanged. */
+function swapHost(baseUrl: string, hosts: ReadonlyMap<string, string>): string {
+  if (!URL.canParse(baseUrl)) return baseUrl;
+  const url = new URL(baseUrl);
+  // A trailing dot names the same host in DNS.
+  const host = hosts.get(url.hostname.replace(/\.+$/, ''));
+  if (!host) return baseUrl;
+  url.hostname = host;
+  return url.toString().replace(/\/+$/, '');
+}
+
+/**
+ * Resolve the write base (`baseUrl`) and the GET base (`readBaseUrl`). A dedicated read host given
+ * as `baseUrl` still sends writes to its trading host, because a write must never reach a read host.
+ */
+export function resolveKalshiHosts(
+  baseUrl: string = DEFAULT_KALSHI_BASE_URL,
+  readBaseUrl?: string,
+): { baseUrl: string; readBaseUrl: string } {
+  const base = baseUrl.replace(/\/+$/, '');
+  return {
+    baseUrl: swapHost(base, TRADING_HOST_BY_READ_HOST),
+    readBaseUrl: readBaseUrl?.replace(/\/+$/, '') ?? swapHost(base, READ_HOST_BY_TRADING_HOST),
+  };
+}
+
 const KALSHI_API_PREFIX = '/trade-api/v2';
 
 /**
@@ -445,8 +488,46 @@ function normalizePem(pem: string): string {
   return pem.includes('\\n') && !pem.includes('\n') ? pem.replace(/\\n/g, '\n') : pem;
 }
 
+/** Sign with the algorithm Kalshi expects for the key type: Ed25519 signs the message itself, RSA
+ *  uses RSA-PSS over SHA-256 with a digest-length salt. Any other key type is refused. */
+function signKalshiMessage(key: KeyObject, message: string): string {
+  const bytes = Buffer.from(message);
+  switch (key.asymmetricKeyType) {
+    case 'ed25519':
+      return cryptoSign(null, bytes, key).toString('base64');
+    case 'rsa':
+    case 'rsa-pss':
+      return cryptoSign('sha256', bytes, {
+        key,
+        padding: constants.RSA_PKCS1_PSS_PADDING,
+        saltLength: constants.RSA_PSS_SALTLEN_DIGEST,
+      }).toString('base64');
+    default:
+      throw invalidPrivateKey('Kalshi private key must be an RSA or Ed25519 key');
+  }
+}
+
+function invalidPrivateKey(message: string): ValidationError {
+  return new ValidationError({
+    status: 400,
+    code: 'VALIDATION_ERROR',
+    message,
+    retryable: false,
+    exchange: 'kalshi',
+  });
+}
+
+function loadPrivateKey(pem: string): KeyObject {
+  try {
+    return createPrivateKey(normalizePem(pem));
+  } catch {
+    // The OpenSSL error is dropped on purpose, so no key text can reach a message or log.
+    throw invalidPrivateKey('Kalshi private key is not a valid PEM');
+  }
+}
+
 /**
- * Build Kalshi auth headers with the user's RSA key in-process. Credentials
+ * Build Kalshi auth headers with the user's RSA or Ed25519 key in-process. Credentials
  * never transit Predictefy servers; the headers are for direct Kalshi requests.
  */
 export function buildKalshiRequestHeaders(args: {
@@ -458,16 +539,9 @@ export function buildKalshiRequestHeaders(args: {
   const timestamp = (args.clock ?? Date.now)().toString();
   const method = args.method.toUpperCase();
   const pathWithoutQuery = args.path.split('?')[0] ?? args.path;
-  const signer = createSign('sha256');
-  signer.update(timestamp + method + pathWithoutQuery);
-  signer.end();
-  const signature = signer.sign(
-    {
-      key: normalizePem(args.credentials.privateKeyPem),
-      padding: constants.RSA_PKCS1_PSS_PADDING,
-      saltLength: constants.RSA_PSS_SALTLEN_DIGEST,
-    },
-    'base64',
+  const signature = signKalshiMessage(
+    loadPrivateKey(args.credentials.privateKeyPem),
+    timestamp + method + pathWithoutQuery,
   );
   return {
     'KALSHI-ACCESS-KEY': args.credentials.apiKeyId,
@@ -478,11 +552,12 @@ export function buildKalshiRequestHeaders(args: {
 
 /**
  * Kalshi user-key account reader and trader. Credentials never transit Predictefy
- * servers: the user's RSA key signs direct Kalshi requests inside this process.
+ * servers: the user's own key signs direct Kalshi requests inside this process.
  */
 export class KalshiAccountClient {
   private readonly fetchImpl: typeof fetch;
   private readonly baseUrl: string;
+  private readonly readBaseUrl: string;
   private readonly credentials?: KalshiVenueCredentials;
   private readonly clock?: () => number;
   private readonly volumeReporter?: SdkVolumeReporter;
@@ -492,14 +567,19 @@ export class KalshiAccountClient {
     opts: {
       credentials?: KalshiVenueCredentials;
       fetchImpl?: typeof fetch;
+      /** Trading base for writes. */
       baseUrl?: string;
+      /** GET base. Defaults to the read host for a known Kalshi `baseUrl`, else to `baseUrl`. */
+      readBaseUrl?: string;
       clock?: () => number;
       volumeReporter?: SdkVolumeReporter;
       volumeAccountAlias?: string;
     } = {},
   ) {
     this.fetchImpl = resolveFetch(opts.fetchImpl);
-    this.baseUrl = (opts.baseUrl ?? DEFAULT_KALSHI_BASE_URL).replace(/\/+$/, '');
+    const hosts = resolveKalshiHosts(opts.baseUrl, opts.readBaseUrl);
+    this.baseUrl = hosts.baseUrl;
+    this.readBaseUrl = hosts.readBaseUrl;
     this.credentials = opts.credentials;
     this.clock = opts.clock;
     this.volumeReporter = opts.volumeReporter;
@@ -687,15 +767,14 @@ export class KalshiAccountClient {
       'Kalshi batch orders need distinct clientOrderId values so per-item results stay attributable',
     );
 
-    const write = this.write<KalshiBatchResponse<KalshiBatchOrderEntry>>(
+    const write = this.writeWithRedactor<KalshiBatchResponse<KalshiBatchOrderEntry>>(
       '/portfolio/events/orders/batched',
       'POST',
       { orders: prepared.map((item) => item.body) },
     );
-    const raw = await (orders.every((order) => order.clientOrderId)
+    const { body: raw, redact } = await (orders.every((order) => order.clientOrderId)
       ? write
       : orderWrite(write, `look up client order ids ${clientOrderIds.join(', ')}`));
-    const redact = this.redactor();
     const { matched, unmatched } = correlateEntries(
       batchEntries(raw),
       clientOrderIds,
@@ -780,7 +859,9 @@ export class KalshiAccountClient {
       'Kalshi batch cancels need distinct orderIds so per-item results stay attributable',
     );
 
-    const raw = await this.write<KalshiBatchResponse<KalshiBatchCancelEntry>>(
+    const { body: raw, redact } = await this.writeWithRedactor<
+      KalshiBatchResponse<KalshiBatchCancelEntry>
+    >(
       '/portfolio/events/orders/batched',
       'DELETE',
       // Subaccount is omitted deliberately, and the spec makes omission the correct choice:
@@ -788,7 +869,6 @@ export class KalshiAccountClient {
       // subaccount". `exchange_index` is likewise omitted and defaults to 0.
       { orders: orderIds.map((orderId) => ({ order_id: orderId })) },
     );
-    const redact = this.redactor();
     const { matched, unmatched } = correlateEntries(
       batchEntries(raw),
       orderIds,
@@ -890,7 +970,7 @@ export class KalshiAccountClient {
     });
     return fetchVenueJson<KalshiPortfolioResponse>(
       this.fetchImpl,
-      `${this.baseUrl}${path}${qs ? `?${qs}` : ''}`,
+      `${this.readBaseUrl}${path}${qs ? `?${qs}` : ''}`,
       {
         method: 'GET',
         headers: { accept: 'application/json', ...headers },
@@ -917,6 +997,15 @@ export class KalshiAccountClient {
     method: 'POST' | 'DELETE',
     body?: Record<string, unknown>,
   ): Promise<T> {
+    const { body: responseBody } = await this.writeWithRedactor<T>(operationPath, method, body);
+    return responseBody;
+  }
+
+  private async writeWithRedactor<T>(
+    operationPath: string,
+    method: 'POST' | 'DELETE',
+    body?: Record<string, unknown>,
+  ): Promise<{ body: T; redact: (text: string) => string }> {
     const credentials = this.requireCredentials();
     const path = `${KALSHI_API_PREFIX}${operationPath}`;
     const headers = buildKalshiRequestHeaders({
@@ -925,6 +1014,7 @@ export class KalshiAccountClient {
       path,
       clock: this.clock,
     });
+    const redact = this.redactor(headers);
     let response: Response;
     try {
       response = await this.fetchImpl(`${this.baseUrl}${path}`, {
@@ -954,13 +1044,14 @@ export class KalshiAccountClient {
     } catch {
       responseBody = undefined;
     }
-    if (response.ok) return responseBody as T;
+    if (response.ok) return { body: responseBody as T, redact };
 
     const root = responseBody as
       | {
           code?: unknown;
           message?: unknown;
-          error?: string | { code?: unknown; message?: unknown };
+          details?: unknown;
+          error?: string | { code?: unknown; message?: unknown; details?: unknown };
         }
       | undefined;
     const detail = root?.error && typeof root.error === 'object' ? root.error : root;
@@ -970,24 +1061,31 @@ export class KalshiAccountClient {
       : typeof detail?.code === 'string'
         ? detail.code
         : 'VENUE_HTTP_ERROR';
+    const reason =
+      nonemptyText(detail?.message) ??
+      (stringOrderInProgress ? ORDER_IN_PROGRESS_MESSAGE : undefined);
+    // Kalshi puts the exact refusal reason, such as "post only cross", in `details`, and may send it
+    // without a `message`. The set drops a detail that only repeats the message.
     const message =
-      typeof detail?.message === 'string' && detail.message
-        ? detail.message
-        : stringOrderInProgress
-          ? ORDER_IN_PROGRESS_MESSAGE
-          : `Kalshi venue request failed with HTTP ${response.status}`;
+      [...new Set([reason, nonemptyText(detail?.details)])].filter(Boolean).join(': ') ||
+      `Kalshi venue request failed with HTTP ${response.status}`;
     throw mapApiError(response.status, {
       code,
-      message: redactSecret(redactSecret(message, credentials.apiKeyId), credentials.privateKeyPem),
+      message: redact(message),
       exchange: 'kalshi',
     });
   }
 
-  /** Strip the caller's own credentials out of venue-authored text, as the HTTP path does. */
-  private redactor(): (text: string) => string {
+  /** Strip the caller's own credentials and signed request headers out of venue-authored text. */
+  private redactor(authHeaders?: Record<string, string>): (text: string) => string {
     const credentials = this.requireCredentials();
-    return (text) =>
-      redactSecret(redactSecret(text, credentials.apiKeyId), credentials.privateKeyPem);
+    const secrets = [
+      credentials.apiKeyId,
+      credentials.privateKeyPem,
+      normalizePem(credentials.privateKeyPem),
+      ...(authHeaders ? Object.values(authHeaders) : []),
+    ];
+    return (text) => redactKalshiVenueText(text, secrets);
   }
 
   private requireCredentials(): KalshiVenueCredentials {
@@ -999,6 +1097,27 @@ export class KalshiAccountClient {
       retryable: false,
     });
   }
+}
+
+/** Return venue text unchanged, or undefined when it is not a string or is blank. */
+function nonemptyText(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value : undefined;
+}
+
+const KALSHI_AUTH_HEADER_RE =
+  /\b((?:x-api-(?:key|signature|timestamp)|authorization|kalshi-access-(?:key|signature|timestamp))["']?\s*[:=]\s*)(?:bearer\s+)?(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:[^\s,;}\]\[]|\[(?:redacted\])?)+)/gi;
+
+/** Remove exact request auth values and auth-header echoes before exposing venue text. */
+function redactKalshiVenueText(text: string, secrets: readonly (string | undefined)[]): string {
+  let result = text;
+  // Replace longer values first so an overlapping credential cannot leave a secret suffix.
+  const ordered = [...new Set(secrets.filter((secret): secret is string => Boolean(secret)))].sort(
+    (a, b) => b.length - a.length,
+  );
+  for (const secret of ordered) {
+    result = redactSecret(result, secret);
+  }
+  return result.replace(KALSHI_AUTH_HEADER_RE, '$1[redacted]');
 }
 
 // --- Wave 2 Direct zero-hop adapter ---
@@ -1088,19 +1207,25 @@ export class KalshiDirectAdapter implements VenueDirectAdapter {
       this.#keyId = apiKeyId;
       directCheck(typeof privateKeyPem === 'string' && privateKeyPem.length <= 16384);
       const pem = privateKeyPem.replaceAll('\\n', '\n');
-      const signer = nativeSigner ?? directNativeAddon()?.KalshiSigner;
+      let key: KeyObject | undefined;
+      if (!nativeSigner) {
+        const bytes = Buffer.from(pem);
+        try {
+          key = createPrivateKey(bytes);
+        } finally {
+          bytes.fill(0);
+        }
+      }
+      const ed25519 = key?.asymmetricKeyType === 'ed25519';
+      // The optional native addon loads RSA keys only, so Ed25519 always signs with node:crypto.
+      const signer = nativeSigner ?? (ed25519 ? undefined : directNativeAddon()?.KalshiSigner);
       if (signer) {
         this.#owned = typeof signer === 'function';
         this.#native = typeof signer === 'function' ? new signer(pem) : signer;
       } else {
-        const bytes = Buffer.from(pem);
-        try {
-          this.#privateKey = createPrivateKey(bytes);
-          const bits = this.#privateKey.asymmetricKeyDetails?.modulusLength ?? 0;
-          directCheck(this.#privateKey.asymmetricKeyType === 'rsa' && bits >= 2048 && bits <= 4096);
-        } finally {
-          bytes.fill(0);
-        }
+        const bits = key?.asymmetricKeyDetails?.modulusLength ?? 0;
+        directCheck(ed25519 || (key?.asymmetricKeyType === 'rsa' && bits >= 2048 && bits <= 4096));
+        this.#privateKey = key;
       }
     } catch {
       this.close();
@@ -1123,11 +1248,7 @@ export class KalshiDirectAdapter implements VenueDirectAdapter {
           Buffer.from(signature, 'base64').toString('base64') === signature,
       );
     } else {
-      signature = cryptoSign('sha256', Buffer.from(String(timestamp) + method + unsignedPath), {
-        key: this.#privateKey!,
-        padding: constants.RSA_PKCS1_PSS_PADDING,
-        saltLength: 32,
-      }).toString('base64');
+      signature = signKalshiMessage(this.#privateKey!, String(timestamp) + method + unsignedPath);
     }
     const headers = {
       'Content-Type': 'application/json',

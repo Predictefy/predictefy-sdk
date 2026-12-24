@@ -5,6 +5,56 @@ and Deprecations first, with a sunset date when one is set, or says None.
 
 ## Unreleased
 
+## 1.0.0b22 (2026-12-24)
+
+Released in lockstep with `@predictefy/sdk` 1.0.0-beta.22.
+
+### Breaking Changes
+
+- `DirectSession.cancel_order` no longer frees the unfilled part of the order's budget, because an
+  earlier fill can still arrive. After a cancel, call `reconcile_order(order_id, final_filled_size)`
+  with the total filled size from the venue's final order status. It raises and keeps the full budget
+  held until the recorded fills add up to that size. Orders canceled in an existing journal are held
+  again until you reconcile them.
+- `DirectSession.place_order` now refuses an order ID that it already sent to the venue, even if that
+  order was canceled, filled or rejected. Before, a late fill could count against the wrong order. If
+  an existing journal reused a canceled ID, the first order's full budget stays spent.
+
+### Deprecations
+
+None.
+
+### Changed
+
+- `client.exec` now works by default on the hosted API: an omitted `exec_base_url` uses the hosted
+  execution service instead of raising `EXEC_BASE_URL_REQUIRED`. A custom `base_url` still
+  gets no default. Pass `exec_base_url` as `None` to keep execution off.
+- The README and docstrings now state which keys work. `client.exec.list_venues()` and every paper
+  trading method accept a `read` or `trade` key. Paper trading needs a personal key, and real orders
+  still need `trade`.
+
+### Fixed
+
+- Direct sessions and their journal now count a Kalshi sell at `size * (1 - price)`, the collateral it
+  can lock. Before, selling 1,000 YES at $0.01 used $10 of a lease budget instead of $990. Existing
+  journals are recounted when they are opened.
+- `DirectSession.record_fill` now accepts a fill that arrives after `cancel_order` and counts it against
+  the lease budget. Before, it raised `Invalid WAL transition` and the spend was lost.
+
+### Added
+
+- `client.paper` groups the paper trading methods under short names, such as `client.paper.place`.
+  You still supply the idempotency key.
+- `client.bet.prepare` previews a real-money order. It never signs or submits, and a successful
+  preview does not guarantee that the venue will accept the order.
+- `client.auth.scopes()` returns the permissions on the calling API key.
+- `ExecVenueCapability` now types `requirements`, `readiness`, `orderTypes`, `submissionAuth`, and
+  `cancelMany`.
+- Kalshi request signing now accepts Ed25519 private keys, Kalshi's default for new API keys, as well
+  as RSA keys. This covers `sign_kalshi_request` and `KalshiDirectAdapter`. Ed25519 needs the
+  optional `cryptography` package. The key type is detected from the PEM, and any other key type is
+  refused. Earlier releases need an RSA key.
+
 ## 1.0.0b21 (2026-12-23)
 
 Released in lockstep with `@predictefy/sdk` 1.0.0-beta.21.

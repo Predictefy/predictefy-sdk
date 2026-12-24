@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Predictefy Unified Data and Execution API
-  version: 1.0.0-beta.21
+  version: 1.0.0-beta.22
   description: 'Read prediction-market data at `https://data.predictefy.com`. Set
     `{exchange}` to a venue ID such as `polymarket`. A venue is the exchange that
     lists the market. The API covers all 16 public venues plus `router` for operations
@@ -13215,12 +13215,13 @@ paths:
       tags:
       - Paper Trading
       summary: Get simulated cash and equity
-      x-required-scope: trade
       description: Get your paper trading balance. The simulation starts with 10,000
         virtual US dollars unless you set a different starting amount. Subtract `reserved`
         from `cash` to find the cash available for new orders. `equity` adds the value
         of open positions to cash. If an open position has no known price, equity
-        is null. Use a key with `trade` permission.
+        is null. Every paper trading request works with a personal API key that has
+        the default `read` permission. A key with only `trade` also works. Organization
+        keys are refused.
       responses:
         '200':
           description: The simulated account, created on first touch.
@@ -13253,8 +13254,9 @@ paths:
           description: 'INSUFFICIENT_CREDITS: paper weight'
         '403':
           $ref: '#/components/responses/Forbidden'
-          description: 'SCOPE_MISSING: API key lacks the trade scope; PLAN_REQUIRED:
-            the account''s plan does not include paper trading'
+          description: 'SCOPE_MISSING: API key has neither the read nor the trade
+            scope; ORG_KEY_NOT_ALLOWED: organization keys cannot use paper trading;
+            PLAN_REQUIRED: the account''s plan does not include paper trading'
         '404':
           $ref: '#/components/responses/NotFound'
           description: ROUTE_NOT_FOUND when this feature is not available.
@@ -13279,11 +13281,11 @@ paths:
       tags:
       - Paper Trading
       summary: Reset your paper trading account
-      x-required-scope: trade
       description: Cancel working orders, release reserved cash, and close all positions
         in your simulation. Cash returns to your starting amount. Send `initialCash`
         to set a different starting amount for this and future resets. The response
-        retains your fills, balance history, and realized profit or loss.
+        retains your fills, balance history, and realized profit or loss. Resets,
+        new orders, and cancels share one rate limit across all your keys.
       requestBody:
         required: false
         content:
@@ -13327,8 +13329,9 @@ paths:
           description: 'INSUFFICIENT_CREDITS: paper weight'
         '403':
           $ref: '#/components/responses/Forbidden'
-          description: 'SCOPE_MISSING: API key lacks the trade scope; PLAN_REQUIRED:
-            the account''s plan does not include paper trading'
+          description: 'SCOPE_MISSING: API key has neither the read nor the trade
+            scope; ORG_KEY_NOT_ALLOWED: organization keys cannot use paper trading;
+            PLAN_REQUIRED: the account''s plan does not include paper trading'
         '404':
           $ref: '#/components/responses/NotFound'
           description: ROUTE_NOT_FOUND when this feature is not available.
@@ -13354,7 +13357,6 @@ paths:
       tags:
       - Paper Trading
       summary: Place a simulated order
-      x-required-scope: trade
       description: 'Place a paper order in an open market using the market and outcome
         IDs from the market listing. The price must use a valid increment for the
         market, or 0.01 when the market does not list one. Prices are greater than
@@ -13467,8 +13469,9 @@ paths:
           description: 'INSUFFICIENT_CREDITS: paper weight'
         '403':
           $ref: '#/components/responses/Forbidden'
-          description: 'SCOPE_MISSING: API key lacks the trade scope; PLAN_REQUIRED:
-            the account''s plan does not include paper trading'
+          description: 'SCOPE_MISSING: API key has neither the read nor the trade
+            scope; ORG_KEY_NOT_ALLOWED: organization keys cannot use paper trading;
+            PLAN_REQUIRED: the account''s plan does not include paper trading'
         '404':
           $ref: '#/components/responses/PaperMarketNotFound'
           description: MARKET_NOT_FOUND for an unknown market or outcome; ROUTE_NOT_FOUND
@@ -13502,7 +13505,6 @@ paths:
       tags:
       - Paper Trading
       summary: List simulated orders
-      x-required-scope: trade
       description: List simulated orders in your account, newest first. Send `meta.nextCursor`
         as `cursor` to continue. Keep `status` and `venue` unchanged. Stop when `meta.nextCursor`
         is null. `meta.total` counts all orders matching the filters. Sending `offset`
@@ -13599,8 +13601,9 @@ paths:
           description: 'INSUFFICIENT_CREDITS: paper weight'
         '403':
           $ref: '#/components/responses/Forbidden'
-          description: 'SCOPE_MISSING: API key lacks the trade scope; PLAN_REQUIRED:
-            the account''s plan does not include paper trading'
+          description: 'SCOPE_MISSING: API key has neither the read nor the trade
+            scope; ORG_KEY_NOT_ALLOWED: organization keys cannot use paper trading;
+            PLAN_REQUIRED: the account''s plan does not include paper trading'
         '404':
           $ref: '#/components/responses/NotFound'
           description: ROUTE_NOT_FOUND when this feature is not available.
@@ -13625,7 +13628,6 @@ paths:
       tags:
       - Paper Trading
       summary: Get a simulated order and its fills
-      x-required-scope: trade
       description: Use the ID returned when you placed the order or listed orders.
         The response includes any fills for the order. An invalid ID or an order outside
         your account returns 404.
@@ -13680,8 +13682,9 @@ paths:
           description: 'INSUFFICIENT_CREDITS: paper weight'
         '403':
           $ref: '#/components/responses/Forbidden'
-          description: 'SCOPE_MISSING: API key lacks the trade scope; PLAN_REQUIRED:
-            the account''s plan does not include paper trading'
+          description: 'SCOPE_MISSING: API key has neither the read nor the trade
+            scope; ORG_KEY_NOT_ALLOWED: organization keys cannot use paper trading;
+            PLAN_REQUIRED: the account''s plan does not include paper trading'
         '404':
           $ref: '#/components/responses/PaperOrderNotFound'
           description: PAPER_ORDER_NOT_FOUND for an unknown order; ROUTE_NOT_FOUND
@@ -13707,7 +13710,6 @@ paths:
       tags:
       - Paper Trading
       summary: Cancel a simulated order
-      x-required-scope: trade
       description: Cancel an `open` or `partially_filled` order on your account and
         release its unspent reserved cash. An order that is no longer working returns
         `409 PAPER_ORDER_NOT_OPEN`.
@@ -13761,8 +13763,9 @@ paths:
           description: 'INSUFFICIENT_CREDITS: paper weight'
         '403':
           $ref: '#/components/responses/Forbidden'
-          description: 'SCOPE_MISSING: API key lacks the trade scope; PLAN_REQUIRED:
-            the account''s plan does not include paper trading'
+          description: 'SCOPE_MISSING: API key has neither the read nor the trade
+            scope; ORG_KEY_NOT_ALLOWED: organization keys cannot use paper trading;
+            PLAN_REQUIRED: the account''s plan does not include paper trading'
         '404':
           $ref: '#/components/responses/PaperOrderNotFound'
           description: PAPER_ORDER_NOT_FOUND for an unknown order; ROUTE_NOT_FOUND
@@ -13792,7 +13795,6 @@ paths:
       tags:
       - Paper Trading
       summary: List simulated fills
-      x-required-scope: trade
       description: List executed portions of simulated orders, newest first. `feeModel`
         names the fee schedule used or indicates that the fee is unknown. Send `meta.nextCursor`
         as `cursor` to continue. Sending `offset` or `page` returns `400 VALIDATION_ERROR`.
@@ -13852,8 +13854,9 @@ paths:
           description: 'INSUFFICIENT_CREDITS: paper weight'
         '403':
           $ref: '#/components/responses/Forbidden'
-          description: 'SCOPE_MISSING: API key lacks the trade scope; PLAN_REQUIRED:
-            the account''s plan does not include paper trading'
+          description: 'SCOPE_MISSING: API key has neither the read nor the trade
+            scope; ORG_KEY_NOT_ALLOWED: organization keys cannot use paper trading;
+            PLAN_REQUIRED: the account''s plan does not include paper trading'
         '404':
           $ref: '#/components/responses/NotFound'
           description: ROUTE_NOT_FOUND when this feature is not available.
@@ -13878,7 +13881,6 @@ paths:
       tags:
       - Paper Trading
       summary: List simulated positions
-      x-required-scope: trade
       description: List each venue and outcome you have traded in your simulation.
         A closed position remains in the list at size zero to show its realized profit
         or loss. `mark` is the price from the market listing. If a price is unavailable
@@ -13911,8 +13913,9 @@ paths:
           description: 'INSUFFICIENT_CREDITS: paper weight'
         '403':
           $ref: '#/components/responses/Forbidden'
-          description: 'SCOPE_MISSING: API key lacks the trade scope; PLAN_REQUIRED:
-            the account''s plan does not include paper trading'
+          description: 'SCOPE_MISSING: API key has neither the read nor the trade
+            scope; ORG_KEY_NOT_ALLOWED: organization keys cannot use paper trading;
+            PLAN_REQUIRED: the account''s plan does not include paper trading'
         '404':
           $ref: '#/components/responses/NotFound'
           description: ROUTE_NOT_FOUND when this feature is not available.
@@ -13937,7 +13940,6 @@ paths:
       tags:
       - Paper Trading
       summary: Get simulated portfolio value
-      x-required-scope: trade
       description: Get paper cash, positions, and totals at one timestamp. Equity
         adds the value of open positions to cash. Equity and unrealized profit or
         loss are null if an open position has no price. Realized profit or loss includes
@@ -13981,8 +13983,9 @@ paths:
           description: 'INSUFFICIENT_CREDITS: paper weight'
         '403':
           $ref: '#/components/responses/Forbidden'
-          description: 'SCOPE_MISSING: API key lacks the trade scope; PLAN_REQUIRED:
-            the account''s plan does not include paper trading'
+          description: 'SCOPE_MISSING: API key has neither the read nor the trade
+            scope; ORG_KEY_NOT_ALLOWED: organization keys cannot use paper trading;
+            PLAN_REQUIRED: the account''s plan does not include paper trading'
         '404':
           $ref: '#/components/responses/NotFound'
           description: ROUTE_NOT_FOUND when this feature is not available.
@@ -14001,6 +14004,48 @@ paths:
         label: cURL
         source: "curl -fsS 'https://data.predictefy.com/v1/paper/portfolio' \\\n \
           \ -H \"Authorization: Bearer $PREDICTEFY_API_KEY\""
+  /v1/auth/scopes:
+    get:
+      operationId: getAuthScopes
+      x-required-scope: null
+      tags:
+      - Billing & Webhooks
+      summary: Check what your API key can do
+      description: List the permissions on the API key that makes the request. This
+        costs 0 credits and works with any active key. Call it after a `403 SCOPE_MISSING`
+        response to see which permission is missing. `read` covers data and paper
+        trading. `trade` is needed to place real orders. The response is never cached.
+      x-codeSamples:
+      - lang: bash
+        label: cURL
+        source: "curl -fsS 'https://data.predictefy.com/v1/auth/scopes' \\\n  -H \"\
+          Authorization: Bearer $PREDICTEFY_API_KEY\""
+      responses:
+        '200':
+          description: The permissions on the calling API key.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema:
+                type: string
+                example: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthScopesResponse'
+              example:
+                success: true
+                data:
+                  scopes:
+                  - read
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v1/usage:
     get:
       operationId: getUsage
@@ -15068,6 +15113,10 @@ paths:
                         value: 12584320.45
                         asOf: '2026-11-25'
                         source: defillama
+                  venueQuality:
+                    polymarket:
+                      qualityTier: tier1_institutional
+                      qualityTierLabel: 'Tier 1: Institutional Verified'
         '400':
           $ref: '#/components/responses/MeteredBadRequest'
           description: 'VALIDATION_ERROR: invalid date, inverted range, range over
@@ -15958,11 +16007,12 @@ paths:
       - Execution
       summary: List available execution venues
       description: Check available trading venues and the order operations each one
-        supports. Use a key with `trade` permission. If a venue is absent, you cannot
-        trade there through this API.
+        supports. A key with `read` or `trade` permission can call this. Every other
+        execution request needs `trade`. If a venue is absent, you cannot trade there
+        through this API.
       servers:
       - url: https://exec.predictefy.com
-        description: Canonical Predictefy execution service (trade scope required).
+        description: Canonical Predictefy execution service (read or trade scope required).
       security:
       - bearerAuth: []
       - apiKeyAuth: []
@@ -16028,6 +16078,8 @@ paths:
           $ref: '#/components/responses/ExecUnauthorized'
         '403':
           $ref: '#/components/responses/ExecScopeMissing'
+          description: 'SCOPE_MISSING: API key has neither the read nor the trade
+            scope'
         '429':
           $ref: '#/components/responses/ExecRateLimited'
         '500':
@@ -20957,7 +21009,8 @@ components:
       description: 'API key from the Predictefy developer portal, sent as `Authorization:
         Bearer pk_live_…`. Anonymous requests answer 401 UNAUTHORIZED; a balance below
         the endpoint weight answers 402 INSUFFICIENT_CREDITS. Reads require their
-        documented read scopes; every `/v1/exec` operation requires the `trade` scope.'
+        documented read scopes. Every `/v1/exec` operation requires the `trade` scope,
+        except `GET /v1/exec/venues`, which also accepts `read`.'
     apiKeyAuth:
       type: apiKey
       in: header
@@ -29103,6 +29156,25 @@ components:
             See `effect` for the change to your balance.
 
             '
+    AuthScopesResponse:
+      allOf:
+      - $ref: '#/components/schemas/BaseResponse'
+      - type: object
+        required:
+        - data
+        properties:
+          data:
+            type: object
+            additionalProperties: false
+            required:
+            - scopes
+            properties:
+              scopes:
+                type: array
+                description: Permissions on the calling key. Empty when the key has
+                  none.
+                items:
+                  type: string
     UsageResponse:
       allOf:
       - $ref: '#/components/schemas/BaseResponse'
@@ -36918,6 +36990,24 @@ components:
           type: object
           additionalProperties:
             $ref: '#/components/schemas/VenueMetricDayValue'
+    VenueQuality:
+      type: object
+      required:
+      - qualityTier
+      - qualityTierLabel
+      properties:
+        qualityTier:
+          type: string
+          enum:
+          - tier1_institutional
+          - beta
+          description: Venue quality tier.
+        qualityTierLabel:
+          type: string
+          enum:
+          - 'Tier 1: Institutional Verified'
+          - Beta
+          description: Display name of the quality tier.
     VenueMetricsResponse:
       type: object
       required:
@@ -36932,6 +37022,12 @@ components:
             type: object
             additionalProperties:
               $ref: '#/components/schemas/VenueMetricValue'
+        venueQuality:
+          type: object
+          description: Quality tier of each venue in `venues`, by venue ID. Absent
+            when no returned venue has a tier.
+          additionalProperties:
+            $ref: '#/components/schemas/VenueQuality'
         from:
           type: string
           format: date
