@@ -104,6 +104,7 @@ interface MockSdk {
     getBridgeSession: AsyncMock;
     updateBridgeSessionPayment: AsyncMock;
   };
+  auth: { scopes: AsyncMock };
   billing: {
     checkout: AsyncMock;
     subscribe: AsyncMock;
@@ -337,6 +338,7 @@ export function mockSdk(): MockSdk {
     fetchOracleHistory: asyncMock([]),
     fetchHistoricalPrices: asyncMock([]),
   };
+  const auth = { scopes: asyncMock({ scopes: ['read'] }) };
   const watch = {
     watchOrderBook: syncMock(),
     watchTrades: syncMock(),
@@ -353,10 +355,11 @@ export function mockSdk(): MockSdk {
     exec,
     account,
     funding,
+    auth,
     billing,
     feeds,
   } as unknown as Predictefy;
-  return { client, exchange, top, webhooks, exec, account, funding, billing, feeds, watch };
+  return { client, exchange, top, webhooks, exec, account, funding, auth, billing, feeds, watch };
 }
 
 function asyncMock(value: unknown): AsyncMock {

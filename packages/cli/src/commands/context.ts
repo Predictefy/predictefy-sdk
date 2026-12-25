@@ -20,6 +20,8 @@ export interface CommandContext {
   venue: (command: Command) => string;
   /** Reject --json for composite/local commands that have no single envelope. */
   noJson: (command: Command, name: string) => void;
+  /** Reject a concrete --venue on a command that cannot apply it. */
+  noVenueFilter: (command: Command, name: string, hint?: string) => void;
   stdout: (text: string) => void;
   stderr: (text: string) => void;
   /** Set the exit code of a command that prints its own report instead of throwing. */

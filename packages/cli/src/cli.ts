@@ -41,6 +41,7 @@ import {
   commaSeparated,
   jsonArgument,
   positiveInteger,
+  pollSeconds,
   positiveNumber,
   scoreInteger,
   stakeUsd,
@@ -195,16 +196,26 @@ export async function runCli(argv: string[], dependencies: CliDependencies = {})
   const addSecret = (value: string | undefined) => {
     if (!value?.trim() || secrets.has(value.trim())) return;
     secrets.add(value.trim());
-    patterns = [...secrets].flatMap(secretPatterns);
+    // Longest first, so a secret that starts another one cannot leave its suffix behind.
+    patterns = [...secrets].sort((a, b) => b.length - a.length).flatMap(secretPatterns);
   };
   addSecret(env.PREDICTEFY_EVM_PRIVATE_KEY);
   addSecret(env.PREDICTEFY_API_KEY);
   for (const name of Object.keys(env)) {
     if (name.startsWith('PREDICTEFY_VENUE_CRED_')) addSecret(env[name]);
   }
-  const write = (sink: (text: string) => void) => (text: string) => sink(redact(text, patterns));
-  const stdout = write(dependencies.stdout ?? ((text: string) => process.stdout.write(text)));
-  const stderr = write(dependencies.stderr ?? ((text: string) => process.stderr.write(text)));
+  // Control codes go first: one placed inside a secret would hide it from the patterns.
+  const write = (sink: (text: string) => void, clean: (text: string) => string) => (text: string) =>
+    sink(redact(clean(text), patterns));
+  // --json bytes stay as the API sent them; JSON already escapes ESC and the other C0 codes.
+  const stdout = write(
+    dependencies.stdout ?? ((text: string) => process.stdout.write(text)),
+    (text) => (activeJson ? text : stripControls(text)),
+  );
+  const stderr = write(
+    dependencies.stderr ?? ((text: string) => process.stderr.write(text)),
+    stripControls,
+  );
   const fetchImpl = dependencies.fetch ?? ((input, init) => globalThis.fetch(input, init));
   const capture = new EnvelopeCapture(fetchImpl);
   const makeClient = dependencies.createClient ?? ((options) => new Predictefy(options));
@@ -293,6 +304,7 @@ export async function runCli(argv: string[], dependencies: CliDependencies = {})
     remote,
     venue,
     noJson,
+    noVenueFilter,
     stdout,
     stderr,
     setExitCode: (code) => {
@@ -306,7 +318,9 @@ export async function runCli(argv: string[], dependencies: CliDependencies = {})
   const status = program.command('status').description('show public platform status');
   status.action(() => remote(status, requestStatus));
 
-  const whoami = program.command('whoami').description('verify the configured API key');
+  const whoami = program
+    .command('whoami')
+    .description('verify the configured API key and list its scopes');
   whoami.action(() =>
     remote(
       whoami,
@@ -314,12 +328,9 @@ export async function runCli(argv: string[], dependencies: CliDependencies = {})
         if (!(await key())) {
           throw new Error('no API key configured; set PREDICTEFY_API_KEY or run config init');
         }
-        return (await client()).exchange('polymarket').has();
+        return (await client()).auth.scopes();
       },
-      () =>
-        'API key: valid\n' +
-        'Proof: authenticated polymarket capability call succeeded\n' +
-        'Identity/scopes/plan/credits: not exposed by the current SDK/API\n',
+      formatWhoami,
     ),
   );
 
@@ -542,6 +553,7 @@ export async function runCli(argv: string[], dependencies: CliDependencies = {})
     new Option('--markets <json>', 'JSON array of markets to filter').makeOptionMandatory(),
   );
   marketFilter.action((criteria: string) => {
+    noVenueFilter(marketFilter, 'markets filter');
     const local = marketFilter.opts<{ markets: string }>();
     const list = jsonArgument(local.markets, '--markets');
     const rules = jsonArgument(criteria, 'criteria');
@@ -746,11 +758,12 @@ export async function runCli(argv: string[], dependencies: CliDependencies = {})
   addPageOptions(discrepancies);
   discrepancies.option('--category <slug>', 'canonical category');
   discrepancies.option('--live', 'request a live price overlay');
-  discrepancies.action(() =>
-    remote(discrepancies, () =>
+  discrepancies.action(() => {
+    noVenueFilter(discrepancies, 'discrepancies');
+    return remote(discrepancies, () =>
       client().then((sdk) => sdk.fetchDiscrepancies(discrepancies.opts<DiscrepancyOptions>())),
-    ),
-  );
+    );
+  });
   // Qualification is the fail-closed live-evidence check that turns an indicative discrepancy
   // into an executable claim, so it takes a real size to walk.
   const qualify = discrepancies
@@ -908,6 +921,7 @@ export async function runCli(argv: string[], dependencies: CliDependencies = {})
     .description('show a cross-venue portfolio');
   portfolio.option('--venues <slugs>', 'comma-separated venue slugs', commaSeparated);
   portfolio.action((address: string) => {
+    noVenueFilter(portfolio, 'portfolio', 'use --venues');
     const local = portfolio.opts<{ venues?: string[] }>();
     return remote(portfolio, () =>
       client().then((sdk) => sdk.fetchPortfolio({ address, venues: local.venues })),
@@ -953,7 +967,7 @@ export async function runCli(argv: string[], dependencies: CliDependencies = {})
   webhookListen.option('--endpoint <id>', 'listen to an existing owned endpoint');
   webhookListen.option('--events <names>', 'temporary endpoint events', webhookEvents);
   webhookListen.option('--forward <url>', 'forward payloads to a localhost URL');
-  webhookListen.option('--interval <seconds>', 'poll interval in seconds', positiveNumber, 2);
+  webhookListen.option('--interval <seconds>', 'poll interval in seconds', pollSeconds, 2);
   webhookListen.action(async () => {
     activeJson = options(webhookListen).json ?? false;
     const local = webhookListen.opts<ListenOptions>();
@@ -1115,7 +1129,8 @@ export async function runCli(argv: string[], dependencies: CliDependencies = {})
     return actionExitCode;
   } catch (error) {
     if (error instanceof CommanderError) {
-      return error.code === 'commander.helpDisplayed' || error.code === 'commander.version' ? 0 : 2;
+      // Commander gives requested help and --version exit code 0, and every usage mistake 1.
+      return error.exitCode === 0 ? 0 : 2;
     }
     if (error instanceof UsageError) {
       stderr(`error: ${error.message}\n`);
@@ -1441,6 +1456,17 @@ function formatVenueCapabilities(rows: readonly VenueCapabilityRow[]): string {
   );
 }
 
+/** The key's scopes, plus where to read what `whoami` does not fetch. */
+function formatWhoami(value: unknown): string {
+  const scopes = (value as { scopes?: unknown } | null)?.scopes;
+  const listed = Array.isArray(scopes) ? scopes.join(', ') || 'none' : 'unknown';
+  return (
+    `API key: valid\nScopes: ${listed}\n` +
+    `Credits and usage: GET ${DEFAULT_BASE_URL}/v1/usage\n` +
+    'Identity and plan: not exposed by the API\n'
+  );
+}
+
 function statusError(body: unknown, status: number): string {
   if (typeof body === 'object' && body !== null && 'error' in body) {
     const error = (body as { error?: { message?: unknown } }).error;
@@ -1486,6 +1512,12 @@ function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** Venue titles and trader names are third-party text. Drop terminal control codes (all but tab and
+ *  line endings), so a name cannot clear the screen, rewrite a line, or write to the clipboard. */
+function stripControls(value: string): string {
+  return value.replace(/(?![\t\n]|\r\n)\p{Cc}/gu, '');
+}
+
 function redact(value: string, patterns: readonly RegExp[]): string {
   return patterns.reduce((text, pattern) => text.replace(pattern, '[redacted]'), value);
 }
@@ -1497,8 +1529,9 @@ function redact(value: string, patterns: readonly RegExp[]): string {
 function secretPatterns(secret: string): RegExp[] {
   const bare = secret.replace(/^0x/i, '');
   if (bare.length < 8) return [];
-  const forms = bare === secret ? [secret] : [secret, bare];
-  return forms.map((form) => new RegExp(escapeRegExp(form), 'gi'));
+  // JSON output escapes the newlines of a multi-line PEM key, so match that spelling too.
+  const forms = new Set([secret, bare, JSON.stringify(secret).slice(1, -1)]);
+  return [...forms].map((form) => new RegExp(escapeRegExp(form), 'gi'));
 }
 
 function escapeRegExp(value: string): string {

@@ -15,9 +15,9 @@ deployment, with no agreement — every `/api/smarkets/…` read answers `404 EX
 coverage is documented separately per SDK and venue.
 
 This Python client exposes Pascal, XO Market, and PRED as read integrations: catalog reads and
-order books on all three, plus a public trades tape on Pascal only. None has a hosted account or
-venue-history path. Their execution routes (like every other venue's) are reachable only through
-the separate execution service (`client.exec`, see below), and only where the deployment has
+order books on all three, plus a public trades tape on Pascal only. Pascal alone has hosted account
+reads, and none has a venue-history path. Their execution routes (like every other venue's) are
+reachable only through the separate execution service (`client.exec`, see below), and only where the deployment has
 armed them; `client.exec.list_venues()` is the honest answer for any given deployment.
 
 Thin by design: **three runtime dependencies** (`httpx` for REST, `websockets` for the async
@@ -249,7 +249,7 @@ for market in client.polymarket.iterate_markets({"status": "active"}):
 
 ## Close-date bounds and echoes
 
-**2026-10-10, next client release.** `fetch_markets` and `fetch_events` accept
+`fetch_markets` and `fetch_events` accept
 exclusive `closeAfter` and `closeBefore` bounds. These inputs all represent the same lower bound:
 
 | Python input                                 | Canonical echo             |
@@ -263,12 +263,12 @@ Import `date`, `datetime`, and `timezone` from `datetime` for these examples. Na
 still raise `ValueError` before a request. Date-only strings also mean UTC midnight; epoch
 values use milliseconds, not seconds. Extra fractional digits are truncated to milliseconds.
 
-2026-10-11 (API close-bound echo, round 8): The close-bound echoes sit in page `meta`
+The close-bound echoes sit in page `meta`
 beside `meta.asOf` and `meta.provenance`. Each field is present exactly when its matching query parameter was supplied and
 accepted. Its value is the parsed bound used by the server, normalized to UTC ISO with
 millisecond precision. An unsupplied bound adds no echo.
 
-2026-10-11 (API close-bound echo, round 8): The Python client refuses pages with missing
+The Python client refuses pages with missing
 or different requested echoes, or echoes for unsent bounds, with non-retryable `CLOSE_BOUNDS_IGNORED`.
 The SDK compares echoes with frozen, serialized request values, so caller mutation during a
 request cannot change the expected bounds. Missing, null, non-string, misplaced, or mismatched
@@ -282,9 +282,6 @@ guard. Every `iterate_markets` page is checked before yielding rows. First, cont
 empty pages require echoes; equal bounds return an empty page with both echoes. Keep the
 original bounds on manual cursor requests. Older servers omit echoes, so bounded calls refuse
 their pages. Calls without bounds remain compatible with older servers.
-
-The server ships and rolls first. Clients requiring echoes publish with the next SDK release
-in a separate PR stacked on the server PR.
 
 ## Auth
 
@@ -441,14 +438,14 @@ with no hosted execution hop. Pass an adapter as `adapter` to `DirectSession` (f
 | Adapter                     | Venue           | Import path                    | Native signer (`predictefy_exec_core`)      | Fallback (`native_signer=False` or unavailable)                       | Key credentials                                                                                                                      |
 | --------------------------- | --------------- | ------------------------------ | ------------------------------------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | `PolymarketDirectAdapter`   | `polymarket`    | `predictefy.direct`            | `PolymarketSigner` (Polygon `chain_id=137`) | Deterministic Python secp256k1 signing                                | `address`, `private_key_hex`, `api_key`, `api_secret`, `api_passphrase` (optional `funder`, `signature_type` 1 or 2)                 |
-| `KalshiDirectAdapter`       | `kalshi`        | `predictefy.direct`            | `KalshiSigner` (RSA keys only)              | Optional `cryptography` (RSA-PSS); required for Ed25519 signing       | `api_key_id`, `private_key_pem` (optional `order_api="events"`, default `"legacy"`)                                                  |
+| `KalshiDirectAdapter`       | `kalshi`        | `predictefy.direct`            | `KalshiSigner` (RSA keys only)              | Optional `cryptography` (RSA-PSS); required for Ed25519 signing       | `api_key_id`, `private_key_pem` (optional `order_api`, default `"events"`)                                                           |
 | `PolymarketUsDirectAdapter` | `polymarket_us` | `predictefy.direct`            | `PolymarketUsSigner`                        | Optional `cryptography` (Ed25519)                                     | `api_key_id`, `api_secret_key`                                                                                                       |
-| `GeminiDirectAdapter`       | `gemini`        | `predictefy.direct`            | `GeminiSigner`                              | Python stdlib HMAC-SHA384                                             | `api_key`, `api_secret` (optional `account`, `time_in_force`, `maker_or_cancel`)                                                     |
+| `GeminiDirectAdapter`       | `gemini`        | `predictefy.direct`            | `GeminiSigner`                              | Python stdlib HMAC-SHA384                                             | `api_key`, `api_secret` (optional `account`, `time_in_force`, `maker_or_cancel`, `nonce_mode`)                                       |
 | `SxbetDirectAdapter`        | `sxbet`         | `predictefy.direct`            | `SxbetSigner`                               | Deterministic Python secp256k1 (EIP-712)                              | `private_key_hex`, `api_key` (optional `address`, `chain_id`, `verifying_contract`, `base_token`, `time_in_force`, `expiry_seconds`) |
 | `HyperliquidDirectAdapter`  | `hyperliquid`   | `predictefy.direct`            | `HyperliquidSigner`                         | Deterministic Python secp256k1 (L1 action)                            | `private_key_hex` (optional `is_mainnet`, `address`, `vault_address`, `expires_after`, `time_in_force`, `reduce_only`)               |
-| `LimitlessDirectAdapter`    | `limitless`     | `predictefy.direct.ctf_venues` | `CtfOrderSigner`                            | Optional `eth_account`, else Python secp256k1 (EIP-712 + HMAC-SHA256) | `private_key_hex`, `verifying_contract`, `api_key`, `api_secret`                                                                     |
-| `OpinionDirectAdapter`      | `opinion`       | `predictefy.direct.ctf_venues` | `CtfOrderSigner`                            | Optional `eth_account`, else Python secp256k1 (EIP-712)               | `private_key_hex`, `verifying_contract`, `api_key` (optional `user_api_key` for cancel)                                              |
-| `PredictfunDirectAdapter`   | `predictfun`    | `predictefy.direct.ctf_venues` | `CtfOrderSigner`                            | Optional `eth_account`, else Python secp256k1 (EIP-712)               | `private_key_hex`, `api_key`, `auth_token` (optional `is_yield_bearing`)                                                             |
+| `LimitlessDirectAdapter`    | `limitless`     | `predictefy.direct`            | `CtfOrderSigner`                            | Optional `eth_account`, else Python secp256k1 (EIP-712 + HMAC-SHA256) | `private_key_hex`, `verifying_contract`, `api_key`, `api_secret`, `owner_id` (your numeric Limitless profile ID)                     |
+| `OpinionDirectAdapter`      | `opinion`       | `predictefy.direct`            | `CtfOrderSigner`                            | Optional `eth_account`, else Python secp256k1 (EIP-712)               | `private_key_hex`, `verifying_contract`, `api_key` (optional `user_api_key`, used for both orders and cancels)                       |
+| `PredictfunDirectAdapter`   | `predictfun`    | `predictefy.direct`            | `CtfOrderSigner`                            | Optional `eth_account`, else Python secp256k1 (EIP-712)               | `private_key_hex`, `api_key`, `auth_token` (optional `is_yield_bearing`, `require_onchain_cancel`)                                   |
 
 All nine adapters discover the optional PyO3 native Rust signer package `predictefy-exec-core`
 (imported as `predictefy_exec_core`) after checking ABI compatibility. Pass `native_signer=False`
@@ -456,12 +453,22 @@ to force the local fallback, or pass a prebuilt signer instance.
 
 - For `PolymarketDirectAdapter`, the default wallet signs for itself; for a proxy or Safe, supply
   `funder` and the matching `signature_type` of 1 or 2.
-- For `KalshiDirectAdapter`, set `order_api="events"` for the event book (default `"legacy"` uses
-  the compatibility endpoint). Event fills need the original client order ID to price NO trades.
-- For `LimitlessDirectAdapter`, `OpinionDirectAdapter`, and `PredictfunDirectAdapter`, import from
-  `predictefy.direct.ctf_venues`. Limitless targets Base mainnet (`chainId` 8453); Opinion and
-  Predict.fun target BNB Chain (`chainId` 56). Predict.fun requires on-chain confirmation before
-  treating a cancel as final.
+- `KalshiDirectAdapter` sends orders to the event book by default. Kalshi removed the older order
+  endpoints, so pass `order_api="legacy"` only for a compatible endpoint of your own. Event fills need
+  the original client order ID to price NO trades.
+- `LimitlessDirectAdapter`, `OpinionDirectAdapter`, and `PredictfunDirectAdapter` each sign for one
+  chain. Limitless targets Base mainnet (`chainId` 8453); Opinion and
+  Predict.fun target BNB Chain (`chainId` 56). Opinion works with a plain wallet only, not with a Safe.
+  A Predict.fun cancel takes the order off the book, but the signed order stays valid on-chain until it
+  expires or you cancel it there. With `require_onchain_cancel=True`, `cancel_order` raises instead of
+  returning `True` unless the reply proves an on-chain cancel, which Predict.fun's own reply never does.
+- Opinion, Predict.fun, Hyperliquid and Polymarket US do not send your client order ID back.
+  `DirectSession` handles this. If you call `parse_order` yourself, pass `expected_client_order_id`. Pass
+  `expected_order_id` to `parse_cancel`.
+- For `GeminiDirectAdapter`, set `nonce_mode` to match your API key, because Gemini refuses the wrong one.
+  Use `"timestamp"` (the default) for a key with **Uses a time based nonce** enabled, and keep your clock
+  within 30 seconds of Gemini's. Use `"incremental"` for any other key, and give each running process its
+  own key.
 - `KalshiDirectAdapter` and `PolymarketUsDirectAdapter` raise `RuntimeError` if neither
   `predictefy_exec_core` nor the optional `cryptography` package is available.
 - For Kalshi Ed25519 keys, install `cryptography`. The native signer loads RSA keys only, so

@@ -1127,7 +1127,10 @@ export interface KalshiDirectAdapterOptions {
   apiKeyId: string;
   privateKeyPem: string;
   nowMs?: () => number;
-  /** Use events for current Kalshi writes. The legacy format is for compatible endpoints only. */
+  /**
+   * Order format. The default, 'events', is the only one Kalshi accepts: it removed the legacy
+   * writes, which now return 410 Gone. Pass 'legacy' only for a compatible endpoint of your own.
+   */
   orderApi?: 'legacy' | 'events';
   /** Instances are borrowed. Constructors create owned signers. False forces Node crypto. */
   nativeSigner?: DirectKalshiSigner | DirectNativeAddon['KalshiSigner'] | false;
@@ -1197,7 +1200,7 @@ export class KalshiDirectAdapter implements VenueDirectAdapter {
 
   constructor(options: KalshiDirectAdapterOptions) {
     try {
-      const { apiKeyId, privateKeyPem, nativeSigner, orderApi = 'legacy' } = options;
+      const { apiKeyId, privateKeyPem, nativeSigner, orderApi = 'events' } = options;
       this.origin = options.origin ?? 'https://api.elections.kalshi.com';
       directCheck(orderApi === 'legacy' || orderApi === 'events');
       this.#events = orderApi === 'events';

@@ -1114,7 +1114,8 @@ export function registerDataTools(server: McpServer, deps: DataToolDeps): void {
           if (args.pairs === undefined || args.pairs.length === 0) {
             throw new Error('kind=mappings needs at least one {venue, marketId} pair.');
           }
-          return capPayload(await deps.api.fetchMappings(args.pairs.slice(0, MAX_LIST_LIMIT)));
+          const capped = capInput(args.pairs, 'pairs');
+          return capPayload(await deps.api.fetchMappings(capped.items), capped.disclosure);
         }
         return capPayload(await deps.api.fetchVenueMetrics({ venue: args.venue }));
       }),

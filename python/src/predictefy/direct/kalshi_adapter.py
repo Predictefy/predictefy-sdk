@@ -1,4 +1,4 @@
-"""Local Kalshi RSA-PSS or Ed25519 authentication and legacy or event-book orders."""
+"""Local Kalshi RSA-PSS or Ed25519 authentication and event-book or legacy orders."""
 from __future__ import annotations
 
 import base64
@@ -35,14 +35,18 @@ def _cost(value: Any) -> int:
 
 
 class KalshiDirectAdapter(CachedSigner):
-    """Use order_api='events' for the event book. The legacy path is the compatibility default."""
+    """Send orders to the event book by default.
+
+    Kalshi removed the legacy order writes, which now return 410 Gone. Pass order_api='legacy' only
+    for a compatible endpoint of your own.
+    """
 
     venue = "kalshi"
     __slots__ = ("_key_id", "_key", "_ed25519", "_crypto", "_events", "_path", "_outcomes")
 
     def __init__(
         self, *, api_key_id: str, private_key_pem: str | bytes,
-        order_api: Literal["legacy", "events"] = "legacy",
+        order_api: Literal["legacy", "events"] = "events",
         origin: str = "https://api.elections.kalshi.com",
         native_signer: Any = None, now_ms: Callable[[], int] | None = None,
     ) -> None:

@@ -1052,7 +1052,16 @@ const HYPERLIQUID_DEFINITIVE_ORDER_REJECTION_PATTERNS: readonly RegExp[] = [
   /^bad aloid\.?$/i,
   /^insufficient (?:balance|margin|spot balance|perp margin)(?: to place order)?\.?(?:\s+asset=\d+)?$/i,
   /^order has zero size\.?$/i,
-  /^order must have minimum value of \$\d+(?:\.\d+)?\.?(?:\s+asset=\d+)?$/i,
+  // The next eight are the venue's own list of order errors:
+  // https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/error-responses
+  /^price must be divisible by tick size\.?(?:\s+asset=\d+)?$/i,
+  /^order must have minimum value of (?:\$\d+(?:\.\d+)?|\d+(?:\.\d+)? [a-z0-9]{1,16})\.?(?:\s+asset=\d+)?$/i,
+  /^no liquidity available for market order\.?(?:\s+asset=\d+)?$/i,
+  /^order would increase open interest (?:while open interest is capped|too quickly)\.?(?:\s+asset=\d+)?$/i,
+  /^order rejected due to price more aggressive than oracle while at open interest cap\.?(?:\s+asset=\d+)?$/i,
+  /^order has insufficient spot balance to trade\.?(?:\s+asset=\d+)?$/i,
+  /^order price too far from oracle\.?(?:\s+asset=\d+)?$/i,
+  /^order would cause position to exceed margin tier limit at current leverage\.?(?:\s+asset=\d+)?$/i,
   /^order could not immediately match against any resting orders\.?(?:\s+asset=\d+)?$/i,
   /^post only order would have immediately matched(?:,\s*bbo was [\d.@]+)?\.?(?:\s+asset=\d+)?$/i,
   /^reduce only order would increase position\.?(?:\s+asset=\d+)?$/i,

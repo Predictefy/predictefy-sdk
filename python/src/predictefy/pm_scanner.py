@@ -307,6 +307,9 @@ def _legs_form_valid_basket(item: dict[str, Any], legs: list[dict[str, Any]]) ->
             return False
         if shape == "all_yes":
             return n == 3 and len(markets) == 3 and all(s == "yes" for s in sides)
+        # Two of the three NO legs win in every outcome, so a set pays $2.
+        if shape == "all_no":
+            return n == 3 and len(markets) == 3 and all(s == "no" for s in sides)
         if shape.startswith("yes_no_"):
             return shape[7:].lower() in unique_outcomes and n == 2 and set(sides) == _SIDES
         return shape.startswith("two_no_except_") and shape[14:].lower() in unique_outcomes and n == 2 and len(markets) == 2 and all(s == "no" for s in sides)

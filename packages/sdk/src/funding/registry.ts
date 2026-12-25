@@ -21,7 +21,7 @@ const fiat = (notes: string): FundingRegistryEntry => ({
  * (the SDK has no workspace deps); a parity test pins the text.
  */
 export const POLYMARKET_NEX_FINITE_APPROVAL_WARNING =
-  'WARNING: Polymarket NEX rejects finite pUSD approvals from 2026-12-29 15:00 UTC. Signing this finite approval overwrites any existing max (uint256.max) pUSD approval this wallet already granted to the same spender. If you trade on Polymarket NEX, skip this finite step when max approval is already set, or grant a max pUSD approval directly in your wallet.';
+  'WARNING: Polymarket NEX rejects finite pUSD approvals from 2026-12-29 15:00 UTC. Signing this finite approval overwrites any existing max (uint256.max) pUSD approval this wallet already granted to the same spender. If you trade on Polymarket NEX, skip this finite step when max approval is already set.';
 
 /** Evidence-pinned approval subset duplicated from the server funding registry. */
 export const FUNDING_REGISTRY: Readonly<Record<string, FundingRegistryEntry>> = {
@@ -49,7 +49,7 @@ export const FUNDING_REGISTRY: Readonly<Record<string, FundingRegistryEntry>> = 
       spender: '0xE111180000d2663C0091e4f400237545B87B996B',
       kind: 'erc20_approve',
       // Same text as the server registry's note; a parity test pins it.
-      note: `CLOB V2 pUSD lane; neg_risk markets also need finite pUSD approvals for the NegRisk exchange ${POLYMARKET_APPROVAL_CONTRACTS.negRiskExchange} and the Neg Risk Adapter ${POLYMARKET_APPROVAL_CONTRACTS.negRiskAdapter}; outcome-token approvals are the caller's own step; from 2026-12-29 15:00-16:00 UTC Polymarket NEX requires max pUSD (uint256.max) approval, which Predictefy never builds or sends: the caller authorizes it from their own wallet for these same spenders; ERC-20 approve() replaces the allowance, so signing a later finite approval for the same spender overwrites the max approval on-chain and can stop Polymarket NEX trading from that date until the caller approves max again`,
+      note: `CLOB V2 pUSD lane; neg_risk markets also need finite pUSD approvals for the NegRisk exchange ${POLYMARKET_APPROVAL_CONTRACTS.negRiskExchange} and the Neg Risk Adapter ${POLYMARKET_APPROVAL_CONTRACTS.negRiskAdapter}; outcome-token approvals are the caller's own step; from 2026-12-29 15:00-16:00 UTC Polymarket NEX requires max pUSD (uint256.max) approval for these same spenders, which Predictefy never builds or sends; whether to grant it is the wallet owner's decision; ERC-20 approve() replaces the allowance, so signing a later finite approval for the same spender overwrites any max approval on-chain and can stop Polymarket NEX trading from that date`,
     },
     notes:
       'approve pUSD to the applicable V2 exchange; buildCollateralWrapTxs can acquire pUSD from USDC.e',

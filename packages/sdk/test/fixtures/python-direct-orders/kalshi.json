@@ -1,0 +1,341 @@
+{
+  "about": "Shared order examples for the TypeScript and Python direct adapters. The TypeScript builder writes every `expected` block, so do not edit one by hand.",
+  "venue": "kalshi",
+  "source": {
+    "checkedOn": "2026-12-25",
+    "documentation": [
+      "https://docs.kalshi.com/api-reference/orders/create-order-v2",
+      "https://docs.kalshi.com/api-reference/orders/cancel-order-v2"
+    ],
+    "note": "Kalshi removed the legacy /portfolio/orders write endpoints, which now answer 410 Gone. The legacy cases only pin that format for callers who ask for it. The events cases match the documented order."
+  },
+  "throwawayPrivateKey": "0x1111111111111111111111111111111111111111111111111111111111111111",
+  "nowMs": 1786380000123,
+  "options": {},
+  "cases": [
+    {
+      "name": "legacy-buy-yes",
+      "options": {
+        "orderApi": "legacy"
+      },
+      "order": {
+        "id": "kalshi-legacy-buy-yes",
+        "marketId": "KXHIGHNY-26DEC24-T60",
+        "outcomeId": "yes",
+        "side": "buy",
+        "price": 0.56,
+        "size": 10
+      },
+      "spec": {
+        "version": 1,
+        "venue": "kalshi",
+        "marketId": "KXHIGHNY-26DEC24-T60",
+        "outcomeId": "yes",
+        "exchangeContract": null,
+        "tickSize": "0.01",
+        "minOrderSize": "1",
+        "feeRateBps": 0,
+        "negRisk": false,
+        "takerDelayMs": 0,
+        "issuedAtMs": 1786380000123,
+        "expiresAtMs": 1786380060123,
+        "specSeq": 1
+      },
+      "salt": 12884901895,
+      "expected": {
+        "origin": "https://api.elections.kalshi.com",
+        "method": "POST",
+        "path": "/trade-api/v2/portfolio/orders",
+        "headerNames": [
+          "content-type",
+          "kalshi-access-key",
+          "kalshi-access-signature",
+          "kalshi-access-timestamp"
+        ],
+        "signedHeaders": {
+          "kalshi-access-key": "example-key",
+          "kalshi-access-timestamp": "1786380000123",
+          "kalshi-access-signature": "M+3VwiHzoPhDvgHrxjY6xrW0SzU0lUUwXpCvXgW8U8uvBPAaToQFmjAQAXG9dF2NlwZ7FMedKjlglXURxYw+EzPt1cIh86D4Q74B68Y2Osa1tEs1NJVFMF6Qr14FvFPLrwTwGk6EBZowEAFxvXRdjZcGexTHnSo5YJV1EcWMPhMz7dXCIfOg+EO+AevGNjrGtbRLNTSVRTBekK9eBbxTy68E8BpOhAWaMBABcb10XY2XBnsUx50qOWCVdRHFjD4TM+3VwiHzoPhDvgHrxjY6xrW0SzU0lUUwXpCvXgW8U8uvBPAaToQFmjAQAXG9dF2NlwZ7FMedKjlglXURxYw+Ew=="
+        },
+        "body": {
+          "ticker": "KXHIGHNY-26DEC24-T60",
+          "client_order_id": "kalshi-legacy-buy-yes",
+          "action": "buy",
+          "side": "yes",
+          "type": "limit",
+          "count": 10,
+          "yes_price": 56
+        }
+      }
+    },
+    {
+      "name": "legacy-sell-no",
+      "options": {
+        "orderApi": "legacy"
+      },
+      "order": {
+        "id": "kalshi-legacy-sell-no",
+        "marketId": "KXHIGHNY-26DEC24-T60",
+        "outcomeId": "no",
+        "side": "sell",
+        "price": 0.07,
+        "size": 3
+      },
+      "spec": {
+        "version": 1,
+        "venue": "kalshi",
+        "marketId": "KXHIGHNY-26DEC24-T60",
+        "outcomeId": "no",
+        "exchangeContract": null,
+        "tickSize": "0.01",
+        "minOrderSize": "1",
+        "feeRateBps": 0,
+        "negRisk": false,
+        "takerDelayMs": 0,
+        "issuedAtMs": 1786380000123,
+        "expiresAtMs": 1786380060123,
+        "specSeq": 1
+      },
+      "salt": 12884901895,
+      "expected": {
+        "origin": "https://api.elections.kalshi.com",
+        "method": "POST",
+        "path": "/trade-api/v2/portfolio/orders",
+        "headerNames": [
+          "content-type",
+          "kalshi-access-key",
+          "kalshi-access-signature",
+          "kalshi-access-timestamp"
+        ],
+        "signedHeaders": {
+          "kalshi-access-key": "example-key",
+          "kalshi-access-timestamp": "1786380000123",
+          "kalshi-access-signature": "M+3VwiHzoPhDvgHrxjY6xrW0SzU0lUUwXpCvXgW8U8uvBPAaToQFmjAQAXG9dF2NlwZ7FMedKjlglXURxYw+EzPt1cIh86D4Q74B68Y2Osa1tEs1NJVFMF6Qr14FvFPLrwTwGk6EBZowEAFxvXRdjZcGexTHnSo5YJV1EcWMPhMz7dXCIfOg+EO+AevGNjrGtbRLNTSVRTBekK9eBbxTy68E8BpOhAWaMBABcb10XY2XBnsUx50qOWCVdRHFjD4TM+3VwiHzoPhDvgHrxjY6xrW0SzU0lUUwXpCvXgW8U8uvBPAaToQFmjAQAXG9dF2NlwZ7FMedKjlglXURxYw+Ew=="
+        },
+        "body": {
+          "ticker": "KXHIGHNY-26DEC24-T60",
+          "client_order_id": "kalshi-legacy-sell-no",
+          "action": "sell",
+          "side": "no",
+          "type": "limit",
+          "count": 3,
+          "no_price": 7
+        }
+      }
+    },
+    {
+      "name": "legacy-cancel",
+      "options": {
+        "orderApi": "legacy"
+      },
+      "venueOrderId": "8c35ecb3-328f-4f52-8c7c-0f4b9862f8d1",
+      "expected": {
+        "origin": "https://api.elections.kalshi.com",
+        "method": "DELETE",
+        "path": "/trade-api/v2/portfolio/orders/8c35ecb3-328f-4f52-8c7c-0f4b9862f8d1",
+        "headerNames": [
+          "content-type",
+          "kalshi-access-key",
+          "kalshi-access-signature",
+          "kalshi-access-timestamp"
+        ],
+        "signedHeaders": {
+          "kalshi-access-key": "example-key",
+          "kalshi-access-timestamp": "1786380000123",
+          "kalshi-access-signature": "Ma62gDJGH2jAxGsQQlRVWZuF+Tt4TsahX92Hlqjm/Rf38xu6ey8GCBwKEJjjZZttT7CMEOKDoKHMXilxaKYaijGutoAyRh9owMRrEEJUVVmbhfk7eE7GoV/dh5ao5v0X9/MbunsvBggcChCY42WbbU+wjBDig6ChzF4pcWimGooxrraAMkYfaMDEaxBCVFVZm4X5O3hOxqFf3YeWqOb9F/fzG7p7LwYIHAoQmONlm21PsIwQ4oOgocxeKXFophqKMa62gDJGH2jAxGsQQlRVWZuF+Tt4TsahX92Hlqjm/Rf38xu6ey8GCBwKEJjjZZttT7CMEOKDoKHMXilxaKYaig=="
+        },
+        "body": null
+      }
+    },
+    {
+      "name": "events-buy-yes",
+      "options": {
+        "orderApi": "events"
+      },
+      "order": {
+        "id": "kalshi-events-buy-yes",
+        "marketId": "KXHIGHNY-26DEC24-T60",
+        "outcomeId": "yes",
+        "side": "buy",
+        "price": 0.56,
+        "size": 10
+      },
+      "spec": {
+        "version": 1,
+        "venue": "kalshi",
+        "marketId": "KXHIGHNY-26DEC24-T60",
+        "outcomeId": "yes",
+        "exchangeContract": null,
+        "tickSize": "0.01",
+        "minOrderSize": "1",
+        "feeRateBps": 0,
+        "negRisk": false,
+        "takerDelayMs": 0,
+        "issuedAtMs": 1786380000123,
+        "expiresAtMs": 1786380060123,
+        "specSeq": 1
+      },
+      "salt": 12884901895,
+      "expected": {
+        "origin": "https://api.elections.kalshi.com",
+        "method": "POST",
+        "path": "/trade-api/v2/portfolio/events/orders",
+        "headerNames": [
+          "content-type",
+          "kalshi-access-key",
+          "kalshi-access-signature",
+          "kalshi-access-timestamp"
+        ],
+        "signedHeaders": {
+          "kalshi-access-key": "example-key",
+          "kalshi-access-timestamp": "1786380000123",
+          "kalshi-access-signature": "IOdB3MIQ030N37/072XDLyB/L5W1NJ4OfTCGbYRNb4Tied0OauVaj80dIRwkfLzRZYUjQHPYpJdS8twrkeibyCDnQdzCENN9Dd+/9O9lwy8gfy+VtTSeDn0whm2ETW+E4nndDmrlWo/NHSEcJHy80WWFI0Bz2KSXUvLcK5Hom8gg50HcwhDTfQ3fv/TvZcMvIH8vlbU0ng59MIZthE1vhOJ53Q5q5VqPzR0hHCR8vNFlhSNAc9ikl1Ly3CuR6JvIIOdB3MIQ030N37/072XDLyB/L5W1NJ4OfTCGbYRNb4Tied0OauVaj80dIRwkfLzRZYUjQHPYpJdS8twrkeibyA=="
+        },
+        "body": {
+          "ticker": "KXHIGHNY-26DEC24-T60",
+          "client_order_id": "kalshi-events-buy-yes",
+          "side": "bid",
+          "count": "10.00",
+          "price": "0.5600",
+          "time_in_force": "good_till_canceled",
+          "self_trade_prevention_type": "taker_at_cross"
+        }
+      }
+    },
+    {
+      "name": "events-buy-no",
+      "options": {
+        "orderApi": "events"
+      },
+      "order": {
+        "id": "kalshi-events-buy-no",
+        "marketId": "KXHIGHNY-26DEC24-T60",
+        "outcomeId": "no",
+        "side": "buy",
+        "price": 0.07,
+        "size": 3
+      },
+      "spec": {
+        "version": 1,
+        "venue": "kalshi",
+        "marketId": "KXHIGHNY-26DEC24-T60",
+        "outcomeId": "no",
+        "exchangeContract": null,
+        "tickSize": "0.01",
+        "minOrderSize": "1",
+        "feeRateBps": 0,
+        "negRisk": false,
+        "takerDelayMs": 0,
+        "issuedAtMs": 1786380000123,
+        "expiresAtMs": 1786380060123,
+        "specSeq": 1
+      },
+      "salt": 12884901895,
+      "expected": {
+        "origin": "https://api.elections.kalshi.com",
+        "method": "POST",
+        "path": "/trade-api/v2/portfolio/events/orders",
+        "headerNames": [
+          "content-type",
+          "kalshi-access-key",
+          "kalshi-access-signature",
+          "kalshi-access-timestamp"
+        ],
+        "signedHeaders": {
+          "kalshi-access-key": "example-key",
+          "kalshi-access-timestamp": "1786380000123",
+          "kalshi-access-signature": "IOdB3MIQ030N37/072XDLyB/L5W1NJ4OfTCGbYRNb4Tied0OauVaj80dIRwkfLzRZYUjQHPYpJdS8twrkeibyCDnQdzCENN9Dd+/9O9lwy8gfy+VtTSeDn0whm2ETW+E4nndDmrlWo/NHSEcJHy80WWFI0Bz2KSXUvLcK5Hom8gg50HcwhDTfQ3fv/TvZcMvIH8vlbU0ng59MIZthE1vhOJ53Q5q5VqPzR0hHCR8vNFlhSNAc9ikl1Ly3CuR6JvIIOdB3MIQ030N37/072XDLyB/L5W1NJ4OfTCGbYRNb4Tied0OauVaj80dIRwkfLzRZYUjQHPYpJdS8twrkeibyA=="
+        },
+        "body": {
+          "ticker": "KXHIGHNY-26DEC24-T60",
+          "client_order_id": "kalshi-events-buy-no",
+          "side": "ask",
+          "count": "3.00",
+          "price": "0.9300",
+          "time_in_force": "good_till_canceled",
+          "self_trade_prevention_type": "taker_at_cross"
+        }
+      }
+    },
+    {
+      "name": "events-sell-yes",
+      "options": {
+        "orderApi": "events"
+      },
+      "order": {
+        "id": "kalshi-events-sell-yes",
+        "marketId": "KXHIGHNY-26DEC24-T60",
+        "outcomeId": "yes",
+        "side": "sell",
+        "price": 0.6,
+        "size": 1
+      },
+      "spec": {
+        "version": 1,
+        "venue": "kalshi",
+        "marketId": "KXHIGHNY-26DEC24-T60",
+        "outcomeId": "yes",
+        "exchangeContract": null,
+        "tickSize": "0.01",
+        "minOrderSize": "1",
+        "feeRateBps": 0,
+        "negRisk": false,
+        "takerDelayMs": 0,
+        "issuedAtMs": 1786380000123,
+        "expiresAtMs": 1786380060123,
+        "specSeq": 1
+      },
+      "salt": 12884901895,
+      "expected": {
+        "origin": "https://api.elections.kalshi.com",
+        "method": "POST",
+        "path": "/trade-api/v2/portfolio/events/orders",
+        "headerNames": [
+          "content-type",
+          "kalshi-access-key",
+          "kalshi-access-signature",
+          "kalshi-access-timestamp"
+        ],
+        "signedHeaders": {
+          "kalshi-access-key": "example-key",
+          "kalshi-access-timestamp": "1786380000123",
+          "kalshi-access-signature": "IOdB3MIQ030N37/072XDLyB/L5W1NJ4OfTCGbYRNb4Tied0OauVaj80dIRwkfLzRZYUjQHPYpJdS8twrkeibyCDnQdzCENN9Dd+/9O9lwy8gfy+VtTSeDn0whm2ETW+E4nndDmrlWo/NHSEcJHy80WWFI0Bz2KSXUvLcK5Hom8gg50HcwhDTfQ3fv/TvZcMvIH8vlbU0ng59MIZthE1vhOJ53Q5q5VqPzR0hHCR8vNFlhSNAc9ikl1Ly3CuR6JvIIOdB3MIQ030N37/072XDLyB/L5W1NJ4OfTCGbYRNb4Tied0OauVaj80dIRwkfLzRZYUjQHPYpJdS8twrkeibyA=="
+        },
+        "body": {
+          "ticker": "KXHIGHNY-26DEC24-T60",
+          "client_order_id": "kalshi-events-sell-yes",
+          "side": "ask",
+          "count": "1.00",
+          "price": "0.6000",
+          "time_in_force": "good_till_canceled",
+          "self_trade_prevention_type": "taker_at_cross"
+        }
+      }
+    },
+    {
+      "name": "events-cancel",
+      "options": {
+        "orderApi": "events"
+      },
+      "venueOrderId": "8c35ecb3-328f-4f52-8c7c-0f4b9862f8d1",
+      "cancelMarket": "KXHIGHNY-26DEC24-T60",
+      "expected": {
+        "origin": "https://api.elections.kalshi.com",
+        "method": "DELETE",
+        "path": "/trade-api/v2/portfolio/events/orders/8c35ecb3-328f-4f52-8c7c-0f4b9862f8d1?market_ticker=KXHIGHNY-26DEC24-T60",
+        "headerNames": [
+          "content-type",
+          "kalshi-access-key",
+          "kalshi-access-signature",
+          "kalshi-access-timestamp"
+        ],
+        "signedHeaders": {
+          "kalshi-access-key": "example-key",
+          "kalshi-access-timestamp": "1786380000123",
+          "kalshi-access-signature": "dyXHDx6i3jm0pO/IGo7zmKq95qKsp4K8LnBnqcaii6Pa1vp2Q3tRiskNMkBzkbrJ0GAW0sSra8WZ2lry/eaAknclxw8eot45tKTvyBqO85iqveairKeCvC5wZ6nGoouj2tb6dkN7UYrJDTJAc5G6ydBgFtLEq2vFmdpa8v3mgJJ3JccPHqLeObSk78gajvOYqr3moqyngrwucGepxqKLo9rW+nZDe1GKyQ0yQHORusnQYBbSxKtrxZnaWvL95oCSdyXHDx6i3jm0pO/IGo7zmKq95qKsp4K8LnBnqcaii6Pa1vp2Q3tRiskNMkBzkbrJ0GAW0sSra8WZ2lry/eaAkg=="
+        },
+        "body": null
+      }
+    }
+  ]
+}

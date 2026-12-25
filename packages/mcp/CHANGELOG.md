@@ -5,6 +5,33 @@ Changes and Deprecations first, with a sunset date when one is set, or says None
 
 ## Unreleased
 
+## 1.0.0-beta.23 (2026-12-25)
+
+Requires `@predictefy/sdk` 1.0.0-beta.23.
+
+### Breaking Changes
+
+- `get_discrepancies` refuses `size` and `venues` without `clusterId`, and refuses list options with
+  it. That includes `live`, because a qualification always reads live books. It ignored them before,
+  so a list could look filtered when it was not.
+- The server refuses to start when `read-only` is passed without its dashes. It ignored the word
+  before and started with its write tools.
+
+### Deprecations
+
+None.
+
+### Changed
+
+- The server title and the startup line say "read-only" only in read-only mode, and say when trading
+  is on. Both said "read-only" in every mode before.
+
+### Fixed
+
+- `get_platform_metadata` with `kind=mappings` reports how many pairs it sent, and marks a list that
+  it cut to 100.
+- A `PREDICTEFY_MCP_TIMEOUT_MS` above 2147483647 no longer makes every call time out at once.
+
 ## 1.0.0-beta.22 (2026-12-24)
 
 Requires `@predictefy/sdk` 1.0.0-beta.22.

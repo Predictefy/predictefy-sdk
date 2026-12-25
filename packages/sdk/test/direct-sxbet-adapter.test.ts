@@ -940,15 +940,16 @@ describe('SxbetDirectAdapter parseOrder & parseCancel fail-closed guarantees', (
           ORDER_ID,
         ),
       ).toBe(false);
-      expect(
-        adapter.parseCancel(
-          jsonResponse({
-            status: 'success',
-            data: { cancelled: [], notCancelled: [], unconfirmed: [{ orderId: ORDER_ID }] },
-          }),
-          ORDER_ID,
-        ),
-      ).toBe(false);
+      // An unconfirmed cancel can still land, so it is neither done nor refused.
+      const unconfirmed = [{ orderId: ORDER_ID }];
+      for (const notCancelled of [[], [{ orderId: OTHER_ORDER_ID, reason: 'ORDER_NOT_FOUND' }]]) {
+        const res = jsonResponse({
+          status: 'success',
+          data: { cancelled: [], notCancelled, unconfirmed },
+        });
+        expectNoSecrets(() => adapter.parseCancel(res, ORDER_ID), 'Invalid venue response');
+        expectNoSecrets(() => adapter.parseCancel(res), 'Invalid venue response');
+      }
       expect(
         adapter.parseCancel(jsonResponse({ status: 'failure', errorCode: 'RATE_LIMIT' }), ORDER_ID),
       ).toBe(false);

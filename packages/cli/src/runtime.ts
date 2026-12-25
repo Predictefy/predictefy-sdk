@@ -69,3 +69,23 @@ export class EnvelopeCapture {
     return this.captured;
   }
 }
+
+/** A reader such as `head` can close our output early. Node raises that as an uncaught EPIPE with a
+ *  stack trace, so ignore it: later writes go nowhere, and the command still finishes its work and
+ *  sets its own exit code. Never exit here, because `trade submit` may have an order in flight.
+ *  `watch` and `webhooks listen` would run forever with no reader, so a closed stdout sends them
+ *  SIGINT, on which they clean up (`webhooks listen` deletes its ephemeral endpoint). No other
+ *  command listens for SIGINT, and emitting it without a listener does nothing. */
+export function guardClosedOutput(proc: Pick<NodeJS.Process, 'stdout' | 'stderr' | 'emit'>): void {
+  let closed = false;
+  proc.stdout.on('error', (error: NodeJS.ErrnoException) => {
+    if (error.code !== 'EPIPE') throw error;
+    if (closed) return;
+    closed = true;
+    proc.emit('SIGINT', 'SIGINT');
+  });
+  // `2>&1 | head` closes both streams.
+  proc.stderr.on('error', (error: NodeJS.ErrnoException) => {
+    if (error.code !== 'EPIPE') throw error;
+  });
+}

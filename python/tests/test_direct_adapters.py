@@ -108,8 +108,10 @@ class FakePoly(FakeKalshi):
         return bytes(97)
 
 
-def kalshi(mode="legacy", signer=FakeKalshi, pem="test-pem", **kwargs):
-    return KalshiDirectAdapter(api_key_id="key-id", private_key_pem=pem, order_api=mode,
+def kalshi(mode=None, signer=FakeKalshi, pem="test-pem", **kwargs):
+    if mode is not None:  # Without a mode, the adapter picks its own default.
+        kwargs["order_api"] = mode
+    return KalshiDirectAdapter(api_key_id="key-id", private_key_pem=pem,
                                native_signer=signer, now_ms=kwargs.pop("now_ms", lambda: NOW), **kwargs)
 
 
@@ -232,7 +234,7 @@ def test_kalshi_pss_and_query_exclusion(backend):
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                             serialization.NoEncryption()).decode().replace("\n", "\\n")
-    adapter = kalshi(signer=backend, pem=pem)
+    adapter = kalshi("legacy", signer=backend, pem=pem)
     assert adapter.origin == "https://api.elections.kalshi.com"
     post = adapter.sign_order(NO, replace(NO_SPEC, extra={"ticker": "override"}), 1)
     assert post.path == PATH and post.method == "POST"
@@ -251,8 +253,58 @@ def test_kalshi_pss_and_query_exclusion(backend):
     assert adapter._key is adapter._native is None
 
 
-def test_kalshi_legacy_prices_and_status():
+@pytest.mark.parametrize("mode", ["legacy", "events"])
+@pytest.mark.parametrize("origin", [
+    None, "https://external-api.kalshi.com", "https://external-api.demo.kalshi.co", "http://127.0.0.1:8080",
+])
+def test_kalshi_direct_sends_only_writes_to_the_configured_origin(tmp_path, mode, origin):
+    # The adapter has no GET requests, so Kalshi's separate read host never applies to it.
+    adapter = kalshi(mode, **({} if origin is None else {"origin": origin}))
+    lease = ActiveLease("11111111-1111-4111-8111-111111111111", 3, "kalshi", "account", NOW + 5000, 20)
+    if mode == "events":
+        placed = dict(order_id="v", client_order_id=ORDER.id, fill_count="0.00", remaining_count="10.00", ts_ms=NOW)
+        canceled = dict(order_id="v", client_order_id=ORDER.id, reduced_by="10.00")
+        replies = iter((response(placed), response(canceled)))
+    else:
+        placed = dict(order_id="v", side="yes", status="resting", fill_count=0, remaining_count=10)
+        canceled = dict(order_id="v", status="canceled", remaining_count=0)
+        replies = iter((response({"order": placed}), response({"order": canceled})))
+    sent = []
+
+    def send(target, request):
+        sent.append((target, request.method))
+        return next(replies)
+
+    def report(method, url, headers, body):
+        return {"success": True, "data": {
+            "accepted": len(body["events"]), "duplicates": 0, "rejected": 0, "serverTimeMs": NOW,
+        }}
+
+    with DirectSession(lease=lease, wal=DirectWal(tmp_path / "wal"), adapter=adapter,
+                       transport=SimpleNamespace(send=send, close=lambda: None),
+                       market_specs=SimpleNamespace(get=lambda *args: SPEC),
+                       drop_copies=DropCopyBatcher(transport=report), now_ms=lambda: NOW) as session:
+        assert session.place_order(ORDER) == OrderResult(True, "v")
+        assert session.cancel_order("v")
+    adapter.close()
+    expected = origin or "https://api.elections.kalshi.com"
+    assert sent == [(expected, "POST"), (expected, "DELETE")]
+
+
+def test_kalshi_sends_orders_and_cancels_to_the_event_book_by_default():
     adapter = kalshi()
+    post = adapter.sign_order(ORDER, SPEC, 1)
+    assert post.path == EVENT_PATH
+    assert json.loads(post.body) == {
+        "ticker": "KXTEST", "client_order_id": "client", "side": "bid", "count": "10.00", "price": "0.4000",
+        "time_in_force": "good_till_canceled", "self_trade_prevention_type": "taker_at_cross",
+    }
+    assert adapter.sign_cancel("v1").path == EVENT_PATH + "/v1"
+    adapter.close()
+
+
+def test_kalshi_legacy_prices_and_status():
+    adapter = kalshi("legacy")
     def parse(**patch):
         return adapter.parse_order(response({"order": {**EXECUTED, **patch}}))
 
@@ -441,7 +493,7 @@ def test_key_wiping_and_cached_signer_ownership(golden, monkeypatch):
     borrowed = FakeKalshi()
     adapter = kalshi(signer=borrowed)
     adapter.sign_cancel("abc", "ticker")
-    assert borrowed.calls == [("key-id", NOW, "DELETE", PATH + "/abc")]
+    assert borrowed.calls == [("key-id", NOW, "DELETE", EVENT_PATH + "/abc")]
     adapter.close()
     assert borrowed.closed == 0
 

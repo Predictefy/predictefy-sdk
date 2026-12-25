@@ -1077,7 +1077,7 @@ describe('OpinionDirectAdapter strict fail-closed receipt parsing', () => {
 describe('OpinionDirectAdapter strict fail-closed cancel parsing', () => {
   const adapter = makeAdapter({ nativeSigner: false });
 
-  it('signs POST /openapi/order/cancel and enforces explicit orderId match', () => {
+  it('signs POST /openapi/order/cancel and rejects a mismatched orderId', () => {
     const req = adapter.signCancel('opinion-ord-1');
     expect(req).toEqual({
       method: 'POST',
@@ -1123,9 +1123,13 @@ describe('OpinionDirectAdapter strict fail-closed cancel parsing', () => {
       ),
     ).toBe(false);
 
+    // The venue's own reply has no orderId. Without our id, nothing says which order it answers.
+    const withoutId = makeResponse({ errno: 0, errmsg: '', result: { result: true } });
+    expect(adapter.parseCancel(withoutId, 'opinion-ord-1')).toBe(true);
+    expect(() => adapter.parseCancel(withoutId)).toThrow('Invalid venue response');
+
     const invalidCancels = [
-      // Missing or mismatched orderId on confirmed cancel.
-      makeResponse({ errno: 0, errmsg: '', result: { result: true } }),
+      // Mismatched orderId on confirmed cancel.
       makeResponse({ errno: 0, errmsg: '', result: { orderId: 'other-ord', result: true } }),
       makeResponse({ errno: 0, errmsg: '', result: { orderId: '', result: true } }),
       makeResponse({ errno: 0, errmsg: '', result: { orderId: 'other-ord', result: false } }),

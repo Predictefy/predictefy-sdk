@@ -145,6 +145,42 @@ describe('Gemini Titan trading client', () => {
     ]);
   });
 
+  it('sends the current second when the API key uses a time-based nonce', async () => {
+    const { fn, calls } = fakeFetch(
+      jsonResponse(rawOrder({ status: 'cancelled', filledQuantity: '0' })),
+      jsonResponse(rawOrder({ status: 'cancelled', filledQuantity: '0' })),
+    );
+    const accounts = createVenueAccountsClient({
+      fetchImpl: fn,
+      geminiClock: () => FIXED_NONCE + 999,
+      venueCredentials: {
+        gemini: { apiKey: API_KEY, apiSecret: API_SECRET, nonceMode: 'timestamp' },
+      },
+    });
+    await accounts.gemini.cancelOrder('4242');
+    await accounts.gemini.cancelOrder('4242');
+    expect(calls.map((call) => signedPayload(call).nonce)).toEqual([
+      FIXED_NONCE / 1000,
+      FIXED_NONCE / 1000,
+    ]);
+  });
+
+  it('refuses an unknown nonce mode before it sends a request', async () => {
+    for (const nonceMode of ['', 'seconds', null, 1]) {
+      const { fn, calls } = fakeFetch();
+      const accounts = createVenueAccountsClient({
+        fetchImpl: fn,
+        venueCredentials: {
+          gemini: { apiKey: API_KEY, apiSecret: API_SECRET, nonceMode: nonceMode as 'timestamp' },
+        },
+      });
+      await expect(accounts.gemini.cancelOrder('4242')).rejects.toThrow(
+        "Gemini nonceMode must be 'incremental' or 'timestamp'",
+      );
+      expect(calls).toHaveLength(0);
+    }
+  });
+
   it('includes a master account inside the signed private payload', async () => {
     const { fn, calls } = fakeFetch(jsonResponse(rawOrder()));
     const accounts = createVenueAccountsClient({

@@ -31,7 +31,13 @@ _ACCEPTED_STATES = frozenset((
     "ORDER_STATE_PARTIALLY_FILLED", "ORDER_STATE_FILLED",
 ))
 _NON_RESTING_STATES = frozenset(("ORDER_STATE_CANCELED", "ORDER_STATE_REPLACED", "ORDER_STATE_EXPIRED"))
+_UNFILLED_STATES = frozenset(("ORDER_STATE_NEW", "ORDER_STATE_PENDING_NEW", "ORDER_STATE_PENDING_RISK"))
 _ALL_STATES = _ACCEPTED_STATES | _NON_RESTING_STATES | frozenset(("ORDER_STATE_REJECTED",))
+_FILL_TYPES = frozenset(("EXECUTION_TYPE_FILL", "EXECUTION_TYPE_PARTIAL_FILL"))
+_OTHER_TYPES = frozenset((
+    "EXECUTION_TYPE_NEW", "EXECUTION_TYPE_CANCELED", "EXECUTION_TYPE_REPLACE", "EXECUTION_TYPE_EXPIRED",
+    "EXECUTION_TYPE_DONE_FOR_DAY", "EXECUTION_TYPE_REJECTED",
+))
 
 
 def _ed25519_module() -> Any:
@@ -111,7 +117,43 @@ def _extract_consistent_id(
     return found
 
 
-def _fill_from_execution(entry: Any, fallback_id: str) -> tuple[Fill, Fraction]:
+def _outcome_price(raw: Any, intent: str | None) -> Fraction:
+    """The venue states every price for YES, so a NO share costs the rest of the dollar."""
+    check(intent in _INTENTS.values())
+    assert intent is not None
+    if type(raw) is dict:
+        check(raw.get("currency") in (None, "USD"))
+        raw = raw.get("value")
+    price = quantity(raw)
+    check(Fraction(1, 100) <= price <= Fraction(99, 100))
+    return 1 - price if intent.endswith("_SHORT") else price
+
+
+def _read_events(data: dict[str, Any], events: list[Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Check the documented execution events. Return the newest order snapshot and the fills."""
+    snapshot: dict[str, Any] = {}
+    fills: list[dict[str, Any]] = []
+    total, seen = Fraction(0), {key: data[key] for key in ("id", "marketSlug", "intent") if data.get(key) is not None}
+    for event in events:
+        check(type(event) is dict and type(event.get("order")) is dict)
+        snapshot, kind = event["order"], event.get("type")
+        for key in ("id", "marketSlug", "intent"):
+            check(snapshot.get(key) is None or seen.setdefault(key, snapshot[key]) == snapshot[key])
+        shares = quantity(0 if event.get("lastShares") is None else event["lastShares"])
+        check(shares > 0 if kind in _FILL_TYPES else (kind in _OTHER_TYPES and shares == 0))
+        if kind in _FILL_TYPES:
+            fills.append(event)
+            total += shares
+        check(snapshot.get("cumQuantity") is None or quantity(snapshot["cumQuantity"]) == total)
+        if kind == "EXECUTION_TYPE_REJECTED":
+            # Only a lone rejection with no sign of a trade releases the order's reservation.
+            check(len(events) == 1 and event.get("tradeId") is None and event.get("lastPx") is None)
+            check(snapshot.get("state") in (None, "ORDER_STATE_REJECTED"))
+            snapshot = {**snapshot, "state": "ORDER_STATE_REJECTED"}
+    return {**snapshot, **seen}, fills
+
+
+def _fill_from_execution(entry: Any, fallback_id: str, intent: str | None) -> tuple[Fill, Fraction]:
     check(type(entry) is dict)
     raw_id = entry.get("execId")
     if raw_id is None:
@@ -122,13 +164,8 @@ def _fill_from_execution(entry: Any, fallback_id: str) -> tuple[Fill, Fraction]:
         raw_qty = entry.get("lastShares", entry.get("size"))
     qty = quantity(raw_qty)
     check(qty > 0)
-    raw_price = entry.get("price")
-    if type(raw_price) is dict:
-        raw_price = raw_price.get("value")
-    if raw_price is None:
-        raw_price = entry.get("lastPrice")
-    price = quantity(raw_price)
-    check(0 < price <= 1)
+    raw_price = next((entry[key] for key in ("lastPx", "price", "lastPrice") if entry.get(key) is not None), None)
+    price = _outcome_price(raw_price, intent)
     return Fill(fill_id, float(qty), float(price)), qty
 
 
@@ -136,6 +173,7 @@ class PolymarketUsDirectAdapter(CachedSigner):
     """Sign Polymarket US requests locally with Ed25519. Call close() to wipe key material."""
 
     venue = "polymarket_us"
+    needs_order_ids = True  # A new order's reply holds only the venue's ID, so DirectSession passes its own.
     __slots__ = ("_key_id", "_seed", "_ed25519_key", "_slugs", "_pending_slugs", "_pending_overflow")
 
     def __init__(
@@ -312,10 +350,14 @@ class PolymarketUsDirectAdapter(CachedSigner):
             return only_slug
         return None
 
-    def parse_order(self, response: VenueResponse) -> OrderResult:
+    def parse_order(self, response: VenueResponse, expected_client_order_id: str | None = None) -> OrderResult:
         data = receipt(response)
-        order_obj = data.get("order")
+        order_obj, executions = data.get("order"), data.get("executions")
         check(order_obj is None or type(order_obj) is dict)
+        check(executions is None or type(executions) is list)
+        if executions and any(type(event) is dict and "type" in event for event in executions):
+            check(order_obj is None)
+            order_obj, executions = _read_events(data, executions)
         for container in (data, order_obj):
             if container is None:
                 continue
@@ -350,8 +392,6 @@ class PolymarketUsDirectAdapter(CachedSigner):
             else:
                 state = raw_status
 
-        executions = data.get("executions")
-        check(executions is None or type(executions) is list)
         top_cum = data.get("cumQuantity")
         nested_cum = order_obj.get("cumQuantity") if type(order_obj) is dict else None
         has_top_cum = top_cum not in (None, "")
@@ -374,6 +414,10 @@ class PolymarketUsDirectAdapter(CachedSigner):
 
         resp_slug = _extract_consistent_id(data, order_obj, ("marketSlug", "market"))
         client_id = _extract_consistent_id(data, order_obj, ("clientOrderId", "client_order_id"))
+        if expected_client_order_id is not None:
+            check(client_id in (None, required_id(expected_client_order_id)))
+            client_id = expected_client_order_id
+        intent = _extract_consistent_id(data, order_obj, ("intent",))
 
         if state == "ORDER_STATE_REJECTED":
             check(not executions and not cum_qty)
@@ -385,32 +429,42 @@ class PolymarketUsDirectAdapter(CachedSigner):
         if executions:
             exec_total = Fraction(0)
             for idx, entry in enumerate(executions):
-                fill, fill_qty = _fill_from_execution(entry, f"{order_id}:{idx}")
+                fill, fill_qty = _fill_from_execution(entry, f"{order_id}:{idx}", intent)
                 fills.append(fill)
                 exec_total += fill_qty
+            check(len({fill.fill_id for fill in fills}) == len(fills))
             if has_cum:
                 check(exec_total == cum_qty)
+            cum_qty = exec_total
         elif executions is not None:
             if has_cum:
                 check(cum_qty == 0)
         elif cum_qty > 0:
             top_avg = data.get("avgPx")
             nested_avg = order_obj.get("avgPx") if type(order_obj) is dict else None
-            if top_avg is not None and nested_avg is not None:
-                check(quantity(top_avg) == quantity(nested_avg))
-            avg_raw = nested_avg if nested_avg is not None else top_avg
-            avg_price = quantity(avg_raw)
-            check(0 < avg_price <= 1)
+            avg_price = _outcome_price(nested_avg if nested_avg is not None else top_avg, intent)
+            check(top_avg is None or _outcome_price(top_avg, intent) == avg_price)
             fills.append(Fill(order_id, float(cum_qty), float(avg_price)))
+
+        size, leaves = (
+            next((quantity(box[key]) for box in (order_obj, data) if box and box.get(key) is not None), None)
+            for key in ("quantity", "leavesQuantity")
+        )
+        check(size is None or (size > 0 and cum_qty + (leaves or 0) <= size))
+        check(not cum_qty or state not in _UNFILLED_STATES)
+        check(state != "ORDER_STATE_PARTIALLY_FILLED" or (cum_qty > 0 and leaves != 0))
+        check(state != "ORDER_STATE_FILLED" or (cum_qty > 0 and not leaves and size in (None, cum_qty)))
+        check(state not in ("ORDER_STATE_CANCELED", "ORDER_STATE_EXPIRED") or not leaves)
 
         slug = self._resolve_pending_slug(client_id, resp_slug, consume=True, order_id=order_id)
         self._cache_slug(order_id, slug)
         accepted = True if state is None or state in _ACCEPTED_STATES else bool(fills)
         return OrderResult(accepted, order_id, tuple(fills))
 
-    def parse_cancel(self, response: VenueResponse) -> bool:
+    def parse_cancel(self, response: VenueResponse, expected_order_id: str | None = None) -> bool:
         data = receipt(response)
-        check(bool(data))
+        if not data:
+            return True  # The venue documents an empty object as its answer to a successful cancel.
         for bad_key in ("error", "errors", "message", "code"):
             check(data.get(bad_key) in (None, "", [], {}))
         order: dict[str, Any] | None = None
@@ -425,6 +479,8 @@ class PolymarketUsDirectAdapter(CachedSigner):
                 check(required_id(data["id"]) == nested_id)
         elif data.get("id") is not None:
             required_id(data["id"])
+        if expected_order_id is not None:
+            check(_extract_consistent_id(data, order, ("id",)) in (None, expected_order_id))
 
         outcomes: list[bool] = []
         states: list[str] = []

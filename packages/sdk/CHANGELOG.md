@@ -5,6 +5,49 @@ Changes and Deprecations first, with a sunset date when one is set, or says None
 
 ## Unreleased
 
+## 1.0.0-beta.23 (2026-12-25)
+
+Released in lockstep with `@predictefy/cli`, `@predictefy/mcp` and `predictefy` 1.0.0b23.
+
+### Breaking Changes
+
+- `KalshiDirectAdapter` now sends orders and cancels to Kalshi's event book by default. Kalshi removed
+  the older endpoints, which return `410 Gone`, so the previous default could not place an order. If
+  you call `parseOrder` or `parseCancel` yourself, the default now reads the event-book reply. Pass
+  `orderApi: 'legacy'` to keep the older format for a compatible endpoint of your own.
+
+### Deprecations
+
+None.
+
+### Fixed
+
+- `LimitlessDirectAdapter` and `OpinionDirectAdapter` now read the venue's order and cancel replies
+  correctly. Before, `parseOrder` threw for an accepted order although it was live, so you had no order
+  ID to cancel it. Pass the venue order ID as the second argument to `parseCancel`.
+- `SxbetDirectAdapter.parseOrder` now reads SX Bet order replies correctly. Before, it threw for every
+  accepted order, because it did not know the venue's `SUBMITTED` status and `blendedOdds` price.
+- `SxbetDirectAdapter.parseCancel` now throws when SX Bet reports a cancel as unconfirmed, because that
+  cancel can still go through. Before, it returned `false`, as if the order was certainly still open.
+- `HyperliquidDirectAdapter.parseOrder` and `PredictfunDirectAdapter.parseOrder` now report a clear
+  venue refusal as `accepted: false`, for example when Predict.fun refuses an order because your
+  balance is too low. Before, they could throw, as if the outcome was unknown, so a limit held for the
+  order stayed reserved.
+- `LimitlessDirectAdapter.parseOrder` now reports the better price when Limitless fills your order below
+  your buy limit or above your sell limit. Before, a very small fill could show your limit price instead.
+- The Smarkets account client refuses redirects, so your login never reaches another host. It also signs
+  in again after Smarkets ends a session.
+- Stream watchers accept a venue or feed name in any letter case. Before, `Polymarket` delivered nothing.
+- `client.account.fetchSnapshot` returns `totalCount: null` when a venue has more pages. Before, it
+  returned the size of the first page.
+- A response cut off by the network is now `NETWORK_ERROR` instead of `INVALID_RESPONSE`. It is
+  retryable for reads only.
+
+### Added
+
+- `GeminiDirectAdapter` and `venueCredentials.gemini` accept `nonceMode`, so both types of Gemini API key
+  now work. Pass `'timestamp'` for a key with a time-based nonce. The default stays `'incremental'`.
+
 ## 1.0.0-beta.22 (2026-12-24)
 
 Released in lockstep with `@predictefy/cli`, `@predictefy/mcp` and `predictefy` 1.0.0b22.

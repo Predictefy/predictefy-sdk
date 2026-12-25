@@ -193,30 +193,27 @@ export class SmarketsAccountClient {
   /** Retrieve the evidenced account balance object without changing its venue shape. */
   async fetchBalance(): Promise<Record<string, unknown>> {
     await this.ensureSession();
-    return this.request<Record<string, unknown>>('/v3/accounts/', {
-      method: 'GET',
-      headers: this.authHeaders(),
-    });
+    return this.authedRequest<Record<string, unknown>>('/v3/accounts/', { method: 'GET' });
   }
 
   /** Retrieve only created/partial orders; settled orders are not open orders. */
   async fetchOpenOrders(params: SmarketsReadParams = {}): Promise<Record<string, unknown>> {
     await this.ensureSession();
-    return this.request<Record<string, unknown>>(
+    return this.authedRequest<Record<string, unknown>>(
       this.readPath('/v3/orders/', params, [
         ['state', 'created'],
         ['state', 'partial'],
       ]),
-      { method: 'GET', headers: this.authHeaders() },
+      { method: 'GET' },
     );
   }
 
   /** Retrieve confirmed order executions from the account activity statement. */
   async fetchMyTrades(params: SmarketsReadParams = {}): Promise<Record<string, unknown>> {
     await this.ensureSession();
-    return this.request<Record<string, unknown>>(
+    return this.authedRequest<Record<string, unknown>>(
       this.readPath('/v3/accounts/activity/', params, [['source', 'order.execute.confirm']]),
-      { method: 'GET', headers: this.authHeaders() },
+      { method: 'GET' },
     );
   }
 
@@ -264,9 +261,8 @@ export class SmarketsAccountClient {
       type: params.type === 'market' ? 'immediate_or_cancel' : 'good_til_halted',
     };
 
-    const raw = await this.request<SmarketsCreateOrderResponse>('/v3/orders/', {
+    const raw = await this.authedRequest<SmarketsCreateOrderResponse>('/v3/orders/', {
       method: 'POST',
-      headers: this.authHeaders(),
       body: JSON.stringify(body),
     });
     const filled = raw.total_executed_quantity ?? 0;
@@ -312,13 +308,12 @@ export class SmarketsAccountClient {
    */
   async cancelOrder(orderId: string): Promise<SmarketsOrder> {
     await this.ensureSession();
-    await this.request<Record<string, never>>(`/v3/orders/${encodeURIComponent(orderId)}/`, {
+    await this.authedRequest<Record<string, never>>(`/v3/orders/${encodeURIComponent(orderId)}/`, {
       method: 'DELETE',
-      headers: this.authHeaders(),
     });
-    const data = await this.request<SmarketsOrdersResponse>(
+    const data = await this.authedRequest<SmarketsOrdersResponse>(
       `/v3/orders/?id=${encodeURIComponent(orderId)}&limit=1`,
-      { method: 'GET', headers: this.authHeaders() },
+      { method: 'GET' },
     );
     const raw = data.orders?.[0];
     if (!raw) {
@@ -405,8 +400,8 @@ export class SmarketsAccountClient {
       : this.clock() + SESSION_TTL_MS - SESSION_EXPIRY_MARGIN_MS;
   }
 
-  private authHeaders(): Record<string, string> {
-    if (!this.sessionToken) {
+  private authHeaders(token: string | null = this.sessionToken): Record<string, string> {
+    if (!token) {
       throw new UnauthorizedError({
         status: 401,
         code: 'AUTHENTICATION_ERROR',
@@ -416,9 +411,14 @@ export class SmarketsAccountClient {
       });
     }
     return {
-      Authorization: `Session-Token ${this.sessionToken}`,
+      Authorization: `Session-Token ${token}`,
       'content-type': 'application/json',
     };
+  }
+
+  private authedRequest<T>(path: string, init: Omit<RequestInit, 'headers'>): Promise<T> {
+    const token = this.sessionToken;
+    return this.request<T>(path, { ...init, headers: this.authHeaders(token) }, token);
   }
 
   private readPath(
@@ -445,10 +445,18 @@ export class SmarketsAccountClient {
     });
   }
 
-  private async request<T>(path: string, init: RequestInit): Promise<T> {
+  private async request<T>(
+    path: string,
+    init: RequestInit,
+    sessionToken: string | null = null,
+  ): Promise<T> {
     let response: Response;
     try {
-      response = await this.fetchImpl(`${SMARKETS_BASE_URL}${path}`, init);
+      // Never forward the login password or session token across an origin redirect.
+      response = await this.fetchImpl(`${SMARKETS_BASE_URL}${path}`, {
+        ...init,
+        redirect: 'error',
+      });
     } catch {
       throw new NetworkError({
         status: 0,
@@ -466,6 +474,12 @@ export class SmarketsAccountClient {
       body = undefined;
     }
     if (response.ok) return body as T;
+    // The venue no longer accepts this session, so the next call signs in again.
+    // Only clear the cache when this 401 belongs to the currently active token.
+    if (response.status === 401 && sessionToken !== null && this.sessionToken === sessionToken) {
+      this.sessionToken = null;
+      this.sessionExpiry = 0;
+    }
 
     const errorType =
       body &&

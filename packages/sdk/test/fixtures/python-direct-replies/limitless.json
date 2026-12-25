@@ -1,0 +1,575 @@
+{
+  "about": "Venue replies that the Python and TypeScript readers both replay. `orderExample` names the signed order in python-direct-orders that the replies answer. `basis` says if the venue publishes the reply itself or only its schema. Values in a schema reply are ours, but every field name is the venue's.",
+  "venue": "limitless",
+  "checkedOn": "2026-12-25",
+  "orderExample": "buy",
+  "notes": [
+    "The create-order schema documents both accepted replies. The venue publishes no complete example.",
+    "marketId is the numeric market id as text (https://docs.limitless.exchange/developers/websocket/order-events), not the slug.",
+    "matchCases change the matches and the cash of the replies above, for the example buy (10 at 0.55) or sell (8 at 0.25). Each match is [size, stated price], and `copies` repeats the list. Each `fill` is [size, price], and an `unknown` reply must raise. With `echoedPrice` false the reply leaves out the order's price. `fillId` is the ID that the fill must have, and `ids` adds fields to the execution."
+  ],
+  "replies": [
+    {
+      "name": "order accepted, resting",
+      "action": "order",
+      "source": "https://docs.limitless.exchange/api-reference/trading/create-order",
+      "basis": "schema",
+      "status": 201,
+      "body": {
+        "order": {
+          "id": "6f52b6d2-6c9e-4a5c-8a4f-28ab4b7ff203",
+          "salt": "12884901895",
+          "maker": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "signer": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "taker": "0x0000000000000000000000000000000000000000",
+          "tokenId": "19633204485790857949828516737993423758628930235371629943999544859324645414627",
+          "expiration": null,
+          "signatureType": 0,
+          "feeRateBps": 0,
+          "signature": "0x6e53afeab8a898875e9511e5121b52d4e98eb620eed4c6a6f127961414a1945c7ebca094f54016421c1b393a060e332ba904bc3038012ac45df998392a93840c1c",
+          "orderType": "GTC",
+          "side": 0,
+          "marketId": "7348",
+          "ownerId": 12345,
+          "createdAt": "2026-12-25T00:00:00.000Z",
+          "market": {
+            "id": 7348,
+            "slug": "btc-above-100k",
+            "title": "BTC above 100k",
+            "status": "FUNDED",
+            "yesPositionId": "19633204485790857949828516737993423758628930235371629943999544859324645414627",
+            "noPositionId": "14525308260861904048191046293845611939047180193754920637502918374650192837465"
+          },
+          "makerAmount": 5500000,
+          "takerAmount": 10000000,
+          "nonce": 0,
+          "price": 0.55,
+          "owner": {
+            "id": 12345,
+            "account": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+            "client": "eoa",
+            "tradeWalletOption": "eoa",
+            "smartWallet": null,
+            "username": "trader",
+            "displayName": "trader",
+            "pfpUrl": null,
+            "socialUrl": null,
+            "rankName": "Bronze",
+            "points": 0,
+            "referredUsersCount": 0
+          }
+        },
+        "makerMatches": [],
+        "execution": {
+          "matched": false,
+          "settlementStatus": "UNMATCHED",
+          "totalsRaw": {
+            "contractsGross": "0",
+            "contractsFee": "0",
+            "contractsNet": "0",
+            "usdGross": "0",
+            "usdFee": "0",
+            "usdNet": "0"
+          },
+          "clientOrderId": "limitless-buy",
+          "feeRateBps": 0,
+          "effectiveFeeBps": 0
+        }
+      },
+      "expected": {
+        "outcome": "accepted",
+        "venueOrderId": "6f52b6d2-6c9e-4a5c-8a4f-28ab4b7ff203",
+        "fills": []
+      }
+    },
+    {
+      "name": "order accepted, filled at once",
+      "action": "order",
+      "source": "https://docs.limitless.exchange/api-reference/trading/create-order",
+      "basis": "schema",
+      "status": 201,
+      "body": {
+        "order": {
+          "id": "6f52b6d2-6c9e-4a5c-8a4f-28ab4b7ff203",
+          "salt": "12884901895",
+          "maker": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "signer": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "taker": "0x0000000000000000000000000000000000000000",
+          "tokenId": "19633204485790857949828516737993423758628930235371629943999544859324645414627",
+          "expiration": null,
+          "signatureType": 0,
+          "feeRateBps": 0,
+          "signature": "0x6e53afeab8a898875e9511e5121b52d4e98eb620eed4c6a6f127961414a1945c7ebca094f54016421c1b393a060e332ba904bc3038012ac45df998392a93840c1c",
+          "orderType": "GTC",
+          "side": 0,
+          "marketId": "7348",
+          "ownerId": 12345,
+          "createdAt": "2026-12-25T00:00:00.000Z",
+          "market": {
+            "id": 7348,
+            "slug": "btc-above-100k",
+            "title": "BTC above 100k",
+            "status": "FUNDED",
+            "yesPositionId": "19633204485790857949828516737993423758628930235371629943999544859324645414627",
+            "noPositionId": "14525308260861904048191046293845611939047180193754920637502918374650192837465"
+          },
+          "makerAmount": 5500000,
+          "takerAmount": 10000000,
+          "nonce": 0,
+          "price": 0.55,
+          "owner": {
+            "id": 12345,
+            "account": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+            "client": "eoa",
+            "tradeWalletOption": "eoa",
+            "smartWallet": null,
+            "username": "trader",
+            "displayName": "trader",
+            "pfpUrl": null,
+            "socialUrl": null,
+            "rankName": "Bronze",
+            "points": 0,
+            "referredUsersCount": 0
+          }
+        },
+        "makerMatches": [
+          {
+            "id": "e6ef7cf5-d43b-4927-80d1-23f34feb48d3",
+            "matchedSize": "10000000",
+            "fillPrice": "0.54",
+            "fillCost": "5400000",
+            "orderId": "2c92ce01-e59b-4966-9d3f-a03bdb85e3eb",
+            "order": {
+              "id": "2c92ce01-e59b-4966-9d3f-a03bdb85e3eb",
+              "maker": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
+              "price": "0.54",
+              "side": 1,
+              "tokenId": "19633204485790857949828516737993423758628930235371629943999544859324645414627",
+              "owner": {
+                "id": 42,
+                "account": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
+                "client": "eoa",
+                "tradeWalletOption": "eoa",
+                "smartWallet": null,
+                "username": "maker",
+                "displayName": "maker",
+                "pfpUrl": null,
+                "socialUrl": null,
+                "points": 0,
+                "referredUsersCount": 0
+              }
+            }
+          }
+        ],
+        "execution": {
+          "matched": true,
+          "settlementStatus": "MINED",
+          "tradeEventId": "4aa706dd-6c57-4f3c-945a-99818dfd95f1",
+          "txHash": "0xabababababababababababababababababababababababababababababababab",
+          "totalsRaw": {
+            "contractsGross": "10000000",
+            "contractsFee": "0",
+            "contractsNet": "10000000",
+            "usdGross": "5400000",
+            "usdFee": "0",
+            "usdNet": "5400000"
+          },
+          "clientOrderId": "limitless-buy",
+          "feeRateBps": 0,
+          "effectiveFeeBps": 0
+        }
+      },
+      "expected": {
+        "outcome": "accepted",
+        "venueOrderId": "6f52b6d2-6c9e-4a5c-8a4f-28ab4b7ff203",
+        "fills": [
+          {
+            "fillId": "0xabababababababababababababababababababababababababababababababab",
+            "size": 10,
+            "price": 0.54
+          }
+        ]
+      }
+    },
+    {
+      "name": "order refused",
+      "action": "order",
+      "source": "https://docs.limitless.exchange/api-reference/trading/create-order",
+      "basis": "published reply",
+      "status": 400,
+      "body": {
+        "code": "FEE_RATE_MISMATCH",
+        "expectedFeeRateBps": 150
+      },
+      "expected": {
+        "outcome": "refused"
+      }
+    },
+    {
+      "name": "cancel done",
+      "action": "cancel",
+      "venueOrderId": "6f52b6d2-6c9e-4a5c-8a4f-28ab4b7ff203",
+      "source": "https://docs.limitless.exchange/api-reference/trading/cancel-order",
+      "basis": "published reply",
+      "status": 200,
+      "body": {
+        "message": "Order canceled successfully"
+      },
+      "expected": {
+        "outcome": "canceled"
+      }
+    },
+    {
+      "name": "cancel refused, order already gone",
+      "action": "cancel",
+      "venueOrderId": "6f52b6d2-6c9e-4a5c-8a4f-28ab4b7ff203",
+      "source": "https://docs.limitless.exchange/api-reference/trading/cancel-order",
+      "basis": "schema",
+      "status": 400,
+      "body": {
+        "message": "Order not found or already canceled",
+        "error": "Bad Request",
+        "statusCode": 400
+      },
+      "expected": {
+        "outcome": "refused"
+      }
+    },
+    {
+      "name": "cancel refused, order being released",
+      "action": "cancel",
+      "venueOrderId": "b53f0e4b-1529-45cc-ad39-e27f4c6eab5a",
+      "source": "https://docs.limitless.exchange/api-reference/trading/cancel-order",
+      "basis": "published reply",
+      "status": 409,
+      "body": {
+        "orderId": "b53f0e4b-1529-45cc-ad39-e27f4c6eab5a",
+        "reason": "ORDER_RELEASE_IN_PROGRESS",
+        "message": "Order release is in progress; cancellation is not confirmed",
+        "retryable": true
+      },
+      "expected": {
+        "outcome": "refused"
+      }
+    }
+  ],
+  "matchCases": [
+    {
+      "name": "buy, unpriced cash at the limit",
+      "side": "buy",
+      "state": "MATCHED",
+      "cash": "5450000",
+      "matches": [
+        ["5000000", "0.54"],
+        ["5000000", null]
+      ],
+      "outcome": "accepted",
+      "fill": [10, 0.545]
+    },
+    {
+      "name": "buy, unpriced cash one unit above the limit",
+      "side": "buy",
+      "state": "MATCHED",
+      "cash": "5450001",
+      "matches": [
+        ["5000000", "0.54"],
+        ["5000000", null]
+      ],
+      "outcome": "unknown"
+    },
+    {
+      "name": "buy, unpriced match first and one unit above",
+      "side": "buy",
+      "state": "MATCHED",
+      "cash": "5450001",
+      "matches": [
+        ["5000000", null],
+        ["5000000", "0.54"]
+      ],
+      "outcome": "unknown"
+    },
+    {
+      "name": "buy, cash below the priced match alone",
+      "side": "buy",
+      "state": "MATCHED",
+      "cash": "2699999",
+      "matches": [
+        ["5000000", "0.54"],
+        ["5000000", null]
+      ],
+      "outcome": "unknown"
+    },
+    {
+      "name": "buy, unpriced match for free",
+      "side": "buy",
+      "state": "MATCHED",
+      "cash": "2700000",
+      "matches": [
+        ["5000000", "0.54"],
+        ["5000000", null]
+      ],
+      "outcome": "accepted",
+      "fill": [10, 0.27]
+    },
+    {
+      "name": "buy, priced match above the limit under a good average",
+      "side": "buy",
+      "state": "MATCHED",
+      "cash": "5400000",
+      "matches": [
+        ["5000000", "0.56"],
+        ["5000000", null]
+      ],
+      "outcome": "unknown"
+    },
+    {
+      "name": "buy, inexact costs round up to whole units",
+      "side": "buy",
+      "state": "MATCHED",
+      "cash": "54",
+      "matches": [
+        ["50", "0.53"],
+        ["50", null]
+      ],
+      "outcome": "accepted",
+      "fill": [0.0001, 0.54]
+    },
+    {
+      "name": "buy, rounding that lifts the average above the limit",
+      "side": "buy",
+      "state": "MATCHED",
+      "cash": "57",
+      "matches": [
+        ["51", "0.53"],
+        ["51", null]
+      ],
+      "outcome": "unknown"
+    },
+    {
+      "name": "sell, unpriced cash at the limit",
+      "side": "sell",
+      "state": "MATCHED",
+      "cash": "2200000",
+      "matches": [
+        ["4000000", "0.3"],
+        ["4000000", null]
+      ],
+      "outcome": "accepted",
+      "fill": [8, 0.275]
+    },
+    {
+      "name": "sell, unpriced cash one unit below the limit",
+      "side": "sell",
+      "state": "MATCHED",
+      "cash": "2199999",
+      "matches": [
+        ["4000000", "0.3"],
+        ["4000000", null]
+      ],
+      "outcome": "unknown"
+    },
+    {
+      "name": "sell, unpriced match above one dollar",
+      "side": "sell",
+      "state": "MATCHED",
+      "cash": "5200001",
+      "matches": [
+        ["4000000", "0.3"],
+        ["4000000", null]
+      ],
+      "outcome": "unknown"
+    },
+    {
+      "name": "sell, priced match below the limit over a good average",
+      "side": "sell",
+      "state": "MATCHED",
+      "cash": "2200000",
+      "matches": [
+        ["4000000", "0.24"],
+        ["4000000", null]
+      ],
+      "outcome": "unknown"
+    },
+    {
+      "name": "resting without matches",
+      "side": "buy",
+      "state": "UNMATCHED",
+      "cash": "0",
+      "matches": [],
+      "outcome": "accepted"
+    },
+    {
+      "name": "resting with a priced match",
+      "side": "buy",
+      "state": "UNMATCHED",
+      "cash": "0",
+      "matches": [["5000000", "0.54"]],
+      "outcome": "unknown"
+    },
+    {
+      "name": "resting with an unpriced match",
+      "side": "buy",
+      "state": "UNMATCHED",
+      "cash": "0",
+      "matches": [["5000000", null]],
+      "outcome": "unknown"
+    },
+    {
+      "name": "delayed with a match",
+      "side": "buy",
+      "state": "DELAYED",
+      "cash": "0",
+      "matches": [["5000000", "0.54"]],
+      "outcome": "unknown"
+    },
+    {
+      "name": "canceled without matches",
+      "side": "buy",
+      "state": "CANCELED",
+      "cash": "0",
+      "matches": [],
+      "outcome": "refused"
+    },
+    {
+      "name": "canceled with a match",
+      "side": "buy",
+      "state": "CANCELED",
+      "cash": "0",
+      "matches": [["5000000", "0.54"]],
+      "outcome": "unknown"
+    },
+    {
+      "name": "retrying lists a match that has not settled",
+      "side": "buy",
+      "state": "RETRYING",
+      "cash": "0",
+      "matches": [["5000000", "0.54"]],
+      "outcome": "accepted"
+    },
+    {
+      "name": "filled by 1,024 matches",
+      "side": "buy",
+      "state": "MATCHED",
+      "cash": "2252800",
+      "matches": [["4000", "0.55"]],
+      "copies": 1024,
+      "outcome": "accepted",
+      "fill": [4.096, 0.55]
+    },
+    {
+      "name": "filled by 1,025 matches",
+      "side": "buy",
+      "state": "MATCHED",
+      "cash": "2255000",
+      "matches": [["4000", "0.55"]],
+      "copies": 1025,
+      "outcome": "unknown"
+    },
+    {
+      "name": "retrying with 1,024 matches",
+      "side": "buy",
+      "state": "RETRYING",
+      "cash": "0",
+      "matches": [["4000", "0.55"]],
+      "copies": 1024,
+      "outcome": "accepted"
+    },
+    {
+      "name": "retrying with 1,025 matches",
+      "side": "buy",
+      "state": "RETRYING",
+      "cash": "0",
+      "matches": [["4000", "0.55"]],
+      "copies": 1025,
+      "outcome": "unknown"
+    },
+    {
+      "name": "one match names the fill",
+      "side": "buy",
+      "state": "MATCHED",
+      "cash": "5400000",
+      "matches": [["10000000", "0.54"]],
+      "fillId": "match-0",
+      "outcome": "accepted",
+      "fill": [10, 0.54]
+    },
+    {
+      "name": "two matches leave the order to name the fill",
+      "side": "buy",
+      "state": "MATCHED",
+      "cash": "5400000",
+      "matches": [
+        ["5000000", "0.54"],
+        ["5000000", "0.54"]
+      ],
+      "fillId": "6f52b6d2-6c9e-4a5c-8a4f-28ab4b7ff203",
+      "outcome": "accepted",
+      "fill": [10, 0.54]
+    },
+    {
+      "name": "a trade event names the fill before its match",
+      "side": "buy",
+      "state": "MATCHED",
+      "cash": "5400000",
+      "matches": [["10000000", "0.54"]],
+      "ids": {
+        "tradeEventId": "event-1"
+      },
+      "fillId": "event-1",
+      "outcome": "accepted",
+      "fill": [10, 0.54]
+    },
+    {
+      "name": "a transaction names the fill before its trade event",
+      "side": "buy",
+      "state": "MATCHED",
+      "cash": "5400000",
+      "matches": [["10000000", "0.54"]],
+      "ids": {
+        "tradeEventId": "event-1",
+        "txHash": "0xabababababababababababababababababababababababababababababababab"
+      },
+      "fillId": "0xabababababababababababababababababababababababababababababababab",
+      "outcome": "accepted",
+      "fill": [10, 0.54]
+    },
+    {
+      "name": "buy at the limit, cash rounded up, no echoed price",
+      "side": "buy",
+      "state": "MATCHED",
+      "cash": "1833334",
+      "matches": [["3333333", null]],
+      "echoedPrice": false,
+      "outcome": "accepted",
+      "fill": [3.333333, 0.55]
+    },
+    {
+      "name": "buy, one cash unit beyond the rounding, no echoed price",
+      "side": "buy",
+      "state": "MATCHED",
+      "cash": "1833335",
+      "matches": [["3333333", null]],
+      "echoedPrice": false,
+      "outcome": "unknown"
+    },
+    {
+      "name": "sell at the limit, cash rounded down, no echoed price",
+      "side": "sell",
+      "state": "MATCHED",
+      "cash": "833333",
+      "matches": [["3333333", null]],
+      "echoedPrice": false,
+      "outcome": "accepted",
+      "fill": [3.333333, 0.25]
+    },
+    {
+      "name": "sell, one cash unit beyond the rounding, no echoed price",
+      "side": "sell",
+      "state": "MATCHED",
+      "cash": "833332",
+      "matches": [["3333333", null]],
+      "echoedPrice": false,
+      "outcome": "unknown"
+    }
+  ]
+}

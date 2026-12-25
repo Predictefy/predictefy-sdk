@@ -13,6 +13,7 @@ import {
   check as directCheck,
   nativeAddon as directNativeAddon,
   receipt as directReceipt,
+  refusableReceipt as directRefusableReceipt,
   record as directRecord,
 } from '../direct-transport/adapters/shared.js';
 import type {
@@ -2515,8 +2516,18 @@ function reconcileOrderFills(
   };
 }
 
+// With these codes the order can be live, or nobody knows. Same list as the Python SDK.
+const PREDICTFUN_UNCLEAR_ERRORS: ReadonlySet<unknown> = new Set([
+  'create_order_duplicate_order',
+  'create_order_contract_order_filled_or_cancelled',
+  'internal_server_error',
+  'bad_gateway',
+  'service_unavailable',
+]);
+
 function parseDirectPredictfunOrderReceipt(
   body: Record<string, unknown>,
+  refused: boolean,
   order: Readonly<DirectOrder> | undefined,
   binding: SubmittedPredictfunBinding | undefined,
 ): OrderResult {
@@ -2555,7 +2566,8 @@ function parseDirectPredictfunOrderReceipt(
     evidence.settlementStatus === 'PENDING' || evidence.settlementStatus === 'SUBMITTED';
 
   if (isRejected) {
-    directCheck(body.success === false);
+    directCheck(body.success === false && !PREDICTFUN_UNCLEAR_ERRORS.has(body.error));
+    directCheck(!refused || typeof body.error === 'string');
     directCheck(status === undefined || DIRECT_REJECT_STATUSES.has(status));
     directCheck(canceledFlag !== true);
     directCheck(identity.venueOrderId === undefined);
@@ -2567,7 +2579,10 @@ function parseDirectPredictfunOrderReceipt(
   }
 
   // success === true path: reject contradictory error or cancel flags.
-  directCheck(!hasError);
+  directCheck(!refused && !hasError);
+  // The venue uses other codes, such as DUPLICATE, for orders that this request did not create.
+  const code = asRecord(body.data)?.code;
+  directCheck(code === undefined || code === 'OK');
   const side = order?.side ?? binding?.side;
   const parsedOrderPrice = order ? parseIntentDecimal(order.price) : null;
   const limitPriceWei = binding?.limitPriceWei ?? parsedOrderPrice?.units ?? undefined;
@@ -2974,12 +2989,13 @@ export class PredictfunDirectAdapter implements VenueDirectAdapter {
 
   parseOrder(response: VenueResponse, order?: Readonly<DirectOrder>): OrderResult {
     if (this.#closed) throw Error('Predict.fun adapter closed');
-    const body = directReceipt(response);
+    // Predict.fun refuses an order with HTTP 4xx, for example when the collateral is too low.
+    const { body, refused } = directRefusableReceipt(response);
     const binding =
       order && typeof order.id === 'string' ? this.#submitted.get(order.id) : undefined;
     try {
       directCheck(binding !== undefined);
-      const result = parseDirectPredictfunOrderReceipt(body, order, binding);
+      const result = parseDirectPredictfunOrderReceipt(body, refused, order, binding);
       if (this.#closed) throw Error('Predict.fun adapter closed');
       this.#submitted.delete(binding.orderId);
       return result;

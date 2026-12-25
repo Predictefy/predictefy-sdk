@@ -123,7 +123,9 @@ describe('KalshiDirectAdapter key types', () => {
     });
     const signature = adapter.signCancel('order-1', 'KXTEST').headers['KALSHI-ACCESS-SIGNATURE'];
     expect(Buffer.from(signature, 'base64')).toHaveLength(length);
-    expect(verifies(publicKey, `${NOW}DELETE${PATH}/order-1`, signature)).toBe(true);
+    expect(
+      verifies(publicKey, `${NOW}DELETE/trade-api/v2/portfolio/events/orders/order-1`, signature),
+    ).toBe(true);
     adapter.close();
   });
 

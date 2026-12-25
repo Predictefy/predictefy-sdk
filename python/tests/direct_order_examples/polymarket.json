@@ -1,0 +1,251 @@
+{
+  "about": "Shared order examples for the TypeScript and Python direct adapters. The TypeScript builder writes every `expected` block, so do not edit one by hand.",
+  "venue": "polymarket",
+  "source": {
+    "checkedOn": "2026-12-25",
+    "documentation": [
+      "https://docs.polymarket.com/api-reference/trade/post-a-new-order",
+      "https://docs.polymarket.com/api-reference/trade/cancel-single-order"
+    ]
+  },
+  "throwawayPrivateKey": "0x1111111111111111111111111111111111111111111111111111111111111111",
+  "nowMs": 1786380000123,
+  "options": {},
+  "cases": [
+    {
+      "name": "buy",
+      "order": {
+        "id": "polymarket-buy",
+        "marketId": "561979",
+        "outcomeId": "84286908393008806294032747949016601113812276485362312899677525031544985576186",
+        "side": "buy",
+        "price": 0.55,
+        "size": 10
+      },
+      "spec": {
+        "version": 1,
+        "venue": "polymarket",
+        "marketId": "561979",
+        "outcomeId": "84286908393008806294032747949016601113812276485362312899677525031544985576186",
+        "exchangeContract": null,
+        "tickSize": "0.01",
+        "minOrderSize": "1",
+        "feeRateBps": 0,
+        "negRisk": false,
+        "takerDelayMs": 0,
+        "issuedAtMs": 1786380000123,
+        "expiresAtMs": 1786380060123,
+        "specSeq": 1
+      },
+      "salt": 12884901895,
+      "expected": {
+        "origin": "https://clob.polymarket.com",
+        "method": "POST",
+        "path": "/order",
+        "headerNames": [
+          "content-type",
+          "poly_address",
+          "poly_api_key",
+          "poly_passphrase",
+          "poly_signature",
+          "poly_timestamp"
+        ],
+        "signedHeaders": {
+          "poly_address": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "poly_signature": "yX0K4BQS4yl7hv77-VDF2rycT4qXgpBb-QHrxhdPdmg=",
+          "poly_timestamp": "1786380000",
+          "poly_api_key": "example-key",
+          "poly_passphrase": "example-passphrase"
+        },
+        "body": {
+          "deferExec": false,
+          "postOnly": false,
+          "order": {
+            "salt": 12884901895,
+            "maker": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+            "signer": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+            "tokenId": "84286908393008806294032747949016601113812276485362312899677525031544985576186",
+            "makerAmount": "5500000",
+            "takerAmount": "10000000",
+            "side": "BUY",
+            "signatureType": 0,
+            "timestamp": "1786380000123",
+            "metadata": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "builder": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "expiration": "0",
+            "signature": "0x67f4db252c98828ca6c3dccc7fbca6b02901cfbe401879490d0ed3195a74feb406e0dacb31664ce504e0f68f546494b80833857a940d4314425b389f6688e1981c"
+          },
+          "owner": "example-key",
+          "orderType": "GTC"
+        }
+      }
+    },
+    {
+      "name": "sell-neg-risk",
+      "order": {
+        "id": "polymarket-sell-neg-risk",
+        "marketId": "561979",
+        "outcomeId": "84286908393008806294032747949016601113812276485362312899677525031544985576186",
+        "side": "sell",
+        "price": 0.123,
+        "size": 12.34
+      },
+      "spec": {
+        "version": 1,
+        "venue": "polymarket",
+        "marketId": "561979",
+        "outcomeId": "84286908393008806294032747949016601113812276485362312899677525031544985576186",
+        "exchangeContract": null,
+        "tickSize": "0.001",
+        "minOrderSize": "1",
+        "feeRateBps": 0,
+        "negRisk": true,
+        "takerDelayMs": 0,
+        "issuedAtMs": 1786380000123,
+        "expiresAtMs": 1786380060123,
+        "specSeq": 1
+      },
+      "salt": 12884901895,
+      "expected": {
+        "origin": "https://clob.polymarket.com",
+        "method": "POST",
+        "path": "/order",
+        "headerNames": [
+          "content-type",
+          "poly_address",
+          "poly_api_key",
+          "poly_passphrase",
+          "poly_signature",
+          "poly_timestamp"
+        ],
+        "signedHeaders": {
+          "poly_address": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "poly_signature": "lCCJzegKW6FidnR7YJ-yMYTPE1eXl_4bHQrxxKxGVss=",
+          "poly_timestamp": "1786380000",
+          "poly_api_key": "example-key",
+          "poly_passphrase": "example-passphrase"
+        },
+        "body": {
+          "deferExec": false,
+          "postOnly": false,
+          "order": {
+            "salt": 12884901895,
+            "maker": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+            "signer": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+            "tokenId": "84286908393008806294032747949016601113812276485362312899677525031544985576186",
+            "makerAmount": "12340000",
+            "takerAmount": "1517820",
+            "side": "SELL",
+            "signatureType": 0,
+            "timestamp": "1786380000123",
+            "metadata": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "builder": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "expiration": "0",
+            "signature": "0xc6dfd0026957cd85a211623e631f3c3f6fc5309895cab90e4f380ff49ada5bf135a313c2646c49faa5d9e7e681a522ee41b994e3c25c9c7f31c38debf42ed5b81b"
+          },
+          "owner": "example-key",
+          "orderType": "GTC"
+        }
+      }
+    },
+    {
+      "name": "buy-proxy-wallet",
+      "options": {
+        "signatureType": 1,
+        "funder": "0x2222222222222222222222222222222222222222"
+      },
+      "order": {
+        "id": "polymarket-buy-proxy-wallet",
+        "marketId": "561979",
+        "outcomeId": "84286908393008806294032747949016601113812276485362312899677525031544985576186",
+        "side": "buy",
+        "price": 0.4,
+        "size": 25
+      },
+      "spec": {
+        "version": 1,
+        "venue": "polymarket",
+        "marketId": "561979",
+        "outcomeId": "84286908393008806294032747949016601113812276485362312899677525031544985576186",
+        "exchangeContract": null,
+        "tickSize": "0.1",
+        "minOrderSize": "1",
+        "feeRateBps": 0,
+        "negRisk": false,
+        "takerDelayMs": 0,
+        "issuedAtMs": 1786380000123,
+        "expiresAtMs": 1786380060123,
+        "specSeq": 1
+      },
+      "salt": 12884901895,
+      "expected": {
+        "origin": "https://clob.polymarket.com",
+        "method": "POST",
+        "path": "/order",
+        "headerNames": [
+          "content-type",
+          "poly_address",
+          "poly_api_key",
+          "poly_passphrase",
+          "poly_signature",
+          "poly_timestamp"
+        ],
+        "signedHeaders": {
+          "poly_address": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "poly_signature": "QEt9cg2udt2SvYSIRemWngeNsGt9WaGX-Gfb50BqlTI=",
+          "poly_timestamp": "1786380000",
+          "poly_api_key": "example-key",
+          "poly_passphrase": "example-passphrase"
+        },
+        "body": {
+          "deferExec": false,
+          "postOnly": false,
+          "order": {
+            "salt": 12884901895,
+            "maker": "0x2222222222222222222222222222222222222222",
+            "signer": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+            "tokenId": "84286908393008806294032747949016601113812276485362312899677525031544985576186",
+            "makerAmount": "10000000",
+            "takerAmount": "25000000",
+            "side": "BUY",
+            "signatureType": 1,
+            "timestamp": "1786380000123",
+            "metadata": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "builder": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "expiration": "0",
+            "signature": "0x26e965c8f1c4ff6f80f48c2254776bdd95bf9eff4c69ac91581975e23054081a1b8f9d00b5d1fb55fc56bc1d47a4f63bd34ea4f30cb161654f8f5a048b92b6dc1b"
+          },
+          "owner": "example-key",
+          "orderType": "GTC"
+        }
+      }
+    },
+    {
+      "name": "cancel",
+      "venueOrderId": "0xabababababababababababababababababababababababababababababababab",
+      "expected": {
+        "origin": "https://clob.polymarket.com",
+        "method": "DELETE",
+        "path": "/order",
+        "headerNames": [
+          "content-type",
+          "poly_address",
+          "poly_api_key",
+          "poly_passphrase",
+          "poly_signature",
+          "poly_timestamp"
+        ],
+        "signedHeaders": {
+          "poly_address": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "poly_signature": "-MVBEawlOyhse10gWfjc9ubAhCs99NyNuQHB4N4q-E4=",
+          "poly_timestamp": "1786380000",
+          "poly_api_key": "example-key",
+          "poly_passphrase": "example-passphrase"
+        },
+        "body": {
+          "orderID": "0xabababababababababababababababababababababababababababababababab"
+        }
+      }
+    }
+  ]
+}

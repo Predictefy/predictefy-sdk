@@ -107,6 +107,7 @@ describe('resolveKalshiHosts', () => {
       'https://external-api.kalshi.com.evil.test',
       'https://external-api.kalshi.com.evil.test',
     ],
+    ['http://127.0.0.1:8080/proxy', 'http://127.0.0.1:8080/proxy', 'http://127.0.0.1:8080/proxy'],
     ['not a url', 'not a url', 'not a url'],
     ['', '', ''],
   ])('maps %j', (input, baseUrl, readBaseUrl) => {

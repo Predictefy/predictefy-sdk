@@ -668,7 +668,7 @@ export function registerIntelTools(server: McpServer, deps: IntelToolDeps): void
           .boolean()
           .optional()
           .describe(
-            'LIST only: recompute from live order-book mids (qualification is always live).',
+            'LIST only: recompute from live order-book mids. Omit it with clusterId: a qualification is always live.',
           ),
         // OP21: compatibility input, ignored for every caller.
         includeHeld: z
@@ -708,6 +708,14 @@ export function registerIntelTools(server: McpServer, deps: IntelToolDeps): void
               'qualification needs a positive `size` (USDC) alongside `clusterId`; omit clusterId to list.',
             );
           }
+          // One qualification reads one cluster, so a list filter here would be dropped silently.
+          rejectUnsupported('get_discrepancies', 'qualification', 'the clusterId-free list', {
+            category: args.category,
+            live: args.live,
+            expand_markets: args.expand_markets,
+            limit: args.limit,
+            offset: args.offset,
+          });
           return capPayload(
             await deps.api.qualifyDiscrepancy({
               clusterId: args.clusterId,
@@ -716,6 +724,10 @@ export function registerIntelTools(server: McpServer, deps: IntelToolDeps): void
             }),
           );
         }
+        rejectUnsupported('get_discrepancies', 'list', 'a qualification (clusterId plus size)', {
+          size: args.size,
+          venues: args.venues,
+        });
         const limit = clampLimit(
           args.limit,
           args.live ? DISCREPANCIES_LIVE_LIMIT : MAX_LIST_LIMIT,

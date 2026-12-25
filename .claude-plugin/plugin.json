@@ -1,6 +1,6 @@
 {
   "name": "predictefy",
-  "version": "1.0.0-beta.22",
+  "version": "1.0.0-beta.23",
   "description": "Prediction-market data from Predictefy in Claude Code: the @predictefy/mcp server in read-only mode plus the Predictefy setup and integration skill.",
   "author": {
     "name": "Predictefy",

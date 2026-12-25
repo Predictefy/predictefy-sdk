@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import threading
+from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from fractions import Fraction
@@ -77,6 +78,7 @@ class HyperliquidDirectAdapter(CachedSigner):
     """Sign Hyperliquid L1 actions with native PyO3 signer or pure-Python fallback."""
 
     venue = "hyperliquid"
+    needs_order_ids = True  # The venue's replies name no order, so DirectSession passes its own IDs.
     __slots__ = (
         "_is_mainnet", "_chain", "_vault_address", "_expires_after", "_tif", "_reduce_only",
         "_key", "_address", "_public", "_last_nonce", "_max_active", "_lock",
@@ -106,7 +108,8 @@ class HyperliquidDirectAdapter(CachedSigner):
         self._lock = threading.Lock()
         self._orders_by_cloid: dict[str, _TrackedOrder] = {}
         self._cloid_by_oid: dict[int, str] = {}
-        self._pending_cancels: dict[str, _PendingCancel] = {}
+        # Every signed cancel waits for its own reply, oldest first, under "oid:<number>" or "cloid:<lower case>".
+        self._pending_cancels: dict[str, deque[_PendingCancel]] = {}
         self._init(
             private_key_hex, address, vault_address, expires_after,
             time_in_force, reduce_only, max_active_orders, native_signer,
@@ -238,8 +241,19 @@ class HyperliquidDirectAdapter(CachedSigner):
 
     def _remove_order(self, order: _TrackedOrder) -> None:
         self._orders_by_cloid.pop(order.cloid.lower(), None)
-        if order.oid is not None and self._cloid_by_oid.get(order.oid) == order.cloid.lower():
-            self._cloid_by_oid.pop(order.oid, None)
+        self._release_alias(order.cloid.lower())
+
+    def _release_alias(self, cloid: str) -> None:
+        """Forget an order's venue ID, but only when the order is gone and none of its cancels is pending."""
+        if cloid in self._orders_by_cloid or any(
+            self._cancel_cloid(p) == cloid for queue in self._pending_cancels.values() for p in queue
+        ):
+            return
+        for oid in [oid for oid, mapped in self._cloid_by_oid.items() if mapped == cloid]:
+            del self._cloid_by_oid[oid]
+
+    def _check_cancel_capacity(self) -> None:
+        check(sum(map(len, self._pending_cancels.values())) < self._max_active)
 
     def sign_order(self, order: DirectOrder, spec: MarketExecutionSpecPayload, salt: int) -> VenueRequest:
         self._ready()
@@ -320,14 +334,15 @@ class HyperliquidDirectAdapter(CachedSigner):
                 check(bool(r_cloid))
                 key, action_type = f"cloid:{r_cloid.lower()}", "cancelByCloid"
                 action = {"type": "cancelByCloid", "cancels": [{"asset": r_asset, "cloid": r_cloid}]}
-            check(key in self._pending_cancels or len(self._pending_cancels) < self._max_active)
+            self._check_cancel_capacity()
         nonce = self._next_nonce()
         sig_raw, sig_dict = self._sign_checked(action, nonce)
         body = self._envelope_body(action, nonce, sig_dict)
         with self._lock:
             self._ready()
-            check(key in self._pending_cancels or len(self._pending_cancels) < self._max_active)
-            self._pending_cancels[key] = _PendingCancel(key, r_cloid, r_asset, action_type, sig_raw, r_oid)  # type: ignore[arg-type]
+            self._check_cancel_capacity()
+            pending = _PendingCancel(key, r_cloid, r_asset, action_type, sig_raw, r_oid)  # type: ignore[arg-type]
+            self._pending_cancels.setdefault(key, deque()).append(pending)
         return VenueRequest("POST", HYPERLIQUID_EXCHANGE_ENDPOINT, {"Content-Type": "application/json"}, body)
 
     def _check_identity(
@@ -355,9 +370,16 @@ class HyperliquidDirectAdapter(CachedSigner):
         self._check_identity(echoes, order, want_oid)
         return order
 
-    def parse_order(self, response: VenueResponse, expected_cloid: str | None = None, expected_order_id: str | None = None) -> OrderResult:
+    def parse_order(
+        self, response: VenueResponse, expected_cloid: str | None = None, expected_order_id: str | None = None,
+        expected_client_order_id: str | None = None,
+    ) -> OrderResult:
         self._ready()
         data = receipt(response)
+        if expected_client_order_id is not None:
+            own_cloid = derive_hyperliquid_cloid(self._address, expected_client_order_id)
+            check(expected_cloid is None or hl.parse_cloid(expected_cloid).lower() == own_cloid)
+            expected_cloid = own_cloid
         want_oid = hl.parse_oid(expected_order_id) if expected_order_id is not None else None
         if data.get("status") == "err":
             echoes = hl.extract_echoes(hl.err_levels(data))
@@ -415,9 +437,40 @@ class HyperliquidDirectAdapter(CachedSigner):
                 self._remove_order(order)
             return OrderResult(True, str(oid), fills)
 
+    def _cancel_cloid(self, pending: _PendingCancel) -> str:
+        """The client ID of the order that a signed cancel names, or "" while it is unknown."""
+        return pending.cloid.lower() or (self._cloid_by_oid.get(pending.oid, "") if pending.oid is not None else "")
+
+    def _find_cancels(self, oid: int | None, cloid: str | None) -> deque[_PendingCancel] | None:
+        """Find the queue signed under exactly this ID, or else under the other ID of the same order."""
+        supplied = f"oid:{oid}" if oid is not None else f"cloid:{cloid}"
+        if (exact := self._pending_cancels.get(supplied)) is not None:
+            return exact
+        cloid = cloid or (self._cloid_by_oid.get(oid) if oid is not None else None)
+        if not cloid:
+            return None
+        oids = {p.oid for queue in self._pending_cancels.values() for p in queue if self._cancel_cloid(p) == cloid}
+        oids = (oids | {oid}) - {None}
+        check(len(oids) <= 1)  # One client ID must name one order.
+        other = f"cloid:{cloid}" if oid is not None else f"oid:{next(iter(oids), None)}"
+        return self._pending_cancels.get(other)
+
+    def _cancel_matches(self, pending: _PendingCancel, echoes: dict[str, Any]) -> bool:
+        cloid = self._cancel_cloid(pending)
+        order = self._orders_by_cloid.get(cloid)
+        return (
+            ("oid" not in echoes or pending.oid is None or echoes["oid"] == pending.oid)
+            and (order is None or order.oid is None or "oid" not in echoes or echoes["oid"] == order.oid)
+            and ("oid" not in echoes or self._cloid_by_oid.get(echoes["oid"]) in (None, cloid))
+            and ("cloid" not in echoes or not cloid or echoes["cloid"] == cloid)
+            and ("asset" not in echoes or echoes["asset"] == pending.asset)
+            and ("sig" not in echoes or echoes["sig"] == pending.sig_bytes)
+            and (order is None or "side" not in echoes or echoes["side"] == order.side)
+        )
+
     def _match_cancel(self, echoes: dict[str, Any], expected_order_id: str | None) -> _PendingCancel:
+        """Pick the oldest signed cancel that agrees with the reply. This does not consume it."""
         has_id = "oid" in echoes or "cloid" in echoes
-        check(len(self._pending_cancels) <= 1 or has_id)
         if expected_order_id is not None:
             want_oid = None if hl.CLOID_RE.fullmatch(expected_order_id) else hl.parse_oid(expected_order_id)
             want_cloid = expected_order_id.lower() if want_oid is None else None
@@ -425,33 +478,30 @@ class HyperliquidDirectAdapter(CachedSigner):
                 (want_oid is None or "oid" not in echoes or echoes["oid"] == want_oid)
                 and (want_cloid is None or "cloid" not in echoes or echoes["cloid"] == want_cloid)
             )
-            target = self._pending_cancels.get(f"oid:{want_oid}" if want_oid is not None else f"cloid:{want_cloid}")
+            queue = self._find_cancels(want_oid, want_cloid)
         elif has_id:
-            target = self._pending_cancels.get(f"oid:{echoes['oid']}" if "oid" in echoes else f"cloid:{echoes['cloid']}")
-            check(target is None or not ("oid" in echoes and "cloid" in echoes) or target.cloid.lower() == echoes["cloid"])
+            queue = self._find_cancels(echoes.get("oid"), echoes.get("cloid"))
         else:
-            check(len(self._pending_cancels) == 1)
-            target = next(iter(self._pending_cancels.values()))
+            check(len(self._pending_cancels) == 1)  # Without any ID, all the signed cancels must share one key.
+            queue = next(iter(self._pending_cancels.values()))
+        target = next((p for p in queue or () if self._cancel_matches(p, echoes)), None)
         check(target is not None)
         assert target is not None
-        order = self._orders_by_cloid.get(target.cloid.lower()) if target.cloid else None
-        check(
-            ("oid" not in echoes or target.oid is None or echoes["oid"] == target.oid)
-            and ("cloid" not in echoes or not target.cloid or echoes["cloid"] == target.cloid.lower())
-            and ("asset" not in echoes or echoes["asset"] == target.asset)
-            and ("sig" not in echoes or echoes["sig"] == target.sig_bytes)
-            and (order is None or "side" not in echoes or echoes["side"] == order.side)
-        )
+        check(expected_order_id is not None or not ("oid" in echoes and "cloid" in echoes) or self._cancel_cloid(target) == echoes["cloid"])
         return target
 
     def _finish_cancel(self, pending: _PendingCancel, *, canceled: bool) -> bool:
-        self._pending_cancels.pop(pending.key, None)
-        if canceled:
-            order = self._orders_by_cloid.get(pending.cloid.lower()) if pending.cloid else None
-            if order is None and pending.oid is not None and pending.oid in self._cloid_by_oid:
-                order = self._orders_by_cloid.get(self._cloid_by_oid[pending.oid])
-            if order is not None:
-                self._remove_order(order)
+        """Consume one signed cancel. The order's other cancels stay pending."""
+        cloid = self._cancel_cloid(pending)
+        queue = self._pending_cancels[pending.key]
+        queue.remove(pending)
+        if not queue:
+            del self._pending_cancels[pending.key]
+        order = self._orders_by_cloid.get(cloid)
+        if canceled and order is not None:
+            self._remove_order(order)
+        else:
+            self._release_alias(cloid)
         return canceled
 
     def parse_cancel(self, response: VenueResponse, expected_order_id: str | None = None) -> bool:

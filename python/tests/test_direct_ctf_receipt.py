@@ -837,3 +837,67 @@ def test_cancel_receipt_validates_all_binding_fields() -> None:
     ) == (True, "o-1")
     assert reg.get("c-1") is None
     assert reg.pending_cancels == {}
+
+
+def test_registry_release_identity_checks_and_adversarial_boundaries() -> None:
+    from predictefy.direct.wal import DirectOrder
+
+    digest_a = "0x" + "aa" * 32
+    digest_b = "0x" + "bb" * 32
+    order_a = DirectOrder("c-1", "mkt-1", "123456", "buy", 0.5, 10.0)
+    b = replace(
+        _binding("c-1", venue_order_id="o-1", side="buy", price="0.50", quantity="10", token_id="123456", salt="42", signature=SIG_A),
+        market_id="mkt-1",
+        digest=digest_a,
+    )
+    reg = BoundedOrderRegistry(max_entries=2)
+    reg.register(b)
+    reg.record_pending_cancel("o-1")
+    reg.record_pending_cancel("o-other")
+
+    # Non-matching identity filters leave the live binding and its pending cancel intact.
+    for kwargs in (
+        {"salt": 99},
+        {"salt": "99"},
+        {"venue_order_id": "o-2"},
+        {"digest": digest_b},
+        {"signature": SIG_B},
+        {"order": DirectOrder("c-1", "mkt-2", "123456", "buy", 0.5, 10.0)},
+        {"order": DirectOrder("c-1", "mkt-1", "999999", "buy", 0.5, 10.0)},
+        {"order": DirectOrder("c-1", "mkt-1", "123456", "sell", 0.5, 10.0)},
+        {"order": DirectOrder("c-1", "mkt-1", "123456", "buy", 0.51, 10.0)},
+        {"order": DirectOrder("c-1", "mkt-1", "123456", "buy", 0.5, 11.0)},
+    ):
+        assert reg.release("c-1", **kwargs) is None
+        assert reg.get("c-1") == b
+        assert reg.pending_cancels == {"o-1": 1, "o-other": 1}
+
+    # Adversarial boundary inputs fail closed without mutating registry state.
+    for bad_kwargs in (
+        {"salt": True},
+        {"salt": -1},
+        {"salt": "not-uint"},
+        {"venue_order_id": ""},
+        {"venue_order_id": "   "},
+        {"digest": "0x" + "00" * 32},
+        {"digest": "not-hex"},
+        {"signature": "0x1234"},
+        {"clear_pending_cancel": "yes"},
+        {"order": "not-an-order"},
+        {"order": DirectOrder("other-id", "mkt-1", "123456", "buy", 0.5, 10.0)},
+        {"order": DirectOrder("c-1", "mkt-1", "123456", "buy", float("nan"), 10.0)},
+        {"order": DirectOrder("c-1", "mkt-1", "123456", "buy", 0.5, float("inf"))},
+        {"order": DirectOrder("c-1", "mkt-1", "123456", "buy", 1.0, 10.0)},
+    ):
+        with pytest.raises(ValueError):
+            reg.release("c-1", **bad_kwargs)  # type: ignore[arg-type]
+    assert reg.get("c-1") == b and reg.pending_cancels == {"o-1": 1, "o-other": 1}
+
+    # Matching identity with clear_pending_cancel=False preserves pending_cancels.
+    assert reg.release("c-1", salt=42, venue_order_id="o-1", order=order_a, digest=digest_a, signature=SIG_A, clear_pending_cancel=False) == b
+    assert reg.get("c-1") is None
+    assert reg.pending_cancels == {"o-1": 1, "o-other": 1}
+
+    # Post-release reconciliation clears the matching pending cancel while preserving unrelated ones.
+    assert reg.release("c-1", salt=42, venue_order_id="o-1", order=order_a, clear_pending_cancel=True) is None
+    assert reg.pending_cancels == {"o-other": 1}

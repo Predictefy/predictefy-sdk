@@ -24,7 +24,8 @@ installed version; do not upgrade it merely to match this skill's release table.
   and create a small server-side example using the project's runner. The SDK is ESM: use an
   isolated `.mjs` example in a CommonJS project rather than changing its module type.
 - **Python project:** install `predictefy` into the existing environment with its dependency
-  manager; use a local virtual environment for a new project.
+  manager; use a local virtual environment for a new project. It is a beta release, so allow
+  pre-releases (`pip install --pre predictefy`) or pin it (`pip install predictefy==1.0.0b23`).
 - **Chat-client setup:** configure `@predictefy/mcp` for the user's client using
   [https://docs.predictefy.com/guides/agents.md](https://docs.predictefy.com/guides/agents.md) and
   [https://docs.predictefy.com/guides/mcp.md](https://docs.predictefy.com/guides/mcp.md). Merge only the Predictefy server entry and preserve
@@ -116,17 +117,17 @@ serve. Check venue coverage first.
 
 | Package           | Registry | Version           |
 | ----------------- | -------- | ----------------- |
-| `@predictefy/sdk` | npm      | `1.0.0-beta.22` |
-| `@predictefy/mcp` | npm      | `1.0.0-beta.22` |
-| `@predictefy/cli` | npm      | `1.0.0-beta.22` |
-| `predictefy`      | PyPI     | `1.0.0b22`  |
+| `@predictefy/sdk` | npm      | `1.0.0-beta.23` |
+| `@predictefy/mcp` | npm      | `1.0.0-beta.23` |
+| `@predictefy/cli` | npm      | `1.0.0-beta.23` |
+| `predictefy`      | PyPI     | `1.0.0b23`  |
 
 Because these are beta lines the versions move; pin an exact one rather than tracking `latest`.
 This block is time-sensitive — verify before relying on it:
 
 ```bash
 npm view @predictefy/sdk version
-pip index versions predictefy
+pip index versions --pre predictefy
 ```
 
 **The REST API needs none of these packages** — the HTTP examples below work with only an
@@ -143,6 +144,10 @@ Authorization: Bearer pk_live_…
 Keys are created at **[https://portal.predictefy.com/keys](https://portal.predictefy.com/keys)** (Privy sign-in → dashboard → API
 keys). The raw key is shown **once**; only a hash and display prefix are stored. Send it in the
 header — never in a query string.
+
+New keys carry the `read` scope, which covers market data, paper trading, and the execution venue
+list (`GET /v1/exec/venues`). Every other `/v1/exec` route, including building, submitting, and
+cancelling orders, needs a key with the `trade` scope and answers `403 SCOPE_MISSING` without it.
 
 ## Quick reference
 
@@ -289,8 +294,14 @@ until a later pass. An empty catalog spread on a cluster does not mean it is unw
 
 ### Execution
 
-Client-side signing, in three steps, on a separate isolated service (`execBaseUrl`, no implicit
-default — you must set it):
+Execution runs on a separate isolated service, and the default origin depends on the client:
+
+- **TypeScript and Python SDKs:** `https://exec.predictefy.com` when the client reads from
+  `https://data.predictefy.com`. With a custom `baseUrl` / `base_url` there is no default, so also
+  pass `execBaseUrl` / `exec_base_url`. Pass `null` / `None` to turn execution off.
+- **CLI:** no default. Set `PREDICTEFY_EXEC_BASE_URL` before any command that uses execution.
+
+Orders are signed client-side, in three steps, with a `trade` key:
 
 1. `buildOrder` — server returns an unsigned, venue-shaped order
 2. **you sign locally** — the key never leaves your process
@@ -301,8 +312,12 @@ and no hosted signing endpoint exists.
 
 **`submitOrder` and `createOrder` move real money and have no dry-run default** — unlike the MCP
 `exec_submit` tool, which previews unless passed `confirm: true`. Confirm venue, side, size, and
-price with the human before calling either, and check `has` for the venue's `trade` capability
-first. Order parameters and signing payloads are venue-shaped: read the operation pages under
+price with the human before calling either.
+
+Check the venue first. `GET /api/{exchange}/has` reports hosted order support as `buildOrder`,
+`submitOrder`, and `cancelOrder`. Its `createOrder` flag is always `false` because the SDK composes
+that call. Then confirm `readiness.buildable` for the venue in `GET /v1/exec/venues`: a venue missing
+from that list cannot take hosted orders, whatever `has` says. Order parameters and signing payloads are venue-shaped: read the operation pages under
 [https://docs.predictefy.com/api/](https://docs.predictefy.com/api/) rather than guessing field names or price units.
 
 ### Funding
@@ -360,7 +375,7 @@ For an onboarding connection, pin the package and disable the trade tools:
   "mcpServers": {
     "predictefy": {
       "command": "npx",
-      "args": ["-y", "@predictefy/mcp@1.0.0-beta.22"],
+      "args": ["-y", "@predictefy/mcp@1.0.0-beta.23"],
       "env": {
         "PREDICTEFY_API_KEY": "pk_live_your_key_here",
         "MCP_ENABLE_TRADE": "false",

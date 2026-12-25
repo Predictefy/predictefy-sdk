@@ -5,6 +5,41 @@ Changes and Deprecations first, with a sunset date when one is set, or says None
 
 ## Unreleased
 
+## 1.0.0-beta.23 (2026-12-25)
+
+Requires `@predictefy/sdk` 1.0.0-beta.23.
+
+### Breaking Changes
+
+- `discrepancies`, `matches`, `markets filter`, and `portfolio` refuse `--venue` with exit 2. They
+  ignored it before and returned rows from every venue.
+
+### Deprecations
+
+None.
+
+### Changed
+
+- `whoami` lists the API key's scopes. With `--json` it prints the `GET /v1/auth/scopes` response
+  instead of a venue capability map.
+- `help` exits 0, not 2.
+
+### Fixed
+
+- `webhooks create` and `webhooks rotate` print the whole signing secret. It was cut to 41 characters,
+  and the API shows it only once. A cut secret cannot be recovered. If you saved one, run
+  `webhooks rotate <id>` to get a new secret, and store the new one. Add `--json` to that command if a
+  script captures it.
+- Output hides a multi-line private key held in a `PREDICTEFY_VENUE_CRED_*` variable, including inside
+  JSON.
+- Human output and errors drop terminal control codes from venue text such as trader names.
+- `trade buy` and `trade sell` say what is wrong with an invalid size. They exited 2 with no message.
+- `webhooks listen --interval` refuses more than 2147483 seconds, which made it poll without a pause.
+- Closing the output early, as `head` does, no longer prints a stack trace. The command finishes its
+  work and keeps its exit code. `watch` and `webhooks listen` stop, as they do on Ctrl-C.
+- `config init` and `config show` explain an existing or missing config file.
+- `skill install --read-only` also forbids previews, `trade modify`, billing, and bridge sessions.
+
 ## 1.0.0-beta.22 (2026-12-24)
 
 Requires `@predictefy/sdk` 1.0.0-beta.22.

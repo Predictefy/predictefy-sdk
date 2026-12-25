@@ -36,7 +36,9 @@ describe('get_account owner-authenticated resources', () => {
     });
     expect(text).toBe(
       `ACCOUNTS_UNSUPPORTED: ${message}; configure venueCredentials.${venue} ` +
-        'to enable local owner-authenticated account reads (status: 400, retryable: false)',
+        'to enable local owner-authenticated account reads ' +
+        // The SDK keeps the hosted requestId when it adds the credential hint.
+        '(status: 400, retryable: false, requestId: mcp-test-request-id)',
     );
   });
 

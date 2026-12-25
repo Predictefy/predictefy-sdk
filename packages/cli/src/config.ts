@@ -26,12 +26,22 @@ export function configPath(env: NodeJS.ProcessEnv, home: string): string {
 
 export async function initConfig(path: string): Promise<void> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  // Refuse to replace an existing secret-bearing config.
-  await writeFile(path, CONFIG_TEMPLATE, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+  try {
+    // Refuse to replace an existing secret-bearing config.
+    await writeFile(path, CONFIG_TEMPLATE, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+  } catch (error) {
+    if (!hasErrorCode(error, 'EEXIST')) throw error;
+    throw new Error(`a config already exists at ${path}; it was not changed`);
+  }
 }
 
 export async function showConfig(path: string): Promise<string> {
-  return redactApiKeys(await readConfig(path));
+  try {
+    return redactApiKeys(await readConfig(path));
+  } catch (error) {
+    if (!isMissingFile(error)) throw error;
+    throw new Error(`no config at ${path}; run predictefy config init to create one`);
+  }
 }
 
 const MAX_CONFIG_BYTES = 1024 * 1024;
@@ -276,10 +286,14 @@ export function execBaseUrl(env: NodeJS.ProcessEnv): string | undefined {
 }
 
 function isMissingFile(error: unknown): boolean {
+  return hasErrorCode(error, 'ENOENT');
+}
+
+function hasErrorCode(error: unknown, code: string): boolean {
   return (
     typeof error === 'object' &&
     error !== null &&
     'code' in error &&
-    (error as NodeJS.ErrnoException).code === 'ENOENT'
+    (error as NodeJS.ErrnoException).code === code
   );
 }

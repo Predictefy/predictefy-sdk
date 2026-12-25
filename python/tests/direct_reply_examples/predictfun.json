@@ -1,0 +1,103 @@
+{
+  "about": "Venue replies that the Python and TypeScript readers both replay. `orderExample` names the signed order in python-direct-orders that the replies answer. `basis` says if the venue publishes the reply itself or only its schema. Values in a schema reply are ours, but every field name is the venue's.",
+  "venue": "predictfun",
+  "checkedOn": "2026-12-25",
+  "orderExample": "buy",
+  "notes": [
+    "The published accepted reply shortens orderHash to 0x…, so the file holds the real hash of the example order.",
+    "There is no reply for an order that fills at once. The venue sends this same reply and says that it `isn't filled yet`, so fills must come from its order status or wallet events.",
+    "POST /v1/orders/remove only takes the order off the off-chain book while leaving the signed CTF order executable on-chain, so direct cancellation treats `removed` as unknown until on-chain confirmation arrives."
+  ],
+  "replies": [
+    {
+      "name": "order accepted",
+      "action": "order",
+      "source": "https://dev.predict.fun/legacy/trading/place-orders",
+      "basis": "published reply",
+      "status": 201,
+      "body": {
+        "success": true,
+        "data": {
+          "code": "OK",
+          "orderId": "123456789",
+          "orderHash": "0x7829b350a3b390f0d517f2c908926b3632c73df4a7612aa500192bed478f8ead",
+          "removalLockedUntil": null
+        }
+      },
+      "expected": {
+        "outcome": "accepted",
+        "venueOrderId": "123456789",
+        "fills": []
+      }
+    },
+    {
+      "name": "order refused",
+      "action": "order",
+      "source": "https://dev.predict.fun/legacy/resources/errors",
+      "basis": "published reply",
+      "status": 400,
+      "body": {
+        "success": false,
+        "code": 400,
+        "error": "create_order_insufficient_collateral_allowance",
+        "message": "Insufficient collateral: USDT allowance is less than the total bid amount.",
+        "timestamp": "2026-11-04T20:37:19.030930831Z",
+        "trace": "f81a7973a8d080f6723e5d3fb705604a"
+      },
+      "expected": {
+        "outcome": "refused"
+      }
+    },
+    {
+      "name": "cancel removed off-chain",
+      "action": "cancel",
+      "venueOrderId": "123456789",
+      "source": "https://dev.predict.fun/api/orders/remove-orders",
+      "basis": "schema",
+      "status": 200,
+      "body": {
+        "success": true,
+        "removed": ["123456789"],
+        "noop": [],
+        "rejected": []
+      },
+      "expected": {
+        "outcome": "unknown"
+      }
+    },
+    {
+      "name": "cancel refused, order already gone",
+      "action": "cancel",
+      "venueOrderId": "123456789",
+      "source": "https://dev.predict.fun/api/orders/remove-orders",
+      "basis": "schema",
+      "status": 200,
+      "body": {
+        "success": true,
+        "removed": [],
+        "noop": ["123456789"],
+        "rejected": []
+      },
+      "expected": {
+        "outcome": "refused"
+      }
+    },
+    {
+      "name": "cancel refused, removal still locked",
+      "action": "cancel",
+      "venueOrderId": "123456789",
+      "source": "https://dev.predict.fun/api/orders/remove-orders",
+      "basis": "schema",
+      "status": 200,
+      "body": {
+        "success": true,
+        "removed": [],
+        "noop": [],
+        "rejected": ["123456789"]
+      },
+      "expected": {
+        "outcome": "refused"
+      }
+    }
+  ]
+}

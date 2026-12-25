@@ -1802,6 +1802,21 @@ class MappingResult(TypedDict):
     status: Optional[str]
 
 
+def _record_cursor(seen: set[str], cursor: Optional[str]) -> None:
+    """Refuse a cursor this walk already used. The whole walk is tracked, because a cycle can
+    span several different cursors and would otherwise fetch (and bill) the same pages forever."""
+    if cursor is None:
+        return
+    if cursor in seen:
+        raise PredictefyError(
+            status=0,
+            code="CURSOR_LOOP",
+            message="server returned a repeated cursor; aborting iteration",
+            retryable=False,
+        )
+    seen.add(cursor)
+
+
 def _invalid_list_envelope(message: str) -> NetworkError:
     """Build a non-retryable protocol error for a malformed list response envelope."""
     return NetworkError(
@@ -2210,19 +2225,13 @@ class ExchangeClient:
         if "snapshotTTL" not in base:
             base["snapshotTTL"] = 0
         cursor = base.get("cursor")
+        seen: set[str] = set()
         while True:
+            _record_cursor(seen, cursor)
             page = self.fetch_markets(base if cursor is None else {**base, "cursor": cursor})
             yield from page
             if page.next_cursor is None or len(page) == 0:
                 return
-            # A server/proxy echoing the cursor just used would loop forever — abort LOUDLY.
-            if page.next_cursor == cursor:
-                raise PredictefyError(
-                    status=0,
-                    code="CURSOR_LOOP",
-                    message="server returned the same nextCursor twice; aborting iteration",
-                    retryable=False,
-                )
             cursor = page.next_cursor
 
     def fetch_market(self, params: Union[str, Mapping[str, Any]]) -> UnifiedMarket:
@@ -3317,6 +3326,26 @@ def _idempotency_key() -> str:
     return str(uuid.uuid4())
 
 
+def _require_idempotency_key(key: object, method: str) -> str:
+    """Guard for the calls whose key is REQUIRED and never minted, as in the TS SDK.
+
+    A missing key would be replaced by a fresh one, so a retry would act twice. A stringified
+    missing value ("None") is a key the server accepts, so later calls would replay the first.
+    """
+    trimmed = key.strip() if isinstance(key, str) else ""
+    if not trimmed or trimmed.lower() in ("none", "null", "undefined"):
+        raise ValidationError(
+            status=400,
+            code="INVALID_IDEMPOTENCY_KEY",
+            message=(
+                f"{method}: idempotency_key is required and must be a non-empty string; "
+                "reuse the SAME key when you retry"
+            ),
+            retryable=False,
+        )
+    return trimmed
+
+
 def _exec_result(env: Mapping[str, Any]) -> Any:
     """Unwrap an execution envelope, keeping top-level ``warnings`` reachable on the row.
 
@@ -3601,8 +3630,9 @@ class ExecClient:
         A first-seen key returns 201 with the new order; a repeat returns 200 with the stored
         one plus ``Idempotency-Replay: true``.
         """
+        key = _require_idempotency_key(idempotency_key, "arm_conditional_order")
         suffix = self._order_path(execution_id, "/arm")
-        return self._post(venue, suffix, dict(params), idempotency_key)
+        return self._post(venue, suffix, dict(params), key)
 
     def list_conditional_orders(
         self,
@@ -3749,6 +3779,7 @@ class ExecClient:
         # cut short continues from here on the next tick. Without that, a trigger deeper than
         # max_pages pages would sit behind a full bound of already-served ids forever.
         resume: Optional[str] = None
+        seen: set[str] = set()  # cursors this sweep used, so a cycle restarts at page one
         while stop is None or not stop.is_set():
             # Each poll walks the window, newest page first (or onward from where the bound
             # stopped the last one), so an older trigger is reached instead of starved.
@@ -3756,6 +3787,7 @@ class ExecClient:
             resume = None
             if cursor is None:
                 sweep_id += 1  # a poll from page one starts a fresh sweep
+                seen.clear()
             for page_index in range(max_pages):
                 # Checked before every FETCH too: a callback that stopped us on the previous
                 # page's last order leaves the batch check below with nothing to look at, and
@@ -3812,6 +3844,12 @@ class ExecClient:
                     for stale in [k for k, sid in served.items() if sid != sweep_id]:
                         del served[stale]
                     break  # window exhausted
+                try:
+                    _record_cursor(seen, page.next_cursor)
+                except PredictefyError as exc:
+                    if on_error is not None:
+                        on_error(exc)
+                    break
                 cursor = page.next_cursor
                 # Out of pages with the window unfinished: hand this cursor to the next poll.
                 # A FAILED page leaves it unset instead, so a bad cursor cannot pin the loop
@@ -4468,6 +4506,7 @@ class Predictefy:
         would turn a retry into a second order, so reuse the SAME key when you retry. A
         replay returns the stored order unchanged.
         """
+        key = _require_idempotency_key(idempotency_key, "place_paper_order")
         body: PaperOrderCreateParams = {
             "venue": venue,
             "marketId": market_id,
@@ -4486,7 +4525,7 @@ class Predictefy:
             "POST",
             "/v1/paper/orders",
             body=body,
-            headers={"idempotency-key": idempotency_key},
+            headers={"idempotency-key": key},
         )["data"]
 
     def list_paper_orders(
@@ -5333,7 +5372,7 @@ class Predictefy:
                 page ends without its cursor line, or that line omits ``next`` or
                 disagrees with the rows actually delivered (a truncated page must
                 never look like the end of the window).
-            PredictefyError: ``CURSOR_LOOP`` if the server echoes the cursor just used.
+            PredictefyError: ``CURSOR_LOOP`` if the server repeats a cursor this walk used.
         """
         query: JsonDict = {
             "venue": venue,
@@ -5348,7 +5387,9 @@ class Predictefy:
             query["marketId"] = market_id
         if resolution is not None:
             query["resolution"] = resolution
+        seen: set[str] = set()
         while True:
+            _record_cursor(seen, cursor)
             page_query = dict(query)
             if cursor is not None:
                 page_query["cursor"] = cursor
@@ -5408,14 +5449,6 @@ class Predictefy:
                 )
             if next_cursor is None:
                 return
-            if next_cursor == cursor:
-                # A server/proxy echoing the cursor just used would loop forever — abort LOUDLY.
-                raise PredictefyError(
-                    status=0,
-                    code="CURSOR_LOOP",
-                    message="server returned the same replay cursor twice; aborting iteration",
-                    retryable=False,
-                )
             cursor = next_cursor
 
     # -- Lifecycle ------------------------------------------------------------

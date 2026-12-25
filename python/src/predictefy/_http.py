@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Iterator, Mapping, NoReturn, Optional
+from urllib.parse import unquote
 
 import httpx
 
@@ -125,6 +126,24 @@ def _build_query(query: Optional[Mapping[str, Any]]) -> Optional[dict[str, Any]]
     return out or None
 
 
+def _assert_safe_path(path: str) -> None:
+    """Refuse a path that names no resource or that httpx would rewrite, as the TS SDK does.
+
+    ``quote()`` leaves ``.`` and ``..`` as they are, and httpx resolves ``/orders/../cancel`` to a
+    SIBLING route that carries the same key. An empty, blank or padded id selects a list route or
+    none. Each segment is checked decoded, as a URL parser reads it.
+    """
+    root, *segments = path.split("/")
+    decoded = [unquote(segment) for segment in segments]
+    if root or any(s in ("", ".", "..") or s.strip() != s for s in decoded):
+        raise ValidationError(
+            status=400,
+            code="INVALID_PATH_SEGMENT",
+            message="request path has an empty, blank, padded or dot (. or ..) segment; check the ids",
+            retryable=False,
+        )
+
+
 class HttpClient:
     """Perform one API call and return the raw success envelope (callers unwrap)."""
 
@@ -185,6 +204,7 @@ class HttpClient:
         stopped gets the rate-limit error rather than sitting out Retry-After and having
         another request issued on its behalf.
         """
+        _assert_safe_path(path)
         retry = retry_on_429 if retry_on_429 is not None else (method == "GET" and self._retry_on_429)
         params = _build_query(query)
         kwargs: dict[str, Any] = {}

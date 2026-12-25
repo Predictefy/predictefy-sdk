@@ -1,0 +1,209 @@
+{
+  "about": "Shared order examples for the TypeScript and Python direct adapters. The TypeScript builder writes every `expected` block, so do not edit one by hand.",
+  "venue": "polymarket_us",
+  "source": {
+    "checkedOn": "2026-12-25",
+    "documentation": [
+      "https://docs.polymarket.us/api-reference/orders/create-order",
+      "https://docs.polymarket.us/api-reference/orders/cancel-order"
+    ]
+  },
+  "throwawayPrivateKey": "0x1111111111111111111111111111111111111111111111111111111111111111",
+  "nowMs": 1786380000123,
+  "options": {},
+  "cases": [
+    {
+      "name": "buy-long",
+      "order": {
+        "id": "polymarket_us-buy-long",
+        "marketId": "aec-nfl-hou-phi-2026-12-24",
+        "outcomeId": "aec-nfl-hou-phi-2026-12-24:long",
+        "side": "buy",
+        "price": 0.55,
+        "size": 10
+      },
+      "spec": {
+        "version": 1,
+        "venue": "polymarket_us",
+        "marketId": "aec-nfl-hou-phi-2026-12-24",
+        "outcomeId": "aec-nfl-hou-phi-2026-12-24:long",
+        "exchangeContract": null,
+        "tickSize": "0.01",
+        "minOrderSize": "1",
+        "feeRateBps": 0,
+        "negRisk": false,
+        "takerDelayMs": 0,
+        "issuedAtMs": 1786380000123,
+        "expiresAtMs": 1786380060123,
+        "specSeq": 1
+      },
+      "salt": 12884901895,
+      "expected": {
+        "origin": "https://api.polymarket.us",
+        "method": "POST",
+        "path": "/v1/orders",
+        "headerNames": [
+          "accept",
+          "content-type",
+          "x-pm-access-key",
+          "x-pm-signature",
+          "x-pm-timestamp"
+        ],
+        "signedHeaders": {
+          "x-pm-access-key": "example-key",
+          "x-pm-timestamp": "1786380000123",
+          "x-pm-signature": "+4I42CRqSgTzKT6c8dWriZ05fG+Zr4BNKyBKu7eRes620U7TfO4STn825EQI5oUUkwmrldydItH7lDcM8Csa9A=="
+        },
+        "body": {
+          "marketSlug": "aec-nfl-hou-phi-2026-12-24",
+          "intent": "ORDER_INTENT_BUY_LONG",
+          "type": "ORDER_TYPE_LIMIT",
+          "price": {
+            "value": "0.550",
+            "currency": "USD"
+          },
+          "quantity": 10,
+          "tif": "TIME_IN_FORCE_GOOD_TILL_CANCEL",
+          "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC"
+        }
+      }
+    },
+    {
+      "name": "buy-short",
+      "order": {
+        "id": "polymarket_us-buy-short",
+        "marketId": "aec-nfl-hou-phi-2026-12-24",
+        "outcomeId": "aec-nfl-hou-phi-2026-12-24:short",
+        "side": "buy",
+        "price": 0.355,
+        "size": 7
+      },
+      "spec": {
+        "version": 1,
+        "venue": "polymarket_us",
+        "marketId": "aec-nfl-hou-phi-2026-12-24",
+        "outcomeId": "aec-nfl-hou-phi-2026-12-24:short",
+        "exchangeContract": null,
+        "tickSize": "0.005",
+        "minOrderSize": "1",
+        "feeRateBps": 0,
+        "negRisk": false,
+        "takerDelayMs": 0,
+        "issuedAtMs": 1786380000123,
+        "expiresAtMs": 1786380060123,
+        "specSeq": 1
+      },
+      "salt": 12884901895,
+      "expected": {
+        "origin": "https://api.polymarket.us",
+        "method": "POST",
+        "path": "/v1/orders",
+        "headerNames": [
+          "accept",
+          "content-type",
+          "x-pm-access-key",
+          "x-pm-signature",
+          "x-pm-timestamp"
+        ],
+        "signedHeaders": {
+          "x-pm-access-key": "example-key",
+          "x-pm-timestamp": "1786380000123",
+          "x-pm-signature": "+4I42CRqSgTzKT6c8dWriZ05fG+Zr4BNKyBKu7eRes620U7TfO4STn825EQI5oUUkwmrldydItH7lDcM8Csa9A=="
+        },
+        "body": {
+          "marketSlug": "aec-nfl-hou-phi-2026-12-24",
+          "intent": "ORDER_INTENT_BUY_SHORT",
+          "type": "ORDER_TYPE_LIMIT",
+          "price": {
+            "value": "0.645",
+            "currency": "USD"
+          },
+          "quantity": 7,
+          "tif": "TIME_IN_FORCE_GOOD_TILL_CANCEL",
+          "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC"
+        }
+      }
+    },
+    {
+      "name": "sell-short",
+      "order": {
+        "id": "polymarket_us-sell-short",
+        "marketId": "aec-nfl-hou-phi-2026-12-24",
+        "outcomeId": "aec-nfl-hou-phi-2026-12-24:short",
+        "side": "sell",
+        "price": 0.1,
+        "size": 2
+      },
+      "spec": {
+        "version": 1,
+        "venue": "polymarket_us",
+        "marketId": "aec-nfl-hou-phi-2026-12-24",
+        "outcomeId": "aec-nfl-hou-phi-2026-12-24:short",
+        "exchangeContract": null,
+        "tickSize": "0.01",
+        "minOrderSize": "1",
+        "feeRateBps": 0,
+        "negRisk": false,
+        "takerDelayMs": 0,
+        "issuedAtMs": 1786380000123,
+        "expiresAtMs": 1786380060123,
+        "specSeq": 1
+      },
+      "salt": 12884901895,
+      "expected": {
+        "origin": "https://api.polymarket.us",
+        "method": "POST",
+        "path": "/v1/orders",
+        "headerNames": [
+          "accept",
+          "content-type",
+          "x-pm-access-key",
+          "x-pm-signature",
+          "x-pm-timestamp"
+        ],
+        "signedHeaders": {
+          "x-pm-access-key": "example-key",
+          "x-pm-timestamp": "1786380000123",
+          "x-pm-signature": "+4I42CRqSgTzKT6c8dWriZ05fG+Zr4BNKyBKu7eRes620U7TfO4STn825EQI5oUUkwmrldydItH7lDcM8Csa9A=="
+        },
+        "body": {
+          "marketSlug": "aec-nfl-hou-phi-2026-12-24",
+          "intent": "ORDER_INTENT_SELL_SHORT",
+          "type": "ORDER_TYPE_LIMIT",
+          "price": {
+            "value": "0.900",
+            "currency": "USD"
+          },
+          "quantity": 2,
+          "tif": "TIME_IN_FORCE_GOOD_TILL_CANCEL",
+          "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC"
+        }
+      }
+    },
+    {
+      "name": "cancel",
+      "venueOrderId": "order-123",
+      "cancelMarket": "aec-nfl-hou-phi-2026-12-24",
+      "expected": {
+        "origin": "https://api.polymarket.us",
+        "method": "POST",
+        "path": "/v1/order/order-123/cancel",
+        "headerNames": [
+          "accept",
+          "content-type",
+          "x-pm-access-key",
+          "x-pm-signature",
+          "x-pm-timestamp"
+        ],
+        "signedHeaders": {
+          "x-pm-access-key": "example-key",
+          "x-pm-timestamp": "1786380000123",
+          "x-pm-signature": "7+h8b3caKxIo2CT/nsL9o7uCenqbNnSStoVump8bS17nT3kwdJrC4x9p9lnBDEXfCIH/O9Inbl0/4UDCltlXiA=="
+        },
+        "body": {
+          "marketSlug": "aec-nfl-hou-phi-2026-12-24"
+        }
+      }
+    }
+  ]
+}

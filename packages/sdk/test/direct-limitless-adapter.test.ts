@@ -1229,6 +1229,108 @@ describe('LimitlessDirectAdapter Codex R1 P1 regressions', () => {
     ).toThrow('Invalid venue response');
     adapter.close();
   });
+
+  it('preserves genuine price improvement when no match states a price', () => {
+    const adapter = adapterFor({ signer: false });
+    const buyOrder: DirectOrder = { ...baseOrder, id: 'buy-improve', price: 0.55, size: 10 };
+    adapter.signOrder(buyOrder, baseSpec, SALT);
+
+    // 10 atoms bought for 5 atoms (0.50) vs 0.55 buy limit: floor(10 * 0.55) === 5,
+    // which must NOT be overwritten with the 0.55 order limit.
+    const buyImprovedNoMatches = adapter.parseOrder(
+      okResponse({
+        order: { id: ORDER_ID, status: 'MATCHED', side: 0 },
+        makerMatches: [],
+        execution: {
+          matched: true,
+          settlementStatus: 'MATCHED',
+          totalsRaw: { contractsGross: '10', usdGross: '5' },
+        },
+      }),
+      buyOrder,
+    );
+    expect(buyImprovedNoMatches.fills).toEqual([
+      expect.objectContaining({ size: 0.00001, price: 0.5 }),
+    ]);
+
+    // Two unpriced matches for 5 atoms each at 4 total cash (0.40) vs 0.55 buy limit:
+    // floor(2.75) + floor(2.75) === 4, must preserve 0.40 instead of clamping to 0.55.
+    const buyImprovedTwoUnpriced = adapter.parseOrder(
+      okResponse({
+        order: { id: ORDER_ID, status: 'MATCHED', side: 0 },
+        makerMatches: [
+          { id: 'm-1', matchedSize: '5' },
+          { id: 'm-2', matchedSize: '5' },
+        ],
+        execution: {
+          matched: true,
+          settlementStatus: 'MATCHED',
+          totalsRaw: { contractsGross: '10', usdGross: '4' },
+        },
+      }),
+      buyOrder,
+    );
+    expect(buyImprovedTwoUnpriced.fills).toEqual([
+      expect.objectContaining({ size: 0.00001, price: 0.4 }),
+    ]);
+
+    // Cash rounded UP past the buy limit (10 * 0.55 = 5.5 -> 6) still clamps to 0.55.
+    const buyRoundedUp = adapter.parseOrder(
+      okResponse({
+        order: { id: ORDER_ID, status: 'MATCHED', side: 0 },
+        makerMatches: [{ id: 'm-1', matchedSize: '10' }],
+        execution: {
+          matched: true,
+          settlementStatus: 'MATCHED',
+          totalsRaw: { contractsGross: '10', usdGross: '6' },
+        },
+      }),
+      buyOrder,
+    );
+    expect(buyRoundedUp.fills).toEqual([expect.objectContaining({ size: 0.00001, price: 0.55 })]);
+
+    // Sell at 0.25 limit, 10 atoms sold for 3 cash (0.30): ceil(10 * 0.25) === 3,
+    // which must preserve the 0.30 price improvement instead of clamping down to 0.25.
+    const sellOrder: DirectOrder = {
+      ...baseOrder,
+      id: 'sell-improve',
+      side: 'sell',
+      price: 0.25,
+      size: 10,
+    };
+    adapter.signOrder(sellOrder, baseSpec, SALT + 1);
+    const sellImproved = adapter.parseOrder(
+      okResponse({
+        order: { id: ORDER_ID, status: 'MATCHED', side: 1 },
+        makerMatches: [],
+        execution: {
+          matched: true,
+          settlementStatus: 'MATCHED',
+          totalsRaw: { contractsGross: '10', usdGross: '3' },
+        },
+      }),
+      sellOrder,
+    );
+    expect(sellImproved.fills).toEqual([expect.objectContaining({ size: 0.00001, price: 0.3 })]);
+
+    // Cash rounded DOWN below the sell limit (10 * 0.25 = 2.5 -> 2) still clamps to 0.25.
+    const sellRoundedDown = adapter.parseOrder(
+      okResponse({
+        order: { id: ORDER_ID, status: 'MATCHED', side: 1 },
+        makerMatches: [{ id: 'm-1', matchedSize: '10' }],
+        execution: {
+          matched: true,
+          settlementStatus: 'MATCHED',
+          totalsRaw: { contractsGross: '10', usdGross: '2' },
+        },
+      }),
+      sellOrder,
+    );
+    expect(sellRoundedDown.fills).toEqual([
+      expect.objectContaining({ size: 0.00001, price: 0.25 }),
+    ]);
+    adapter.close();
+  });
 });
 
 describe('LimitlessDirectAdapter adversarial boundary inputs', () => {

@@ -37,6 +37,18 @@ export function positiveNumber(value: string): number {
   return parsed;
 }
 
+// setTimeout holds at most 2^31-1 ms. A longer wait fires after 1 ms, so polling would never pause.
+const MAX_POLL_SECONDS = 2_147_483;
+
+/** Seconds between polls, short enough for one timer to hold. */
+export function pollSeconds(value: string): number {
+  const parsed = positiveNumber(value);
+  if (parsed > MAX_POLL_SECONDS) {
+    throw new InvalidArgumentError(`expected at most ${MAX_POLL_SECONDS} seconds`);
+  }
+  return parsed;
+}
+
 // WHY (2026-09-29, SPORTS-3.1): Validate USD cents before the SDK can make a request.
 export function stakeUsd(value: string): number {
   if (!/^\d+(\.\d{1,2})?$/.test(value)) {

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import decimal
 import hashlib
 import hmac
 import json
@@ -56,6 +57,11 @@ LIMITLESS_EXCHANGE = "0x05c748E2f4DcDe0ec9Fa8DDc40DE6b867f923fa5"
 OPINION_EXCHANGE = signing.address("0x5f45344126d6488025b0b84a3a8189f2487a7246")
 API_SECRET_B64 = base64.b64encode(b"limitless-secret-bytes").decode("ascii")
 TX_HASH = "0x" + "ef" * 32
+OWNER_ID = 12345
+ORDER_FIELDS = (
+    "salt", "maker", "signer", "taker", "tokenId", "makerAmount", "takerAmount",
+    "expiration", "nonce", "feeRateBps", "side", "signatureType",
+)
 
 _SCALAR = int.from_bytes(bytes.fromhex(KEY_HEX[2:]), "big")
 _PUB = signing._multiply(_SCALAR)
@@ -72,7 +78,7 @@ def _resp(body: object, status: int = 200) -> VenueResponse:
 def _spec(
     venue: str,
     *,
-    market_id: str = "mkt-1",
+    market_id: str = "813",
     outcome_id: str = TOKEN_ID,
     exchange_contract: str | None = None,
     tick_size: str = "0.01",
@@ -90,7 +96,7 @@ def _spec(
 def _order(
     order_id: str = "c-1",
     *,
-    market_id: str = "mkt-1",
+    market_id: str = "813",
     outcome_id: str = TOKEN_ID,
     side: str = "buy",
     price: float = 0.55,
@@ -173,7 +179,7 @@ def test_predictfun_all_four_verified_contracts(monkeypatch: pytest.MonkeyPatch)
             )
             req = adapter.sign_order(order, spec, salt=7)
             assert req.method == "POST"
-            assert req.path == "/orders"
+            assert req.path == "/v1/orders"
             assert req.headers["x-api-key"] == "pf-key"
             assert req.headers["Authorization"] == "Bearer pf-jwt"
             assert req.body is not None
@@ -184,12 +190,11 @@ def test_predictfun_all_four_verified_contracts(monkeypatch: pytest.MonkeyPatch)
             assert wire_o["makerAmount"] == str(2 * 10**18)
             assert wire_o["takerAmount"] == str(5 * 10**18)
             assert wire_o["feeRateBps"] == "250"
-            assert wire_o["side"] == "0"
-            assert wire_o["signatureType"] == "0"
+            assert type(wire_o["side"]) is int and wire_o["side"] == 0
+            assert type(wire_o["signatureType"]) is int and wire_o["signatureType"] == 0
             sig = wire_o.pop("signature")
-            signable = {**wire_o, "side": 0, "signatureType": 0}
             _recover_wire_order(
-                signable, sig,
+                wire_o, sig,
                 {"name": PREDICTFUN_DOMAIN_NAME, "version": PREDICTFUN_DOMAIN_VERSION,
                  "chainId": PREDICTFUN_CHAIN_ID, "verifyingContract": expected},
             )
@@ -223,12 +228,12 @@ def test_limitless_and_opinion_wire_formats_and_hmac(monkeypatch: pytest.MonkeyP
         8453, "Limitless CTF Exchange", "1", "https://api.limitless.exchange",
     )
     assert (OPINION_CHAIN_ID, OPINION_DOMAIN_NAME, OPINION_DOMAIN_VERSION, OPINION_ORIGIN) == (
-        56, "OPINION CTF Exchange", "1", "https://openapi.opinion.trade/openapi",
+        56, "OPINION CTF Exchange", "1", "https://openapi.opinion.trade",
     )
 
     with LimitlessDirectAdapter(
         private_key_hex=KEY_HEX, verifying_contract=LIMITLESS_EXCHANGE,
-        api_key="lm-key", api_secret=API_SECRET_B64, now_ms=lambda: TS_MS,
+        api_key="lm-key", api_secret=API_SECRET_B64, owner_id=OWNER_ID, now_ms=lambda: TS_MS,
     ) as lim:
         assert lim.address == MAKER
         assert not lim.uses_native
@@ -248,6 +253,7 @@ def test_limitless_and_opinion_wire_formats_and_hmac(monkeypatch: pytest.MonkeyP
         wo = parsed["order"]
         assert type(wo["salt"]) is int and type(wo["makerAmount"]) is int and type(wo["takerAmount"]) is int
         assert wo["makerAmount"] == 8_000_000 and wo["takerAmount"] == 2_000_000 and wo["side"] == 1
+        assert parsed["ownerId"] == OWNER_ID and wo.pop("price") == 0.25  # price is sent but not signed.
         sig = wo.pop("signature")
         _recover_wire_order(
             wo, sig,
@@ -268,16 +274,16 @@ def test_limitless_and_opinion_wire_formats_and_hmac(monkeypatch: pytest.MonkeyP
 
     with OpinionDirectAdapter(
         private_key_hex=KEY_HEX, verifying_contract=OPINION_EXCHANGE,
-        api_key="builder-key", user_api_key="user-key", now_ms=lambda: TS_MS,
+        api_key="account-key", user_api_key="user-key", now_ms=lambda: TS_MS,
     ) as op:
-        order = _order("op-1", market_id="op-mkt", side="buy", price=0.00001, size=100.0)
-        spec = _spec("opinion", market_id="op-mkt", exchange_contract=OPINION_EXCHANGE, tick_size="0.00001", fee_rate_bps=999)
+        order = _order("op-1", market_id="814", side="buy", price=0.00001, size=100.0)
+        spec = _spec("opinion", market_id="814", exchange_contract=OPINION_EXCHANGE, tick_size="0.00001", fee_rate_bps=999)
         req = op.sign_order(order, spec, salt=5)
-        assert req.method == "POST" and req.path == "/builder/order" and req.body is not None
-        assert req.headers == {"Content-Type": "application/json", "builder-apikey": "builder-key"}
+        assert req.method == "POST" and req.path == "/openapi/order" and req.body is not None
+        assert req.headers == {"Accept": "application/json", "Content-Type": "application/json", "apikey": "user-key"}
         parsed = json.loads(req.body)
-        assert parsed["marketId"] == "op-mkt" and parsed["price"] == "0.00001" and parsed["clientOrderId"] == "op-1"
-        wo = parsed["order"]
+        assert parsed["topicId"] == 814 and parsed["price"] == "0.00001" and parsed["timestamp"] == TS_MS // 1000
+        wo = {field: parsed[field] for field in ORDER_FIELDS}
         assert wo["feeRateBps"] == "0"  # Opinion enforces feeRateBps=0 on-chain.
         assert wo["makerAmount"] == str(10**15) and wo["takerAmount"] == str(100 * 10**18)
         _recover_wire_order(
@@ -285,13 +291,93 @@ def test_limitless_and_opinion_wire_formats_and_hmac(monkeypatch: pytest.MonkeyP
             {"name": OPINION_DOMAIN_NAME, "version": OPINION_DOMAIN_VERSION,
              "chainId": OPINION_CHAIN_ID, "verifyingContract": OPINION_EXCHANGE},
         )
-        res = op.parse_order(_resp({"orderId": "op-o1", "clientOrderId": "op-1", "status": "open"}))
+        # Opinion does not send the client order ID back, so the caller names the order.
+        reply = _resp({"errno": 0, "errmsg": "", "result": {"order_data": {"trans_no": "op-o1", "side": 1, "filled": "0/100", "status": 1}}})
+        with pytest.raises(ValueError):
+            op.parse_order(reply)
+        res = op.parse_order(reply, expected_client_order_id="op-1")
         assert res == OrderResult(True, "op-o1")
         creq = op.sign_cancel("op-o1")
-        assert creq.method == "POST" and creq.path == "/order/cancel"
-        assert creq.headers == {"Content-Type": "application/json", "apikey": "user-key"}
-        assert op.parse_cancel(_resp({"orderIds": ["op-o1"]})) is True
+        assert creq.method == "POST" and creq.path == "/openapi/order/cancel"
+        assert creq.headers == {"Accept": "application/json", "Content-Type": "application/json", "apikey": "user-key"}
+        canceled = _resp({"errno": 0, "errmsg": "", "result": {"result": True}})
+        assert op.parse_cancel(canceled, expected_order_id="op-o1") is True
         assert len(op.registry) == 0
+
+
+def test_missing_venue_values_fail_with_a_clear_message(monkeypatch: pytest.MonkeyPatch) -> None:
+    _block_optional_deps(monkeypatch, "predictefy_exec_core", "eth_account")
+    limitless = {"private_key_hex": KEY_HEX, "verifying_contract": LIMITLESS_EXCHANGE, "api_key": "k", "api_secret": API_SECRET_B64}
+    opinion = {"private_key_hex": KEY_HEX, "verifying_contract": OPINION_EXCHANGE, "api_key": "k"}
+    predictfun = {"private_key_hex": KEY_HEX, "api_key": "k", "auth_token": "t"}
+    with pytest.raises(TypeError, match="owner_id"):
+        LimitlessDirectAdapter(**limitless)
+    for bad_owner in (None, 0, -1, True, "12345", 1.0, 2**53):
+        with pytest.raises(ValueError, match="owner_id must be your numeric Limitless profile id"):
+            LimitlessDirectAdapter(**limitless, owner_id=bad_owner)
+    with OpinionDirectAdapter(**opinion) as op:
+        for bad_market in ("will-it-rain", "0", "-1", "0813", "81.3", str(2**53)):
+            with pytest.raises(ValueError, match="numeric Opinion market id"):
+                op.sign_order(_order(market_id=bad_market), _spec("opinion", market_id=bad_market), salt=1)
+        assert len(op.registry) == 0
+    with pytest.raises(ValueError, match="refuses expiration 0"):
+        PredictfunDirectAdapter(**predictfun, expiration=0)
+    for bad_origin in (
+        "https://api.predict.fun/v1", "https://api.predict.fun/",  # path
+        "https://api.predict.fun?x=1", "https://api.predict.fun?",  # query
+        "https://api.predict.fun#frag",  # fragment
+        "https://user:pass@api.predict.fun", "https://user@api.predict.fun",  # credentials
+        "http://api.predict.fun", "wss://api.predict.fun",  # not https
+        "api.predict.fun", "//api.predict.fun", "",  # no scheme
+        "https://", "https://:443",  # no host
+        " https://api.predict.fun", "https://api.predict.fun\n", "https://[bad", "https://api.predict.fun:port", None,
+    ):
+        for adapter, options in (
+            (LimitlessDirectAdapter, {**limitless, "owner_id": OWNER_ID}), (OpinionDirectAdapter, opinion), (PredictfunDirectAdapter, predictfun),
+        ):
+            with pytest.raises(ValueError, match="only https and the host"):
+                adapter(**options, origin=bad_origin)
+    with PredictfunDirectAdapter(**predictfun, origin="https://proxy.example:8443") as pf:
+        assert pf.origin == "https://proxy.example:8443"
+
+
+def test_predictfun_refuses_digits_that_the_venue_would_cut(monkeypatch: pytest.MonkeyPatch) -> None:
+    _block_optional_deps(monkeypatch, "predictefy_exec_core", "eth_account")
+    with PredictfunDirectAdapter(private_key_hex=KEY_HEX, api_key="k", auth_token="t") as pf:
+        spec = _spec("predictfun", tick_size="0.0001", min_order_size="0.01")
+        for name, price, size, ok in (
+            ("price", 0.123, 10, True), ("price", 0.0123, 10, True), ("price", 0.1234, 10, False),
+            ("size", 0.5, 12345, True), ("size", 0.5, 123.45, True), ("size", 0.5, 1234500, True),
+            ("size", 0.5, 123456, False), ("size", 0.5, 123.456, False),
+        ):
+            order = _order(f"{name}-{price}-{size}", price=price, size=size)
+            if ok:
+                pf.sign_order(order, spec, salt=1)
+                continue
+            with pytest.raises(ValueError, match=f"Predict.fun accepts at most [35] significant digits in the {name}"):
+                pf.sign_order(order, spec, salt=1)
+            assert pf.registry.get(order.id) is None
+
+
+def test_predictfun_digit_check_is_immune_to_caller_decimal_precision(monkeypatch: pytest.MonkeyPatch) -> None:
+    _block_optional_deps(monkeypatch, "predictefy_exec_core", "eth_account")
+    spec = _spec("predictfun", tick_size="0.0001", min_order_size="0.01")
+    with PredictfunDirectAdapter(private_key_hex=KEY_HEX, api_key="k", auth_token="t") as pf:
+        with decimal.localcontext() as ctx:
+            ctx.prec = 5
+            pf.sign_order(_order("ok-size", price=0.5, size=12345), spec, salt=1)
+            for bad_size in (123456, 123.456):
+                order = _order(f"bad-size-{bad_size}", price=0.5, size=bad_size)
+                with pytest.raises(ValueError, match="Predict.fun accepts at most 5 significant digits in the size"):
+                    pf.sign_order(order, spec, salt=2)
+                assert pf.registry.get(order.id) is None
+        with decimal.localcontext() as ctx:
+            ctx.prec = 3
+            pf.sign_order(_order("ok-price", price=0.123, size=10), spec, salt=3)
+            bad_price_order = _order("bad-price", price=0.1234, size=10)
+            with pytest.raises(ValueError, match="Predict.fun accepts at most 3 significant digits in the price"):
+                pf.sign_order(bad_price_order, spec, salt=4)
+            assert pf.registry.get(bad_price_order.id) is None
 
 
 def test_native_autodiscovery_abi_check_and_ownership(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -301,7 +387,7 @@ def test_native_autodiscovery_abi_check_and_ownership(monkeypatch: pytest.Monkey
 
     with LimitlessDirectAdapter(
         private_key_hex=KEY_HEX, verifying_contract=LIMITLESS_EXCHANGE,
-        api_key="lm-key", api_secret=API_SECRET_B64, now_ms=lambda: TS_MS,
+        api_key="lm-key", api_secret=API_SECRET_B64, owner_id=OWNER_ID, now_ms=lambda: TS_MS,
     ) as lim:
         assert lim.uses_native
         assert len(FakeNativeCtfSigner.instances) == 1
@@ -415,7 +501,7 @@ def test_conflicting_token_ids_rejected_before_signing(monkeypatch: pytest.Monke
     native = FakeNativeCtfSigner(KEY_HEX)
     with LimitlessDirectAdapter(
         private_key_hex=KEY_HEX, verifying_contract=LIMITLESS_EXCHANGE,
-        api_key="lm-key", api_secret=API_SECRET_B64, native_signer=native, now_ms=lambda: TS_MS,
+        api_key="lm-key", api_secret=API_SECRET_B64, owner_id=OWNER_ID, native_signer=native, now_ms=lambda: TS_MS,
     ) as lim:
         # Matching snake_case and camelCase succeed.
         lim.sign_order(_order("tok-ok1"), _spec("limitless", extra={"token_id": TOKEN_ID}), salt=1)
@@ -444,7 +530,7 @@ def test_exact_price_precision_and_no_rounding_inflation(monkeypatch: pytest.Mon
     native = FakeNativeCtfSigner(KEY_HEX)
     with LimitlessDirectAdapter(
         private_key_hex=KEY_HEX, verifying_contract=LIMITLESS_EXCHANGE,
-        api_key="lm-key", api_secret=API_SECRET_B64, native_signer=native, now_ms=lambda: TS_MS,
+        api_key="lm-key", api_secret=API_SECRET_B64, owner_id=OWNER_ID, native_signer=native, now_ms=lambda: TS_MS,
     ) as lim:
         # Exact 6-decimal price and exact 6dp scaled cash/shares succeed with zero inflation.
         req = lim.sign_order(
@@ -479,7 +565,7 @@ def test_exact_price_precision_and_no_rounding_inflation(monkeypatch: pytest.Mon
         for idx, (px, sz, tick, min_sz) in enumerate(bad_cases):
             with pytest.raises(ValueError):
                 lim.sign_order(
-                    DirectOrder(f"px-bad-{idx}", "mkt-1", TOKEN_ID, "buy", px, sz),
+                    DirectOrder(f"px-bad-{idx}", "813", TOKEN_ID, "buy", px, sz),
                     _spec("limitless", tick_size=tick, min_order_size=min_sz),
                     salt=2,
                 )
@@ -607,7 +693,7 @@ def test_close_zeroization_pickle_and_reentrant_close_guards(monkeypatch: pytest
     # Limitless secret zeroization and pickle block.
     lim = LimitlessDirectAdapter(
         private_key_hex=KEY_HEX, verifying_contract=LIMITLESS_EXCHANGE,
-        api_key="lm-key", api_secret=API_SECRET_B64, now_ms=lambda: TS_MS,
+        api_key="lm-key", api_secret=API_SECRET_B64, owner_id=OWNER_ID, now_ms=lambda: TS_MS,
     )
     with pytest.raises(TypeError):
         pickle.dumps(lim)
@@ -651,7 +737,7 @@ def test_close_zeroization_pickle_and_reentrant_close_guards(monkeypatch: pytest
 
     lim2 = LimitlessDirectAdapter(
         private_key_hex=KEY_HEX, verifying_contract=LIMITLESS_EXCHANGE,
-        api_key="lm-key", api_secret=API_SECRET_B64, now_ms=closing_clock,
+        api_key="lm-key", api_secret=API_SECRET_B64, owner_id=OWNER_ID, now_ms=closing_clock,
     )
     holder["a"] = lim2
     with pytest.raises(ValueError):
@@ -686,13 +772,13 @@ def test_adversarial_boundaries_and_init_failures(monkeypatch: pytest.MonkeyPatc
         with pytest.raises(ValueError):
             CtfDirectSigner(bad_key)  # type: ignore[arg-type]
     with pytest.raises(ValueError):
-        LimitlessDirectAdapter(private_key_hex=KEY_HEX, verifying_contract=ZERO_ADDRESS, api_key="k", api_secret=API_SECRET_B64)
+        LimitlessDirectAdapter(private_key_hex=KEY_HEX, verifying_contract=ZERO_ADDRESS, api_key="k", api_secret=API_SECRET_B64, owner_id=OWNER_ID)
     with pytest.raises(ValueError):
-        LimitlessDirectAdapter(private_key_hex=KEY_HEX, verifying_contract="", api_key="k", api_secret=API_SECRET_B64)
+        LimitlessDirectAdapter(private_key_hex=KEY_HEX, verifying_contract="", api_key="k", api_secret=API_SECRET_B64, owner_id=OWNER_ID)
     with pytest.raises(ValueError):
         OpinionDirectAdapter(private_key_hex=KEY_HEX, verifying_contract="", api_key="k")
     with pytest.raises(ValueError):
-        LimitlessDirectAdapter(private_key_hex=KEY_HEX, verifying_contract=LIMITLESS_EXCHANGE, api_key="k", api_secret="not-b64!!!")
+        LimitlessDirectAdapter(private_key_hex=KEY_HEX, verifying_contract=LIMITLESS_EXCHANGE, api_key="k", api_secret="not-b64!!!", owner_id=OWNER_ID)
     with pytest.raises(ValueError):
         OpinionDirectAdapter(private_key_hex=KEY_HEX, verifying_contract=OPINION_EXCHANGE, api_key="   ")
     with pytest.raises(ValueError):
@@ -737,13 +823,13 @@ def test_adversarial_boundaries_and_init_failures(monkeypatch: pytest.MonkeyPatc
         with pytest.raises(ValueError):
             op.sign_order(_order("v3"), _spec("opinion", market_id="other"), salt=1)
         # Explicit binding passed to parse_order / parse_cancel works seamlessly.
-        o = _order("b-1", market_id="m-1", price=0.5, size=2.0)
-        req = op.sign_order(o, _spec("opinion", market_id="m-1"), salt=9)
+        o = _order("b-1", market_id="815", price=0.5, size=2.0)
+        req = op.sign_order(o, _spec("opinion", market_id="815"), salt=9)
         assert req.body is not None
         sig = json.loads(req.body)["signature"]
         binding = SubmittedCtfOrderBinding(
             client_order_id="b-1", token_id=TOKEN_ID, maker=MAKER, side="buy",
-            price=Fraction("0.5"), quantity=Fraction(2), salt="9", signature=sig, market_id="m-1",
+            price=Fraction("0.5"), quantity=Fraction(2), salt="9", signature=sig, market_id="815",
         )
         assert op.parse_order(_resp({"orderId": "bo-1", "clientOrderId": "b-1", "status": "open"}), binding=binding) == OrderResult(True, "bo-1")
         op.sign_cancel("bo-1")
@@ -770,7 +856,7 @@ def test_init_failure_never_leaks_signer_or_key(monkeypatch: pytest.MonkeyPatch)
     for kw in bad_kwargs:
         params: dict[str, Any] = {
             "private_key_hex": KEY_HEX, "verifying_contract": LIMITLESS_EXCHANGE,
-            "api_key": "lm-k", "api_secret": API_SECRET_B64, "native_signer": FakeNativeCtfSigner,
+            "api_key": "lm-k", "api_secret": API_SECRET_B64, "owner_id": OWNER_ID, "native_signer": FakeNativeCtfSigner,
         }
         params.update(kw)
         with pytest.raises(ValueError):
@@ -796,7 +882,7 @@ def test_init_failure_never_leaks_signer_or_key(monkeypatch: pytest.MonkeyPatch)
     with pytest.raises(RuntimeError, match="boom after signer init"):
         LimitlessDirectAdapter(
             private_key_hex=KEY_HEX, verifying_contract=LIMITLESS_EXCHANGE,
-            api_key="lm-k", api_secret=API_SECRET_B64, native_signer=FakeNativeCtfSigner,
+            api_key="lm-k", api_secret=API_SECRET_B64, owner_id=OWNER_ID, native_signer=FakeNativeCtfSigner,
         )
     assert len(created) == 1
     assert created[0].is_closed
@@ -817,7 +903,7 @@ def test_limitless_base64_alphabet_consistency(monkeypatch: pytest.MonkeyPatch) 
     for secret in (std_padded, std_unpadded, url_padded, url_unpadded):
         with LimitlessDirectAdapter(
             private_key_hex=KEY_HEX, verifying_contract=LIMITLESS_EXCHANGE,
-            api_key="lm-key", api_secret=secret, now_ms=lambda: TS_MS,
+            api_key="lm-key", api_secret=secret, owner_id=OWNER_ID, now_ms=lambda: TS_MS,
         ) as lim:
             assert bytes(lim._api_secret) == raw_secret
             req = lim.sign_cancel("ord-b64")
@@ -834,5 +920,5 @@ def test_limitless_base64_alphabet_consistency(monkeypatch: pytest.MonkeyPatch) 
         with pytest.raises(ValueError):
             LimitlessDirectAdapter(
                 private_key_hex=KEY_HEX, verifying_contract=LIMITLESS_EXCHANGE,
-                api_key="lm-key", api_secret=bad_secret, now_ms=lambda: TS_MS,
+                api_key="lm-key", api_secret=bad_secret, owner_id=OWNER_ID, now_ms=lambda: TS_MS,
             )

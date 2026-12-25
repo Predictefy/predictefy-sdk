@@ -318,6 +318,7 @@ export class AccountClient {
         code: error.code,
         message: `${error.message}; configure venueCredentials.${localVenue} to enable local owner-authenticated account reads`,
         retryable: error.retryable,
+        requestId: error.requestId,
         exchange: error.exchange,
       });
     }
@@ -706,11 +707,14 @@ export class AccountClient {
   private async countedSnapshotResource<T>(
     fetchResource: () => Promise<AccountListResult<T>>,
   ): Promise<CountedResource<T>> {
-    const resource = await this.snapshotResource(fetchResource);
-    return {
-      ...resource,
-      totalCount: resource.data?.length ?? null,
-    };
+    // Like the hosted snapshot: one page of a longer list is not the total, so it stays null.
+    let totalCount: number | null = null;
+    const resource = await this.snapshotResource(async () => {
+      const result = await fetchResource();
+      totalCount = result.nextCursor === null ? result.rows.length : null;
+      return result;
+    });
+    return { ...resource, totalCount };
   }
 
   private async fetchLocalSnapshot(

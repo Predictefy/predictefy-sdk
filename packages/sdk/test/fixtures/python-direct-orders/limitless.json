@@ -1,0 +1,210 @@
+{
+  "about": "Shared order examples for the TypeScript and Python direct adapters. The TypeScript builder writes every `expected` block. Do not edit one by hand: run UPDATE_ORDER_EXAMPLES=1 pnpm --filter @predictefy/sdk test -- python-direct-order-examples",
+  "venue": "limitless",
+  "source": {
+    "checkedOn": "2026-12-25",
+    "documentation": [
+      "https://docs.limitless.exchange/api-reference/trading/create-order",
+      "https://docs.limitless.exchange/api-reference/trading/cancel-order"
+    ]
+  },
+  "throwawayPrivateKey": "0x1111111111111111111111111111111111111111111111111111111111111111",
+  "nowMs": 1786380000123,
+  "options": {
+    "ownerId": 12345,
+    "exchange": "0x05c748E2f4DcDe0ec9Fa8DDc40DE6b867f923fa5"
+  },
+  "cases": [
+    {
+      "name": "buy",
+      "order": {
+        "id": "limitless-buy",
+        "marketId": "btc-above-100k",
+        "outcomeId": "19633204485790857949828516737993423758628930235371629943999544859324645414627",
+        "side": "buy",
+        "price": 0.55,
+        "size": 10
+      },
+      "spec": {
+        "version": 1,
+        "venue": "limitless",
+        "marketId": "btc-above-100k",
+        "outcomeId": "19633204485790857949828516737993423758628930235371629943999544859324645414627",
+        "exchangeContract": null,
+        "tickSize": "0.01",
+        "minOrderSize": "1",
+        "feeRateBps": 0,
+        "negRisk": false,
+        "takerDelayMs": 0,
+        "issuedAtMs": 1786380000123,
+        "expiresAtMs": 1786380060123,
+        "specSeq": 1
+      },
+      "salt": 12884901895,
+      "expected": {
+        "origin": "https://api.limitless.exchange",
+        "method": "POST",
+        "path": "/orders",
+        "headerNames": [
+          "accept",
+          "content-type",
+          "lmts-api-key",
+          "lmts-signature",
+          "lmts-timestamp"
+        ],
+        "body": {
+          "order": {
+            "salt": 12884901895,
+            "maker": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+            "signer": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+            "taker": "0x0000000000000000000000000000000000000000",
+            "tokenId": "19633204485790857949828516737993423758628930235371629943999544859324645414627",
+            "makerAmount": 5500000,
+            "takerAmount": 10000000,
+            "expiration": "0",
+            "nonce": 0,
+            "feeRateBps": 0,
+            "side": 0,
+            "signatureType": 0,
+            "price": 0.55,
+            "signature": "0x6e53afeab8a898875e9511e5121b52d4e98eb620eed4c6a6f127961414a1945c7ebca094f54016421c1b393a060e332ba904bc3038012ac45df998392a93840c1c"
+          },
+          "orderType": "GTC",
+          "marketSlug": "btc-above-100k",
+          "ownerId": 12345
+        }
+      }
+    },
+    {
+      "name": "buy-3-decimals",
+      "order": {
+        "id": "limitless-buy-3-decimals",
+        "marketId": "btc-above-100k",
+        "outcomeId": "19633204485790857949828516737993423758628930235371629943999544859324645414627",
+        "side": "buy",
+        "price": 0.123,
+        "size": 10
+      },
+      "spec": {
+        "version": 1,
+        "venue": "limitless",
+        "marketId": "btc-above-100k",
+        "outcomeId": "19633204485790857949828516737993423758628930235371629943999544859324645414627",
+        "exchangeContract": null,
+        "tickSize": "0.001",
+        "minOrderSize": "1",
+        "feeRateBps": 0,
+        "negRisk": false,
+        "takerDelayMs": 0,
+        "issuedAtMs": 1786380000123,
+        "expiresAtMs": 1786380060123,
+        "specSeq": 1
+      },
+      "salt": 12884901895,
+      "expected": {
+        "origin": "https://api.limitless.exchange",
+        "method": "POST",
+        "path": "/orders",
+        "headerNames": [
+          "accept",
+          "content-type",
+          "lmts-api-key",
+          "lmts-signature",
+          "lmts-timestamp"
+        ],
+        "body": {
+          "order": {
+            "salt": 12884901895,
+            "maker": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+            "signer": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+            "taker": "0x0000000000000000000000000000000000000000",
+            "tokenId": "19633204485790857949828516737993423758628930235371629943999544859324645414627",
+            "makerAmount": 1230000,
+            "takerAmount": 10000000,
+            "expiration": "0",
+            "nonce": 0,
+            "feeRateBps": 0,
+            "side": 0,
+            "signatureType": 0,
+            "price": 0.123,
+            "signature": "0xd7ea88460d309be0049308f725a582d6dfc2920ccab17a1b7688a42fea20d7b2754220942775b42fbb7d11c144f13265cb94c1c337f84f16759a937449b4a8c51b"
+          },
+          "orderType": "GTC",
+          "marketSlug": "btc-above-100k",
+          "ownerId": 12345
+        }
+      }
+    },
+    {
+      "name": "sell",
+      "order": {
+        "id": "limitless-sell",
+        "marketId": "btc-above-100k",
+        "outcomeId": "19633204485790857949828516737993423758628930235371629943999544859324645414627",
+        "side": "sell",
+        "price": 0.25,
+        "size": 8
+      },
+      "spec": {
+        "version": 1,
+        "venue": "limitless",
+        "marketId": "btc-above-100k",
+        "outcomeId": "19633204485790857949828516737993423758628930235371629943999544859324645414627",
+        "exchangeContract": null,
+        "tickSize": "0.01",
+        "minOrderSize": "1",
+        "feeRateBps": 150,
+        "negRisk": false,
+        "takerDelayMs": 0,
+        "issuedAtMs": 1786380000123,
+        "expiresAtMs": 1786380060123,
+        "specSeq": 1
+      },
+      "salt": 12884901895,
+      "expected": {
+        "origin": "https://api.limitless.exchange",
+        "method": "POST",
+        "path": "/orders",
+        "headerNames": [
+          "accept",
+          "content-type",
+          "lmts-api-key",
+          "lmts-signature",
+          "lmts-timestamp"
+        ],
+        "body": {
+          "order": {
+            "salt": 12884901895,
+            "maker": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+            "signer": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+            "taker": "0x0000000000000000000000000000000000000000",
+            "tokenId": "19633204485790857949828516737993423758628930235371629943999544859324645414627",
+            "makerAmount": 8000000,
+            "takerAmount": 2000000,
+            "expiration": "0",
+            "nonce": 0,
+            "feeRateBps": 150,
+            "side": 1,
+            "signatureType": 0,
+            "price": 0.25,
+            "signature": "0x06ea4b02e9dc2497e450028deac6fa5c711f5fc3a82a3c69c25ce8abf01008706c774a161e6f031e44149dae95e4058d718611fc85f03da21349627b3de5a8dc1c"
+          },
+          "orderType": "GTC",
+          "marketSlug": "btc-above-100k",
+          "ownerId": 12345
+        }
+      }
+    },
+    {
+      "name": "cancel",
+      "venueOrderId": "6f52b6d2-6c9e-4a5c-8a4f-28ab4b7ff203",
+      "expected": {
+        "origin": "https://api.limitless.exchange",
+        "method": "DELETE",
+        "path": "/orders/6f52b6d2-6c9e-4a5c-8a4f-28ab4b7ff203",
+        "headerNames": ["accept", "lmts-api-key", "lmts-signature", "lmts-timestamp"],
+        "body": null
+      }
+    }
+  ]
+}

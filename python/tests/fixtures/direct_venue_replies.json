@@ -1,0 +1,1739 @@
+{
+  "about": "Direct-trading replies that the TypeScript and Python SDKs must read the same way. direct-venue-replies.test.ts and test_direct_venue_replies.py replay byte-identical copies. The fields follow the venue page in `source`. The ids, sizes and prices are made up.",
+  "checkedOn": "2026-12-25",
+  "nowMs": 1800000000000,
+  "orders": {
+    "us-yes": {
+      "venue": "polymarket_us",
+      "order": {
+        "id": "us-yes",
+        "marketId": "nba-lal-bos",
+        "outcomeId": "nba-lal-bos:long",
+        "side": "buy",
+        "price": 0.42,
+        "size": 3
+      },
+      "spec": {
+        "version": 1,
+        "venue": "polymarket_us",
+        "marketId": "nba-lal-bos",
+        "outcomeId": "nba-lal-bos:long",
+        "exchangeContract": null,
+        "tickSize": "0.01",
+        "minOrderSize": "1",
+        "feeRateBps": 0,
+        "negRisk": false,
+        "takerDelayMs": 0,
+        "issuedAtMs": 1800000000000,
+        "expiresAtMs": 1800000060000,
+        "specSeq": 1
+      }
+    },
+    "us-no": {
+      "venue": "polymarket_us",
+      "order": {
+        "id": "us-no",
+        "marketId": "nba-lal-bos",
+        "outcomeId": "nba-lal-bos:short",
+        "side": "buy",
+        "price": 0.83,
+        "size": 3
+      },
+      "spec": {
+        "version": 1,
+        "venue": "polymarket_us",
+        "marketId": "nba-lal-bos",
+        "outcomeId": "nba-lal-bos:short",
+        "exchangeContract": null,
+        "tickSize": "0.01",
+        "minOrderSize": "1",
+        "feeRateBps": 0,
+        "negRisk": false,
+        "takerDelayMs": 0,
+        "issuedAtMs": 1800000000000,
+        "expiresAtMs": 1800000060000,
+        "specSeq": 1
+      }
+    },
+    "sx-buy": {
+      "venue": "sxbet",
+      "order": {
+        "id": "sx-buy",
+        "marketId": "0xabababababababababababababababababababababababababababababababab",
+        "outcomeId": "0xabababababababababababababababababababababababababababababababab#0",
+        "side": "buy",
+        "price": 0.625,
+        "size": 10
+      },
+      "spec": {
+        "version": 1,
+        "venue": "sxbet",
+        "marketId": "0xabababababababababababababababababababababababababababababababab",
+        "outcomeId": "0xabababababababababababababababababababababababababababababababab#0",
+        "exchangeContract": null,
+        "tickSize": "0.00125",
+        "minOrderSize": "1",
+        "feeRateBps": 0,
+        "negRisk": false,
+        "takerDelayMs": 0,
+        "issuedAtMs": 1800000000000,
+        "expiresAtMs": 1800000060000,
+        "specSeq": 1
+      }
+    },
+    "sx-sell": {
+      "venue": "sxbet",
+      "order": {
+        "id": "sx-sell",
+        "marketId": "0xabababababababababababababababababababababababababababababababab",
+        "outcomeId": "0xabababababababababababababababababababababababababababababababab#0",
+        "side": "sell",
+        "price": 0.375,
+        "size": 10
+      },
+      "spec": {
+        "version": 1,
+        "venue": "sxbet",
+        "marketId": "0xabababababababababababababababababababababababababababababababab",
+        "outcomeId": "0xabababababababababababababababababababababababababababababababab#0",
+        "exchangeContract": null,
+        "tickSize": "0.00125",
+        "minOrderSize": "1",
+        "feeRateBps": 0,
+        "negRisk": false,
+        "takerDelayMs": 0,
+        "issuedAtMs": 1800000000000,
+        "expiresAtMs": 1800000060000,
+        "specSeq": 1
+      }
+    },
+    "hl-buy": {
+      "venue": "hyperliquid",
+      "order": {
+        "id": "hl-buy",
+        "marketId": "hl-market",
+        "outcomeId": "100000000",
+        "side": "buy",
+        "price": 0.45,
+        "size": 10
+      },
+      "spec": {
+        "version": 1,
+        "venue": "hyperliquid",
+        "marketId": "hl-market",
+        "outcomeId": "100000000",
+        "exchangeContract": null,
+        "tickSize": "0.01",
+        "minOrderSize": "1",
+        "feeRateBps": 0,
+        "negRisk": false,
+        "takerDelayMs": 0,
+        "issuedAtMs": 1800000000000,
+        "expiresAtMs": 1800000060000,
+        "specSeq": 1
+      }
+    }
+  },
+  "replies": [
+    {
+      "name": "order accepted, id only",
+      "order": "us-yes",
+      "action": "order",
+      "source": "https://docs.polymarket.us/api-reference/orders/create-order",
+      "status": 200,
+      "body": {
+        "id": "us-1"
+      },
+      "expected": {
+        "outcome": "accepted",
+        "venueOrderId": "us-1",
+        "fills": []
+      }
+    },
+    {
+      "name": "YES order filled in two parts",
+      "order": "us-yes",
+      "action": "order",
+      "source": "https://docs.polymarket.us/api-reference/orders/create-order",
+      "status": 200,
+      "body": {
+        "id": "us-1",
+        "executions": [
+          {
+            "id": "e0",
+            "type": "EXECUTION_TYPE_NEW",
+            "order": {
+              "id": "us-1",
+              "marketSlug": "nba-lal-bos",
+              "intent": "ORDER_INTENT_BUY_LONG",
+              "state": "ORDER_STATE_NEW",
+              "quantity": 3,
+              "cumQuantity": 0,
+              "leavesQuantity": 3
+            }
+          },
+          {
+            "id": "e1",
+            "type": "EXECUTION_TYPE_PARTIAL_FILL",
+            "order": {
+              "id": "us-1",
+              "marketSlug": "nba-lal-bos",
+              "intent": "ORDER_INTENT_BUY_LONG",
+              "state": "ORDER_STATE_PARTIALLY_FILLED",
+              "quantity": 3,
+              "cumQuantity": 1,
+              "leavesQuantity": 2
+            },
+            "lastShares": "1",
+            "lastPx": {
+              "value": "0.41",
+              "currency": "USD"
+            },
+            "tradeId": "t1"
+          },
+          {
+            "id": "e2",
+            "type": "EXECUTION_TYPE_FILL",
+            "order": {
+              "id": "us-1",
+              "marketSlug": "nba-lal-bos",
+              "intent": "ORDER_INTENT_BUY_LONG",
+              "state": "ORDER_STATE_FILLED",
+              "quantity": 3,
+              "cumQuantity": 3,
+              "leavesQuantity": 0
+            },
+            "lastShares": "2",
+            "lastPx": {
+              "value": "0.42",
+              "currency": "USD"
+            },
+            "tradeId": "t2"
+          }
+        ]
+      },
+      "expected": {
+        "outcome": "accepted",
+        "venueOrderId": "us-1",
+        "fills": [
+          {
+            "fillId": "e1",
+            "size": 1,
+            "price": 0.41
+          },
+          {
+            "fillId": "e2",
+            "size": 2,
+            "price": 0.42
+          }
+        ]
+      }
+    },
+    {
+      "name": "NO order filled, the venue states the YES price",
+      "order": "us-no",
+      "action": "order",
+      "source": "https://docs.polymarket.us/api-reference/orders/create-order",
+      "status": 200,
+      "body": {
+        "id": "us-1",
+        "executions": [
+          {
+            "id": "e1",
+            "type": "EXECUTION_TYPE_FILL",
+            "order": {
+              "id": "us-1",
+              "marketSlug": "nba-lal-bos",
+              "intent": "ORDER_INTENT_BUY_SHORT",
+              "state": "ORDER_STATE_FILLED",
+              "quantity": 3,
+              "cumQuantity": 3,
+              "leavesQuantity": 0
+            },
+            "lastShares": "3",
+            "lastPx": {
+              "value": "0.17",
+              "currency": "USD"
+            },
+            "tradeId": "t1"
+          }
+        ]
+      },
+      "expected": {
+        "outcome": "accepted",
+        "venueOrderId": "us-1",
+        "fills": [
+          {
+            "fillId": "e1",
+            "size": 3,
+            "price": 0.83
+          }
+        ]
+      }
+    },
+    {
+      "name": "NO order snapshot with an average YES price",
+      "order": "us-no",
+      "action": "order",
+      "source": "https://docs.polymarket.us/api-reference/orders/get-order",
+      "status": 200,
+      "body": {
+        "order": {
+          "id": "us-1",
+          "marketSlug": "nba-lal-bos",
+          "intent": "ORDER_INTENT_BUY_SHORT",
+          "state": "ORDER_STATE_FILLED",
+          "quantity": 3,
+          "cumQuantity": 3,
+          "leavesQuantity": 0,
+          "avgPx": {
+            "value": "0.170",
+            "currency": "USD"
+          }
+        }
+      },
+      "expected": {
+        "outcome": "accepted",
+        "venueOrderId": "us-1",
+        "fills": [
+          {
+            "fillId": "us-1",
+            "size": 3,
+            "price": 0.83
+          }
+        ]
+      }
+    },
+    {
+      "name": "YES order snapshot, partly filled",
+      "order": "us-yes",
+      "action": "order",
+      "source": "https://docs.polymarket.us/api-reference/orders/get-order",
+      "status": 200,
+      "body": {
+        "order": {
+          "id": "us-1",
+          "marketSlug": "nba-lal-bos",
+          "intent": "ORDER_INTENT_BUY_LONG",
+          "state": "ORDER_STATE_PARTIALLY_FILLED",
+          "quantity": 3,
+          "cumQuantity": 1,
+          "leavesQuantity": 2,
+          "avgPx": {
+            "value": "0.41",
+            "currency": "USD"
+          }
+        }
+      },
+      "expected": {
+        "outcome": "accepted",
+        "venueOrderId": "us-1",
+        "fills": [
+          {
+            "fillId": "us-1",
+            "size": 1,
+            "price": 0.41
+          }
+        ]
+      }
+    },
+    {
+      "name": "order rejected by the exchange",
+      "order": "us-yes",
+      "action": "order",
+      "source": "https://docs.polymarket.us/api-reference/orders/create-order",
+      "status": 200,
+      "body": {
+        "id": "us-1",
+        "executions": [
+          {
+            "id": "e1",
+            "type": "EXECUTION_TYPE_REJECTED",
+            "order": {
+              "id": "us-1",
+              "marketSlug": "nba-lal-bos",
+              "intent": "ORDER_INTENT_BUY_LONG",
+              "state": "ORDER_STATE_REJECTED",
+              "quantity": 3,
+              "cumQuantity": 0,
+              "leavesQuantity": 0
+            },
+            "orderRejectReason": "ORD_REJECT_REASON_EXCHANGE_CLOSED"
+          }
+        ]
+      },
+      "expected": {
+        "outcome": "refused"
+      }
+    },
+    {
+      "name": "fill that does not say YES or NO",
+      "order": "us-no",
+      "action": "order",
+      "source": "https://docs.polymarket.us/api-reference/orders/create-order",
+      "status": 200,
+      "body": {
+        "id": "us-1",
+        "executions": [
+          {
+            "id": "e1",
+            "type": "EXECUTION_TYPE_FILL",
+            "order": {
+              "id": "us-1",
+              "state": "ORDER_STATE_FILLED",
+              "cumQuantity": 3
+            },
+            "lastShares": "3",
+            "lastPx": {
+              "value": "0.17",
+              "currency": "USD"
+            }
+          }
+        ]
+      },
+      "expected": {
+        "outcome": "unknown"
+      }
+    },
+    {
+      "name": "filled order without a filled quantity",
+      "order": "us-yes",
+      "action": "order",
+      "source": "https://docs.polymarket.us/api-reference/orders/get-order",
+      "status": 200,
+      "body": {
+        "order": {
+          "id": "us-1",
+          "marketSlug": "nba-lal-bos",
+          "intent": "ORDER_INTENT_BUY_LONG",
+          "state": "ORDER_STATE_FILLED"
+        }
+      },
+      "expected": {
+        "outcome": "unknown"
+      }
+    },
+    {
+      "name": "the same execution twice",
+      "order": "us-yes",
+      "action": "order",
+      "source": "https://docs.polymarket.us/api-reference/orders/create-order",
+      "status": 200,
+      "body": {
+        "id": "us-1",
+        "executions": [
+          {
+            "id": "e1",
+            "type": "EXECUTION_TYPE_PARTIAL_FILL",
+            "order": {
+              "id": "us-1",
+              "marketSlug": "nba-lal-bos",
+              "intent": "ORDER_INTENT_BUY_LONG",
+              "state": "ORDER_STATE_PARTIALLY_FILLED",
+              "quantity": 3,
+              "cumQuantity": 1,
+              "leavesQuantity": 2
+            },
+            "lastShares": "1",
+            "lastPx": {
+              "value": "0.41",
+              "currency": "USD"
+            }
+          },
+          {
+            "id": "e1",
+            "type": "EXECUTION_TYPE_PARTIAL_FILL",
+            "order": {
+              "id": "us-1",
+              "marketSlug": "nba-lal-bos",
+              "intent": "ORDER_INTENT_BUY_LONG",
+              "state": "ORDER_STATE_PARTIALLY_FILLED",
+              "quantity": 3,
+              "cumQuantity": 2,
+              "leavesQuantity": 1
+            },
+            "lastShares": "1",
+            "lastPx": {
+              "value": "0.41",
+              "currency": "USD"
+            }
+          }
+        ]
+      },
+      "expected": {
+        "outcome": "unknown"
+      }
+    },
+    {
+      "name": "fills that do not add up",
+      "order": "us-yes",
+      "action": "order",
+      "source": "https://docs.polymarket.us/api-reference/orders/create-order",
+      "status": 200,
+      "body": {
+        "id": "us-1",
+        "executions": [
+          {
+            "id": "e1",
+            "type": "EXECUTION_TYPE_FILL",
+            "order": {
+              "id": "us-1",
+              "marketSlug": "nba-lal-bos",
+              "intent": "ORDER_INTENT_BUY_LONG",
+              "state": "ORDER_STATE_FILLED",
+              "quantity": 3,
+              "cumQuantity": 3,
+              "leavesQuantity": 0
+            },
+            "lastShares": "2",
+            "lastPx": {
+              "value": "0.41",
+              "currency": "USD"
+            }
+          }
+        ]
+      },
+      "expected": {
+        "outcome": "unknown"
+      }
+    },
+    {
+      "name": "rejection that reports a trade",
+      "order": "us-yes",
+      "action": "order",
+      "source": "https://docs.polymarket.us/api-reference/orders/create-order",
+      "status": 200,
+      "body": {
+        "id": "us-1",
+        "executions": [
+          {
+            "id": "e1",
+            "type": "EXECUTION_TYPE_REJECTED",
+            "order": {
+              "id": "us-1",
+              "marketSlug": "nba-lal-bos",
+              "intent": "ORDER_INTENT_BUY_LONG",
+              "state": "ORDER_STATE_REJECTED",
+              "quantity": 3,
+              "cumQuantity": 0,
+              "leavesQuantity": 0
+            },
+            "tradeId": "t1"
+          }
+        ]
+      },
+      "expected": {
+        "outcome": "unknown"
+      }
+    },
+    {
+      "name": "cancel done",
+      "order": "us-yes",
+      "action": "cancel",
+      "source": "https://docs.polymarket.us/api-reference/orders/cancel-order",
+      "status": 200,
+      "body": {},
+      "expected": {
+        "outcome": "canceled"
+      },
+      "venueOrderId": "us-1"
+    },
+    {
+      "name": "order submitted, no outcome yet",
+      "order": "sx-buy",
+      "action": "order",
+      "source": "https://docs.sx.bet/api-reference/post-orders-v3",
+      "status": 200,
+      "body": {
+        "status": "success",
+        "data": {
+          "orders": [
+            {
+              "orderId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc",
+              "status": "SUBMITTED",
+              "commandId": "550e8400-e29b-41d4-a716-446655440000"
+            }
+          ]
+        }
+      },
+      "expected": {
+        "outcome": "accepted",
+        "venueOrderId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc",
+        "fills": []
+      }
+    },
+    {
+      "name": "order rested",
+      "order": "sx-buy",
+      "action": "order",
+      "source": "https://docs.sx.bet/api-reference/post-orders-v3",
+      "status": 200,
+      "body": {
+        "status": "success",
+        "data": {
+          "orders": [
+            {
+              "orderId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc",
+              "status": "SUBMITTED",
+              "commandId": "550e8400-e29b-41d4-a716-446655440000",
+              "outcome": {
+                "state": "RESTED",
+                "remainingAmount": "10000000",
+                "fillAmount": "0",
+                "matchIds": []
+              }
+            }
+          ]
+        }
+      },
+      "expected": {
+        "outcome": "accepted",
+        "venueOrderId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc",
+        "fills": []
+      }
+    },
+    {
+      "name": "buy filled below its limit",
+      "order": "sx-buy",
+      "action": "order",
+      "source": "https://docs.sx.bet/api-reference/post-orders-v3",
+      "status": 200,
+      "body": {
+        "status": "success",
+        "data": {
+          "orders": [
+            {
+              "orderId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc",
+              "status": "SUBMITTED",
+              "commandId": "550e8400-e29b-41d4-a716-446655440000",
+              "outcome": {
+                "state": "FULLY_FILLED",
+                "fillAmount": "10000000",
+                "matchIds": ["0x9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a"],
+                "tradeId": "0xtrade1",
+                "remainingAmount": "0",
+                "blendedOdds": "60000000000000000000"
+              }
+            }
+          ]
+        }
+      },
+      "expected": {
+        "outcome": "accepted",
+        "venueOrderId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc",
+        "fills": [
+          {
+            "fillId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc",
+            "size": 10,
+            "price": 0.6
+          }
+        ]
+      }
+    },
+    {
+      "name": "sell partly filled, odds are for the other outcome",
+      "order": "sx-sell",
+      "action": "order",
+      "source": "https://docs.sx.bet/api-reference/post-orders-v3",
+      "status": 200,
+      "body": {
+        "status": "success",
+        "data": {
+          "orders": [
+            {
+              "orderId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc",
+              "status": "SUBMITTED",
+              "commandId": "550e8400-e29b-41d4-a716-446655440000",
+              "outcome": {
+                "state": "PARTIAL_FILL_DONE",
+                "fillAmount": "8000000",
+                "matchIds": ["0x9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a"],
+                "tradeId": "0xtrade1",
+                "remainingAmount": "2000000",
+                "blendedOdds": "60000000000000000000"
+              }
+            }
+          ]
+        }
+      },
+      "expected": {
+        "outcome": "accepted",
+        "venueOrderId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc",
+        "fills": [
+          {
+            "fillId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc",
+            "size": 8,
+            "price": 0.4
+          }
+        ]
+      }
+    },
+    {
+      "name": "no outcome before the deadline",
+      "order": "sx-buy",
+      "action": "order",
+      "source": "https://docs.sx.bet/api-reference/post-orders-v3",
+      "status": 200,
+      "body": {
+        "status": "success",
+        "data": {
+          "orders": [
+            {
+              "orderId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc",
+              "status": "SUBMITTED",
+              "commandId": "550e8400-e29b-41d4-a716-446655440000",
+              "outcome": {
+                "state": "TIMEOUT"
+              }
+            }
+          ]
+        }
+      },
+      "expected": {
+        "outcome": "accepted",
+        "venueOrderId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc",
+        "fills": []
+      }
+    },
+    {
+      "name": "order cancelled without a fill",
+      "order": "sx-buy",
+      "action": "order",
+      "source": "https://docs.sx.bet/api-reference/post-orders-v3",
+      "status": 200,
+      "body": {
+        "status": "success",
+        "data": {
+          "orders": [
+            {
+              "orderId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc",
+              "status": "SUBMITTED",
+              "commandId": "550e8400-e29b-41d4-a716-446655440000",
+              "outcome": {
+                "state": "CANCELLED",
+                "remainingAmount": "10000000",
+                "cancelReason": "NO_LIQUIDITY"
+              }
+            }
+          ]
+        }
+      },
+      "expected": {
+        "outcome": "refused"
+      }
+    },
+    {
+      "name": "order failed, betting paused",
+      "order": "sx-buy",
+      "action": "order",
+      "source": "https://docs.sx.bet/api-reference/post-orders-v3",
+      "status": 200,
+      "body": {
+        "status": "success",
+        "data": {
+          "orders": [
+            {
+              "orderId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc",
+              "status": "FAILED",
+              "commandId": "550e8400-e29b-41d4-a716-446655440000",
+              "failureReason": "BETTING_PAUSED"
+            }
+          ]
+        }
+      },
+      "expected": {
+        "outcome": "refused"
+      }
+    },
+    {
+      "name": "order failed, no reason",
+      "order": "sx-buy",
+      "action": "order",
+      "source": "https://docs.sx.bet/api-reference/post-orders-v3",
+      "status": 200,
+      "body": {
+        "status": "success",
+        "data": {
+          "orders": [
+            {
+              "orderId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc",
+              "status": "FAILED",
+              "commandId": "550e8400-e29b-41d4-a716-446655440000"
+            }
+          ]
+        }
+      },
+      "expected": {
+        "outcome": "refused"
+      }
+    },
+    {
+      "name": "order failed as a duplicate, so the first one can be live",
+      "order": "sx-buy",
+      "action": "order",
+      "source": "https://docs.sx.bet/api-reference/post-orders-v3",
+      "status": 200,
+      "body": {
+        "status": "success",
+        "data": {
+          "orders": [
+            {
+              "orderId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc",
+              "status": "FAILED",
+              "commandId": "550e8400-e29b-41d4-a716-446655440000",
+              "failureReason": "DUPLICATE"
+            }
+          ]
+        }
+      },
+      "expected": {
+        "outcome": "unknown"
+      }
+    },
+    {
+      "name": "failed order that reports an outcome",
+      "order": "sx-buy",
+      "action": "order",
+      "source": "https://docs.sx.bet/api-reference/post-orders-v3",
+      "status": 200,
+      "body": {
+        "status": "success",
+        "data": {
+          "orders": [
+            {
+              "orderId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc",
+              "status": "FAILED",
+              "commandId": "550e8400-e29b-41d4-a716-446655440000",
+              "outcome": {
+                "state": "RESTED"
+              }
+            }
+          ]
+        }
+      },
+      "expected": {
+        "outcome": "unknown"
+      }
+    },
+    {
+      "name": "buy filled above its limit",
+      "order": "sx-buy",
+      "action": "order",
+      "source": "https://docs.sx.bet/api-reference/post-orders-v3",
+      "status": 200,
+      "body": {
+        "status": "success",
+        "data": {
+          "orders": [
+            {
+              "orderId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc",
+              "status": "SUBMITTED",
+              "commandId": "550e8400-e29b-41d4-a716-446655440000",
+              "outcome": {
+                "state": "FULLY_FILLED",
+                "fillAmount": "10000000",
+                "matchIds": ["0x9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a"],
+                "tradeId": "0xtrade1",
+                "blendedOdds": "63000000000000000000"
+              }
+            }
+          ]
+        }
+      },
+      "expected": {
+        "outcome": "unknown"
+      }
+    },
+    {
+      "name": "sell filled below its limit",
+      "order": "sx-sell",
+      "action": "order",
+      "source": "https://docs.sx.bet/api-reference/post-orders-v3",
+      "status": 200,
+      "body": {
+        "status": "success",
+        "data": {
+          "orders": [
+            {
+              "orderId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc",
+              "status": "SUBMITTED",
+              "commandId": "550e8400-e29b-41d4-a716-446655440000",
+              "outcome": {
+                "state": "FULLY_FILLED",
+                "fillAmount": "10000000",
+                "matchIds": ["0x9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a"],
+                "tradeId": "0xtrade1",
+                "blendedOdds": "63000000000000000000"
+              }
+            }
+          ]
+        }
+      },
+      "expected": {
+        "outcome": "unknown"
+      }
+    },
+    {
+      "name": "fill without odds",
+      "order": "sx-buy",
+      "action": "order",
+      "source": "https://docs.sx.bet/api-reference/post-orders-v3",
+      "status": 200,
+      "body": {
+        "status": "success",
+        "data": {
+          "orders": [
+            {
+              "orderId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc",
+              "status": "SUBMITTED",
+              "commandId": "550e8400-e29b-41d4-a716-446655440000",
+              "outcome": {
+                "state": "FULLY_FILLED",
+                "fillAmount": "10000000",
+                "matchIds": ["0x9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a"],
+                "tradeId": "0xtrade1"
+              }
+            }
+          ]
+        }
+      },
+      "expected": {
+        "outcome": "unknown"
+      }
+    },
+    {
+      "name": "full fill smaller than the order",
+      "order": "sx-buy",
+      "action": "order",
+      "source": "https://docs.sx.bet/api-reference/post-orders-v3",
+      "status": 200,
+      "body": {
+        "status": "success",
+        "data": {
+          "orders": [
+            {
+              "orderId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc",
+              "status": "SUBMITTED",
+              "commandId": "550e8400-e29b-41d4-a716-446655440000",
+              "outcome": {
+                "state": "FULLY_FILLED",
+                "fillAmount": "9000000",
+                "matchIds": ["0x9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a"],
+                "tradeId": "0xtrade1",
+                "blendedOdds": "60000000000000000000"
+              }
+            }
+          ]
+        }
+      },
+      "expected": {
+        "outcome": "unknown"
+      }
+    },
+    {
+      "name": "sell fill priced as a decimal, which does not say for which outcome",
+      "order": "sx-sell",
+      "action": "order",
+      "source": "https://docs.sx.bet/api-reference/post-orders-v3",
+      "status": 200,
+      "body": {
+        "status": "success",
+        "data": {
+          "orders": [
+            {
+              "orderId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc",
+              "status": "SUBMITTED",
+              "commandId": "550e8400-e29b-41d4-a716-446655440000",
+              "outcome": {
+                "state": "FULLY_FILLED",
+                "fillAmount": "10000000",
+                "matchIds": ["0x9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a"],
+                "tradeId": "0xtrade1",
+                "avgExecutionPrice": "0.6"
+              }
+            }
+          ]
+        }
+      },
+      "expected": {
+        "outcome": "unknown"
+      }
+    },
+    {
+      "name": "buy filled, priced by averageOdds",
+      "order": "sx-buy",
+      "action": "order",
+      "source": "POST https://api.sx.bet/orders/fill/v2 (the older fill reply)",
+      "status": 200,
+      "body": {
+        "status": "success",
+        "data": {
+          "orders": [
+            {
+              "orderId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc",
+              "status": "SUBMITTED",
+              "commandId": "550e8400-e29b-41d4-a716-446655440000",
+              "outcome": {
+                "state": "FULLY_FILLED",
+                "fillAmount": "10000000",
+                "averageOdds": "60000000000000000000"
+              }
+            }
+          ]
+        }
+      },
+      "expected": {
+        "outcome": "accepted",
+        "venueOrderId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc",
+        "fills": [
+          {
+            "fillId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc",
+            "size": 10,
+            "price": 0.6
+          }
+        ]
+      }
+    },
+    {
+      "name": "sell partly filled, priced by averageOdds for the other outcome",
+      "order": "sx-sell",
+      "action": "order",
+      "source": "POST https://api.sx.bet/orders/fill/v2 (the older fill reply)",
+      "status": 200,
+      "body": {
+        "status": "success",
+        "data": {
+          "orders": [
+            {
+              "orderId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc",
+              "status": "SUBMITTED",
+              "commandId": "550e8400-e29b-41d4-a716-446655440000",
+              "outcome": {
+                "state": "PARTIAL_FILL_DONE",
+                "fillAmount": "8000000",
+                "averageOdds": "60000000000000000000"
+              }
+            }
+          ]
+        }
+      },
+      "expected": {
+        "outcome": "accepted",
+        "venueOrderId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc",
+        "fills": [
+          {
+            "fillId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc",
+            "size": 8,
+            "price": 0.4
+          }
+        ]
+      }
+    },
+    {
+      "name": "buy filled, averageOdds above its limit",
+      "order": "sx-buy",
+      "action": "order",
+      "source": "POST https://api.sx.bet/orders/fill/v2 (the older fill reply)",
+      "status": 200,
+      "body": {
+        "status": "success",
+        "data": {
+          "orders": [
+            {
+              "orderId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc",
+              "status": "SUBMITTED",
+              "commandId": "550e8400-e29b-41d4-a716-446655440000",
+              "outcome": {
+                "state": "FULLY_FILLED",
+                "fillAmount": "10000000",
+                "averageOdds": "63000000000000000000"
+              }
+            }
+          ]
+        }
+      },
+      "expected": {
+        "outcome": "unknown"
+      }
+    },
+    {
+      "name": "fill that states both blendedOdds and averageOdds",
+      "order": "sx-buy",
+      "action": "order",
+      "source": "POST https://api.sx.bet/orders/fill/v2 (the older fill reply)",
+      "status": 200,
+      "body": {
+        "status": "success",
+        "data": {
+          "orders": [
+            {
+              "orderId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc",
+              "status": "SUBMITTED",
+              "commandId": "550e8400-e29b-41d4-a716-446655440000",
+              "outcome": {
+                "state": "FULLY_FILLED",
+                "fillAmount": "10000000",
+                "blendedOdds": "60000000000000000000",
+                "averageOdds": "60000000000000000000"
+              }
+            }
+          ]
+        }
+      },
+      "expected": {
+        "outcome": "unknown"
+      }
+    },
+    {
+      "name": "fill with its own fillHash",
+      "order": "sx-buy",
+      "action": "order",
+      "source": "POST https://api.sx.bet/orders/fill/v2 (the older fill reply)",
+      "status": 200,
+      "body": {
+        "status": "success",
+        "data": {
+          "orders": [
+            {
+              "orderId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc",
+              "status": "SUBMITTED",
+              "commandId": "550e8400-e29b-41d4-a716-446655440000",
+              "outcome": {
+                "state": "FULLY_FILLED",
+                "fillAmount": "10000000",
+                "blendedOdds": "60000000000000000000",
+                "fillHash": "0x9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b"
+              }
+            }
+          ]
+        }
+      },
+      "expected": {
+        "outcome": "accepted",
+        "venueOrderId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc",
+        "fills": [
+          {
+            "fillId": "0x9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b",
+            "size": 10,
+            "price": 0.6
+          }
+        ]
+      }
+    },
+    {
+      "name": "fill with a malformed fillHash",
+      "order": "sx-buy",
+      "action": "order",
+      "source": "POST https://api.sx.bet/orders/fill/v2 (the older fill reply)",
+      "status": 200,
+      "body": {
+        "status": "success",
+        "data": {
+          "orders": [
+            {
+              "orderId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc",
+              "status": "SUBMITTED",
+              "commandId": "550e8400-e29b-41d4-a716-446655440000",
+              "outcome": {
+                "state": "FULLY_FILLED",
+                "fillAmount": "10000000",
+                "blendedOdds": "60000000000000000000",
+                "fillHash": "0x1234"
+              }
+            }
+          ]
+        }
+      },
+      "expected": {
+        "outcome": "unknown"
+      }
+    },
+    {
+      "name": "fill with an empty fillHash",
+      "order": "sx-buy",
+      "action": "order",
+      "source": "POST https://api.sx.bet/orders/fill/v2 (the older fill reply)",
+      "status": 200,
+      "body": {
+        "status": "success",
+        "data": {
+          "orders": [
+            {
+              "orderId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc",
+              "status": "SUBMITTED",
+              "commandId": "550e8400-e29b-41d4-a716-446655440000",
+              "outcome": {
+                "state": "FULLY_FILLED",
+                "fillAmount": "10000000",
+                "blendedOdds": "60000000000000000000",
+                "fillHash": null
+              }
+            }
+          ]
+        }
+      },
+      "expected": {
+        "outcome": "unknown"
+      }
+    },
+    {
+      "name": "cancel done",
+      "order": "sx-buy",
+      "action": "cancel",
+      "source": "https://docs.sx.bet/api-reference/delete-orders-v3",
+      "status": 200,
+      "body": {
+        "status": "success",
+        "data": {
+          "cancelled": [
+            {
+              "orderId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc",
+              "commandId": "74a01fe8-6555-4492-8d28-879c151aef8b"
+            }
+          ],
+          "notCancelled": [],
+          "unconfirmed": []
+        }
+      },
+      "expected": {
+        "outcome": "canceled"
+      },
+      "venueOrderId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc"
+    },
+    {
+      "name": "cancel refused, order not found",
+      "order": "sx-buy",
+      "action": "cancel",
+      "source": "https://docs.sx.bet/api-reference/delete-orders-v3",
+      "status": 200,
+      "body": {
+        "status": "success",
+        "data": {
+          "cancelled": [],
+          "notCancelled": [
+            {
+              "orderId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc",
+              "reason": "NOT_FOUND"
+            }
+          ],
+          "unconfirmed": []
+        }
+      },
+      "expected": {
+        "outcome": "refused"
+      },
+      "venueOrderId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc"
+    },
+    {
+      "name": "cancel unconfirmed, so it can still land",
+      "order": "sx-buy",
+      "action": "cancel",
+      "source": "https://docs.sx.bet/api-reference/delete-orders-v3",
+      "status": 200,
+      "body": {
+        "status": "success",
+        "data": {
+          "cancelled": [],
+          "notCancelled": [],
+          "unconfirmed": [
+            {
+              "orderId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc",
+              "commandId": "74a01fe8-6555-4492-8d28-879c151aef8b"
+            }
+          ]
+        }
+      },
+      "expected": {
+        "outcome": "unknown"
+      },
+      "venueOrderId": "0x7f611d85216fa11810d5357ffaaeafbbefb88e69b9fd26bfae7b13a67cceb9dc"
+    },
+    {
+      "name": "order rested",
+      "order": "hl-buy",
+      "action": "order",
+      "source": "https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint",
+      "status": 200,
+      "body": {
+        "status": "ok",
+        "response": {
+          "type": "order",
+          "data": {
+            "statuses": [
+              {
+                "resting": {
+                  "oid": 77738308
+                }
+              }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "outcome": "accepted",
+        "venueOrderId": "77738308",
+        "fills": []
+      }
+    },
+    {
+      "name": "order refused: Price must be divisible by tick size.",
+      "order": "hl-buy",
+      "action": "order",
+      "source": "https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/error-responses",
+      "status": 200,
+      "body": {
+        "status": "ok",
+        "response": {
+          "type": "order",
+          "data": {
+            "statuses": [
+              {
+                "error": "Price must be divisible by tick size."
+              }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "outcome": "refused"
+      }
+    },
+    {
+      "name": "order refused: Price must be divisible by tick size. asset=100000000",
+      "order": "hl-buy",
+      "action": "order",
+      "source": "https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/error-responses",
+      "status": 200,
+      "body": {
+        "status": "ok",
+        "response": {
+          "type": "order",
+          "data": {
+            "statuses": [
+              {
+                "error": "Price must be divisible by tick size. asset=100000000"
+              }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "outcome": "refused"
+      }
+    },
+    {
+      "name": "order refused: Order must have minimum value of $10.",
+      "order": "hl-buy",
+      "action": "order",
+      "source": "https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/error-responses",
+      "status": 200,
+      "body": {
+        "status": "ok",
+        "response": {
+          "type": "order",
+          "data": {
+            "statuses": [
+              {
+                "error": "Order must have minimum value of $10."
+              }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "outcome": "refused"
+      }
+    },
+    {
+      "name": "order refused: Order must have minimum value of 10 USDC. asset=100000000",
+      "order": "hl-buy",
+      "action": "order",
+      "source": "https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/error-responses",
+      "status": 200,
+      "body": {
+        "status": "ok",
+        "response": {
+          "type": "order",
+          "data": {
+            "statuses": [
+              {
+                "error": "Order must have minimum value of 10 USDC. asset=100000000"
+              }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "outcome": "refused"
+      }
+    },
+    {
+      "name": "order refused: Insufficient margin to place order.",
+      "order": "hl-buy",
+      "action": "order",
+      "source": "https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/error-responses",
+      "status": 200,
+      "body": {
+        "status": "ok",
+        "response": {
+          "type": "order",
+          "data": {
+            "statuses": [
+              {
+                "error": "Insufficient margin to place order."
+              }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "outcome": "refused"
+      }
+    },
+    {
+      "name": "order refused: Reduce only order would increase position.",
+      "order": "hl-buy",
+      "action": "order",
+      "source": "https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/error-responses",
+      "status": 200,
+      "body": {
+        "status": "ok",
+        "response": {
+          "type": "order",
+          "data": {
+            "statuses": [
+              {
+                "error": "Reduce only order would increase position."
+              }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "outcome": "refused"
+      }
+    },
+    {
+      "name": "order refused: Post only order would have immediately matched, bbo was 0.44@0.45.",
+      "order": "hl-buy",
+      "action": "order",
+      "source": "https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/error-responses",
+      "status": 200,
+      "body": {
+        "status": "ok",
+        "response": {
+          "type": "order",
+          "data": {
+            "statuses": [
+              {
+                "error": "Post only order would have immediately matched, bbo was 0.44@0.45."
+              }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "outcome": "refused"
+      }
+    },
+    {
+      "name": "order refused: Order could not immediately match against any resting orders.",
+      "order": "hl-buy",
+      "action": "order",
+      "source": "https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/error-responses",
+      "status": 200,
+      "body": {
+        "status": "ok",
+        "response": {
+          "type": "order",
+          "data": {
+            "statuses": [
+              {
+                "error": "Order could not immediately match against any resting orders."
+              }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "outcome": "refused"
+      }
+    },
+    {
+      "name": "order refused: No liquidity available for market order.",
+      "order": "hl-buy",
+      "action": "order",
+      "source": "https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/error-responses",
+      "status": 200,
+      "body": {
+        "status": "ok",
+        "response": {
+          "type": "order",
+          "data": {
+            "statuses": [
+              {
+                "error": "No liquidity available for market order."
+              }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "outcome": "refused"
+      }
+    },
+    {
+      "name": "order refused: Order would increase open interest while open interest is capped",
+      "order": "hl-buy",
+      "action": "order",
+      "source": "https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/error-responses",
+      "status": 200,
+      "body": {
+        "status": "ok",
+        "response": {
+          "type": "order",
+          "data": {
+            "statuses": [
+              {
+                "error": "Order would increase open interest while open interest is capped"
+              }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "outcome": "refused"
+      }
+    },
+    {
+      "name": "order refused: Order rejected due to price more aggressive than oracle while at open interest cap",
+      "order": "hl-buy",
+      "action": "order",
+      "source": "https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/error-responses",
+      "status": 200,
+      "body": {
+        "status": "ok",
+        "response": {
+          "type": "order",
+          "data": {
+            "statuses": [
+              {
+                "error": "Order rejected due to price more aggressive than oracle while at open interest cap"
+              }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "outcome": "refused"
+      }
+    },
+    {
+      "name": "order refused: Order would increase open interest too quickly",
+      "order": "hl-buy",
+      "action": "order",
+      "source": "https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/error-responses",
+      "status": 200,
+      "body": {
+        "status": "ok",
+        "response": {
+          "type": "order",
+          "data": {
+            "statuses": [
+              {
+                "error": "Order would increase open interest too quickly"
+              }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "outcome": "refused"
+      }
+    },
+    {
+      "name": "order refused: Order has insufficient spot balance to trade",
+      "order": "hl-buy",
+      "action": "order",
+      "source": "https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/error-responses",
+      "status": 200,
+      "body": {
+        "status": "ok",
+        "response": {
+          "type": "order",
+          "data": {
+            "statuses": [
+              {
+                "error": "Order has insufficient spot balance to trade"
+              }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "outcome": "refused"
+      }
+    },
+    {
+      "name": "order refused: Order price too far from oracle",
+      "order": "hl-buy",
+      "action": "order",
+      "source": "https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/error-responses",
+      "status": 200,
+      "body": {
+        "status": "ok",
+        "response": {
+          "type": "order",
+          "data": {
+            "statuses": [
+              {
+                "error": "Order price too far from oracle"
+              }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "outcome": "refused"
+      }
+    },
+    {
+      "name": "order refused: Order would cause position to exceed margin tier limit at current leverage",
+      "order": "hl-buy",
+      "action": "order",
+      "source": "https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/error-responses",
+      "status": 200,
+      "body": {
+        "status": "ok",
+        "response": {
+          "type": "order",
+          "data": {
+            "statuses": [
+              {
+                "error": "Order would cause position to exceed margin tier limit at current leverage"
+              }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "outcome": "refused"
+      }
+    },
+    {
+      "name": "order refused before the book",
+      "order": "hl-buy",
+      "action": "order",
+      "source": "https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/error-responses",
+      "status": 200,
+      "body": {
+        "status": "err",
+        "response": "Order price too far from oracle"
+      },
+      "expected": {
+        "outcome": "refused"
+      }
+    },
+    {
+      "name": "unclear order error",
+      "order": "hl-buy",
+      "action": "order",
+      "source": "https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/error-responses",
+      "status": 200,
+      "body": {
+        "status": "ok",
+        "response": {
+          "type": "order",
+          "data": {
+            "statuses": [
+              {
+                "error": "Execution status unknown"
+              }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "outcome": "unknown"
+      }
+    },
+    {
+      "name": "cancel done",
+      "order": "hl-buy",
+      "action": "cancel",
+      "source": "https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint",
+      "status": 200,
+      "body": {
+        "status": "ok",
+        "response": {
+          "type": "cancel",
+          "data": {
+            "statuses": ["success"]
+          }
+        }
+      },
+      "expected": {
+        "outcome": "canceled"
+      },
+      "venueOrderId": "77738308"
+    },
+    {
+      "name": "cancel refused",
+      "order": "hl-buy",
+      "action": "cancel",
+      "source": "https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/error-responses",
+      "status": 200,
+      "body": {
+        "status": "ok",
+        "response": {
+          "type": "cancel",
+          "data": {
+            "statuses": [
+              {
+                "error": "Order was never placed, already canceled, or filled."
+              }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "outcome": "refused"
+      },
+      "venueOrderId": "77738308"
+    }
+  ],
+  "sxbetLadderSteps": [
+    { "step": 125, "price": 0.62, "acceptedFor": ["GTC", "IOC", "FOK"] },
+    { "step": 125.0, "price": 0.62, "acceptedFor": ["GTC", "IOC", "FOK"] },
+    { "step": "125", "price": 0.62, "acceptedFor": ["GTC", "IOC", "FOK"] },
+    { "step": "00125", "price": 0.62, "acceptedFor": ["GTC", "IOC", "FOK"] },
+    { "step": 1, "price": 0.62, "acceptedFor": ["GTC", "IOC", "FOK"] },
+    { "step": "1", "price": 0.62, "acceptedFor": ["GTC", "IOC", "FOK"] },
+    { "step": 1000, "price": 0.62, "acceptedFor": ["GTC", "IOC", "FOK"] },
+    { "step": "1000", "price": 0.62, "acceptedFor": ["GTC", "IOC", "FOK"] },
+    { "step": 125, "price": 0.401, "acceptedFor": ["IOC", "FOK"] },
+    { "step": 125.0, "price": 0.401, "acceptedFor": ["IOC", "FOK"] },
+    { "step": "125", "price": 0.401, "acceptedFor": ["IOC", "FOK"] },
+    { "step": "00125", "price": 0.401, "acceptedFor": ["IOC", "FOK"] },
+    { "step": 1, "price": 0.401, "acceptedFor": ["GTC", "IOC", "FOK"] },
+    { "step": 1000, "price": 0.625, "acceptedFor": ["IOC", "FOK"] },
+    { "step": 0, "price": 0.62, "acceptedFor": [] },
+    { "step": "0", "price": 0.62, "acceptedFor": [] },
+    { "step": "", "price": 0.62, "acceptedFor": [] },
+    { "step": 1001, "price": 0.62, "acceptedFor": [] },
+    { "step": "1001", "price": 0.62, "acceptedFor": [] },
+    { "step": -125, "price": 0.62, "acceptedFor": [] },
+    { "step": "-125", "price": 0.62, "acceptedFor": [] },
+    { "step": "+125", "price": 0.62, "acceptedFor": [] },
+    { "step": " 125", "price": 0.62, "acceptedFor": [] },
+    { "step": "125 ", "price": 0.62, "acceptedFor": [] },
+    { "step": "125\n", "price": 0.62, "acceptedFor": [] },
+    { "step": "125.0", "price": 0.62, "acceptedFor": [] },
+    { "step": "1e2", "price": 0.62, "acceptedFor": [] },
+    { "step": 125.5, "price": 0.62, "acceptedFor": [] },
+    { "step": "\u0661\u0662\u0665", "price": 0.62, "acceptedFor": [] },
+    { "step": true, "price": 0.62, "acceptedFor": [] },
+    { "step": false, "price": 0.62, "acceptedFor": [] },
+    { "step": null, "price": 0.62, "acceptedFor": [] }
+  ]
+}

@@ -1,0 +1,120 @@
+{
+  "about": "Venue replies that the Python and TypeScript readers both replay. `orderExample` names the signed order in python-direct-orders that the replies answer. `basis` says if the venue publishes the reply itself or only its schema. Values in a schema reply are ours, but every field name is the venue's.",
+  "venue": "opinion",
+  "checkedOn": "2026-12-25",
+  "orderExample": "buy-at-0.60",
+  "notes": [
+    "The published reply uses snake_case names. The venue's Python package reads the same reply in camelCase, so both spellings are here.",
+    "No complete reply is published for a filled order or for a refusal. `filled` does not say if it counts shares or money, so no fill is read from it.",
+    "Only the code 10610 is published for a refused order. The venue publishes no message for it."
+  ],
+  "replies": [
+    {
+      "name": "order accepted, resting",
+      "action": "order",
+      "source": "https://docs.opinion.trade/developer-guide/opinion-clob-typescript-sdk/api-references/methods",
+      "basis": "published reply",
+      "status": 200,
+      "body": {
+        "errno": 0,
+        "errmsg": "",
+        "result": {
+          "order_data": {
+            "trans_no": "504d7580-cd59-11ef-887f-0a58a9feac02",
+            "topic_title": "example",
+            "side": 1,
+            "outcome": "Yes",
+            "price": "0.60000002400000096",
+            "filled": "0/0.05",
+            "status": 1
+          }
+        }
+      },
+      "expected": {
+        "outcome": "accepted",
+        "venueOrderId": "504d7580-cd59-11ef-887f-0a58a9feac02",
+        "fills": []
+      }
+    },
+    {
+      "name": "order accepted, filled at once",
+      "action": "order",
+      "source": "https://pypi.org/project/opinion-api/0.4.0/",
+      "basis": "schema",
+      "status": 200,
+      "body": {
+        "errno": 0,
+        "errmsg": "",
+        "result": {
+          "orderData": {
+            "orderId": 1234567,
+            "transNo": "504d7580-cd59-11ef-887f-0a58a9feac02",
+            "topicId": 813,
+            "topicTitle": "example",
+            "side": 1,
+            "outcome": "Yes",
+            "outcomeSide": 1,
+            "price": "0.60",
+            "filled": "10/10",
+            "status": 2,
+            "tradingMethod": 2
+          }
+        }
+      },
+      "expected": {
+        "outcome": "accepted",
+        "venueOrderId": "504d7580-cd59-11ef-887f-0a58a9feac02",
+        "fills": []
+      }
+    },
+    {
+      "name": "order refused",
+      "action": "order",
+      "source": "https://docs.opinion.trade/developer-guide/opinion-open-api/order",
+      "basis": "schema",
+      "status": 200,
+      "body": {
+        "errno": 10610
+      },
+      "expected": {
+        "outcome": "refused"
+      }
+    },
+    {
+      "name": "cancel done",
+      "action": "cancel",
+      "venueOrderId": "504d7580-cd59-11ef-887f-0a58a9feac02",
+      "source": "https://pypi.org/project/opinion-api/0.4.0/",
+      "basis": "schema",
+      "status": 200,
+      "body": {
+        "errno": 0,
+        "errmsg": "",
+        "result": {
+          "result": true
+        }
+      },
+      "expected": {
+        "outcome": "canceled"
+      }
+    },
+    {
+      "name": "cancel refused",
+      "action": "cancel",
+      "venueOrderId": "504d7580-cd59-11ef-887f-0a58a9feac02",
+      "source": "https://pypi.org/project/opinion-api/0.4.0/",
+      "basis": "schema",
+      "status": 200,
+      "body": {
+        "errno": 0,
+        "errmsg": "",
+        "result": {
+          "result": false
+        }
+      },
+      "expected": {
+        "outcome": "refused"
+      }
+    }
+  ]
+}

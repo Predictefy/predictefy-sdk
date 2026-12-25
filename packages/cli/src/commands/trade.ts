@@ -148,6 +148,7 @@ export function registerTrade(context: CommandContext, deps: TradeDependencies):
       // account — its address is the only thing taken from the key, and nothing is signed.
       const privateKey = await requireTrading(deps, true);
       if (local.price === undefined) throw new UsageError('--price is required for a limit order');
+      const contracts = orderSize(size);
       await requireArmed(venue, ['build']);
       const signer = deps.makeSigner({ privateKey: privateKey! });
       const params = {
@@ -156,7 +157,7 @@ export function registerTrade(context: CommandContext, deps: TradeDependencies):
         outcomeSide: binaryOutcome(outcome),
         isBuy: name === 'buy',
         price: local.price,
-        size: positiveNumber(size),
+        size: contracts,
         owner: signer.owner,
         ...(local.tif ? { tif: local.tif } : {}),
         ...fields,
@@ -579,6 +580,16 @@ function outcomeId(value: string): string | number {
   if (!/^\d+$/.test(value)) return value;
   const numeric = Number(value);
   return Number.isSafeInteger(numeric) && String(numeric) === value ? numeric : value;
+}
+
+/** Commander reports parser errors only while it parses flags, so a bad positional size thrown as
+ *  one from inside the action would exit 2 with no message. */
+function orderSize(value: string): number {
+  try {
+    return positiveNumber(value);
+  } catch {
+    throw new UsageError('size must be a positive number');
+  }
 }
 
 function binaryOutcome(value: string): 'YES' | 'NO' {

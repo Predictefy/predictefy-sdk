@@ -3032,6 +3032,12 @@ export class WebhooksClient {
   }
 }
 
+/** The stream server lower-cases venue and feed names and echoes them that way, so a watcher must
+ *  match on that form or it drops every frame. Market ids and symbols keep their exact case. */
+function streamName(name: string): string {
+  return typeof name === 'string' ? name.toLowerCase() : name;
+}
+
 /** Parse a raw stream frame into an OrderBookUpdate iff it is a snapshot/update
  *  book frame for the wanted venue (and marketId, when following a single market).
  *  Returns null for acks, errors, non-JSON, and other subscriptions' frames. */
@@ -4089,7 +4095,8 @@ export class Predictefy {
       });
     }
     this.requireStreamAuth();
-    const { feed, symbol } = params;
+    const { symbol } = params;
+    const feed = streamName(params.feed);
     const ws = new Ctor(this.streamUrl);
     // This path builds its own socket, so it attaches the lifecycle listeners itself.
     const { disposed, dispose } = attachStreamLifecycle(ws, options);
@@ -4199,7 +4206,8 @@ export class Predictefy {
     onBook?: (update: OrderBookUpdate) => void,
     options: WatchStreamOptions = {},
   ): () => void {
-    const { venue, marketId } = params;
+    const { marketId } = params;
+    const venue = streamName(params.venue);
     const { ws, disposed, dispose } = this.openStream(
       { op: 'subscribe', channel: 'orderbook', venue, marketId },
       options,
@@ -4241,7 +4249,8 @@ export class Predictefy {
     onBook?: (update: OrderBookUpdate) => void,
     options: WatchStreamOptions = {},
   ): () => void {
-    const { venue, marketIds } = params;
+    const { marketIds } = params;
+    const venue = streamName(params.venue);
     if (marketIds.length === 0) {
       throw new PredictefyError({
         status: 0,
@@ -4315,9 +4324,9 @@ export class Predictefy {
     onBook?: (update: OrderBookUpdate) => void,
     options: WatchStreamOptions = {},
   ): () => void {
-    const venues = (params.venues ?? [params.venue]).filter(
-      (venue): venue is string => typeof venue === 'string' && venue.length > 0,
-    );
+    const venues = (params.venues ?? [params.venue])
+      .filter((venue): venue is string => typeof venue === 'string' && venue.length > 0)
+      .map(streamName);
     if (venues.length === 0) {
       throw new PredictefyError({
         status: 0,
@@ -4397,7 +4406,8 @@ export class Predictefy {
     onTrade?: (update: TradeUpdate) => void,
     options: WatchStreamOptions = {},
   ): () => void {
-    const { venue, marketId } = params;
+    const { marketId } = params;
+    const venue = streamName(params.venue);
     const { ws, disposed, dispose } = this.openStream(
       {
         op: 'subscribe',
@@ -4458,7 +4468,8 @@ export class Predictefy {
     onPrice?: (update: PriceUpdate) => void,
     options: WatchStreamOptions = {},
   ): () => void {
-    const { venue, marketId, marketAddress } = params;
+    const { marketId, marketAddress } = params;
+    const venue = streamName(params.venue);
     const { ws, disposed, dispose } = this.openStream(
       { op: 'subscribePrice', venue, marketId, marketAddress },
       options,

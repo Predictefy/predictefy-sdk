@@ -338,6 +338,35 @@ describe('GeminiDirectAdapter nonce, validation and lifecycle', () => {
     adapter.close();
   });
 
+  it('sends the current second for time-based keys and rising milliseconds for incremental keys', () => {
+    nativeAddon.mockReturnValue(undefined);
+    let clock = NOW + 999;
+    const nonces = (nonceMode?: 'incremental' | 'timestamp') => {
+      const adapter = adapterFor({ nowMs: () => clock, nonceMode });
+      const order = adapter.signOrder(baseOrder, baseSpec, 1);
+      const cancel = adapter.signCancel('1');
+      clock -= 2000; // A corrected clock must move a time-based nonce back too.
+      const later = adapter.signCancel('1');
+      clock += 2000;
+      adapter.close();
+      return [
+        verifyHeaders(order, '/v1/prediction-markets/order').nonce,
+        verifyHeaders(cancel, '/v1/prediction-markets/order/cancel').nonce,
+        verifyHeaders(later, '/v1/prediction-markets/order/cancel').nonce,
+      ];
+    };
+    const seconds = NOW / 1000;
+    expect(nonces('timestamp')).toEqual([seconds, seconds, seconds - 2]);
+    expect(nonces('incremental')).toEqual([NOW + 999, NOW + 1000, NOW + 1001]);
+    expect(nonces()).toEqual(nonces('incremental'));
+
+    for (const badNow of [-1, 0, 999, 0.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
+      const adapter = adapterFor({ nowMs: () => badNow, nonceMode: 'timestamp' });
+      expect(() => adapter.signCancel('1')).toThrow('Gemini cancel signing failed');
+      adapter.close();
+    }
+  });
+
   it('fails closed on unsafe clock values and nonce overflow at MAX_SAFE_INTEGER', () => {
     nativeAddon.mockReturnValue(undefined);
     for (const badNow of [
@@ -383,6 +412,10 @@ describe('GeminiDirectAdapter nonce, validation and lifecycle', () => {
       { ...baseOptions, account: ' leading' },
       { ...baseOptions, account: 'bad\u0000acct' },
       { ...baseOptions, tif: 'gtc' },
+      ...['', 'seconds', 'Timestamp', null, 1, true, ['timestamp']].map((nonceMode) => ({
+        ...baseOptions,
+        nonceMode,
+      })),
       { ...baseOptions, makerOrCancel: 'true' },
       { ...baseOptions, nowMs: 'not-a-fn' },
       { ...baseOptions, signer: {} },

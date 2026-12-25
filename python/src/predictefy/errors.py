@@ -20,6 +20,7 @@ class PredictefyError(Exception):
         message: Human-readable message (API key redacted).
         retryable: Whether retrying the same request can succeed (server-declared when present).
         exchange: The venue the error came from, when the server attributed one.
+        request_id: The server's request id for support and logs, when the server sent one.
     """
 
     def __init__(
@@ -30,6 +31,7 @@ class PredictefyError(Exception):
         message: str,
         retryable: bool = False,
         exchange: Optional[str] = None,
+        request_id: Optional[str] = None,
     ) -> None:
         super().__init__(message)
         self.status = status
@@ -37,6 +39,7 @@ class PredictefyError(Exception):
         self.message = message
         self.retryable = retryable
         self.exchange = exchange
+        self.request_id = request_id
 
     def __str__(self) -> str:  # pragma: no cover - trivial formatting
         return f"[{self.status} {self.code}] {self.message}"
@@ -237,6 +240,7 @@ def map_api_error(
     )
     exchange_raw = detail.get("exchange") if detail else None
     exchange = str(exchange_raw) if exchange_raw is not None else None
+    request_id = detail.get("requestId") if detail else None
 
     # Server-declared retryable wins; otherwise 429/502/503/504 default to retryable.
     declared = detail.get("retryable") if detail else None
@@ -251,6 +255,7 @@ def map_api_error(
         "message": message,
         "retryable": retryable,
         "exchange": exchange,
+        "request_id": request_id,
     }
 
     if code == "INSUFFICIENT_CREDITS" or status == 402:

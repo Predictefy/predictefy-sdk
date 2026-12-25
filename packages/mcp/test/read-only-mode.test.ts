@@ -310,15 +310,40 @@ describe('CLI flag parsing', () => {
   });
 
   it('ignores unrelated arguments, as the bin always did', () => {
-    expect(parseCliArgs(['--stdio', 'foo', '-v', '--', '', '--verbose', 'read-only'])).toEqual({
+    expect(parseCliArgs(['--stdio', 'foo', '-v', '--', '', '--verbose'])).toEqual({
       readOnly: false,
     });
+    // Only a bare word that is itself a near miss refuses, not one that mentions reading.
+    expect(parseCliArgs(['readme.md', '/srv/read-only/config.json', 'reader'])).toEqual({
+      readOnly: false,
+    });
+  });
+
+  // Without its dashes the word used to be ignored, and the server booted with its write tools.
+  it.each([
+    'read-only',
+    'read-only=true',
+    'read-only=false',
+    'READ-ONLY',
+    'readonly',
+    'read_only',
+    'raed-only',
+    'no-read-only',
+    ' read-only',
+    'read-only   ',
+    '  read-only  ',
+    '\u2013read-only',
+  ])('refuses the bare word %j instead of booting the default surface', (arg) => {
+    expect(() => parseCliArgs([arg])).toThrow(/use exactly --read-only/);
+    expect(() => parseCliArgs(['--read-only', arg])).toThrow(/use exactly --read-only/);
+    expect(() => cliOptions([arg], {})).toThrow(/use exactly --read-only/);
   });
 
   it.each([
     '--read-onyl',
     '--read-onlyy',
     ' --read-only',
+    '--read-only   ',
     '\t--read-only=false',
     '--read-onl',
     '--read-on',
@@ -362,6 +387,7 @@ describe('CLI flag parsing', () => {
     '--eradonly',
     '--RAED-ONLY',
     '-raed-only',
+    '--raed-only   ',
     '--raed-only=1',
   ])('refuses the typo %j', (arg) => {
     expect(() => parseCliArgs([arg])).toThrow(/use exactly --read-only/);

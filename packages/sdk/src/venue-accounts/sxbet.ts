@@ -1971,7 +1971,8 @@ const SXBET_V3_OUTCOME_STATES = new Set([
   'CANCELLED',
   'TIMEOUT',
 ]);
-const SXBET_V3_ACCEPTED_ROW_STATUSES = new Set(['OK', 'SUCCESS', 'ACCEPTED']);
+// SX Bet documents SUBMITTED only: https://docs.sx.bet/api-reference/post-orders-v3
+const SXBET_V3_ACCEPTED_ROW_STATUSES = new Set(['SUBMITTED', 'OK', 'SUCCESS', 'ACCEPTED']);
 const SXBET_V3_CONFIRMED_CANCEL_ENTRY_STATUSES = new Set([
   'CANCELLED',
   'CANCELED',
@@ -2171,7 +2172,10 @@ function parseSxbetOutcomeFillPrice(
   side: 'buy' | 'sell' | undefined,
   requestedProbUnits: bigint | undefined,
 ): number {
-  const hasAverageOdds = outcome.averageOdds !== undefined;
+  // The venue documents blendedOdds: the odds that this order paid for its own side.
+  const rawOdds = outcome.blendedOdds ?? outcome.averageOdds;
+  const hasAverageOdds = rawOdds !== undefined;
+  directCheck(outcome.blendedOdds === undefined || outcome.averageOdds === undefined);
   const hasAvgExecPrice = outcome.avgExecutionPrice !== undefined;
   const hasFillPrice = outcome.fillPrice !== undefined;
   const count = Number(hasAverageOdds) + Number(hasAvgExecPrice) + Number(hasFillPrice);
@@ -2180,8 +2184,8 @@ function parseSxbetOutcomeFillPrice(
 
   let execProbUnits: bigint;
   if (hasAverageOdds) {
-    directCheck(typeof outcome.averageOdds === 'string' && /^\d+$/.test(outcome.averageOdds));
-    const oddsUnits = BigInt(outcome.averageOdds);
+    directCheck(typeof rawOdds === 'string' && /^\d+$/.test(rawOdds));
+    const oddsUnits = BigInt(rawOdds);
     directCheck(oddsUnits > 0n && oddsUnits < SXBET_ODDS_SCALE);
     execProbUnits = side === 'sell' ? SXBET_ODDS_SCALE - oddsUnits : oddsUnits;
   } else {
@@ -2407,9 +2411,22 @@ function parseSxbetDirectOrderReceipt(
     if (row.error !== undefined) {
       directCheck(typeof row.error === 'string' && row.error.length > 0);
     }
+    // DUPLICATE means that an order with this id was already submitted, so it can be live.
+    directCheck(
+      row.failureReason === undefined ||
+        (typeof row.failureReason === 'string' && row.failureReason !== 'DUPLICATE'),
+    );
     assertSxbetNestedOrderIdentity(body, rejectIdentity);
     assertSxbetNestedOrderIdentity(data, rejectIdentity);
-    assertSxbetNestedOrderIdentity(row, rejectIdentity);
+    // The venue sends its commandId and the signed order's hash with a failed order too. An id in
+    // any other form can belong to a live order.
+    const { orderId: failedId, ...failedRow } = row;
+    if (typeof row.commandId === 'string' && row.commandId.length > 0) {
+      directCheck(typeof failedId === 'string' && HASH_RE.test(failedId));
+      assertSxbetNestedOrderIdentity(failedRow, rejectIdentity);
+    } else {
+      assertSxbetNestedOrderIdentity(row, rejectIdentity);
+    }
     return { accepted: false };
   }
 
@@ -2483,7 +2500,10 @@ function parseSxbetDirectOrderReceipt(
 
   if (fillUnits === 0n) {
     directCheck(
-      outcome.averageOdds == null && outcome.avgExecutionPrice == null && outcome.fillPrice == null,
+      outcome.blendedOdds == null &&
+        outcome.averageOdds == null &&
+        outcome.avgExecutionPrice == null &&
+        outcome.fillPrice == null,
     );
     return { accepted: state !== 'CANCELLED', venueOrderId: orderId };
   }
@@ -2574,15 +2594,14 @@ function parseSxbetDirectCancelReceipt(
 
   if (expectedOrderId !== undefined) {
     const outcome = seen.get(expectedOrderId);
-    directCheck(outcome !== undefined);
+    // An unconfirmed cancel can still land, so it is unknown, not refused.
+    directCheck(outcome !== undefined && outcome !== 'unconfirmed');
     return outcome === 'cancelled';
   }
   const outcomes = [...seen.values()];
   directCheck(outcomes.length > 0);
   if (outcomes.every((bucket) => bucket === 'cancelled')) return true;
-  if (outcomes.every((bucket) => bucket === 'notCancelled' || bucket === 'unconfirmed')) {
-    return false;
-  }
+  if (outcomes.every((bucket) => bucket === 'notCancelled')) return false;
   throw Error('Invalid venue response');
 }
 

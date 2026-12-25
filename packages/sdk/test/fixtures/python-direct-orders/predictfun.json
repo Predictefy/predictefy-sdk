@@ -1,0 +1,198 @@
+{
+  "about": "Shared order examples for the TypeScript and Python direct adapters. The TypeScript builder writes every `expected` block. Do not edit one by hand: run UPDATE_ORDER_EXAMPLES=1 pnpm --filter @predictefy/sdk test -- python-direct-order-examples",
+  "venue": "predictfun",
+  "source": {
+    "checkedOn": "2026-12-25",
+    "documentation": [
+      "https://dev.predict.fun/api/orders/create-an-order",
+      "https://dev.predict.fun/legacy/trading/place-orders",
+      "https://dev.predict.fun/api/orders/remove-orders"
+    ],
+    "note": "The reference page types expiration as an integer, but the request example on the place-orders page sends it as a string, like the TypeScript builder."
+  },
+  "throwawayPrivateKey": "0x1111111111111111111111111111111111111111111111111111111111111111",
+  "nowMs": 1786380000123,
+  "options": {},
+  "cases": [
+    {
+      "name": "buy",
+      "order": {
+        "id": "predictfun-buy",
+        "marketId": "32153",
+        "outcomeId": "84286908393008806294032747949016601113812276485362312899677525031544985576186",
+        "side": "buy",
+        "price": 0.55,
+        "size": 10
+      },
+      "spec": {
+        "version": 1,
+        "venue": "predictfun",
+        "marketId": "32153",
+        "outcomeId": "84286908393008806294032747949016601113812276485362312899677525031544985576186",
+        "exchangeContract": null,
+        "tickSize": "0.01",
+        "minOrderSize": "1",
+        "feeRateBps": 200,
+        "negRisk": false,
+        "takerDelayMs": 0,
+        "issuedAtMs": 1786380000123,
+        "expiresAtMs": 1786380060123,
+        "specSeq": 1
+      },
+      "salt": 12884901895,
+      "expected": {
+        "origin": "https://api.predict.fun",
+        "method": "POST",
+        "path": "/v1/orders",
+        "headerNames": ["accept", "authorization", "content-type", "x-api-key"],
+        "body": {
+          "data": {
+            "pricePerShare": "550000000000000000",
+            "strategy": "LIMIT",
+            "order": {
+              "salt": "12884901895",
+              "maker": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+              "signer": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+              "taker": "0x0000000000000000000000000000000000000000",
+              "tokenId": "84286908393008806294032747949016601113812276485362312899677525031544985576186",
+              "makerAmount": "5500000000000000000",
+              "takerAmount": "10000000000000000000",
+              "expiration": "4102444800",
+              "nonce": "0",
+              "feeRateBps": "200",
+              "side": 0,
+              "signatureType": 0,
+              "signature": "0x30ed3a5f5fd41b00cdccec14bed4f8512727c521e642db7210768e2f47f533ce0cd886b8cb785a0c9f6a31b99cca7e53f78e330c7eb80036a6423d5abec0e1241c"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "buy-3-decimals",
+      "order": {
+        "id": "predictfun-buy-3-decimals",
+        "marketId": "32153",
+        "outcomeId": "84286908393008806294032747949016601113812276485362312899677525031544985576186",
+        "side": "buy",
+        "price": 0.123,
+        "size": 10
+      },
+      "spec": {
+        "version": 1,
+        "venue": "predictfun",
+        "marketId": "32153",
+        "outcomeId": "84286908393008806294032747949016601113812276485362312899677525031544985576186",
+        "exchangeContract": null,
+        "tickSize": "0.001",
+        "minOrderSize": "1",
+        "feeRateBps": 200,
+        "negRisk": false,
+        "takerDelayMs": 0,
+        "issuedAtMs": 1786380000123,
+        "expiresAtMs": 1786380060123,
+        "specSeq": 1
+      },
+      "salt": 12884901895,
+      "expected": {
+        "origin": "https://api.predict.fun",
+        "method": "POST",
+        "path": "/v1/orders",
+        "headerNames": ["accept", "authorization", "content-type", "x-api-key"],
+        "body": {
+          "data": {
+            "pricePerShare": "123000000000000000",
+            "strategy": "LIMIT",
+            "order": {
+              "salt": "12884901895",
+              "maker": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+              "signer": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+              "taker": "0x0000000000000000000000000000000000000000",
+              "tokenId": "84286908393008806294032747949016601113812276485362312899677525031544985576186",
+              "makerAmount": "1230000000000000000",
+              "takerAmount": "10000000000000000000",
+              "expiration": "4102444800",
+              "nonce": "0",
+              "feeRateBps": "200",
+              "side": 0,
+              "signatureType": 0,
+              "signature": "0x36407be5210d2b68d2d6a8249e2112f62394cdbd4b6601fd85b3aa391ce6cd9517505f81b9241bdf6ed813ec26c241cc666cf1a1585095160b244a555b06108f1b"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "sell-yield-bearing-neg-risk",
+      "order": {
+        "id": "predictfun-sell-yield-bearing-neg-risk",
+        "marketId": "32153",
+        "outcomeId": "84286908393008806294032747949016601113812276485362312899677525031544985576186",
+        "side": "sell",
+        "price": 0.25,
+        "size": 8
+      },
+      "spec": {
+        "version": 1,
+        "venue": "predictfun",
+        "marketId": "32153",
+        "outcomeId": "84286908393008806294032747949016601113812276485362312899677525031544985576186",
+        "exchangeContract": null,
+        "tickSize": "0.01",
+        "minOrderSize": "1",
+        "feeRateBps": 200,
+        "negRisk": true,
+        "takerDelayMs": 0,
+        "issuedAtMs": 1786380000123,
+        "expiresAtMs": 1786380060123,
+        "specSeq": 1,
+        "extra": {
+          "isYieldBearing": true
+        }
+      },
+      "salt": 12884901895,
+      "expected": {
+        "origin": "https://api.predict.fun",
+        "method": "POST",
+        "path": "/v1/orders",
+        "headerNames": ["accept", "authorization", "content-type", "x-api-key"],
+        "body": {
+          "data": {
+            "pricePerShare": "250000000000000000",
+            "strategy": "LIMIT",
+            "order": {
+              "salt": "12884901895",
+              "maker": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+              "signer": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+              "taker": "0x0000000000000000000000000000000000000000",
+              "tokenId": "84286908393008806294032747949016601113812276485362312899677525031544985576186",
+              "makerAmount": "8000000000000000000",
+              "takerAmount": "2000000000000000000",
+              "expiration": "4102444800",
+              "nonce": "0",
+              "feeRateBps": "200",
+              "side": 1,
+              "signatureType": 0,
+              "signature": "0x5cb70a6c2e59871d58e04b21e4ca0eb51d674dc8c8e01a4d43e42d0f81d4e1f062ba35c58a826fec011a6c25fe27660632f285a21e23d76595ff9ca172095b211c"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "cancel",
+      "venueOrderId": "123456789",
+      "expected": {
+        "origin": "https://api.predict.fun",
+        "method": "POST",
+        "path": "/v1/orders/remove",
+        "headerNames": ["authorization", "content-type", "x-api-key"],
+        "body": {
+          "data": {
+            "ids": ["123456789"]
+          }
+        }
+      }
+    }
+  ]
+}

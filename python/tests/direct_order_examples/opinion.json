@@ -1,0 +1,265 @@
+{
+  "about": "Shared order examples for the TypeScript and Python direct adapters. The TypeScript builder writes every `expected` block. Do not edit one by hand: run UPDATE_ORDER_EXAMPLES=1 pnpm --filter @predictefy/sdk test -- python-direct-order-examples",
+  "venue": "opinion",
+  "source": {
+    "checkedOn": "2026-12-25",
+    "documentation": [
+      "https://docs.opinion.trade/developer-guide/opinion-open-api/authentication",
+      "https://pypi.org/project/opinion-api/0.4.0/",
+      "https://pypi.org/project/opinion-clob-sdk/0.7.0/"
+    ],
+    "note": "Opinion's REST pages describe the host and the apikey header but not the order body, so the body was checked against Opinion's own Python packages. They do not list postOnly."
+  },
+  "throwawayPrivateKey": "0x1111111111111111111111111111111111111111111111111111111111111111",
+  "nowMs": 1786380000123,
+  "options": {
+    "exchange": "0x5F45344126D6488025B0b84A3A8189F2487a7246"
+  },
+  "cases": [
+    {
+      "name": "buy",
+      "order": {
+        "id": "opinion-buy",
+        "marketId": "813",
+        "outcomeId": "84286908393008806294032747949016601113812276485362312899677525031544985576186",
+        "side": "buy",
+        "price": 0.55,
+        "size": 10
+      },
+      "spec": {
+        "version": 1,
+        "venue": "opinion",
+        "marketId": "813",
+        "outcomeId": "84286908393008806294032747949016601113812276485362312899677525031544985576186",
+        "exchangeContract": null,
+        "tickSize": "0.01",
+        "minOrderSize": "1",
+        "feeRateBps": 0,
+        "negRisk": false,
+        "takerDelayMs": 0,
+        "issuedAtMs": 1786380000123,
+        "expiresAtMs": 1786380060123,
+        "specSeq": 1
+      },
+      "salt": 12884901895,
+      "expected": {
+        "origin": "https://openapi.opinion.trade",
+        "method": "POST",
+        "path": "/openapi/order",
+        "headerNames": ["accept", "apikey", "content-type"],
+        "body": {
+          "salt": "12884901895",
+          "topicId": 813,
+          "maker": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "signer": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "taker": "0x0000000000000000000000000000000000000000",
+          "tokenId": "84286908393008806294032747949016601113812276485362312899677525031544985576186",
+          "makerAmount": "5500000000000000000",
+          "takerAmount": "10000000000000000000",
+          "expiration": "0",
+          "nonce": "0",
+          "feeRateBps": "0",
+          "side": "0",
+          "signatureType": "0",
+          "signature": "0xca98cb4b76a6fc9f07f4abb7a47e1a96c6cab6fc352d784308367e7ad1142db32ed3d43a41d0505fb644982fbbfd83650f972db40fed6307c4200268e6455a4a1b",
+          "sign": "0xca98cb4b76a6fc9f07f4abb7a47e1a96c6cab6fc352d784308367e7ad1142db32ed3d43a41d0505fb644982fbbfd83650f972db40fed6307c4200268e6455a4a1b",
+          "contractAddress": "",
+          "currencyAddress": "0x55d398326f99059fF775485246999027B3197955",
+          "price": "0.55",
+          "tradingMethod": 2,
+          "timestamp": 1786380000,
+          "safeRate": "0",
+          "orderExpTime": "0",
+          "postOnly": false
+        }
+      }
+    },
+    {
+      "name": "buy-at-0.60",
+      "order": {
+        "id": "opinion-buy-at-0.60",
+        "marketId": "813",
+        "outcomeId": "84286908393008806294032747949016601113812276485362312899677525031544985576186",
+        "side": "buy",
+        "price": 0.6,
+        "size": 10
+      },
+      "spec": {
+        "version": 1,
+        "venue": "opinion",
+        "marketId": "813",
+        "outcomeId": "84286908393008806294032747949016601113812276485362312899677525031544985576186",
+        "exchangeContract": null,
+        "tickSize": "0.01",
+        "minOrderSize": "1",
+        "feeRateBps": 0,
+        "negRisk": false,
+        "takerDelayMs": 0,
+        "issuedAtMs": 1786380000123,
+        "expiresAtMs": 1786380060123,
+        "specSeq": 1
+      },
+      "salt": 12884901895,
+      "expected": {
+        "origin": "https://openapi.opinion.trade",
+        "method": "POST",
+        "path": "/openapi/order",
+        "headerNames": ["accept", "apikey", "content-type"],
+        "body": {
+          "salt": "12884901895",
+          "topicId": 813,
+          "maker": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "signer": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "taker": "0x0000000000000000000000000000000000000000",
+          "tokenId": "84286908393008806294032747949016601113812276485362312899677525031544985576186",
+          "makerAmount": "6000000000000000000",
+          "takerAmount": "10000000000000000000",
+          "expiration": "0",
+          "nonce": "0",
+          "feeRateBps": "0",
+          "side": "0",
+          "signatureType": "0",
+          "signature": "0x6e478654d9a45f1bf941ab46f9f971fb86872785a6f9696a3a9465c45d0f7d7477080773fce08d75f81350d621d5c54e258c49a506a01c7a1174616284067f6b1b",
+          "sign": "0x6e478654d9a45f1bf941ab46f9f971fb86872785a6f9696a3a9465c45d0f7d7477080773fce08d75f81350d621d5c54e258c49a506a01c7a1174616284067f6b1b",
+          "contractAddress": "",
+          "currencyAddress": "0x55d398326f99059fF775485246999027B3197955",
+          "price": "0.6",
+          "tradingMethod": 2,
+          "timestamp": 1786380000,
+          "safeRate": "0",
+          "orderExpTime": "0",
+          "postOnly": false
+        }
+      }
+    },
+    {
+      "name": "buy-3-decimals",
+      "order": {
+        "id": "opinion-buy-3-decimals",
+        "marketId": "813",
+        "outcomeId": "84286908393008806294032747949016601113812276485362312899677525031544985576186",
+        "side": "buy",
+        "price": 0.123,
+        "size": 10
+      },
+      "spec": {
+        "version": 1,
+        "venue": "opinion",
+        "marketId": "813",
+        "outcomeId": "84286908393008806294032747949016601113812276485362312899677525031544985576186",
+        "exchangeContract": null,
+        "tickSize": "0.001",
+        "minOrderSize": "1",
+        "feeRateBps": 0,
+        "negRisk": false,
+        "takerDelayMs": 0,
+        "issuedAtMs": 1786380000123,
+        "expiresAtMs": 1786380060123,
+        "specSeq": 1
+      },
+      "salt": 12884901895,
+      "expected": {
+        "origin": "https://openapi.opinion.trade",
+        "method": "POST",
+        "path": "/openapi/order",
+        "headerNames": ["accept", "apikey", "content-type"],
+        "body": {
+          "salt": "12884901895",
+          "topicId": 813,
+          "maker": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "signer": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "taker": "0x0000000000000000000000000000000000000000",
+          "tokenId": "84286908393008806294032747949016601113812276485362312899677525031544985576186",
+          "makerAmount": "1230000000000000000",
+          "takerAmount": "10000000000000000000",
+          "expiration": "0",
+          "nonce": "0",
+          "feeRateBps": "0",
+          "side": "0",
+          "signatureType": "0",
+          "signature": "0xb742f2bc6132a9a08b8a7fd62edb48edaef6dd93a22890aa15a99f0ff3e396ed59636efb3e66651e148516e25c196abc981b94a1a56f4f4346c518644e762cf51b",
+          "sign": "0xb742f2bc6132a9a08b8a7fd62edb48edaef6dd93a22890aa15a99f0ff3e396ed59636efb3e66651e148516e25c196abc981b94a1a56f4f4346c518644e762cf51b",
+          "contractAddress": "",
+          "currencyAddress": "0x55d398326f99059fF775485246999027B3197955",
+          "price": "0.123",
+          "tradingMethod": 2,
+          "timestamp": 1786380000,
+          "safeRate": "0",
+          "orderExpTime": "0",
+          "postOnly": false
+        }
+      }
+    },
+    {
+      "name": "sell",
+      "order": {
+        "id": "opinion-sell",
+        "marketId": "813",
+        "outcomeId": "84286908393008806294032747949016601113812276485362312899677525031544985576186",
+        "side": "sell",
+        "price": 0.25,
+        "size": 8
+      },
+      "spec": {
+        "version": 1,
+        "venue": "opinion",
+        "marketId": "813",
+        "outcomeId": "84286908393008806294032747949016601113812276485362312899677525031544985576186",
+        "exchangeContract": null,
+        "tickSize": "0.01",
+        "minOrderSize": "1",
+        "feeRateBps": 0,
+        "negRisk": false,
+        "takerDelayMs": 0,
+        "issuedAtMs": 1786380000123,
+        "expiresAtMs": 1786380060123,
+        "specSeq": 1
+      },
+      "salt": 12884901895,
+      "expected": {
+        "origin": "https://openapi.opinion.trade",
+        "method": "POST",
+        "path": "/openapi/order",
+        "headerNames": ["accept", "apikey", "content-type"],
+        "body": {
+          "salt": "12884901895",
+          "topicId": 813,
+          "maker": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "signer": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "taker": "0x0000000000000000000000000000000000000000",
+          "tokenId": "84286908393008806294032747949016601113812276485362312899677525031544985576186",
+          "makerAmount": "8000000000000000000",
+          "takerAmount": "2000000000000000000",
+          "expiration": "0",
+          "nonce": "0",
+          "feeRateBps": "0",
+          "side": "1",
+          "signatureType": "0",
+          "signature": "0x95a76cabf7431a54c4e6030d9976239e3269204605f070611dfc9615c0c1ed9a7be1475b33afc08168c84ce1cbf844639aff286f928e515a416d5abf686b78031b",
+          "sign": "0x95a76cabf7431a54c4e6030d9976239e3269204605f070611dfc9615c0c1ed9a7be1475b33afc08168c84ce1cbf844639aff286f928e515a416d5abf686b78031b",
+          "contractAddress": "",
+          "currencyAddress": "0x55d398326f99059fF775485246999027B3197955",
+          "price": "0.25",
+          "tradingMethod": 2,
+          "timestamp": 1786380000,
+          "safeRate": "0",
+          "orderExpTime": "0",
+          "postOnly": false
+        }
+      }
+    },
+    {
+      "name": "cancel",
+      "venueOrderId": "6f52b6d2-6c9e-4a5c-8a4f-28ab4b7ff203",
+      "expected": {
+        "origin": "https://openapi.opinion.trade",
+        "method": "POST",
+        "path": "/openapi/order/cancel",
+        "headerNames": ["accept", "apikey", "content-type"],
+        "body": {
+          "orderId": "6f52b6d2-6c9e-4a5c-8a4f-28ab4b7ff203"
+        }
+      }
+    }
+  ]
+}

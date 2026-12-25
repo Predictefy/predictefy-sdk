@@ -42,6 +42,10 @@ export function registerMatches(context: CommandContext): void {
   const matches = program
     .command('matches')
     .description('browse cross-venue market matches, hedges, and indicative price differences');
+  // No match endpoint takes a venue, so an ignored --venue would pass off unfiltered rows.
+  matches.hook('preAction', (_matches, command) =>
+    context.noVenueFilter(command, `matches ${command.name()}`),
+  );
 
   // Lookup mode (with --market-id/--slug) or browse mode (without).
   const list = matches.command('list').description('list matches for one market, or browse all');

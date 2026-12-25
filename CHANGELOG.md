@@ -51,6 +51,51 @@ ranking was captured. Each event can still show more recent market counts and vo
 
 ## Change history
 
+### 2026-12-25: TypeScript SDK, CLI, MCP and Python SDK beta release
+
+#### Breaking Changes
+
+- TypeScript and Python SDKs: `KalshiDirectAdapter` sends orders and cancels to Kalshi's event book by
+  default, because Kalshi removed the older endpoints. If you parse replies yourself, the default now
+  reads the event-book reply. Pass `orderApi: 'legacy'` in TypeScript or `order_api="legacy"` in Python
+  to keep the older format for a compatible endpoint of your own.
+- Python SDK: direct orders and cancels for Limitless, Opinion, and Predict.fun use each venue's own
+  request format. `LimitlessDirectAdapter` needs `owner_id`, your numeric Limitless profile ID.
+  `OpinionDirectAdapter` needs the numeric Opinion market ID as `market_id`. A custom `origin` must be
+  only `https://` and the host.
+- Python SDK: `PredictfunDirectAdapter` refuses `expiration=0`, a price with more than 3 significant
+  digits, and a size with more than 5.
+- Python SDK: `cancel_order` on Predict.fun returns `True` when the order leaves the venue's book. The
+  signed order stays valid on-chain until it expires or you cancel it there. Pass
+  `require_onchain_cancel=True` to `PredictfunDirectAdapter` to require on-chain proof.
+- CLI: `discrepancies`, `matches`, `markets filter`, and `portfolio` refuse `--venue` with exit 2.
+  Before, they ignored it and returned rows from every venue.
+- MCP: `get_discrepancies` refuses `size` and `venues` without `clusterId`, and refuses list options
+  with it. The server refuses to start when `read-only` is passed without its dashes.
+
+#### Deprecations
+
+None.
+
+#### Other changes
+
+- TypeScript and Python SDKs: direct adapters read the order and cancel replies of Limitless, Opinion,
+  and SX Bet correctly. Before, an accepted order could be reported as unknown although it was live.
+- TypeScript and Python SDKs: `GeminiDirectAdapter` works with both types of Gemini API key. Set
+  `nonceMode` in TypeScript or `nonce_mode` in Python to match your key.
+- TypeScript and Python SDKs: a Limitless fill at a better price than your limit keeps that price.
+- TypeScript SDK: `client.account.fetchSnapshot` returns `totalCount: null` when a venue has more
+  pages. A response cut off by the network is `NETWORK_ERROR` instead of `INVALID_RESPONSE`.
+- Python SDK: `predictefy.direct` imports again on Python 3.10 and 3.11.
+- Python SDK: an empty, blank, or `..` ID raises `ValidationError` before any request.
+  `arm_conditional_order` and `place_paper_order` refuse a missing or blank `idempotency_key`.
+- Python SDK: `AsyncPredictefyStream` refuses redirects, so your API key never reaches another host.
+- CLI: `webhooks create` and `webhooks rotate` print the whole signing secret. If you saved a cut
+  secret, run `webhooks rotate <id>` to get a new one.
+- CLI: `whoami` lists the API key's scopes, and `help` exits 0.
+- MCP: the server title and startup line say when trading is on. `get_platform_metadata` marks a list
+  of mappings that it cut to 100.
+
 ### 2026-12-24: TypeScript SDK, CLI, MCP and Python SDK beta release
 
 #### Breaking Changes

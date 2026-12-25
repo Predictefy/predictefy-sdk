@@ -12,7 +12,8 @@
 // - MCP_READ_ONLY set to an empty or blank value refuses to start. Only unset leaves it off.
 // - A misspelled read-only flag refuses to start too: any dash-led flag within one or two typos
 //   of --read-only (--raed-only, --read-onyl, --red-only, --readonly, --read_only,
-//   --read-only=...), as isNearMissFlag below defines.
+//   --read-only=...), as isNearMissFlag below defines. So does the bare word without its dashes
+//   (read-only, readonly, read-only=...).
 // - Read-only mode together with trade mode refuses to start. Trading is never enabled silently.
 
 /** The CLI flag that turns on read-only mode. */
@@ -63,23 +64,25 @@ export function damerauLevenshtein(a: string, b: string): number {
 /** The normalized form of the read-only flag that near misses are measured against. */
 const READ_ONLY_KEY = 'readonly';
 
-/** True for a dash-led argument other than exactly --read-only that looks like an attempt at it.
+/** True for an argument other than exactly --read-only that looks like an attempt at it.
  *  The argument is lowercased, up to two leading dashes and any "=value" are dropped, and all
  *  dashes and underscores are removed. It is a near miss when that form is within edit distance 2
  *  of "readonly" (any one or two typos, including a swap of adjacent letters anywhere, such as
  *  --raed-only or --read-olny), contains both "read" and "only" (--no-read-only, --mcp-readonly),
- *  or starts with "read" or "noread" (--read, --read-on). Unrelated flags such as --stdio, -v and
- *  --verbose stay ignored. */
+ *  or starts with "read" or "noread" (--read, --read-on). A word without a leading dash is held to
+ *  the edit distance alone, so read-only is a near miss but a path such as /srv/read-only/x is not.
+ *  Unrelated flags such as --stdio, -v and --verbose stay ignored. */
 function isNearMissFlag(arg: string): boolean {
   // A padded flag is a near miss. Only the exact spelling enables read-only mode.
-  const flag = arg.trimStart();
-  if (!flag.startsWith('-') || arg === READ_ONLY_FLAG) return false;
+  const flag = arg.trim();
+  if (arg === READ_ONLY_FLAG) return false;
   const key = flag
     .toLowerCase()
     .replace(/^--?/, '')
     .replace(/[=].*$/, '')
     .replace(/[_-]+/g, '');
   if (damerauLevenshtein(key, READ_ONLY_KEY) <= 2) return true;
+  if (!flag.startsWith('-')) return false;
   if (key.includes('read') && key.includes('only')) return true;
   return /^(no)?read/.test(key);
 }
@@ -100,6 +103,14 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
     }
   }
   return { readOnly };
+}
+
+/** What this server can do, for the MCP server title and the boot line. Only read-only mode may say
+ *  read-only: the default surface also writes webhooks, billing sessions and paper orders. */
+export function describeMode(modes: { readOnly?: boolean; enableTrade?: boolean }): string {
+  if (modes.readOnly === true) return 'prediction-market data (read-only)';
+  if (modes.enableTrade === true) return 'prediction-market data and trading';
+  return 'prediction-market data (trading off)';
 }
 
 /** The account-management tools read-only mode drops beside the trade and paper families. */

@@ -11,6 +11,7 @@ import {
   check as directCheck,
   nativeAddon as directNativeAddon,
   receipt as directReceipt,
+  refusableReceipt as directRefusableReceipt,
 } from '../direct-transport/adapters/shared.js';
 import type {
   DirectOrder,
@@ -1872,20 +1873,60 @@ function parseOpinionTrades(
   return fills;
 }
 
+/** The venue can echo a price with noise after 6 decimals, such as 0.60000002400000096 for 0.6. */
+function isSignedOpinionPrice(echoed: ScaledNonNeg, signed: ScaledNonNeg): boolean {
+  const scale = Math.max(echoed.scale, signed.scale);
+  const diff =
+    echoed.units * 10n ** BigInt(scale - echoed.scale) -
+    signed.units * 10n ** BigInt(scale - signed.scale);
+  return (diff < 0n ? -diff : diff) * 2_000_000n < 10n ** BigInt(scale);
+}
+
+/**
+ * Read the venue's own place-order reply. It names the order in `transNo`, which is the id that the
+ * cancel endpoint takes. `filled` ("0/10") does not say if it counts shares or money, so no fill is read.
+ */
+function parsePlacedOpinionOrder(
+  data: Record<string, unknown>,
+  venueOrderId: unknown,
+  bucket: ReturnType<typeof parseOpinionStatusBucket>,
+): OrderResult {
+  directCheck(data.error === undefined && isOpinionDirectId(venueOrderId));
+  if (bucket === 'open' || bucket === 'partial' || bucket === 'filled') {
+    return { accepted: true, venueOrderId };
+  }
+  // An order that has ended releases the spend only when nothing was filled.
+  directCheck(
+    typeof data.filled === 'string' &&
+      parseNonNegDecimalStr(data.filled.split('/', 1)[0]).units === 0n,
+  );
+  return bucket === 'rejected' ? { accepted: false } : { accepted: false, venueOrderId };
+}
+
 function parseDirectOpinionOrderReceipt(
   body: Record<string, unknown>,
+  refused: boolean,
   order?: Readonly<DirectOrder>,
 ): OrderResult {
   const envelopeCode = validateOpinionEnvelopeCodes(body);
-  directCheck(envelopeCode === 0);
+  if (envelopeCode !== 0) {
+    // The venue refused the order. A server error code, or a code beside an order, proves nothing.
+    directCheck(envelopeCode < 500 || envelopeCode > 599);
+    directCheck(body.result == null || Object.keys(body.result).length === 0);
+    return { accepted: false };
+  }
+  directCheck(!refused);
   directCheck(body.error === undefined);
   directCheck(body.errmsg === undefined || body.errmsg === '');
   directCheck(body.msg === undefined || body.msg === '');
 
   const result = asRecord(body.result);
   directCheck(result !== null);
-  const data = asRecord(result.orderData);
+  // The venue documents both spellings of these names.
+  const data = asRecord(result.orderData ?? result.order_data);
   directCheck(data !== null);
+  const transNo = data.transNo ?? data.trans_no;
+  const marketId = data.marketId ?? data.topicId ?? data.topic_id;
 
   let expectedMarketId: number | undefined;
   let expectedPrice: ScaledNonNeg | undefined;
@@ -1931,8 +1972,7 @@ function parseDirectOpinionOrderReceipt(
     if (expectedTokenId !== null) directCheck(tokenId === expectedTokenId);
   }
 
-  const echoedMarketId =
-    data.marketId !== undefined ? parsePositiveMarketId(data.marketId) : undefined;
+  const echoedMarketId = marketId !== undefined ? parsePositiveMarketId(marketId) : undefined;
   if (echoedMarketId !== undefined && expectedMarketId !== undefined) {
     directCheck(echoedMarketId === expectedMarketId);
   }
@@ -1944,8 +1984,12 @@ function parseDirectOpinionOrderReceipt(
   if (echoedPrice !== undefined) {
     directCheck(echoedPrice.units > 0n && compareScaledNonNeg(echoedPrice, oneScaled) < 0);
     if (expectedPrice !== undefined) {
-      directCheck(compareScaledNonNeg(echoedPrice, expectedPrice) === 0);
+      directCheck(isSignedOpinionPrice(echoedPrice, expectedPrice));
     }
+  }
+  if (transNo !== undefined && data.filledShares === undefined) {
+    directCheck(echoedSide !== undefined);
+    return parsePlacedOpinionOrder(data, transNo, bucket);
   }
   const echoedOrderShares =
     data.orderShares !== undefined ? parseNonNegDecimalStr(data.orderShares) : undefined;
@@ -1960,9 +2004,10 @@ function parseDirectOpinionOrderReceipt(
   const echoedFilledAmount =
     data.filledAmount !== undefined ? parseNonNegDecimalStr(data.filledAmount) : undefined;
 
+  const rawOrderId = transNo ?? data.orderId;
   if (bucket === 'rejected') {
     // Only a definitive rejection with no live orderId and zero fill evidence releases spend.
-    directCheck(data.orderId == null || data.orderId === '');
+    directCheck(rawOrderId == null || rawOrderId === '');
     if (echoedFilledShares !== undefined) {
       directCheck(compareScaledNonNeg(echoedFilledShares, zeroScaled) === 0);
     }
@@ -1976,8 +2021,8 @@ function parseDirectOpinionOrderReceipt(
   }
 
   directCheck(data.error === undefined);
-  directCheck(isOpinionDirectId(data.orderId));
-  const venueOrderId = data.orderId;
+  directCheck(isOpinionDirectId(rawOrderId));
+  const venueOrderId = rawOrderId;
   directCheck(
     echoedMarketId !== undefined &&
       echoedSide !== undefined &&
@@ -2140,9 +2185,8 @@ function parseDirectOpinionCancelReceipt(
   if (resultBool === true) {
     directCheck(!hasErrorText && !anyFalseFlag);
     if (statusBucket !== undefined) directCheck(isCanceledStatus);
-    // Require explicit orderId match on cancellation confirmation.
-    directCheck(isOpinionDirectId(result.orderId));
-    if (expectedOrderId !== undefined) directCheck(result.orderId === expectedOrderId);
+    // The venue sends no order id here, so the reply answers our own request. An id is checked above.
+    directCheck(result.orderId !== undefined || expectedOrderId !== undefined);
     return true;
   }
 
@@ -2453,9 +2497,9 @@ export class OpinionDirectAdapter implements VenueDirectAdapter {
   }
 
   parseOrder(response: VenueResponse, order?: Readonly<DirectOrder>): OrderResult {
-    const body = directReceipt(response);
+    const { body, refused } = directRefusableReceipt(response);
     try {
-      return parseDirectOpinionOrderReceipt(body, order);
+      return parseDirectOpinionOrderReceipt(body, refused, order);
     } catch {
       throw Error('Invalid venue response');
     }

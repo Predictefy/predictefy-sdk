@@ -60,7 +60,12 @@ import {
   type TradingEnvPresence,
 } from './platform-tools.js';
 import { registerPaperTools } from './paper-tools.js';
-import { assertModesCompatible, parseCliArgs, parseReadOnlyEnv } from './read-only-mode.js';
+import {
+  assertModesCompatible,
+  describeMode,
+  parseCliArgs,
+  parseReadOnlyEnv,
+} from './read-only-mode.js';
 import {
   DEFAULT_API_MAX_OFFSET,
   LOCAL_FILTER_SENTENCE,
@@ -201,6 +206,9 @@ function resolveApiMaxOffset(value: number | string | undefined): number {
   return cap;
 }
 
+/** The longest delay setTimeout holds. A larger one fires after 1 ms and times out every call. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
 /** Every tool is read/data-only — annotated so hosts can trust the surface. */
 const READ_ONLY: ToolAnnotations = {
   readOnlyHint: true,
@@ -288,7 +296,7 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
     process.env.PREDICTEFY_API_URL ??
     DEFAULT_BASE_URL
   ).replace(/\/+$/, '');
-  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const timeoutMs = Math.min(options.timeoutMs ?? DEFAULT_TIMEOUT_MS, MAX_TIMER_MS);
   const apiMaxOffset = resolveApiMaxOffset(
     options.apiMaxOffset ?? process.env.PREDICTEFY_API_MAX_OFFSET,
   );
@@ -332,7 +340,7 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
 
   const server = new McpServer({
     name: 'predictefy',
-    title: 'Predictefy prediction-market data (read-only)',
+    title: `Predictefy ${describeMode({ readOnly, enableTrade })}`,
     version: VERSION,
   });
   // 2026-10-29: the class guard lives here, before any tool

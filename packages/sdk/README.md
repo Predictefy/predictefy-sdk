@@ -16,10 +16,9 @@ served count while its client-side owner-account path below is unaffected.
 Pascal, XO Market, and PRED ship isolated server execution paths. Pascal supports
 server-built place and cancel permits (build, submit, and cancel). XO Market supports
 build, submit, and off-chain CLOB REST cancel behind a verified exchange allowlist
-(no live credentialed XO submit or cancel has been verified end-to-end yet). PRED was switched off on 2026-08-13 after the
-venue confirmed it rejects platform-key submits for caller-owned Safe makers, so only builds and
-client signing remain valid there. Catalog reads and order books cover all three, plus a public
-trades tape on Pascal only. Pascal alone has a hosted account path (public balances, positions,
+(no live credentialed XO submit or cancel has been verified end-to-end yet). PRED order execution is not available on
+the hosted API, because the venue refuses orders that Predictefy submits for caller-owned Safe
+wallets. Catalog reads and order books cover all three, plus a public trades tape on Pascal only. Pascal alone has a hosted account path (public balances, positions,
 open orders and fills by Solana owner address, 2026-09-19); none has a venue-history path.
 
 PredictStreet adds keyless ADI Chain catalog/detail/books plus a server-built VAULT execution
@@ -64,8 +63,8 @@ Guides:
 
 ## Quickstart
 
-> **Release status:** `@predictefy/sdk@1.0.0-beta.22` is published on npm. The current
-> Python SDK release is `predictefy==1.0.0b22` on PyPI.
+> **Release status:** `@predictefy/sdk@1.0.0-beta.23` is published on npm. The current
+> Python SDK release is `predictefy==1.0.0b23` on PyPI.
 
 ```ts
 import Predictefy from '@predictefy/sdk';
@@ -187,6 +186,7 @@ const client = new Predictefy({
     gemini: {
       apiKey: process.env.GEMINI_API_KEY!,
       apiSecret: process.env.GEMINI_API_SECRET!, // signs locally; never sent to Predictefy
+      nonceMode: 'incremental', // 'timestamp' if the key uses a time-based nonce
     },
     smarkets: {
       email: process.env.SMARKETS_EMAIL!, // sent venue-direct to Smarkets only
@@ -208,7 +208,7 @@ const client = new Predictefy({
     },
     sxbet: {
       privateKey: process.env.SXBET_PRIVATE_KEY!, // signs orders, fills, and cancels locally
-      apiKey: process.env.SXBET_API_KEY, // optional; heartbeat only
+      apiKey: process.env.SXBET_API_KEY!, // required to trade; sent only to sx.bet
     },
   },
 });
@@ -249,9 +249,14 @@ await client.account.fetchOpenOrders({ venue: 'smarkets', accountId: 'owner' });
 await client.accounts.rain.createOrder({
   marketId: 'rain:...',
   outcomeId: 'rain:...:0',
+  optionSide: 1, // 1 = YES, 2 = NO
   side: 'buy',
   type: 'market',
-  amount: 10,
+  amount: 10, // stablecoin to spend; on a sell, the shares to sell
+  protection: {
+    minOut: 15_000_000n, // fewest shares to accept, here 15 shares with 6 decimals
+    deadline: Math.floor(Date.now() / 1000) + 120, // absolute Unix time in seconds
+  },
 });
 await client.accounts.gemini.createOrder({
   // Canonical outcome ids are `GEMI:{eventTicker}:{instrumentSymbol}:{side}` — pass the one
@@ -297,14 +302,14 @@ await client.accounts.limitless.createOrder({
   amount: 1.25, // shares
   price: 0.57,
 });
-// SX Bet requires a registered sx.bet account for this wallet and one-time
-// betting enablement for USDC on SX Network. A key-only wallet is rejected.
+// SX Bet requires a registered sx.bet account for this wallet, an API key, and a deployed
+// and funded proxy wallet. See "Funding an SX Bet proxy wallet" below.
 const sxbetMaker = await client.accounts.sxbet.createOrder({
   marketId: 'sxbet:0x...',
   outcomeId: '0x...#0',
   side: 'buy',
   type: 'limit',
-  amount: 10, // mainnet maker minimum from live metadata on 2026-07-27
+  amount: 10, // USDC; the SDK checks the current minimum order size from the venue
   price: 0.05,
 });
 await client.accounts.sxbet.cancelOrder(sxbetMaker.id);
@@ -415,10 +420,10 @@ such as Solana additionally require `toAddress`; without it LI.FI defaults the r
 
 ## Polymarket venue-direct trading
 
-Polymarket geo-evaluates the connection that submits an order. Every production hosted-relay
-submit recorded so far was venue-rejected because the CLOB saw Predictefy's hosted US egress.
-The working architecture therefore uses Predictefy only to build the complete signable V2 order;
-the caller signs and submits directly from their own connection:
+Polymarket checks the location of the connection that submits an order. Hosted submits use an
+eligible regional relay that reaches Polymarket, but a live order with real credentials is not yet
+verified on that path. This venue-direct path uses Predictefy only to build the complete V2 order.
+You sign it and submit it directly from your own connection:
 
 ```ts
 const client = new Predictefy({
@@ -479,9 +484,10 @@ described as production-live.
 
 ## Opinion venue-direct trading
 
-Opinion rejects order submissions from the hosted relay's infrastructure egress. The working
-architecture uses Predictefy only to build the complete Opinion order; the caller signs it locally
-and submits from their own eligible connection with their own user API key:
+Opinion rejects orders from restricted regions. Hosted submits use an eligible regional relay that
+reaches Opinion, but a live order with real credentials is not yet verified on that path. This
+venue-direct path uses Predictefy only to build the complete Opinion order. You sign it locally and
+submit it from your own eligible connection with your own user API key:
 
 ```ts
 const client = new Predictefy({
@@ -532,9 +538,10 @@ remains pending.
 
 ## predict.fun venue-direct trading
 
-predict.fun blocks the hosted execution route's region, so Predictefy only builds the complete
-order. The SDK independently re-derives and verifies the BNB Chain EIP-712 artifact, signs it
-locally, and submits it from the caller's connection under the caller's API key and JWT:
+predict.fun rejects orders from restricted regions. Hosted submits use an eligible regional relay that
+reaches predict.fun, but a live order with real credentials is not yet verified on that path. On this
+venue-direct path, Predictefy only builds the complete order. The SDK independently re-derives and
+verifies the BNB Chain EIP-712 artifact, signs it locally, and submits it from the caller's connection under the caller's API key and JWT:
 
 ```ts
 const client = new Predictefy({
@@ -582,7 +589,7 @@ on the caller's behalf.
 
 ## Hosted server-built CLOB signing
 
-XO and PRED use a build → sign client-side → hosted-submit flow. Pass any object with
+XO uses a build → sign client-side → hosted-submit flow. Pass any object with
 `signTypedData({ domain, types, primaryType, message })`—including a bound viem WalletClient or
 LocalAccount; viem is not an SDK runtime dependency. `buildSignSubmit` forwards plain build params
 unchanged, validates the returned EIP-712 envelope, then signs locally and sends the venue's
@@ -602,14 +609,12 @@ bytes. Prompt a human, or check the artifact against your own intent, inside it.
 ```ts
 await client.exec.buildSignSubmit(
   {
-    venue: 'pred',
-    outcome: '0x...', // catalog child market id
-    outcomeSide: 'YES',
+    venue: 'xo',
+    asset: '1234567890', // catalog outcome id
     isBuy: true,
     price: 0.57,
     size: 10,
-    owner: '0x...', // PRED Gnosis Safe maker
-    signer: account.address, // distinct controlling EOA
+    owner: '0x...', // your XO smart account; `account` is the wallet that controls it
   },
   account,
   async ({ execution, digest }) => {
@@ -617,25 +622,24 @@ await client.exec.buildSignSubmit(
     return digest; // echoing the digest is what authorizes signing
   },
   {
-    apiKey: process.env.PRED_PARTNER_API_KEY!,
-    accessToken: predAccessToken,
-    refreshToken: predRefreshToken,
+    apiKey: process.env.XO_API_KEY!,
+    apiSecret: process.env.XO_API_SECRET!,
+    apiPassphrase: process.env.XO_API_PASSPHRASE!,
   },
 );
 ```
 
 Private keys never transit or persist in Predictefy or SDK state. Venue relay credentials
 necessarily transit in that submit request, but the SDK never stores them and the execution
-service contract does not persist them. The generic helper accepts Polymarket and Opinion for
-compatibility, but their hosted relays are venue-rejected. Predict.fun is refused before build or
+service contract does not persist them. The generic helper also accepts Polymarket and Opinion,
+whose hosted submits use the regional relay described above. Predict.fun is refused before build or
 signing because it requires the original intent and venue-verified market mapping; use
 `client.accounts.predictfun.createOrder` instead.
 
-PRED ships off by default behind a deployment allowlist of PRED exchange addresses; every build uses the catalog parent's own
-exchange, never a constant. The API key and JWTs above are caller-owned per-request transit values.
-Whether PRED keys are per-partner or per-user awaits written founder confirmation, so the integration has no
-server-configured PRED credential. PRED restricts the US, UK, France, Ontario, Singapore, Poland,
-Thailand, and Taiwan and prohibits location masking; compliance remains the operator's responsibility.
+PRED is not available on the hosted API: the venue refuses orders that Predictefy submits for
+caller-owned Safe wallets, so a build answers `404 VENUE_NOT_SUPPORTED`. The signing helpers below are
+for callers with their own PRED arrangement. PRED restricts the US, UK, France, Ontario, Singapore,
+Poland, Thailand, and Taiwan and prohibits location masking; compliance remains your responsibility.
 
 PRED Safe enablement uses an unusual raw signature with no EIP-191 prefix. Never sign the venue's
 returned hash blindly. The SDK helper locally rebuilds the canonical Safe transaction hash, verifies
@@ -650,46 +654,22 @@ import { signPredSafeTransaction } from '@predictefy/sdk';
 const safeSignature = signPredSafeTransaction(process.env.PRED_EOA_PRIVATE_KEY!, enablement);
 ```
 
-SX Bet `type: 'market'` takes the book with EIP-712 signing and returns the initial
-`PENDING` fill honestly. Maker orders use EIP-191. The client also exposes
-`cancelOrders`, `cancelOrdersByEvent`, `cancelAllOrders`, `armHeartbeat`, and
-`disarmHeartbeat`. One-time betting enablement uses
-`client.funding.buildPermitRequest`; sign its EIP-2612 typed data locally, then submit the
-returned request body with the signature. SX Network USDC uses permit version `"1"`,
-proven by its on-chain `DOMAIN_SEPARATOR()` because the token has no `version()` getter.
-The returned `/orders/approve` body includes the venue-required `tokenAddress`.
+## SX Bet venue-direct trading
+
+SX Bet retired its V2 order and trading API on 2026-08-26, so this SDK uses V3 by default. Setting
+`apiVersion: 'v2'` or `SXBET_API_VERSION=v2` works only against a V2 sandbox.
 
 SX Bet server execution is not supported. `client.accounts.sxbet` calls sx.bet directly,
 and the trading wallet must be registered with sx.bet or the venue returns
-`INSUFFICIENT_KYC`. Betting must be enabled once per token per network through
-`TokenTransferProxy` approval or one manual bet in the sx.bet UI.
+`INSUFFICIENT_KYC`.
 
-### SX Bet V2 retires 2026-08-25 10:00 ET
-
-SX Bet is replacing its order book. The venue's migration guide states that **V2 clients will
-stop working** once V3 goes live. This SDK ships both generations behind one switch:
-
-```ts
-// Default. Everything above describes this path.
-const v2 = new SxbetAccountClient({ credentials });
-
-// Explicit opt-in, or set SXBET_API_VERSION=v3 in the environment.
-const v3 = new SxbetAccountClient({
-  credentials: { privateKey, apiKey }, // apiKey is now REQUIRED to trade
-  apiVersion: 'v3',
-  baseUrl: 'https://api.toronto.sx.bet', // testnet, for rehearsal before the date
-});
-```
-
-What changes for you on V3:
-
-- **An API key becomes mandatory for trading**, not just for the heartbeat. Generate a new one
-  at sx.bet — V2 keys do not work — and note it can cancel all your orders.
-- **`createOrder` keeps the same signature**, but `type: 'limit'` posts a `GTC` order and
-  `type: 'market'` posts an `IOC`. There is no separate fill endpoint any more.
+- **An API key is required to trade.** Create it at sx.bet; keys made for V2 do not work. Keep it
+  safe, because the key alone can cancel all of your open orders.
+- **`createOrder` signs one EIP-712 order locally.** `type: 'limit'` posts a `GTC` order and
+  `type: 'market'` posts an `IOC`.
 - **`slippage` is rejected**, because V3 removed it. `price` is the worst price you will accept;
   the engine matches at that price or better.
-- **Cancels no longer sign anything** — they are API-key-authorized DELETEs, and the three
+- **Cancels need the API key and no signature**, and the three
   routes do NOT behave alike. `cancelOrder` (by id) is synchronous and is the only one that
   can report `settled: true`: the venue confirms each order is off the book. `cancelAllOrders`
   and `cancelOrdersByEvent` are **asynchronous** ; a `200` means _submitted_, not cancelled,
@@ -698,22 +678,21 @@ What changes for you on V3:
   venue stops reporting more work, and surfaces `hasMore: true` if it hits its safety ceiling
   with orders still outstanding.
 - **`price` is your worst acceptable price and `apiExpiry` is signed.** Omit `apiExpiry` and a
-  resting order gets one hour (V2's posture) while a taker order gets 60 seconds. `0` (never)
+  resting order gets one hour while a taker order gets 60 seconds. `0` (never)
   is accepted only on a resting order — `timeInForce` is not part of the V3 signature, so an
   unbounded immediate order whose time-in-force was altered in transit would become a
   permanent standing offer under your valid signature. The SDK also verifies the venue's
   reported outcome against what you asked for and raises if an immediate order came back
   resting.
-- **`disarmHeartbeat()` posts `timeoutSeconds: 0`** to the same route; V2's separate cancel
-  endpoint is gone.
+- **`armHeartbeat(seconds)`** cancels your open orders if you stop refreshing it, and
+  `disarmHeartbeat()` turns it off.
 - **Your capital must live in a proxy wallet.** V3 collateralises every bet through a proxy
-  contract you own, replacing the one-time `TokenTransferProxy` approval. `POST /orders-v3`
-  answers `PROXY_NOT_DEPLOYED` until it exists. See **Funding an SX Bet V3 proxy** below.
-- **Public per-wallet reads disappear.** SX Bet publishes no public per-user order or trade
-  query on V3, so the hosted `openOrders`, `fills`, and `positions` endpoints report
-  `not_supported` rather than empty results.
+  contract you own. The venue answers `PROXY_NOT_DEPLOYED` until it exists. See **Funding an SX Bet
+  proxy wallet** below. The V2 `client.funding.buildPermitRequest` approval is refused.
+- **Hosted account reads cover balances only.** SX Bet's V3 order, fill, and position reads need the
+  account owner's API key, so the hosted API reports `owner_auth_required` for them.
 
-### Funding an SX Bet V3 proxy
+### Funding an SX Bet proxy wallet
 
 An SX Bet account is two addresses: your **EOA** signs, and a **proxy wallet** holds the money
 and settles the bets. All four verbs are client-side — your key signs in your own process, and
@@ -722,9 +701,7 @@ give it, in your process; nothing is transmitted to Predictefy.)
 
 ```ts
 const sx = new SxbetAccountClient({
-  credentials: { privateKey, apiKey }, // both are required on V3
-  apiVersion: 'v3',
-  baseUrl: 'https://api.toronto.sx.bet',
+  credentials: { privateKey, apiKey }, // both are required
 });
 
 // 1. Deploy. Idempotent; PENDING means enqueued, not on chain.
@@ -735,7 +712,6 @@ const { address, deployed } = await sx.fetchProxyWallet();
 // 3. Fund it with an EIP-2612 permit, signed locally, gaslessly.
 const deposit = await sx.depositToProxy({
   amount: '500', // human USDC
-  spender: TRANSFER_TO_PROXY_EXECUTOR, // see the caveat below — you must supply this
   nonce: await usdc.nonces(myEoa), // read from the token contract
   tokenName: await usdc.name(),
   tokenVersion: '1',
@@ -747,11 +723,9 @@ const { spendable } = await sx.fetchProxyBalance();
 
 Things that will bite you, all enforced by the SDK rather than left to the venue:
 
-- **`spender` is required and never defaulted.** It is the environment's transfer-to-proxy
-  executor — not the token, not your proxy — and it is a _signed_ field, so a wrong value costs
-  a re-sign (`ERC20_PERMIT_BAD_SPENDER`). The venue's funding guide points at its References
-  page for the address, but that page does not list it; until the venue publishes it you must
-  supply it yourself. We refuse to guess an address that authorises moving your money.
+- **You normally leave `spender` out.** The SDK signs for the transfer-to-proxy executor address that
+  SX Bet publishes in its metadata, and that address wins over one you pass. Pass `spender` only for an
+  environment whose metadata omits it. Without either, the SDK refuses to build the permit.
 - **`tokenName`, `tokenVersion`, and `nonce` are yours to read.** This SDK holds no RPC
   connection, so read `name()` and `nonces(owner)` off the active-asset token. The token
   address and chain id come from `GET /metadata/obv3`, so the permit automatically follows
@@ -846,13 +820,13 @@ Support:
 | Opinion       | `createOrder` intent-binds and locally signs a server-built BNB EIP-712 artifact, then submits directly under the caller's user API key. `fetchOrder` and `cancelOrder` require explicit user-key context. Safe mode uses the Safe as maker and its controlling EOA as signer. Source-ready; one eligible lifecycle pass pending.                                                                                                               |
 | predict.fun   | `createOrder` intent-binds and locally signs a server-built BNB EIP-712 artifact, verifies the requested token against the venue's named market outcomes, then submits directly under the caller's API key and JWT. `fetchOrder` reads by order hash. Full cancellation is unsupported because it requires a caller-signed and broadcast on-chain transaction.                                                                                  |
 | Kalshi        | User-key portfolio balance/orders/fills/positions via direct Kalshi API calls signed with your Ed25519 or RSA key. `createOrder`/`cancelOrder`/`amendOrder` and the batched `batchCreateOrders`/`batchCancelOrders` sign in-process; batch outcomes are reported per request item, so a partial batch is never collapsed. Kalshi documents no batch cap; the only ceiling is our own labeled bound.                                             |
-| Rain          | Client-side Arbitrum USDT/USDC approval + market-buy/limit-buy/limit-sell transactions. Market-sell is unsupported; limit orders can be canceled with the returned ID.                                                                                                                                                                                                                                                                          |
+| Rain          | Client-side Arbitrum USDT/USDC approval plus market and limit buys and sells. Every order needs `optionSide`, and a market order also needs `protection` (a minimum output and a deadline). Limit orders can be canceled with the returned ID.                                                                                                                                                                                                  |
 | Gemini        | Titan writes plus active/history orders, current/settled positions, and aggregate fills via direct empty-body REST requests signed in-process with HMAC-SHA384. Balance remains `NotSupportedError`.                                                                                                                                                                                                                                            |
 | Smarkets      | Session-login `createOrder`/`cancelOrder` via direct Smarkets REST; MFA accounts throw `NotSupportedError`. `amount` is caller risk: back stake on buy, lay liability on sell; quantity is floored per side. Market orders are IOC at buy 9999/sell 1. Full-account credentials; handle with care.                                                                                                                                              |
 | Myriad        | Source-ready; eligible-wallet live pass pending. BNB Order Book limit orders are EIP-712 signed locally, then private requests use caller-local HMAC-SHA256 or an already-issued SIWE session. Credentials never transit Predictefy. Market orders without a limit price are unsupported.                                                                                                                                                       |
 | Polymarket US | Long-side limit `createOrder`/`cancelOrder` via direct REST: Ed25519 request auth signed in-process, sent with quantity-as-contracts and automatic order marking. Market orders and account reads throw `NotSupportedError`.                                                                                                                                                                                                                    |
 | Limitless     | Base CTF `createOrder`/`cancelOrder`: GTC EOA orders EIP-712 signed locally against the verified v3 simple-market domain. Non-simple/neg-risk markets and market orders without a limit price throw `NotSupportedError`. Runs client-side, so Limitless applies its own geo policy to the caller's IP.                                                                                                                                          |
-| SX Bet        | Venue-direct maker limit orders (EIP-191), taker fills and all three cancel variants (EIP-712), EIP-2612 betting enablement through `client.funding` (V2 only ; refused under V3, where `client.accounts.sxbet.depositToProxy` funds the proxy wallet instead), and the heartbeat dead-man switch. Requires a registered sx.bet account for the trading wallet and betting enabled once per token per network. Server execution is unsupported. |
+| SX Bet        | Venue-direct limit (`GTC`) and market (`IOC`) orders signed locally with EIP-712, API-key cancels by ID, by event, or for all orders, proxy wallet deployment and funding, and the heartbeat dead-man switch. Requires a registered sx.bet account, an API key, and a funded proxy wallet. Server execution is unsupported.                                                                                                                     |
 | Others        | Not yet exposed in the SDK account namespace.                                                                                                                                                                                                                                                                                                                                                                                                   |
 
 ## Direct execution adapters
@@ -860,6 +834,8 @@ Support:
 In addition to `client.accounts.*`, the SDK includes 9 direct venue adapters. Orders are signed locally in your application and submitted directly to each venue's API, so private keys and API secrets never pass through Predictefy servers. Eight of the adapters also sign cancellations locally. Predict.fun cancellations happen on-chain instead: `PredictfunDirectAdapter.signCancel()` (and `client.accounts.predictfun.cancelOrder()`) throws `NotSupportedError`, and `parseCancel()` rejects HTTP receipts claiming cancellation because you must submit and confirm an on-chain `CTFExchange.cancelOrders` transaction yourself (`/v1/orders/remove` only removes the order from the book).
 
 When the optional `@predictefy/exec-core-node` Node-API addon (built from the `predictefy-exec-core` Rust crate) is installed, each adapter auto-detects its native local signer for request and order signing. When the addon is absent, or when you opt into the JavaScript fallback option shown below, the adapter signs locally with Node `crypto` or `ethers`.
+
+Opinion and Limitless do not repeat the order ID in their cancel replies. If you call `parseCancel` on their adapters, pass the venue order ID as the second argument, or it throws `Invalid venue response`. Pass the original order as the second argument to `parseOrder`, so the adapter can check the reply against what you signed.
 
 Import any of the 9 adapters directly from `@predictefy/sdk`:
 
@@ -888,6 +864,8 @@ import {
 | `LimitlessDirectAdapter`    | `limitless`     | `https://api.limitless.exchange`                                               | `CtfOrderSigner`                             | `ethers` (`signer: false`)                  | `DELETE`                                                                               | Re-exported              |
 | `OpinionDirectAdapter`      | `opinion`       | `https://openapi.opinion.trade`                                                | `CtfOrderSigner`                             | `ethers` SigningKey (`nativeSigner: false`) | `POST`                                                                                 | Re-exported              |
 | `PredictfunDirectAdapter`   | `predictfun`    | `https://api.predict.fun`                                                      | `CtfOrderSigner`                             | `ethers` (`nativeSigner: false`)            | Unsupported (throws `NotSupportedError`; requires on-chain `CTFExchange.cancelOrders`) | Re-exported              |
+
+For `GeminiDirectAdapter` and `venueCredentials.gemini`, set `nonceMode` to match your API key, because Gemini refuses the wrong one. Use `'incremental'` (the default) for a normal key, and give each running process its own key. Use `'timestamp'` for a key with **Uses a time based nonce** enabled, and keep your clock within 30 seconds of Gemini's. The Python SDK has the same option as `nonce_mode`, but its default is `"timestamp"`.
 
 All 9 adapters validate explicit `origin` overrides to require HTTPS (HTTP is permitted only on loopback hosts for local testing) and fail closed with typed errors instead of echoing upstream response bodies.
 
@@ -953,7 +931,7 @@ delegate to the base methods and return the same attached `page`/`meta`/`nextCur
 
 ## Close-date bounds and echoes
 
-**2026-10-10, next client release.** `fetchMarkets` and `fetchEvents` accept
+`fetchMarkets` and `fetchEvents` accept
 exclusive `closeAfter` and `closeBefore` bounds on stored close dates. Use epoch milliseconds,
 `YYYY-MM-DD` (UTC midnight), a timestamp with a timezone, or a JavaScript `Date`.
 
@@ -966,12 +944,12 @@ console.log(bounded.meta?.closeAfter, bounded.meta?.closeBefore);
 ```
 
 The echoes above are `2026-10-05T00:00:00.000Z` and `2026-10-07T00:00:00.000Z`.
-2026-10-11 (API close-bound echo, round 8): The close-bound echoes sit in page `meta`
+The close-bound echoes sit in page `meta`
 beside `meta.asOf` and `meta.provenance`. Each is present exactly when its matching query parameter was supplied and
 accepted. It echoes the parsed bound the server applied as a UTC ISO instant with millisecond
 precision. An unsupplied bound adds no echo.
 
-2026-10-11 (API close-bound echo, round 8): The TypeScript client refuses pages with missing
+The TypeScript client refuses pages with missing
 or different requested echoes, or echoes for unsent bounds, with non-retryable `CLOSE_BOUNDS_IGNORED`.
 The SDK compares each requested echo with the canonical value of the frozen request bound.
 A missing, null, non-string, misplaced, or mismatched echo raises `PredictefyError` with code
@@ -984,9 +962,6 @@ This applies on venue clients and `router`, to both Paginated aliases, and to ev
 echoes; equal bounds return an empty page with both echoes. Keep the original bounds on manual
 cursor requests. Older servers omit these fields, so bounded calls refuse their pages.
 Calls without bounds remain compatible with older servers.
-
-The server ships and rolls first. Clients requiring echoes publish with the next SDK release
-in a separate PR stacked on the server PR.
 
 ## History replay
 
@@ -1073,7 +1048,7 @@ A conditional order attaches a **trigger rule** to an execution you have already
 order waits for a price instead of resting on a venue. Arming builds nothing, signs nothing and
 relays nothing — it records what should happen to a still-`built` execution later. Live since
 2026-09-11 for **Pro and above**; Free and Advanced get `403 PLAN_REQUIRED` naming Pro, and the
-per-plan cap on orders armed at once is 25 (Pro), 200 (Scale), uncapped (Enterprise). Every route
+per-plan cap on orders armed at once is 25 (Pro), uncapped (Enterprise). Every route
 needs the `trade` scope.
 
 ```ts

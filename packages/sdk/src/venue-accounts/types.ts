@@ -157,7 +157,10 @@ export interface VenueAccountsClientOptions {
   hyperliquidBaseUrl?: string;
   /** Advanced/testing override for Polymarket's public data API origin. */
   polymarketDataApiUrl?: string;
-  /** Advanced/testing override for Kalshi's API origin. */
+  /**
+   * Advanced/testing override for Kalshi's API origin. Reads and writes both use a custom origin as
+   * given. Kalshi's own hosts are split: reads go to the read host, writes to the trading host.
+   */
   kalshiBaseUrl?: string;
   /** Advanced/testing override for Rain's venue API origin. */
   rainApiUrl?: string;
@@ -430,6 +433,16 @@ export interface RainOrder {
   chain: 'arbitrum';
 }
 
+/**
+ * The nonce check that you chose when you created the Gemini API key. Gemini refuses the wrong one.
+ * - `incremental`: every request needs a higher number, so the SDK sends rising milliseconds.
+ * - `timestamp`: Gemini's "time based nonce". The SDK sends the current Unix time in seconds, which
+ *   must be within 30 seconds of Gemini's clock.
+ *
+ * https://developer.gemini.com/authentication/api-key
+ */
+export type GeminiNonceMode = 'incremental' | 'timestamp';
+
 export interface GeminiTitanVenueCredentials {
   /** Gemini API key supplied by the SDK user. Sent only to api.gemini.com. */
   apiKey: string;
@@ -438,6 +451,8 @@ export interface GeminiTitanVenueCredentials {
   /** Gemini account name — REQUIRED by the venue for master API keys, omitted for
    *  account-scoped keys. Signed into every private payload when present. */
   account?: string;
+  /** Must match the nonce setting of the API key. Defaults to `incremental`. */
+  nonceMode?: GeminiNonceMode;
 }
 
 export interface SmarketsVenueCredentials {

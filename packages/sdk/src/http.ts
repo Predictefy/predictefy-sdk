@@ -363,7 +363,12 @@ export class HttpClient {
       // Non-429 responses keep the UNBOUNDED read: a normal payload is legitimately large
       // (a full catalog page), and truncating one would lose data, not protect anyone.
       if (res.ok) opts.onResponseStatus?.(res.status);
-      return this.decode<T, TMeta>(res, opts.bareBody, opts.defaultRetryable5xx);
+      return this.decode<T, TMeta>(
+        res,
+        retryOnTransportFailure,
+        opts.bareBody,
+        opts.defaultRetryable5xx,
+      );
     }
   }
 
@@ -399,7 +404,7 @@ export class HttpClient {
   /** Wrap a transport failure as the retryable NetworkError callers see, redacting the key
    *  from any driver message: the WHOLE text, cause included. The raw error is deliberately
    *  NOT attached as `cause`, since it could carry the key into `util.inspect` output. */
-  private transportError(err: unknown): NetworkError {
+  private transportError(err: unknown, replayable = true): NetworkError {
     const reason = err instanceof Error ? err.message : String(err);
     // 2026-09-30 (KFETCH): undici's own message is a bare `fetch failed` and the real reason
     // rides on `cause`; without it a server reset and a Wi-Fi drop read exactly the same.
@@ -410,7 +415,7 @@ export class HttpClient {
       code: 'NETWORK_ERROR',
       message: this.redact(`request failed: ${text}`),
       // A refused redirect fails the same way every time: never worth another attempt.
-      retryable: !isRedirectError(err),
+      retryable: replayable && !isRedirectError(err),
     });
   }
 
@@ -462,13 +467,20 @@ export class HttpClient {
 
   private async decode<T, TMeta = ResponseMeta>(
     res: Response,
+    replayable: boolean,
     bareBody?: BareBodyClassifier,
     defaultRetryable5xx = false,
   ): Promise<SuccessEnvelope<T, TMeta>> {
     let body: unknown;
     try {
       body = await res.json();
-    } catch {
+    } catch (err) {
+      // A SyntaxError is a complete body that is not JSON. Anything else means the connection
+      // (or the caller's abort) ended the body early, which is a network failure and not a bad
+      // answer. The server already accepted this request, so only a replayable one is retryable.
+      if (res.ok && (err as { name?: unknown } | null)?.name !== 'SyntaxError') {
+        throw this.transportError(err, replayable);
+      }
       body = undefined;
     }
     return this.decodeBody<T, TMeta>(res, body, bareBody, defaultRetryable5xx);

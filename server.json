@@ -3,7 +3,7 @@
   "name": "com.predictefy/prediction-markets",
   "title": "Predictefy",
   "description": "Prediction market data and order execution across 16+ venues, including Polymarket and Kalshi.",
-  "version": "1.0.0-beta.22",
+  "version": "1.0.0-beta.23",
   "repository": {
     "url": "https://github.com/Predictefy/predictefy-sdk",
     "source": "github",
@@ -15,7 +15,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@predictefy/mcp",
-      "version": "1.0.0-beta.22",
+      "version": "1.0.0-beta.23",
       "transport": {
         "type": "stdio"
       },

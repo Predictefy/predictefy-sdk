@@ -6,15 +6,16 @@ from collections.abc import Callable, Mapping
 from decimal import Decimal
 from fractions import Fraction
 from typing import Any, Literal, TypeVar
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from ..native_signer import ABI_VERSION, RECORD_LEN, _wipe, keccak256
 from . import _polymarket_signing as signing
-from ._adapter import CachedSigner, check, protected, receipt, required_id, wire
+from ._adapter import CachedSigner, check, protected, required_id, wire
 from ._ctf_receipt import (
-    _ALL_SET, _ALL_STATES, _CANCELED, _OC_KEYS, _PART_CANC, _SET_CANC, _SET_KEYS, _TX_KEYS,
+    _ALL_SET, _ALL_STATES, _CANCELED, _OC_KEYS, _PART_CANC, _PX_SCALE, _REFUSED_HTTP, _SET_CANC, _SET_KEYS, _TX_KEYS,
     BoundedOrderRegistry, SubmittedCtfOrderBinding, _bool_field, _boxes, _consistent, _norm_tx, _status_field,
-    parse_ctf_cancel_receipt, parse_ctf_submit_receipt,
+    parse_ctf_cancel_receipt, parse_ctf_submit_receipt, read_limitless_cancel, read_limitless_order,
+    read_opinion_cancel, read_opinion_order, read_predictfun_cancel, read_predictfun_order, venue_reply,
 )
 from .market_spec import MAX_SAFE_INTEGER, MarketExecutionSpecPayload, _is_uint
 from .session import OrderResult, VenueRequest, VenueResponse
@@ -24,9 +25,11 @@ ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
 LIMITLESS_CHAIN_ID, LIMITLESS_DECIMALS = 8453, 6
 LIMITLESS_DOMAIN_NAME, LIMITLESS_DOMAIN_VERSION, LIMITLESS_ORIGIN = "Limitless CTF Exchange", "1", "https://api.limitless.exchange"
 OPINION_CHAIN_ID, OPINION_DECIMALS = 56, 18
-OPINION_DOMAIN_NAME, OPINION_DOMAIN_VERSION, OPINION_ORIGIN = "OPINION CTF Exchange", "1", "https://openapi.opinion.trade/openapi"
+OPINION_DOMAIN_NAME, OPINION_DOMAIN_VERSION, OPINION_ORIGIN = "OPINION CTF Exchange", "1", "https://openapi.opinion.trade"
+OPINION_USDT = "0x55d398326f99059fF775485246999027B3197955"
 PREDICTFUN_CHAIN_ID, PREDICTFUN_DECIMALS = 56, 18
-PREDICTFUN_DOMAIN_NAME, PREDICTFUN_DOMAIN_VERSION, PREDICTFUN_ORIGIN = "predict.fun CTF Exchange", "1", "https://api.predict.fun/v1"
+PREDICTFUN_DOMAIN_NAME, PREDICTFUN_DOMAIN_VERSION, PREDICTFUN_ORIGIN = "predict.fun CTF Exchange", "1", "https://api.predict.fun"
+PREDICTFUN_NO_EXPIRATION = 4_102_444_800  # The latest expiry the venue accepts (2100-01-01 UTC). It refuses 0.
 PREDICTFUN_CTF_EXCHANGE = "0x8BC070BEdAB741406F4B1Eb65A72bee27894B689"
 PREDICTFUN_NEG_RISK_CTF_EXCHANGE = "0x365fb81bd4A24D6303cd2F19c349dE6894D8d58A"
 PREDICTFUN_YIELD_BEARING_CTF_EXCHANGE = "0x6bEb5a40C032AFc305961162d8204CDA16DECFa5"
@@ -37,7 +40,7 @@ PREDICTFUN_KNOWN_EXCHANGES = frozenset(a.lower() for a in (
 ))
 
 _A = TypeVar("_A", bound="_BaseCtfDirectAdapter")
-_U256, _U64, _PX_SCALE = (1 << 256) - 1, (1 << 64) - 1, 10**6
+_U256, _U64 = (1 << 256) - 1, (1 << 64) - 1
 _DOMAIN_KEYS = frozenset(("name", "version", "chainId", "verifyingContract"))
 _ORDER_FIELDS = (
     ("salt", "uint256"), ("maker", "address"), ("signer", "address"), ("taker", "address"),
@@ -90,6 +93,19 @@ def ctf_order_digest(order: Mapping[str, Any], domain: Mapping[str, Any]) -> byt
                      signing._word(int(o["feeRateBps"])), signing._word(o["side"]), signing._word(o["signatureType"])))
     return keccak256(b"\x19\x01" + sep + keccak256(body))
 
+def _check_origin(origin: Any) -> None:
+    """Request paths hold the full API path, so an origin is only https and the host."""
+    try: parts = urlsplit(origin); ok = origin == f"https://{parts.netloc}" and bool(parts.hostname) and "@" not in parts.netloc and parts.port != 0
+    except (AttributeError, TypeError, ValueError): ok = False
+    if not ok: raise ValueError("origin must be only https and the host, for example https://api.predict.fun")
+
+def _check_predictfun_digits(order: DirectOrder) -> None:
+    """The venue's own SDK cuts extra digits, which would sign a different order than the user asked for."""
+    for name, value, limit in (("price", order.price, 3), ("size", order.size, 5)):
+        digits = "".join(str(d) for d in Decimal(str(value)).as_tuple().digits).strip("0")
+        if len(digits) > limit:
+            raise ValueError(f"Predict.fun accepts at most {limit} significant digits in the {name}, but this order has {value}")
+
 def _resolve_token_id(order: DirectOrder, spec: MarketExecutionSpecPayload) -> str:
     tok = _uint_str(order.outcome_id)
     if spec.extra:
@@ -104,6 +120,7 @@ def _exact_amounts(order: DirectOrder, spec: MarketExecutionSpecPayload, venue: 
     check((spec.extra is None or isinstance(spec.extra, Mapping)) and spec.market_id == order.market_id and spec.outcome_id == order.outcome_id)
     check(type(spec.neg_risk) is bool and _is_uint(spec.fee_rate_bps) and spec.fee_rate_bps <= 10000 and _is_uint(spec.taker_delay_ms))
     check(type(order.price) in (int, float) and math.isfinite(order.price) and 0 < order.price < 1 and type(order.size) in (int, float) and math.isfinite(order.size) and 0 < order.size <= MAX_SAFE_INTEGER)
+    if venue == "predictfun": _check_predictfun_digits(order)
     check(type(spec.tick_size) is str and len(spec.tick_size) <= 512 and bool(_DECIMAL_RE.fullmatch(spec.tick_size)) and type(spec.min_order_size) is str and len(spec.min_order_size) <= 512 and bool(_DECIMAL_RE.fullmatch(spec.min_order_size)))
     px_f, tick_f = Fraction(str(order.price)), Fraction(spec.tick_size)
     px_u, tick_u = px_f * _PX_SCALE, tick_f * _PX_SCALE
@@ -113,6 +130,12 @@ def _exact_amounts(order: DirectOrder, spec: MarketExecutionSpecPayload, venue: 
     check(shares.denominator == 1 and cash.denominator == 1)
     sh, ca = int(shares), int(cash); check(0 < ca < sh <= _U256 and Fraction(ca, sh) == px_f)
     return (ca, sh, px_f, size_f) if order.side == "buy" else (sh, ca, px_f, size_f)
+
+def _opinion_topic_id(order: DirectOrder) -> int:
+    """Opinion's topicId is the market's numeric id, so refuse any other kind of market_id."""
+    if type(order) is DirectOrder and type(order.market_id) is str and _UINT_RE.fullmatch(order.market_id) and 0 < int(order.market_id) <= MAX_SAFE_INTEGER:
+        return int(order.market_id)
+    raise ValueError("Opinion orders need the numeric Opinion market id (topic id) as market_id, for example '813'")
 
 def _iso_ms(epoch_ms: int) -> str:
     sec, rem = divmod(epoch_ms, 1000)
@@ -199,10 +222,15 @@ class CtfDirectSigner:
 
 class _BaseCtfDirectAdapter(CachedSigner):
     venue: str = ""
-    _require_onchain_cancel: bool = False
+    needs_order_ids = True  # These venues do not send every ID back, so DirectSession passes its own.
+    _require_onchain_cancel: bool = False  # True: no cancel is final without on-chain proof.
+    _unlisted_cancel_needs_proof: bool = False  # True: only replies in the venue's documented format are final without it.
+    _cancel_refused_http = _REFUSED_HTTP
+    _read_order: Callable[[dict[str, Any], bool], dict[str, Any] | None]
+    _read_cancel: Callable[[dict[str, Any], bool, str], bool | None]
     __slots__ = ("_signer", "_maker", "_chain_id", "_domain_name", "_domain_version", "_decimals", "_default_contract", "_taker", "_fee_rate_bps", "_expiration", "_nonce", "_registry", "_lock")
     def __init__(self, *, private_key_hex: str, address: str | None, origin: str, chain_id: int, domain_name: str, domain_version: str, decimals: int, verifying_contract: str | None, taker: str = ZERO_ADDRESS, fee_rate_bps: int | None = None, expiration: int = 0, nonce: int = 0, max_pending_orders: int = 4096, native_signer: Any = None, now_ms: Callable[[], int] | None = None) -> None:
-        super().__init__(origin, now_ms)
+        _check_origin(origin); super().__init__(origin, now_ms)
         check(type(domain_name) is str and bool(domain_name) and type(domain_version) is str and bool(domain_version))
         check(type(chain_id) is int and 0 < chain_id <= _U64 and type(decimals) is int and 0 <= decimals <= 36)
         default_contract = signing.address(verifying_contract) if verifying_contract is not None else None
@@ -224,6 +252,25 @@ class _BaseCtfDirectAdapter(CachedSigner):
     def uses_native(self) -> bool: return self._signer.uses_native
     @property
     def registry(self) -> BoundedOrderRegistry: return self._registry
+    def release_order(
+        self,
+        client_order_id: str,
+        *,
+        salt: int | str | None = None,
+        venue_order_id: str | None = None,
+        order: DirectOrder | None = None,
+        digest: str | None = None,
+        signature: str | None = None,
+    ) -> None:
+        self._registry.release(
+            client_order_id,
+            salt=salt,
+            venue_order_id=venue_order_id,
+            order=order,
+            digest=digest,
+            signature=signature,
+            clear_pending_cancel=True,
+        )
     def _prepare_order(self, order: DirectOrder, spec: MarketExecutionSpecPayload, salt: int, contract: str) -> tuple[dict[str, Any], dict[str, str]]:
         self._ready()
         maker_amt, taker_amt, px_f, size_f = _exact_amounts(order, spec, self.venue, salt, self._decimals)
@@ -237,18 +284,22 @@ class _BaseCtfDirectAdapter(CachedSigner):
         }
         signed = self._signer.sign_order(o, {"name": self._domain_name, "version": self._domain_version, "chainId": self._chain_id, "verifyingContract": signing.address(contract)})
         self._ready()
-        self._registry.register(SubmittedCtfOrderBinding(client_order_id=order.id, token_id=token_id, maker=self._maker, side=order.side, price=px_f, quantity=size_f, salt=o["salt"], signature=signed["signature"], market_id=order.market_id))
+        self._registry.register(SubmittedCtfOrderBinding(client_order_id=order.id, token_id=token_id, maker=self._maker, side=order.side, price=px_f, quantity=size_f, salt=o["salt"], signature=signed["signature"], market_id=order.market_id, digest=signed["digest"]))
         return o, signed
     def _finish_order(self, order_id: str, build: Callable[[], VenueRequest]) -> VenueRequest:
         try: self._ready(); req = build(); self._ready(); return req
-        except Exception: self._registry.release(order_id); raise
+        except Exception: self._registry.release(order_id, clear_pending_cancel=False); raise
     def _finish_cancel(self, vid: str, build: Callable[[str], VenueRequest]) -> VenueRequest:
         req = build(vid); self._ready(); self._registry.record_pending_cancel(vid); return req
     def _default_contract_for(self, spec: MarketExecutionSpecPayload) -> str:
         assert self._default_contract is not None; check(spec.exchange_contract is None or signing.address(spec.exchange_contract) == self._default_contract); return self._default_contract
     def parse_order(self, response: VenueResponse, *, expected_client_order_id: str | None = None, expected_order_id: str | None = None, binding: SubmittedCtfOrderBinding | None = None) -> OrderResult:
-        if self._require_onchain_cancel:
-            boxes = _boxes(receipt(response))
+        reply, refused = venue_reply(response)
+        if (fields := self._read_order(reply, refused)) is not None:
+            check(fields.get("status") == "rejected" or not reply.get("error"))
+            return parse_ctf_submit_receipt(fields, expected_client_order_id=expected_client_order_id, expected_order_id=expected_order_id, binding=binding, registry=self._registry)
+        if self._require_onchain_cancel or self._unlisted_cancel_needs_proof:
+            boxes = _boxes(reply)
             status = _status_field(boxes, ("status", "state"), _ALL_STATES)
             if status in _CANCELED | _PART_CANC:
                 onchain_bool = _bool_field(boxes, _OC_KEYS)
@@ -257,7 +308,14 @@ class _BaseCtfDirectAdapter(CachedSigner):
                 check(onchain_bool is not False and (onchain_bool is True or (tx_hash is not None and set_status in _SET_CANC)))
         return parse_ctf_submit_receipt(response, expected_client_order_id=expected_client_order_id, expected_order_id=expected_order_id, binding=binding, registry=self._registry)
     def parse_cancel(self, response: VenueResponse, *, expected_order_id: str | None = None, binding: SubmittedCtfOrderBinding | None = None) -> bool:
-        return parse_ctf_cancel_receipt(response, expected_order_id=expected_order_id, binding=binding, registry=self._registry, require_onchain_cancel_confirmation=self._require_onchain_cancel)[0]
+        target = expected_order_id if expected_order_id is not None else self._registry.only_pending_cancel()
+        if target is not None:
+            reply, refused = venue_reply(response, self._cancel_refused_http)
+            if (canceled := self._read_cancel(reply, refused, required_id(target))) is not None:
+                check((not canceled or not reply.get("error")) and (binding is None or binding.venue_order_id in (None, target)))
+                if not (canceled and self._require_onchain_cancel): self._registry.settle_cancel(target, canceled); return canceled
+                expected_order_id = target  # The strict parser below settles this cancel only with on-chain proof.
+        return parse_ctf_cancel_receipt(response, expected_order_id=expected_order_id, binding=binding, registry=self._registry, require_onchain_cancel_confirmation=self._require_onchain_cancel or self._unlisted_cancel_needs_proof)[0]
     def close(self) -> None:
         with self._lock:
             if not self._closed:
@@ -271,15 +329,18 @@ class _BaseCtfDirectAdapter(CachedSigner):
 class LimitlessDirectAdapter(_BaseCtfDirectAdapter):
     """Direct Base mainnet (chainId 8453) CTF-Exchange adapter for Limitless."""
     venue = "limitless"
-    __slots__ = ("_api_key", "_api_secret")
-    def __init__(self, *, private_key_hex: str, verifying_contract: str, api_key: str, api_secret: str, address: str | None = None, domain_name: str = LIMITLESS_DOMAIN_NAME, domain_version: str = LIMITLESS_DOMAIN_VERSION, chain_id: int = LIMITLESS_CHAIN_ID, origin: str = LIMITLESS_ORIGIN, fee_rate_bps: int | None = None, expiration: int = 0, nonce: int = 0, max_pending_orders: int = 4096, native_signer: Any = None, now_ms: Callable[[], int] | None = None) -> None:
+    _cancel_refused_http = _REFUSED_HTTP | {409}  # A held order that is being released cannot be cancelled yet.
+    _read_order, _read_cancel = staticmethod(read_limitless_order), staticmethod(read_limitless_cancel)
+    __slots__ = ("_api_key", "_api_secret", "_owner_id")
+    def __init__(self, *, private_key_hex: str, verifying_contract: str, api_key: str, api_secret: str, owner_id: int, address: str | None = None, domain_name: str = LIMITLESS_DOMAIN_NAME, domain_version: str = LIMITLESS_DOMAIN_VERSION, chain_id: int = LIMITLESS_CHAIN_ID, origin: str = LIMITLESS_ORIGIN, fee_rate_bps: int | None = None, expiration: int = 0, nonce: int = 0, max_pending_orders: int = 4096, native_signer: Any = None, now_ms: Callable[[], int] | None = None) -> None:
         check(type(verifying_contract) is str and bool(verifying_contract) and type(api_key) is str and _valid_id(api_key, 512) and type(api_secret) is str and bool(_B64_RE.fullmatch(api_secret)))
+        if not (_is_uint(owner_id) and owner_id > 0): raise ValueError("owner_id must be your numeric Limitless profile id (the id field of GET /profiles/me)")
         padded = api_secret if api_secret.endswith("=") else api_secret + "=" * (-len(api_secret) % 4)
         secret_buf = bytearray(base64.b64decode(padded, altchars=b"-_", validate=True))
         try:
             check(bool(secret_buf))
             super().__init__(private_key_hex=private_key_hex, address=address, origin=origin, chain_id=chain_id, domain_name=domain_name, domain_version=domain_version, decimals=LIMITLESS_DECIMALS, verifying_contract=verifying_contract, fee_rate_bps=fee_rate_bps, expiration=expiration, nonce=nonce, max_pending_orders=max_pending_orders, native_signer=native_signer, now_ms=now_ms)
-            self._api_key, self._api_secret = api_key, secret_buf
+            self._api_key, self._api_secret, self._owner_id = api_key, secret_buf, owner_id
         except Exception:
             _wipe(secret_buf)
             if (s := getattr(self, "_signer", None)) is not None: s.close()
@@ -288,14 +349,14 @@ class LimitlessDirectAdapter(_BaseCtfDirectAdapter):
     def _hmac_request(self, method: Literal["POST", "DELETE"], path: str, body: str | None = None) -> VenueRequest:
         self._ready(); check(bool(self._api_secret) and bool(self._api_key)); stamp = _iso_ms(self._timestamp())
         sig = base64.b64encode(hmac.digest(self._api_secret, f"{stamp}\n{method}\n{path}\n{body or ''}".encode(), "sha256")).decode("ascii")
-        headers = {"lmts-api-key": self._api_key, "lmts-timestamp": stamp, "lmts-signature": sig}
+        headers = {"Accept": "application/json", "lmts-api-key": self._api_key, "lmts-timestamp": stamp, "lmts-signature": sig}
         if body is not None: headers["Content-Type"] = "application/json"
         self._ready(); return VenueRequest(method, path, headers, body)
     def sign_order(self, order: DirectOrder, spec: MarketExecutionSpecPayload, salt: int) -> VenueRequest:
         with self._lock:
             self._ready(); o, signed = self._prepare_order(order, spec, salt, self._default_contract_for(spec))
-            wire_o = {**o, "salt": int(o["salt"]), "makerAmount": int(o["makerAmount"]), "takerAmount": int(o["takerAmount"]), "nonce": int(o["nonce"]), "feeRateBps": int(o["feeRateBps"]), "signature": signed["signature"]}
-            body = wire({"order": wire_o, "orderType": "GTC", "marketSlug": order.market_id, "clientOrderId": order.id})
+            wire_o = {**o, "salt": int(o["salt"]), "makerAmount": int(o["makerAmount"]), "takerAmount": int(o["takerAmount"]), "nonce": int(o["nonce"]), "feeRateBps": int(o["feeRateBps"]), "price": order.price, "signature": signed["signature"]}
+            body = wire({"order": wire_o, "orderType": "GTC", "marketSlug": order.market_id, "ownerId": self._owner_id, "clientOrderId": order.id})
             return self._finish_order(order.id, lambda: self._hmac_request("POST", "/orders", body))
     def sign_cancel(self, venue_order_id: str) -> VenueRequest:
         with self._lock:
@@ -308,6 +369,7 @@ class LimitlessDirectAdapter(_BaseCtfDirectAdapter):
 class OpinionDirectAdapter(_BaseCtfDirectAdapter):
     """Direct BNB Chain (chainId 56) CTF-Exchange adapter for Opinion."""
     venue = "opinion"
+    _read_order, _read_cancel = staticmethod(read_opinion_order), staticmethod(read_opinion_cancel)
     __slots__ = ("_api_key", "_user_api_key")
     def __init__(self, *, private_key_hex: str, verifying_contract: str, api_key: str, user_api_key: str | None = None, address: str | None = None, origin: str = OPINION_ORIGIN, expiration: int = 0, nonce: int = 0, max_pending_orders: int = 4096, native_signer: Any = None, now_ms: Callable[[], int] | None = None) -> None:
         check(type(verifying_contract) is str and bool(verifying_contract) and type(api_key) is str and _valid_id(api_key, 512) and (user_api_key is None or (type(user_api_key) is str and _valid_id(user_api_key, 512))))
@@ -315,27 +377,40 @@ class OpinionDirectAdapter(_BaseCtfDirectAdapter):
         self._api_key, self._user_api_key = api_key, user_api_key
     def sign_order(self, order: DirectOrder, spec: MarketExecutionSpecPayload, salt: int) -> VenueRequest:
         with self._lock:
-            self._ready(); o, signed = self._prepare_order(order, spec, salt, self._default_contract_for(spec))
-            body = wire({"order": {**o, "side": str(o["side"]), "signatureType": str(o["signatureType"])}, "signature": signed["signature"], "marketId": order.market_id, "price": format(Decimal(str(order.price)), "f"), "clientOrderId": order.id})
-            return self._finish_order(order.id, lambda: VenueRequest("POST", "/builder/order", {"Content-Type": "application/json", "builder-apikey": self._api_key}, body))
+            self._ready(); topic_id = _opinion_topic_id(order); o, signed = self._prepare_order(order, spec, salt, self._default_contract_for(spec))
+            # This is the flat body of the venue's own order endpoint. The nested builder body is for partners only.
+            return self._finish_order(order.id, lambda: self._post("/openapi/order", {
+                **o, "topicId": topic_id, "side": str(o["side"]), "signatureType": str(o["signatureType"]),
+                "signature": signed["signature"], "sign": signed["signature"], "contractAddress": "", "currencyAddress": OPINION_USDT,
+                "price": format(Decimal(str(order.price)), "f"), "tradingMethod": 2, "timestamp": self._timestamp() // 1000,
+                "safeRate": "0", "orderExpTime": o["expiration"], "postOnly": False,
+            }))
     def sign_cancel(self, venue_order_id: str) -> VenueRequest:
         with self._lock:
-            self._ready(); vid = required_id(venue_order_id); key = self._user_api_key if self._user_api_key is not None else self._api_key; check(bool(key))
-            return self._finish_cancel(vid, lambda v: VenueRequest("POST", "/order/cancel", {"Content-Type": "application/json", "apikey": key}, wire({"orderId": v})))
+            self._ready(); vid = required_id(venue_order_id)
+            return self._finish_cancel(vid, lambda v: self._post("/openapi/order/cancel", {"orderId": v}))
+    def _post(self, path: str, body: dict[str, Any]) -> VenueRequest:
+        key = self._user_api_key if self._user_api_key is not None else self._api_key; check(bool(key))
+        return VenueRequest("POST", path, {"Accept": "application/json", "Content-Type": "application/json", "apikey": key}, wire(body))
     def close(self) -> None:
         with self._lock:
             if not self._closed: self._api_key, self._user_api_key = "", None; super().close()
 
 class PredictfunDirectAdapter(_BaseCtfDirectAdapter):
     """Direct BNB Chain (chainId 56) CTF-Exchange adapter for Predict.fun."""
-    venue, _require_onchain_cancel = "predictfun", True
-    __slots__ = ("_api_key", "_auth_token", "_is_yield_bearing")
-    def __init__(self, *, private_key_hex: str, api_key: str, auth_token: str, is_yield_bearing: bool = False, address: str | None = None, origin: str = PREDICTFUN_ORIGIN, expiration: int = 0, nonce: int = 0, max_pending_orders: int = 4096, native_signer: Any = None, now_ms: Callable[[], int] | None = None) -> None:
-        check(type(api_key) is str and _valid_id(api_key, 512) and type(auth_token) is str and _valid_id(auth_token, 4096) and type(is_yield_bearing) is bool)
+    venue, _unlisted_cancel_needs_proof = "predictfun", True
+    _read_order, _read_cancel = staticmethod(read_predictfun_order), staticmethod(read_predictfun_cancel)
+    __slots__ = ("_api_key", "_auth_token", "_is_yield_bearing", "_require_onchain_cancel")
+    # WHY (2026-12-25): /v1/orders/remove only takes the order off the book and never returns on-chain proof.
+    # So by default a `removed` reply is a cancel, as in the hosted mapPredictfunCancelAck, and the signed
+    # order stays valid on-chain. require_onchain_cancel=True keeps such a cancel unknown until there is proof.
+    def __init__(self, *, private_key_hex: str, api_key: str, auth_token: str, is_yield_bearing: bool = False, address: str | None = None, origin: str = PREDICTFUN_ORIGIN, expiration: int = PREDICTFUN_NO_EXPIRATION, nonce: int = 0, max_pending_orders: int = 4096, native_signer: Any = None, now_ms: Callable[[], int] | None = None, require_onchain_cancel: bool = False) -> None:
+        check(type(api_key) is str and _valid_id(api_key, 512) and type(auth_token) is str and _valid_id(auth_token, 4096) and type(is_yield_bearing) is bool and type(require_onchain_cancel) is bool)
+        if expiration == 0: raise ValueError("Predict.fun refuses expiration 0; leave it out for no expiration, or pass a future unix time in seconds")
         token_buf = bytearray(auth_token.encode("utf-8"))
         try:
             super().__init__(private_key_hex=private_key_hex, address=address, origin=origin, chain_id=PREDICTFUN_CHAIN_ID, domain_name=PREDICTFUN_DOMAIN_NAME, domain_version=PREDICTFUN_DOMAIN_VERSION, decimals=PREDICTFUN_DECIMALS, verifying_contract=None, fee_rate_bps=None, expiration=expiration, nonce=nonce, max_pending_orders=max_pending_orders, native_signer=native_signer, now_ms=now_ms)
-            self._api_key, self._auth_token, self._is_yield_bearing = api_key, token_buf, is_yield_bearing
+            self._api_key, self._auth_token, self._is_yield_bearing, self._require_onchain_cancel = api_key, token_buf, is_yield_bearing, require_onchain_cancel
         except Exception:
             _wipe(token_buf)
             if (s := getattr(self, "_signer", None)) is not None: s.close()
@@ -356,12 +431,12 @@ class PredictfunDirectAdapter(_BaseCtfDirectAdapter):
         with self._lock:
             self._ready(); o, signed = self._prepare_order(order, spec, salt, self._select_contract(spec))
             px_wei = int(Fraction(str(order.price)) * 10**PREDICTFUN_DECIMALS)
-            body = wire({"data": {"pricePerShare": str(px_wei), "strategy": "LIMIT", "order": {**o, "side": str(o["side"]), "signatureType": str(o["signatureType"]), "signature": signed["signature"]}}})
-            return self._finish_order(order.id, lambda: VenueRequest("POST", "/orders", self._headers(), body))
+            body = wire({"data": {"pricePerShare": str(px_wei), "strategy": "LIMIT", "order": {**o, "signature": signed["signature"]}}})
+            return self._finish_order(order.id, lambda: VenueRequest("POST", "/v1/orders", {"Accept": "application/json", **self._headers()}, body))
     def sign_cancel(self, venue_order_id: str) -> VenueRequest:
         with self._lock:
             self._ready(); vid = required_id(venue_order_id)
-            return self._finish_cancel(vid, lambda v: VenueRequest("POST", "/orders/remove", self._headers(), wire({"data": {"ids": [v]}})))
+            return self._finish_cancel(vid, lambda v: VenueRequest("POST", "/v1/orders/remove", self._headers(), wire({"data": {"ids": [v]}})))
     def close(self) -> None:
         with self._lock:
             if not self._closed: _wipe(self._auth_token); self._api_key = ""; super().close()

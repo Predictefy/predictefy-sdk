@@ -5,6 +5,7 @@ import base64
 import hmac
 import importlib
 import re
+import threading
 from collections.abc import Callable, Mapping
 from decimal import Decimal
 from fractions import Fraction
@@ -104,10 +105,19 @@ def _parse_order_id(raw_id: Any) -> str:
 
 
 class GeminiDirectAdapter(CachedSigner):
-    """Sign Gemini prediction-market requests with HMAC-SHA384. Call close() to wipe secrets."""
+    """Sign Gemini prediction-market requests with HMAC-SHA384. Call close() to wipe secrets.
+
+    ``nonce_mode`` must match the nonce setting of the API key, because Gemini refuses the wrong one.
+    "timestamp" sends the current Unix time in seconds, which must be within 30 seconds of Gemini's
+    clock. "incremental" sends milliseconds that rise with every request.
+    See https://developer.gemini.com/authentication/api-key
+    """
 
     venue = "gemini"
-    __slots__ = ("_api_key", "_secret", "_account", "_time_in_force", "_maker_or_cancel")
+    __slots__ = (
+        "_api_key", "_secret", "_account", "_time_in_force", "_maker_or_cancel",
+        "_nonce_mode", "_last_nonce", "_nonce_lock",
+    )
 
     def __init__(
         self,
@@ -120,6 +130,7 @@ class GeminiDirectAdapter(CachedSigner):
         now_ms: Callable[[], int] | None = None,
         time_in_force: Literal["good-til-cancel", "immediate-or-cancel", "fill-or-kill"] = "good-til-cancel",
         maker_or_cancel: bool = False,
+        nonce_mode: Literal["timestamp", "incremental"] = "timestamp",
     ) -> None:
         super().__init__(origin, now_ms)
         self._api_key = ""
@@ -127,7 +138,10 @@ class GeminiDirectAdapter(CachedSigner):
         self._account: str | None = None
         self._time_in_force = "good-til-cancel"
         self._maker_or_cancel = False
-        self._initialize(api_key, api_secret, account, time_in_force, maker_or_cancel, native_signer)
+        self._nonce_mode = "timestamp"
+        self._last_nonce = 0
+        self._nonce_lock = threading.Lock()
+        self._initialize(api_key, api_secret, account, time_in_force, maker_or_cancel, nonce_mode, native_signer)
 
     @protected("Invalid Gemini credentials")
     def _initialize(
@@ -137,6 +151,7 @@ class GeminiDirectAdapter(CachedSigner):
         account: str | None,
         time_in_force: str,
         maker_or_cancel: bool,
+        nonce_mode: str,
         signer: Any,
     ) -> None:
         try:
@@ -150,6 +165,8 @@ class GeminiDirectAdapter(CachedSigner):
             check(type(maker_or_cancel) is bool)
             if maker_or_cancel:
                 check(time_in_force == "good-til-cancel")
+            check(type(nonce_mode) is str and nonce_mode in ("timestamp", "incremental"))
+            self._nonce_mode = nonce_mode
             self._api_key = api_key
             self._secret = bytearray(api_secret.encode("utf-8"))
             self._account = account
@@ -181,12 +198,21 @@ class GeminiDirectAdapter(CachedSigner):
             self._native = signer(api_key, api_secret) if self._owned else signer
             check(self._native is not None and callable(getattr(self._native, "sign_payload", None)))
 
+    def _next_nonce(self) -> int:
+        now = self._timestamp()
+        if self._nonce_mode == "timestamp":
+            # Gemini checks this against its own clock, so two requests in one second may share it.
+            check(now >= 1000)
+            return now // 1000
+        with self._nonce_lock:  # Sessions on different threads can share one adapter.
+            nonce = max(now, self._last_nonce + 1)
+            check(nonce <= MAX_SAFE_INTEGER)
+            self._last_nonce = nonce
+        return nonce
+
     @protected("Gemini request signing failed")
     def _request(self, path: str, fields: dict[str, Any]) -> VenueRequest:
-        timestamp = self._timestamp()
-        nonce = timestamp // 1000
-        check(nonce > 0)
-        payload: dict[str, Any] = {"request": path, "nonce": nonce}
+        payload: dict[str, Any] = {"request": path, "nonce": self._next_nonce()}
         if self._account is not None:
             payload["account"] = self._account
         payload.update(fields)

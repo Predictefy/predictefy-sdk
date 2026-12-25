@@ -690,7 +690,7 @@ export function buildPolymarketMaxPusdApprovalPrompt(
     prompt:
       spenders.length > 0
         ? `${target} for spender(s) ${spenders.join(', ')}. Predictefy never silently broadens ` +
-          `finite approvals; authorize the pUSD allowance directly in your wallet before retrying.`
+          `finite approvals; whether to grant this approval is the wallet owner's decision.`
         : `${target}, but the order's exchange is unknown, so no spender is verified. Predictefy ` +
           `never silently broadens finite approvals; confirm the spender for this order before ` +
           `authorizing any pUSD allowance in your wallet.`,

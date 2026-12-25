@@ -39,7 +39,7 @@ export function formatHuman(value: unknown): string {
     return formatMarket(value);
   }
   if (isRecord(value)) {
-    const rows = Object.entries(value).map(([key, item]) => [key, cell(item, key)]);
+    const rows = Object.entries(value).map(([key, item]) => [key, text(item, key)]);
     return rows.length === 0
       ? '(empty)\n'
       : rows.map(([key, item]) => `${key}: ${item}`).join('\n') + '\n';
@@ -93,7 +93,7 @@ export function formatOutcomesTable(outcomes: unknown[]): string {
 
 export function formatMarket(market: Record<string, unknown>): string {
   const metaEntries = Object.entries(market).filter(([k]) => k !== 'outcomes');
-  const metaLines = metaEntries.map(([k, v]) => `${k}: ${cell(v, k)}`).join('\n');
+  const metaLines = metaEntries.map(([k, v]) => `${k}: ${text(v, k)}`).join('\n');
   const outcomesHeader = '\nOutcomes:\n';
   const outcomesTable = Array.isArray(market.outcomes) ? formatOutcomesTable(market.outcomes) : '';
   return metaLines ? `${metaLines}\n${outcomesHeader}${outcomesTable}` : outcomesTable;
@@ -147,13 +147,20 @@ function formatArray(values: unknown[]): string {
   );
 }
 
-function cell(input: unknown, key = ''): string {
+/** One full value. `key: value` lines never clip: a webhook `secret` is shown only once. */
+function text(input: unknown, key = ''): string {
   const value = redactValue(key, input);
   if (value === null || value === undefined) return '—';
   if (typeof value === 'boolean') return value ? 'yes' : 'no';
   if (typeof value === 'object') return JSON.stringify(value, redactValue);
-  const text = String(value);
-  return text.length > MAX_CELL_WIDTH ? `${text.slice(0, MAX_CELL_WIDTH - 1)}…` : text;
+  return String(value);
+}
+
+/** One table cell: a scalar is clipped so that columns stay aligned. */
+function cell(input: unknown, key = ''): string {
+  const full = text(input, key);
+  if (typeof input === 'object' || full.length <= MAX_CELL_WIDTH) return full;
+  return `${full.slice(0, MAX_CELL_WIDTH - 1)}…`;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

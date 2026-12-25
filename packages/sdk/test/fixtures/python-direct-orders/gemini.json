@@ -1,0 +1,129 @@
+{
+  "about": "Shared order examples for the TypeScript and Python direct adapters. The TypeScript builder writes every `expected` block, so do not edit one by hand.",
+  "venue": "gemini",
+  "source": {
+    "checkedOn": "2026-12-25",
+    "documentation": [
+      "https://developer.gemini.com/authentication/api-key",
+      "https://developer.gemini.com/rest-api/prediction-markets/order-management/place-order"
+    ],
+    "note": "Gemini keys use one of two nonce modes. The time-based mode needs seconds and the incremental mode needs a rising number. Both SDKs support both modes, but their defaults differ: TypeScript defaults to incremental and sends rising milliseconds, and Python defaults to the time-based mode and sends seconds."
+  },
+  "throwawayPrivateKey": "0x1111111111111111111111111111111111111111111111111111111111111111",
+  "nowMs": 1786380000123,
+  "options": {},
+  "cases": [
+    {
+      "name": "buy-yes",
+      "order": {
+        "id": "gemini-buy-yes",
+        "marketId": "gemi-GEMI-BTC2612312300-HI100000",
+        "outcomeId": "GEMI:BTC2612312300:GEMI-BTC2612312300-HI100000:yes",
+        "side": "buy",
+        "price": 0.42,
+        "size": 5
+      },
+      "spec": {
+        "version": 1,
+        "venue": "gemini",
+        "marketId": "gemi-GEMI-BTC2612312300-HI100000",
+        "outcomeId": "GEMI:BTC2612312300:GEMI-BTC2612312300-HI100000:yes",
+        "exchangeContract": null,
+        "tickSize": "0.01",
+        "minOrderSize": "1",
+        "feeRateBps": 0,
+        "negRisk": false,
+        "takerDelayMs": 0,
+        "issuedAtMs": 1786380000123,
+        "expiresAtMs": 1786380060123,
+        "specSeq": 1
+      },
+      "salt": 12884901895,
+      "expected": {
+        "origin": "https://api.gemini.com",
+        "method": "POST",
+        "path": "/v1/prediction-markets/order",
+        "headerNames": [
+          "cache-control",
+          "content-type",
+          "x-gemini-apikey",
+          "x-gemini-payload",
+          "x-gemini-signature"
+        ],
+        "signedHeaders": {
+          "x-gemini-apikey": "example-key",
+          "x-gemini-payload": "eyJyZXF1ZXN0IjoiL3YxL3ByZWRpY3Rpb24tbWFya2V0cy9vcmRlciIsIm5vbmNlIjoxNzg2MzgwMDAwMTIzLCJzeW1ib2wiOiJHRU1JLUJUQzI2MTIzMTIzMDAtSEkxMDAwMDAiLCJvcmRlclR5cGUiOiJsaW1pdCIsInNpZGUiOiJidXkiLCJxdWFudGl0eSI6IjUiLCJwcmljZSI6IjAuNDIiLCJvdXRjb21lIjoieWVzIiwidGltZUluRm9yY2UiOiJnb29kLXRpbC1jYW5jZWwifQ==",
+          "x-gemini-signature": "a0a227f3ee910da949602e4e0ce72b4bf8c88f27f547e22e5276e44904fb2a47bd404cef292d61270122a3e7bca482f8"
+        },
+        "body": null
+      }
+    },
+    {
+      "name": "sell-no-fractional-size",
+      "order": {
+        "id": "gemini-sell-no-fractional-size",
+        "marketId": "gemi-GEMI-BTC2612312300-HI100000",
+        "outcomeId": "GEMI:BTC2612312300:GEMI-BTC2612312300-HI100000:no",
+        "side": "sell",
+        "price": 0.05,
+        "size": 2.5
+      },
+      "spec": {
+        "version": 1,
+        "venue": "gemini",
+        "marketId": "gemi-GEMI-BTC2612312300-HI100000",
+        "outcomeId": "GEMI:BTC2612312300:GEMI-BTC2612312300-HI100000:no",
+        "exchangeContract": null,
+        "tickSize": "0.01",
+        "minOrderSize": "1",
+        "feeRateBps": 0,
+        "negRisk": false,
+        "takerDelayMs": 0,
+        "issuedAtMs": 1786380000123,
+        "expiresAtMs": 1786380060123,
+        "specSeq": 1
+      },
+      "salt": 12884901895,
+      "expected": {
+        "origin": "https://api.gemini.com",
+        "method": "POST",
+        "path": "/v1/prediction-markets/order",
+        "headerNames": [
+          "cache-control",
+          "content-type",
+          "x-gemini-apikey",
+          "x-gemini-payload",
+          "x-gemini-signature"
+        ],
+        "signedHeaders": {
+          "x-gemini-apikey": "example-key",
+          "x-gemini-payload": "eyJyZXF1ZXN0IjoiL3YxL3ByZWRpY3Rpb24tbWFya2V0cy9vcmRlciIsIm5vbmNlIjoxNzg2MzgwMDAwMTIzLCJzeW1ib2wiOiJHRU1JLUJUQzI2MTIzMTIzMDAtSEkxMDAwMDAiLCJvcmRlclR5cGUiOiJsaW1pdCIsInNpZGUiOiJzZWxsIiwicXVhbnRpdHkiOiIyLjUiLCJwcmljZSI6IjAuMDUiLCJvdXRjb21lIjoibm8iLCJ0aW1lSW5Gb3JjZSI6Imdvb2QtdGlsLWNhbmNlbCJ9",
+          "x-gemini-signature": "da80c8907cc8186361c45918670dd340cce4a838ebd10527d3baa571b1ae2252ba8360a5b5d35e28568b16d809e0582c"
+        },
+        "body": null
+      }
+    },
+    {
+      "name": "cancel",
+      "venueOrderId": "123456789",
+      "expected": {
+        "origin": "https://api.gemini.com",
+        "method": "POST",
+        "path": "/v1/prediction-markets/order/cancel",
+        "headerNames": [
+          "cache-control",
+          "content-type",
+          "x-gemini-apikey",
+          "x-gemini-payload",
+          "x-gemini-signature"
+        ],
+        "signedHeaders": {
+          "x-gemini-apikey": "example-key",
+          "x-gemini-payload": "eyJyZXF1ZXN0IjoiL3YxL3ByZWRpY3Rpb24tbWFya2V0cy9vcmRlci9jYW5jZWwiLCJub25jZSI6MTc4NjM4MDAwMDEyMywib3JkZXJJZCI6MTIzNDU2Nzg5fQ==",
+          "x-gemini-signature": "25a209a5c944752dd71772cda250a4618779be167e29b6eb25abce59cb6f0b6b757c6c1323e3677e8eddd62064389229"
+        },
+        "body": null
+      }
+    }
+  ]
+}

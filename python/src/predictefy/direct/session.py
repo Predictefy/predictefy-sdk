@@ -116,6 +116,11 @@ def _check_spec(spec: MarketExecutionSpecPayload, venue: str, order: DirectOrder
         raise MarketSpecError("ORDER_BOUNDS", "Order outside market bounds")
 
 
+def _own_ids(adapter: Any, **ids: str) -> dict[str, Any]:
+    """Name the order for adapters that set needs_order_ids. Other adapters get only the response."""
+    return ids if getattr(adapter, "needs_order_ids", False) is True else {}
+
+
 def _result(raw: OrderResult, order: DirectOrder) -> OrderResult:
     if not (
         type(raw) is OrderResult and type(raw.accepted) is bool
@@ -309,7 +314,8 @@ class DirectSession:
             self._enqueue()
             try:
                 response = self._transport.send(self._adapter.origin, wire)
-                result = _result(self._adapter.parse_order(response), order)
+                ids = _own_ids(self._adapter, expected_client_order_id=order.id)
+                result = _result(self._adapter.parse_order(response, **ids), order)
             except PolymarketMaxPusdApprovalRequiredError:
                 # The venue definitively refused the order, so release its reservation like any reject.
                 self._wal.append(WalRecord("reject", *ref, self._time()))
@@ -358,7 +364,8 @@ class DirectSession:
             self._enqueue()
             try:
                 response = self._transport.send(self._adapter.origin, wire)
-                canceled = self._adapter.parse_cancel(response)
+                ids = _own_ids(self._adapter, expected_order_id=venue_order_id)
+                canceled = self._adapter.parse_cancel(response, **ids)
                 if type(canceled) is not bool:
                     raise ValueError
             except Exception:  # noqa: BLE001
@@ -389,12 +396,14 @@ class DirectSession:
             fills = state.seen_fills.get(ref, {}).values()
             if sum(Fraction(str(fill.size)) for fill, _ in fills) != final:
                 raise DirectSessionError("Recorded fills do not match the final filled size")
-            if ref in state.closed:
-                return
-            if held.type != "terminal":  # The venue ended the order without a confirmed cancel here.
-                self._wal.append(WalRecord("terminal", *ref, self._time()))
-            self._wal.append(WalRecord("reconciled", *ref, self._time()))
-            self._enqueue()
+            if ref not in state.closed:
+                if held.type != "terminal":  # The venue ended the order without a confirmed cancel here.
+                    self._wal.append(WalRecord("terminal", *ref, self._time()))
+                self._wal.append(WalRecord("reconciled", *ref, self._time()))
+                self._enqueue()
+            release = getattr(self._adapter, "release_order", None)
+            if callable(release) and held.venue_order_id is not None:
+                release(order_id, salt=held.salt, venue_order_id=held.venue_order_id, order=held.order)
 
     def close(self) -> None:
         with self._lock:

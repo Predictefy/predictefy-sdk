@@ -34,8 +34,8 @@ import { validId } from '../direct-transport/wal-state.js';
 import {
   check as directCheck,
   nativeAddon as directNativeAddon,
-  receipt as directReceipt,
   record as directRecord,
+  refusableReceipt as directRefusableReceipt,
   type NativeAddon,
 } from '../direct-transport/adapters/shared.js';
 import { compareScaled, toScaledDecimal } from '../direct/scaled-decimal.js';
@@ -64,6 +64,11 @@ const TOKEN_ATOM = 1_000_000; // USDC + share atom scale on Base (6 decimals).
 const ATOM_BIG = BigInt(TOKEN_ATOM);
 const SLUG_RE = /^[A-Za-z0-9._-]+$/;
 const TOKEN_ID_RE = /^\d+$/;
+/** The venue's cancel reply holds only one of these messages, with no order id. */
+const CANCELED_MESSAGES: readonly unknown[] = [
+  'Order canceled successfully',
+  'Delayed order canceled successfully',
+];
 
 const orderTypes = {
   Order: [
@@ -1176,11 +1181,15 @@ function validateEchoedIdentity(
       directCheck(seenOwnerId === undefined || seenOwnerId === level.ownerId);
       seenOwnerId = level.ownerId;
     }
-    for (const key of ['marketSlug', 'marketId'] as const) {
-      if (level[key] === undefined || level[key] === null) continue;
-      directCheck(typeof level[key] === 'string' && SLUG_RE.test(level[key]));
-      directCheck(seenMarket === undefined || seenMarket === level[key]);
-      seenMarket = level[key];
+    // The venue sends its own numeric id as marketId, which cannot be compared with the slug. The
+    // signature does not cover the slug either, so the nested market.slug must be checked.
+    const marketId = /^\d+$/.test(String(level.marketId)) ? undefined : level.marketId;
+    const nestedSlug = directRecord(level.market) ? level.market.slug : undefined;
+    for (const slug of [level.marketSlug, marketId, nestedSlug]) {
+      if (slug === undefined || slug === null) continue;
+      directCheck(typeof slug === 'string' && SLUG_RE.test(slug));
+      directCheck(seenMarket === undefined || seenMarket === slug);
+      seenMarket = slug;
     }
     if (level.tokenId !== undefined && level.tokenId !== null) {
       const tokenId = parseDirectTokenId(
@@ -1286,7 +1295,13 @@ interface ParsedTotalsRaw {
   usdFee: bigint | null;
 }
 
+interface ParsedMakerMatch {
+  atoms: bigint;
+  price?: { units: bigint; scale: number };
+}
+
 interface ParsedMakerMatches {
+  legs: readonly ParsedMakerMatch[];
   totalAtoms: bigint;
   matchCount: number;
   allPriced: boolean;
@@ -1426,7 +1441,7 @@ function parseMakerMatches(
   let maxScale = 0;
   let firstMatchId: string | undefined;
   const seenIds = new Set<string>();
-  const parsed: Array<{ atoms: bigint; price?: { units: bigint; scale: number } }> = [];
+  const parsed: ParsedMakerMatch[] = [];
 
   for (let i = 0; i < makerMatches.length; i += 1) {
     // Reject sparse holes and non-object entries.
@@ -1442,8 +1457,10 @@ function parseMakerMatches(
       seenIds.add(matchId);
       if (i === 0) firstMatchId = matchId;
     }
-    if (entry.price !== undefined && entry.price !== null) {
-      const p = parseDecimalValue(entry.price);
+    // Limitless documents fillPrice as the execution price of a match.
+    const rawPrice = entry.fillPrice ?? entry.price;
+    if (rawPrice !== undefined && rawPrice !== null) {
+      const p = parseDecimalValue(rawPrice);
       directCheck(
         compareScaled(p, { units: 0n, scale: 0 }) > 0 &&
           compareScaled(p, { units: 1n, scale: 0 }) <= 0,
@@ -1467,6 +1484,7 @@ function parseMakerMatches(
     }
   }
   return {
+    legs: parsed,
     totalAtoms,
     matchCount: parsed.length,
     allPriced,
@@ -1475,6 +1493,30 @@ function parseMakerMatches(
     firstMatchId,
     prices,
   };
+}
+
+/**
+ * Whether the cash is the cost of the matches, with each match rounded down or up to a whole unit.
+ * A match with an exact cost has nothing to round, so it allows no difference. A match that states
+ * no price can cost anything from `lowest` to `highest`.
+ */
+function isRoundedCost(
+  cash: bigint,
+  legs: readonly ParsedMakerMatch[],
+  lowest?: { units: bigint; scale: number },
+  highest = lowest,
+): boolean {
+  let low = 0n;
+  let high = 0n;
+  for (const leg of legs) {
+    const min = leg.price ?? lowest;
+    const max = leg.price ?? highest;
+    if (min === undefined || max === undefined) return false;
+    const maxDen = 10n ** BigInt(max.scale);
+    low += (leg.atoms * min.units) / 10n ** BigInt(min.scale);
+    high += (leg.atoms * max.units + maxDen - 1n) / maxDen;
+  }
+  return cash >= low && cash <= high;
 }
 
 function checkIndividualMatchPrices(
@@ -1492,16 +1534,25 @@ function checkIndividualMatchPrices(
   }
 }
 
+function isExecutionPriceWithinLimit(
+  priceNum: bigint,
+  priceDen: bigint,
+  side: 0 | 1,
+  limitPrice: { units: bigint; scale: number },
+): boolean {
+  const scaleFactor = 10n ** BigInt(limitPrice.scale);
+  const lhs = priceNum * scaleFactor;
+  const rhs = limitPrice.units * priceDen;
+  return side === 0 ? lhs <= rhs : lhs >= rhs;
+}
+
 function checkExecutionPriceWithinLimit(
   priceNum: bigint,
   priceDen: bigint,
   side: 0 | 1,
   limitPrice: { units: bigint; scale: number },
 ): void {
-  const scaleFactor = 10n ** BigInt(limitPrice.scale);
-  const lhs = priceNum * scaleFactor;
-  const rhs = limitPrice.units * priceDen;
-  directCheck(side === 0 ? lhs <= rhs : lhs >= rhs);
+  directCheck(isExecutionPriceWithinLimit(priceNum, priceDen, side, limitPrice));
 }
 
 function reconcileFillEvidence(
@@ -1544,28 +1595,51 @@ function reconcileFillEvidence(
     directCheck(totals.usdGross <= totals.contractsGross);
     if (matches) {
       directCheck(matches.totalAtoms === totals.contractsGross);
-      if (matches.allPriced) {
-        const expectedScaledUsd = totals.usdGross * 10n ** BigInt(matches.weightedScale);
-        const diff =
-          matches.weightedNum >= expectedScaledUsd
-            ? matches.weightedNum - expectedScaledUsd
-            : expectedScaledUsd - matches.weightedNum;
-        // Permit at most 1 USDC atom of rounding per matched fill leg.
-        directCheck(diff <= BigInt(matches.matchCount) * 10n ** BigInt(matches.weightedScale));
-      }
+      if (matches.allPriced) directCheck(isRoundedCost(totals.usdGross, matches.legs));
     }
+    let priceNum = totals.usdGross;
+    let priceDen = totals.contractsGross;
     if (expectation) {
       directCheck(totals.contractsGross <= expectation.shareAtomsVal);
       checkIndividualMatchPrices(matches, expectation);
-      checkExecutionPriceWithinLimit(
-        totals.usdGross,
-        totals.contractsGross,
-        expectation.side,
-        expectation.limitPriceScaled,
-      );
+      if (matches) {
+        // An average can hide an unpriced match beyond the limit, so the cash left after the priced
+        // matches must fit it: up to a buy limit, or from a sell limit up to one.
+        const limit = expectation.limitPriceScaled;
+        const [lowest, highest] =
+          expectation.side === 0
+            ? [{ units: 0n, scale: 0 }, limit]
+            : [limit, { units: 1n, scale: 0 }];
+        directCheck(isRoundedCost(totals.usdGross, matches.legs, lowest, highest));
+      }
+    }
+    if (matches?.allPriced) {
+      // The stated prices agree with the cash (checked above) and carry no rounding.
+      priceNum = matches.weightedNum;
+      priceDen = matches.totalAtoms * 10n ** BigInt(matches.weightedScale);
+    } else if (expectation) {
+      const limit = expectation.limitPriceScaled;
+      const limitDen = 10n ** BigInt(limit.scale);
+      if (
+        !isExecutionPriceWithinLimit(
+          totals.usdGross,
+          totals.contractsGross,
+          expectation.side,
+          limit,
+        )
+      ) {
+        // Each match can round the cash by one unit, which must not look like a fill beyond the
+        // limit. Only clamp back to the limit when cash rounds past it, never overwriting genuine
+        // price improvement when totals are already within the limit.
+        const legs = matches?.legs ?? [{ atoms: totals.contractsGross }];
+        const atLimit = matches?.prices.every((p) => compareScaled(p, limit) === 0) ?? true;
+        directCheck(atLimit && isRoundedCost(totals.usdGross, legs, limit));
+        priceNum = limit.units;
+        priceDen = limitDen;
+      }
     }
     const size = Number(totals.contractsGross) / TOKEN_ATOM;
-    const price = Number(totals.usdGross) / Number(totals.contractsGross);
+    const price = Number(priceNum) / Number(priceDen);
     directCheck(
       Number.isFinite(size) && size > 0 && Number.isFinite(price) && price > 0 && price <= 1,
     );
@@ -1573,8 +1647,8 @@ function reconcileFillEvidence(
       sizeAtoms: totals.contractsGross,
       size,
       price,
-      priceNum: totals.usdGross,
-      priceDen: totals.contractsGross,
+      priceNum,
+      priceDen,
       fillId,
     };
   }
@@ -1801,6 +1875,10 @@ function parseDirectLimitlessOrderReceipt(
   directCheck(body.success !== false && body.ok !== false);
   const venueOrderId = validateConsistentOrderId(levels);
   directCheck(venueOrderId !== undefined);
+  // A match that has not settled yet: the order is live, but there is no final fill to report.
+  if (bucket === undefined && settlementStatus === 'RETRYING') {
+    return { accepted: true, venueOrderId };
+  }
 
   const fallbackSide =
     ord.side !== undefined && ord.side !== null ? parseStrictSide(ord.side) : undefined;
@@ -2179,8 +2257,12 @@ export class LimitlessDirectAdapter implements VenueDirectAdapter {
   }
 
   parseOrder(response: VenueResponse, order?: Readonly<DirectOrder>): OrderResult {
-    const body = directReceipt(response);
+    const { body, refused } = directRefusableReceipt(response);
     try {
+      if (refused) {
+        directCheck(body.order === undefined && (body.message != null || body.code != null));
+        return { accepted: false };
+      }
       return parseDirectLimitlessOrderReceipt(
         body,
         this.#owner,
@@ -2208,9 +2290,19 @@ export class LimitlessDirectAdapter implements VenueDirectAdapter {
   }
 
   parseCancel(response: VenueResponse, venueOrderId?: string): boolean {
-    const body = directReceipt(response);
+    // 409 means that the venue is still releasing the order, so it is not canceled yet.
+    const { body: reply, refused } = directRefusableReceipt(response, [409]);
     try {
       const expectedId = venueOrderId === undefined ? undefined : parseDirectOrderId(venueOrderId);
+      if (refused) {
+        directCheck(reply.message != null && reply.reason !== 'UNKNOWN_ERROR');
+        directCheck(reply.orderId === undefined || reply.orderId === expectedId);
+        return false;
+      }
+      // The message answers our own request. Fields that the reply does have must still agree.
+      const body = CANCELED_MESSAGES.includes(reply.message)
+        ? { orderId: expectedId, canceled: true, ...reply }
+        : reply;
       const { dataObj, orderObj, levels, execution, makerMatches } = unwrapOrderEnvelope(body);
       const receiptId = validateConsistentOrderId(levels);
       directCheck(receiptId !== undefined);

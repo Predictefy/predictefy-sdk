@@ -7,6 +7,7 @@ import hmac
 import json
 import pickle
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -23,6 +24,7 @@ from predictefy.direct import (
     MarketExecutionSpecPayload,
     OrderResult,
     PolymarketUsDirectAdapter,
+    VenueRequest,
     VenueResponse,
 )
 from predictefy.direct.drop_copy import DropCopyBatcher
@@ -37,6 +39,7 @@ PM_US_EXPECTED_ORDERS_SIG = (
     "Vxgwmsszqmcutr+AgdAgArkRnI2wWZTdMSAm5YfoCsHvQa5Louhtsrb3Nvj5lZaigKer73ljQczjLRUXuGpYCA=="
 )
 PM_US_TS = 1_700_000_000_000
+PM_US_LONG = "ORDER_INTENT_BUY_LONG"  # A fill price is a YES price, so a reply must say YES or NO.
 
 # Golden HMAC-SHA384 test vector from crates/exec-core/src/gemini.rs.
 GEMINI_KEY = "test-key"
@@ -264,11 +267,11 @@ def test_polymarket_us_receipt_and_cancel_r1_boundaries() -> None:
         "order": {"id": "o2", "state": "ORDER_STATE_REJECTED", "cumQuantity": "0"},
     })) == OrderResult(False)
     assert adapter.parse_order(response({
-        "id": "o3",
+        "id": "o3", "intent": PM_US_LONG,
         "executions": [{"execId": "e1", "quantity": "2", "price": {"value": "0.40", "currency": "USD"}}],
     })) == OrderResult(True, "o3", (Fill("e1", 2.0, 0.4),))
     assert adapter.parse_order(response({
-        "order": {"id": "o4", "state": "ORDER_STATE_FILLED", "cumQuantity": "3", "avgPx": "0.55"},
+        "order": {"id": "o4", "intent": PM_US_LONG, "state": "ORDER_STATE_FILLED", "cumQuantity": "3", "avgPx": "0.55"},
     })) == OrderResult(True, "o4", (Fill("o4", 3.0, 0.55),))
     assert adapter.parse_order(response({
         "order": {"id": "o5", "state": "ORDER_STATE_CANCELED", "cumQuantity": "0"},
@@ -280,9 +283,9 @@ def test_polymarket_us_receipt_and_cancel_r1_boundaries() -> None:
         response({"id": "o", "order": {"id": "o", "state": "ORDER_STATE_REJECTED", "cumQuantity": "1"}}),
         response({"id": "o", "error": "boom"}),
         response({"id": "o", "error": False}),
-        response({"id": "o", "executions": [{"execId": "", "quantity": "1", "price": "0.5"}]}),
-        response({"id": "o", "executions": [{"quantity": "1", "price": "1.5"}]}),
-        response({"order": {"id": "o", "state": "ORDER_STATE_FILLED", "cumQuantity": "1"}}),
+        response({"id": "o", "intent": PM_US_LONG, "executions": [{"execId": "", "quantity": "1", "price": "0.5"}]}),
+        response({"id": "o", "intent": PM_US_LONG, "executions": [{"quantity": "1", "price": "1.5"}]}),
+        response({"order": {"id": "o", "intent": PM_US_LONG, "state": "ORDER_STATE_FILLED", "cumQuantity": "1"}}),
     ):
         with pytest.raises(ValueError):
             adapter.parse_order(bad_order_resp)
@@ -386,7 +389,7 @@ def test_polymarket_us_receipt_and_cancel_r1_boundaries() -> None:
 
     # P1 #3: Reconcile execution quantities against cumQuantity using exact arithmetic.
     assert adapter.parse_order(response({
-        "order": {"id": "o-sum", "state": "ORDER_STATE_PARTIALLY_FILLED", "cumQuantity": "0.3"},
+        "order": {"id": "o-sum", "intent": PM_US_LONG, "state": "ORDER_STATE_PARTIALLY_FILLED", "cumQuantity": "0.3"},
         "executions": [
             {"execId": "e1", "quantity": "0.1", "price": "0.40"},
             {"execId": "e2", "quantity": "0.2", "price": "0.50"},
@@ -394,20 +397,20 @@ def test_polymarket_us_receipt_and_cancel_r1_boundaries() -> None:
     })) == OrderResult(True, "o-sum", (Fill("e1", 0.1, 0.4), Fill("e2", 0.2, 0.5)))
     for bad_recon in (
         response({
-            "order": {"id": "o-r1", "state": "ORDER_STATE_FILLED", "cumQuantity": "5"},
+            "order": {"id": "o-r1", "intent": PM_US_LONG, "state": "ORDER_STATE_FILLED", "cumQuantity": "5"},
             "executions": [{"execId": "e1", "quantity": "2", "price": "0.40"}],
         }),
         response({
-            "order": {"id": "o-r2", "state": "ORDER_STATE_FILLED", "cumQuantity": "0"},
+            "order": {"id": "o-r2", "intent": PM_US_LONG, "state": "ORDER_STATE_FILLED", "cumQuantity": "0"},
             "executions": [{"execId": "e1", "quantity": "1", "price": "0.40"}],
         }),
         response({
-            "order": {"id": "o-r3", "state": "ORDER_STATE_FILLED", "cumQuantity": "3", "avgPx": "0.50"},
+            "order": {"id": "o-r3", "intent": PM_US_LONG, "state": "ORDER_STATE_FILLED", "cumQuantity": "3", "avgPx": "0.50"},
             "executions": [],
         }),
         response({
             "cumQuantity": "4",
-            "order": {"id": "o-r4", "state": "ORDER_STATE_FILLED", "cumQuantity": "3", "avgPx": "0.50"},
+            "order": {"id": "o-r4", "intent": PM_US_LONG, "state": "ORDER_STATE_FILLED", "cumQuantity": "3", "avgPx": "0.50"},
         }),
     ):
         with pytest.raises(ValueError):
@@ -416,14 +419,14 @@ def test_polymarket_us_receipt_and_cancel_r1_boundaries() -> None:
     # P1 #4: Never fabricate fill price from order limit price when avgPx is missing.
     for missing_avg in (
         response({"order": {
-            "id": "o-p1", "state": "ORDER_STATE_FILLED", "cumQuantity": "1",
+            "id": "o-p1", "intent": PM_US_LONG, "state": "ORDER_STATE_FILLED", "cumQuantity": "1",
             "price": {"value": "0.55", "currency": "USD"},
         }}),
         response({"order": {
-            "id": "o-p2", "state": "ORDER_STATE_FILLED", "cumQuantity": "1", "price": "0.55",
+            "id": "o-p2", "intent": PM_US_LONG, "state": "ORDER_STATE_FILLED", "cumQuantity": "1", "price": "0.55",
         }}),
         response({"order": {
-            "id": "o-p3", "state": "ORDER_STATE_PARTIALLY_FILLED", "cumQuantity": "2",
+            "id": "o-p3", "intent": PM_US_LONG, "state": "ORDER_STATE_PARTIALLY_FILLED", "cumQuantity": "2",
             "avgPx": "", "price": {"value": "0.55"},
         }}),
     ):
@@ -431,7 +434,7 @@ def test_polymarket_us_receipt_and_cancel_r1_boundaries() -> None:
             adapter.parse_order(missing_avg)
     assert adapter.parse_order(response({
         "order": {
-            "id": "o-p4", "state": "ORDER_STATE_FILLED", "cumQuantity": "2",
+            "id": "o-p4", "intent": PM_US_LONG, "state": "ORDER_STATE_FILLED", "cumQuantity": "2",
             "avgPx": "0.52", "price": {"value": "0.55", "currency": "USD"},
         },
     })) == OrderResult(True, "o-p4", (Fill("o-p4", 2.0, 0.52),))
@@ -455,11 +458,13 @@ def test_polymarket_us_receipt_and_cancel_r1_boundaries() -> None:
     assert adapter.parse_cancel(response({"order": {"id": "o1", "status": "ORDER_STATE_CANCELED"}})) is True
     assert adapter.parse_cancel(response({"order": {"id": "o1", "status": "ORDER_STATE_FILLED"}})) is False
 
+    # The venue answers a successful cancel with an empty object.
+    assert adapter.parse_cancel(response({})) is True
+
     # P1 #5: Contradictory cancel payloads must raise ValueError.
     for bad_cancel in (
         response(None),
         response([]),
-        response({}),
         response({"id": "o1"}),
         response({"order": {"id": "o1"}}),
         response({"order": {"id": "o1", "state": "ORDER_STATE_CANCELED"}, "error": "partial"}),
@@ -601,6 +606,10 @@ def test_gemini_native_golden_and_cancel_and_validation() -> None:
         dict(account="bad account"),
         dict(time_in_force="invalid"),
         dict(time_in_force="immediate-or-cancel", maker_or_cancel=True),
+        dict(nonce_mode=""),
+        dict(nonce_mode="seconds"),
+        dict(nonce_mode=None),
+        dict(nonce_mode=["timestamp"]),
         dict(native_signer=True),
     ):
         with pytest.raises(ValueError, match="Invalid Gemini credentials") as exc:
@@ -616,6 +625,55 @@ def test_gemini_native_golden_and_cancel_and_validation() -> None:
     ):
         with pytest.raises(ValueError):
             adapter.sign_order(bad_order, bad_spec, 1)
+    adapter.close()
+
+
+def gemini_nonce(request: VenueRequest) -> int:
+    encoded = request.headers["X-GEMINI-PAYLOAD"]
+    signature = hmac.digest(GEMINI_SECRET.encode("utf-8"), encoded.encode("ascii"), "sha384").hex()
+    assert request.headers["X-GEMINI-SIGNATURE"] == signature
+    return json.loads(base64.b64decode(encoded))["nonce"]
+
+
+@pytest.mark.parametrize("signer", [False, FakeGeminiSigner])
+def test_gemini_nonce_mode_fits_both_key_types(signer: object) -> None:
+    clock = GEMINI_TS_MS
+
+    def nonces(**kwargs: object) -> list[int]:
+        nonlocal clock
+        clock = GEMINI_TS_MS
+        adapter = gemini(native_signer=signer, now_ms=lambda: clock, **kwargs)
+        found = [gemini_nonce(adapter.sign_order(GEMINI_ORDER, GEMINI_SPEC, 1)), gemini_nonce(adapter.sign_cancel("1"))]
+        clock -= 2000  # A corrected clock must move a time-based nonce back too.
+        found.append(gemini_nonce(adapter.sign_cancel("1")))
+        clock += 3000
+        found.append(gemini_nonce(adapter.sign_cancel("1")))
+        adapter.close()
+        return found
+
+    second = GEMINI_TS_MS // 1000
+    assert nonces(nonce_mode="timestamp") == [second, second, second - 2, second + 1]
+    assert nonces() == nonces(nonce_mode="timestamp")
+    assert nonces(nonce_mode="incremental") == [
+        GEMINI_TS_MS, GEMINI_TS_MS + 1, GEMINI_TS_MS + 2, GEMINI_TS_MS + 1000,
+    ]
+
+
+def test_gemini_incremental_nonce_fails_closed_and_is_never_reused() -> None:
+    top = gemini(nonce_mode="incremental", now_ms=lambda: 2**53 - 1)
+    assert gemini_nonce(top.sign_cancel("1")) == 2**53 - 1
+    with pytest.raises(ValueError, match="signing failed"):
+        top.sign_cancel("1")
+    top.close()
+    # A refused order must not use up a number.
+    adapter = gemini(nonce_mode="incremental")
+    with pytest.raises(ValueError):
+        adapter.sign_order(replace(GEMINI_ORDER, size=0.5), GEMINI_SPEC, 1)
+    assert gemini_nonce(adapter.sign_cancel("1")) == GEMINI_TS_MS
+    # Sessions can share one adapter from several threads.
+    with ThreadPoolExecutor(8) as pool:
+        found = list(pool.map(lambda _: gemini_nonce(adapter.sign_cancel("1")), range(400)))
+    assert sorted(found) == list(range(GEMINI_TS_MS + 1, GEMINI_TS_MS + 401))
     adapter.close()
 
 

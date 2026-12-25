@@ -40,13 +40,15 @@ _OUTCOME_ID_RE = re.compile(r"\A(0x[0-9a-fA-F]{64})#([01])\Z")
 
 _TIF_VALUES = frozenset(("GTC", "IOC", "FOK"))
 _ROW_FAIL, _ROW_CANCEL = frozenset(("FAILED", "REJECTED")), frozenset(("CANCELLED", "CANCELED"))
-_ROW_ALL = _ROW_FAIL | _ROW_CANCEL | frozenset(("SUCCESS", "ACCEPTED", "PENDING", "RESTED", "FILLED"))
+# SX Bet documents only SUBMITTED and FAILED: https://docs.sx.bet/api-reference/post-orders-v3
+_ROW_ALL = _ROW_FAIL | _ROW_CANCEL | frozenset(("SUBMITTED", "SUCCESS", "ACCEPTED", "PENDING", "RESTED", "FILLED"))
 _OUTCOME_FILLED = frozenset(("FULLY_FILLED", "PARTIAL_FILL_DONE"))
 _OUTCOME_FILL_REQ = _OUTCOME_FILLED | frozenset(("PARTIAL_FILL_RESTED",))
-_OUTCOME_ALL = _OUTCOME_FILL_REQ | _ROW_CANCEL | frozenset(("RESTED", "PENDING", "OPEN", "ACTIVE"))
+_OUTCOME_ALL = _OUTCOME_FILL_REQ | _ROW_CANCEL | frozenset(("RESTED", "PENDING", "OPEN", "ACTIVE", "TIMEOUT"))
 _PENDING_CANCEL_REASONS = frozenset(("CANCEL_PENDING", "CANCEL_AFTER_MATCH"))
 _ERROR_KEYS, _FILL_PRICE_KEYS = ("error", "errors", "reason", "message"), ("avgPrice", "avgExecutionPrice", "fillPrice")
 _CANCEL_BUCKETS = ("cancelled", "notCancelled", "unconfirmed")
+_DEFAULT_LADDER_STEP = 125  # The venue's odds step of 0.125%, as in the TypeScript SDK.
 
 _DOMAIN_TYPE = keccak256(b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)")
 _ORDER_TYPE = keccak256(
@@ -149,23 +151,29 @@ def _envelope(response: VenueResponse, *, allow_failure: bool = False) -> tuple[
 
 def _extract_price(
     containers: tuple[tuple[Mapping[str, Any], bool], ...], *, allow_plain_price: bool, side: str | None,
-) -> float:
-    prices: list[float] = []
+) -> Fraction:
+    prices: list[Fraction] = []
     for c, allow_odds in containers:
-        if allow_odds and c.get("percentageOdds") not in (None, ""):
-            check(side in ("buy", "sell"))
-            odds = _parse_base_units(c["percentageOdds"])
-            check(0 < odds < SXBET_V3_ODDS_SCALE)
-            prices.append(float(Fraction(SXBET_V3_ODDS_SCALE - odds if side == "sell" else odds, SXBET_V3_ODDS_SCALE)))
+        # The venue documents blendedOdds: the odds that this order paid for its own side. averageOdds is
+        # the older name, and a reply that uses both names is unclear.
+        check(not allow_odds or "blendedOdds" not in c or "averageOdds" not in c)
+        for key in ("blendedOdds", "averageOdds", "percentageOdds"):
+            if allow_odds and c.get(key) not in (None, ""):
+                check(side in ("buy", "sell"))
+                odds = _parse_base_units(c[key])
+                check(0 < odds < SXBET_V3_ODDS_SCALE)
+                prices.append(Fraction(SXBET_V3_ODDS_SCALE - odds if side == "sell" else odds, SXBET_V3_ODDS_SCALE))
         for key in _FILL_PRICE_KEYS:
             if c.get(key) not in (None, ""):
+                check(side != "sell")  # A decimal price does not say which outcome it is for.
                 scaled = _parse_scaled_uint(c[key], SXBET_V3_ODDS_DECIMALS)
                 check(0 < scaled <= SXBET_V3_ODDS_SCALE)
-                prices.append(float(Fraction(scaled, SXBET_V3_ODDS_SCALE)))
+                prices.append(Fraction(scaled, SXBET_V3_ODDS_SCALE))
     if allow_plain_price and not prices and containers[0][0].get("price") not in (None, ""):
+        check(side != "sell")
         scaled = _parse_scaled_uint(containers[0][0]["price"], SXBET_V3_ODDS_DECIMALS)
         check(0 < scaled <= SXBET_V3_ODDS_SCALE)
-        prices.append(float(Fraction(scaled, SXBET_V3_ODDS_SCALE)))
+        prices.append(Fraction(scaled, SXBET_V3_ODDS_SCALE))
     check(bool(prices) and all(p == prices[0] for p in prices[1:]))
     return prices[0]
 
@@ -174,10 +182,26 @@ def _validate_command_id(raw: Any, api_key: str) -> None:
     check(type(raw) is str and bool(_COMMAND_ID_RE.fullmatch(raw)) and (not api_key or api_key not in raw))
 
 
+def _ladder_step(raw: object) -> int:
+    """Read an odds step from 1 to 1000 with the same rules as `directSxbetLadderStep` in the TypeScript SDK."""
+    step = 0
+    if type(raw) is int:
+        step = raw
+    elif type(raw) is float and raw.is_integer():
+        step = int(raw)
+    elif type(raw) is str and re.fullmatch(r"[0-9]+", raw):
+        digits = raw.lstrip("0")
+        check(len(digits) <= 4)  # Longer than 1000, and Python refuses to parse very long numbers.
+        step = int(digits or "0")
+    check(1 <= step <= 1000)
+    return step
+
+
 class SxbetDirectAdapter(CachedSigner):
     """Sign SX Bet V3 EIP-712 orders locally. Call close() to wipe key buffers."""
 
     venue = "sxbet"
+    needs_order_ids = True  # DirectSession passes its own IDs, so a fill always meets its own order's limits.
     __slots__ = (
         "_address", "_public", "_key", "_api_key", "_chain_id", "_verifying_contract",
         "_base_token", "_time_in_force", "_expiry_seconds", "_pending_orders", "_pending_cancels",
@@ -195,7 +219,7 @@ class SxbetDirectAdapter(CachedSigner):
         self._public: signing.Point | None = None
         self._chain_id, self._expiry_seconds, self._time_in_force = SXBET_V3_CHAIN_ID, 3600, "GTC"
         self._verifying_contract, self._base_token = SXBET_V3_ESCROW, SXBET_V3_BASE_TOKEN
-        self._pending_orders: OrderedDict[str, str] = OrderedDict()
+        self._pending_orders: OrderedDict[str, DirectOrder] = OrderedDict()
         self._pending_cancels: OrderedDict[str, str] = OrderedDict()
         self._init(private_key_hex, api_key, address, chain_id, verifying_contract, base_token,
                    time_in_force, expiry_seconds, native_signer)
@@ -288,9 +312,9 @@ class SxbetDirectAdapter(CachedSigner):
         check(0 < tick_odds < SXBET_V3_ODDS_SCALE and 0 < req_odds < SXBET_V3_ODDS_SCALE and req_odds % tick_odds == 0)
         maker_odds = req_odds if order.side == "buy" else SXBET_V3_ODDS_SCALE - req_odds
         check(0 < maker_odds < SXBET_V3_ODDS_SCALE)
-        if spec.extra and "oddsLadderStepSize" in spec.extra:
-            step = spec.extra["oddsLadderStepSize"]
-            check(type(step) is int and 0 < step < 100_000 and maker_odds % (step * 10**15) == 0)
+        step = _ladder_step((spec.extra or {}).get("oddsLadderStepSize", _DEFAULT_LADDER_STEP))
+        # Only an order that can rest on the book must sit on the odds ladder.
+        check(self._time_in_force != "GTC" or maker_odds % (step * 10**15) == 0)
         min_units, total_bet_size = _parse_scaled_uint(spec.min_order_size, SXBET_V3_DECIMALS), _parse_scaled_uint(_plain_num_str(order.size), SXBET_V3_DECIMALS)
         check(min_units > 0 and total_bet_size >= min_units)
         if spec.extra and "orderSizeMinimumBaseUnits" in spec.extra:
@@ -304,11 +328,13 @@ class SxbetDirectAdapter(CachedSigner):
             "maker": self._address, "isMakerBettingOutcomeOne": (index == 0) if order.side == "buy" else (index != 0),
         }
         signature = self._signature(message)
-        cid = f"predictefy_{hashlib.sha256(b'predictefy:sxbet:v3\0' + order.id.encode('utf-8')).hexdigest()[:48]}"
+        # Python 3.10 and 3.11 refuse a backslash inside f-string braces, so hash first.
+        digest = hashlib.sha256(b"predictefy:sxbet:v3\0" + order.id.encode("utf-8")).hexdigest()
+        cid = f"predictefy_{digest[:48]}"
         body = wire({"orders": [{**message, "timeInForce": self._time_in_force, "orderSignature": signature, "clientOrderId": cid}], "waitForOutcome": True})
         headers = self._headers()
         check(not self._closed)
-        self._pending_orders[cid] = order.side
+        self._pending_orders[cid] = order
         if len(self._pending_orders) > _MAX_PENDING:
             self._pending_orders.popitem(last=False)
         return VenueRequest("POST", SXBET_V3_ENDPOINT, headers, body)
@@ -323,8 +349,14 @@ class SxbetDirectAdapter(CachedSigner):
             self._pending_cancels.popitem(last=False)
         return VenueRequest("DELETE", SXBET_V3_ENDPOINT, headers, wire({"orders": [{"orderId": venue_order_id}]}))
 
-    def _resolve_client_order_id(self, row: Mapping[str, Any]) -> tuple[str | None, str | None]:
+    def _resolve_client_order_id(
+        self, row: Mapping[str, Any], own_id: str | None,
+    ) -> tuple[str | None, DirectOrder | None]:
         client_id = row.get("clientOrderId")
+        if own_id is not None:
+            own_cid = next((cid for cid, order in self._pending_orders.items() if order.id == own_id), None)
+            check(own_cid is not None and client_id in (None, own_cid))
+            client_id = own_cid
         if client_id is None:
             return None, None
         check(type(client_id) is str and _valid_id(client_id, 128))
@@ -332,7 +364,9 @@ class SxbetDirectAdapter(CachedSigner):
             check(client_id in self._pending_orders)
         return client_id, self._pending_orders.get(client_id)
 
-    def parse_order(self, response: VenueResponse, expected_order_id: str | None = None) -> OrderResult:
+    def parse_order(
+        self, response: VenueResponse, expected_order_id: str | None = None, expected_client_order_id: str | None = None,
+    ) -> OrderResult:
         top_status, inner = _envelope(response, allow_failure=True)
         rows = inner.get("orders")
         check(type(rows) is list and len(rows) == 1 and type(rows[0]) is dict)
@@ -342,10 +376,17 @@ class SxbetDirectAdapter(CachedSigner):
         check((row_status is None or (type(row_status) is str and row_status in _ROW_ALL)) and (outcome is None or type(outcome) is dict))
         outcome_state = outcome.get("state") if outcome is not None else None
         check(outcome_state is None or (type(outcome_state) is str and outcome_state in _OUTCOME_ALL | _ROW_FAIL))
-        client_id, side = self._resolve_client_order_id(row)
+        client_id, order = self._resolve_client_order_id(row, expected_client_order_id)
         if top_status == "failure" or row_status in _ROW_FAIL:
             check((row_status is None or row_status in _ROW_FAIL) and (outcome_state is None or outcome_state in _ROW_FAIL | _ROW_CANCEL))
-            check(row.get("orderId") in (None, "") and row.get("fills") in (None, []))
+            # The venue sends its commandId and the signed order's hash with a failed order too. An ID in
+            # any other form can belong to a live order. DUPLICATE means that the first one was submitted.
+            if top_status == "success" and row.get("commandId") not in (None, ""):
+                _bytes32(row.get("orderId"))
+            else:
+                check(row.get("orderId") in (None, ""))
+            check(type(row.get("failureReason", "")) is str and row.get("failureReason") != "DUPLICATE")
+            check(row.get("fills") in (None, []))
             check(outcome is None or (outcome.get("fillAmount") in (None, "", "0", 0) and outcome.get("fills") in (None, [])))
             if client_id is not None:
                 self._pending_orders.pop(client_id, None)
@@ -361,21 +402,23 @@ class SxbetDirectAdapter(CachedSigner):
         order_id = _bytes32(row.get("orderId"))
         check(row.get("id") is None or (type(row["id"]) is str and row["id"].lower() == order_id.lower()))
         check(expected_order_id is None or order_id.lower() == _bytes32(expected_order_id).lower())
-        fills = self._parse_fills(order_id, row, row_status, outcome, outcome_state, side)
+        fills = self._parse_fills(order_id, row, row_status, outcome, outcome_state, order)
         if client_id is not None:
             self._pending_orders.pop(client_id, None)
         return OrderResult(bool(fills) if (outcome_state in _ROW_CANCEL or row_status in _ROW_CANCEL) else True, order_id, fills)
 
     def _parse_fills(
         self, order_id: str, row: Mapping[str, Any], row_status: str | None,
-        outcome: Mapping[str, Any] | None, outcome_state: str | None, side: str | None,
+        outcome: Mapping[str, Any] | None, outcome_state: str | None, order: DirectOrder | None,
     ) -> tuple[Fill, ...]:
+        side = order.side if order is not None else None
         raw_amount = outcome.get("fillAmount") if outcome is not None else None
         fill_units = 0 if raw_amount in (None, "") else _parse_base_units(raw_amount)
         has_row_fills, has_out_fills = row.get("fills") is not None, outcome is not None and outcome.get("fills") is not None
         check(not (has_row_fills and has_out_fills))
         raw_fills = outcome["fills"] if (outcome is not None and has_out_fills) else (row["fills"] if has_row_fills else None)
         fills: list[Fill] = []
+        prices: list[Fraction] = []
         seen_fids: set[str] = set()
         if raw_fills is not None:
             check(type(raw_fills) is list)
@@ -396,12 +439,20 @@ class SxbetDirectAdapter(CachedSigner):
                 )
                 check(qty > 0)
                 total_units += qty
-                fills.append(Fill(fid, float(Fraction(qty, SXBET_V3_USDC_SCALE)), _extract_price(((entry, True),), allow_plain_price=True, side=side)))
+                prices.append(_extract_price(((entry, True),), allow_plain_price=True, side=side))
+                fills.append(Fill(fid, float(Fraction(qty, SXBET_V3_USDC_SCALE)), float(prices[-1])))
             check(raw_amount in (None, "") or total_units == fill_units)
+            fill_units = total_units
         elif fill_units > 0:
             assert outcome is not None
-            price = _extract_price(((outcome, True), (row, False)), allow_plain_price=False, side=side)
-            fills.append(Fill(order_id, float(Fraction(fill_units, SXBET_V3_USDC_SCALE)), price))
+            prices.append(_extract_price(((outcome, True), (row, False)), allow_plain_price=False, side=side))
+            fill_id = _bytes32(outcome["fillHash"]) if "fillHash" in outcome else order_id
+            fills.append(Fill(fill_id, float(Fraction(fill_units, SXBET_V3_USDC_SCALE)), float(prices[-1])))
+        if order is not None:
+            limit, size = Fraction(str(order.price)), _parse_scaled_uint(_plain_num_str(order.size), SXBET_V3_DECIMALS)
+            check(all(price <= limit if side == "buy" else price >= limit for price in prices))
+            check(fill_units == size if outcome_state == "FULLY_FILLED" else fill_units <= size)
+            check(fill_units < size or outcome_state not in ("PARTIAL_FILL_DONE", "PARTIAL_FILL_RESTED"))
         is_pure_rested = outcome_state == "RESTED" or (row_status == "RESTED" and outcome_state is None)
         check(not is_pure_rested or (not fills and fill_units == 0))
         check(bool(fills) or not (outcome_state in _OUTCOME_FILL_REQ or row_status == "FILLED"))

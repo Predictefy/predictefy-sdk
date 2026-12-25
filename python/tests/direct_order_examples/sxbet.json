@@ -1,0 +1,134 @@
+{
+  "about": "Shared order examples for the TypeScript and Python direct adapters. The TypeScript builder writes every `expected` block, so do not edit one by hand.",
+  "venue": "sxbet",
+  "source": {
+    "checkedOn": "2026-12-25",
+    "documentation": [
+      "https://docs.sx.bet/api-reference/post-orders-v3",
+      "https://docs.sx.bet/api-reference/eip712-order-signing",
+      "https://docs.sx.bet/api-reference/delete-orders-v3"
+    ]
+  },
+  "throwawayPrivateKey": "0x1111111111111111111111111111111111111111111111111111111111111111",
+  "nowMs": 1786380000123,
+  "options": {},
+  "cases": [
+    {
+      "name": "buy-outcome-one",
+      "order": {
+        "id": "sxbet-buy-outcome-one",
+        "marketId": "0x81cfc23d0a02403f32d29b5a7c5686acd5eaedcdaa461cf253a1488e4cac0fcf",
+        "outcomeId": "0x81cfc23d0a02403f32d29b5a7c5686acd5eaedcdaa461cf253a1488e4cac0fcf#0",
+        "side": "buy",
+        "price": 0.4,
+        "size": 2
+      },
+      "spec": {
+        "version": 1,
+        "venue": "sxbet",
+        "marketId": "0x81cfc23d0a02403f32d29b5a7c5686acd5eaedcdaa461cf253a1488e4cac0fcf",
+        "outcomeId": "0x81cfc23d0a02403f32d29b5a7c5686acd5eaedcdaa461cf253a1488e4cac0fcf#0",
+        "exchangeContract": null,
+        "tickSize": "0.00125",
+        "minOrderSize": "1",
+        "feeRateBps": 0,
+        "negRisk": false,
+        "takerDelayMs": 0,
+        "issuedAtMs": 1786380000123,
+        "expiresAtMs": 1786380060123,
+        "specSeq": 1
+      },
+      "salt": 12884901895,
+      "expected": {
+        "origin": "https://api.sx.bet",
+        "method": "POST",
+        "path": "/orders-v3",
+        "headerNames": ["accept", "content-type", "x-sx-api-key"],
+        "body": {
+          "orders": [
+            {
+              "marketHash": "0x81cfc23d0a02403f32d29b5a7c5686acd5eaedcdaa461cf253a1488e4cac0fcf",
+              "baseToken": "0x6629Ce1Cf35Cc1329ebB4F63202F3f197b3F050B",
+              "totalBetSize": "2000000",
+              "percentageOdds": "40000000000000000000",
+              "salt": "0x0000000000000000000000000000000000000000000000000000000300000007",
+              "expiry": 1786383600,
+              "maker": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+              "isMakerBettingOutcomeOne": true,
+              "timeInForce": "GTC",
+              "orderSignature": "0x7270077b45c6764103207e1a91471d4839659eada5293c2e8a97d2853c59536c52b857fb73d2fa7564719ee3bf69e3bee89143ab2943a1bf703174b8f19167981c"
+            }
+          ],
+          "waitForOutcome": true
+        }
+      }
+    },
+    {
+      "name": "sell-outcome-two",
+      "order": {
+        "id": "sxbet-sell-outcome-two",
+        "marketId": "0x81cfc23d0a02403f32d29b5a7c5686acd5eaedcdaa461cf253a1488e4cac0fcf",
+        "outcomeId": "0x81cfc23d0a02403f32d29b5a7c5686acd5eaedcdaa461cf253a1488e4cac0fcf#1",
+        "side": "sell",
+        "price": 0.52,
+        "size": 12.5
+      },
+      "spec": {
+        "version": 1,
+        "venue": "sxbet",
+        "marketId": "0x81cfc23d0a02403f32d29b5a7c5686acd5eaedcdaa461cf253a1488e4cac0fcf",
+        "outcomeId": "0x81cfc23d0a02403f32d29b5a7c5686acd5eaedcdaa461cf253a1488e4cac0fcf#1",
+        "exchangeContract": null,
+        "tickSize": "0.00125",
+        "minOrderSize": "1",
+        "feeRateBps": 0,
+        "negRisk": false,
+        "takerDelayMs": 0,
+        "issuedAtMs": 1786380000123,
+        "expiresAtMs": 1786380060123,
+        "specSeq": 1
+      },
+      "salt": 12884901895,
+      "expected": {
+        "origin": "https://api.sx.bet",
+        "method": "POST",
+        "path": "/orders-v3",
+        "headerNames": ["accept", "content-type", "x-sx-api-key"],
+        "body": {
+          "orders": [
+            {
+              "marketHash": "0x81cfc23d0a02403f32d29b5a7c5686acd5eaedcdaa461cf253a1488e4cac0fcf",
+              "baseToken": "0x6629Ce1Cf35Cc1329ebB4F63202F3f197b3F050B",
+              "totalBetSize": "12500000",
+              "percentageOdds": "48000000000000000000",
+              "salt": "0x0000000000000000000000000000000000000000000000000000000300000007",
+              "expiry": 1786383600,
+              "maker": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+              "isMakerBettingOutcomeOne": true,
+              "timeInForce": "GTC",
+              "orderSignature": "0x7b8befe228e28d3bf557436c0f515af807ce6e5f2a828fb1ac221acc457a959e750d9d6babfdce06c21eddf734c57ea140149a94166c0857e9c7472514c52da91c"
+            }
+          ],
+          "waitForOutcome": true
+        }
+      }
+    },
+    {
+      "name": "cancel",
+      "venueOrderId": "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      "expected": {
+        "origin": "https://api.sx.bet",
+        "method": "DELETE",
+        "path": "/orders-v3",
+        "headerNames": ["accept", "content-type", "x-sx-api-key"],
+        "body": {
+          "orders": [
+            {
+              "orderId": "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

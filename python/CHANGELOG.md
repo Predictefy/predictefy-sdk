@@ -5,6 +5,73 @@ and Deprecations first, with a sunset date when one is set, or says None.
 
 ## Unreleased
 
+## 1.0.0b23 (2026-12-25)
+
+Released in lockstep with `@predictefy/sdk` 1.0.0-beta.23.
+
+### Breaking Changes
+
+- Direct orders and cancels for Limitless, Opinion and Predict.fun now use each venue's own request
+  format, which the earlier version got wrong. `LimitlessDirectAdapter` now needs `owner_id` (your
+  numeric Limitless profile ID), `OpinionDirectAdapter` needs the numeric Opinion market ID as
+  `market_id`, and a custom `origin` must be only `https://` and the host.
+- `PredictfunDirectAdapter` refuses `expiration=0`, because Predict.fun refuses orders with it. The new
+  default, `PREDICTFUN_NO_EXPIRATION` (1 January 2100), is the latest expiry that Predict.fun accepts.
+  Remove `expiration=0` from your code, and pass `expiration` only to set a future Unix time in seconds.
+- `PredictfunDirectAdapter` refuses a price with more than 3 significant digits or a size with more
+  than 5, so an order is never signed for a different amount than you asked for.
+- `cancel_order` on Predict.fun now returns `True` when Predict.fun takes the order off its book. The
+  signed order stays valid on-chain until it expires or you cancel it there. Predict.fun's reply never
+  proves an on-chain cancel. If you need that proof, pass `require_onchain_cancel=True` to
+  `PredictfunDirectAdapter`, and `cancel_order` raises "Cancellation outcome unknown" without it.
+- `KalshiDirectAdapter` now sends orders and cancels to Kalshi's event book by default. Kalshi removed
+  the older endpoints, which return `410 Gone`, so the previous default could not place an order. If
+  you call `parse_order` or `parse_cancel` yourself, the default now reads the event-book reply. Pass
+  `order_api="legacy"` to keep the older format for a compatible endpoint of your own.
+
+### Deprecations
+
+None.
+
+### Fixed
+
+- `predictefy.direct` imports again on Python 3.10 and 3.11. Before, it raised `SyntaxError`.
+- `DirectSession` now reads the order and cancel replies of Limitless, Opinion and Predict.fun. Before,
+  it raised "Venue outcome unknown" for accepted orders, so you could not cancel them. Refused orders
+  and refused cancels are now reported as refused. Timeouts, server errors and unclear replies still
+  raise, and so does an Opinion reply whose price differs from the order that you signed.
+- SX Bet orders are now read correctly. Before, `DirectSession` raised "Venue outcome unknown" for every
+  accepted order, because it did not know the venue's `SUBMITTED` status and `blendedOdds` price. A fill
+  must now also respect your limit price and order size.
+- `SxbetDirectAdapter` refuses a good-till-cancelled price that is not on SX Bet's 0.125% odds steps
+  before it signs. Set `oddsLadderStepSize` in the market spec if the venue uses another step. It takes
+  the same values as the TypeScript SDK: a whole number from 1 to 1000, or a string of its digits.
+- `cancel_order` on Polymarket US now returns `True` when the venue confirms the cancel. Before, it
+  always raised "Cancellation outcome unknown". Fills on NO shares now show the NO price.
+- One lost reply no longer blocks later orders or cancels on Hyperliquid and Polymarket US.
+- `HyperliquidDirectAdapter` now reads the reply to a cancel that you signed with the client order ID
+  after the venue gave the order a number. Before, `parse_cancel` raised. It also keeps every cancel
+  that you sign for one order until its own reply arrives, so one reply no longer settles another cancel.
+- Finished Opinion orders, and orders that you settle with `reconcile_order`, no longer count toward
+  `max_pending_orders` on Limitless, Opinion and Predict.fun. `reconcile_order` also clears the order's
+  pending cancel, including after a restart. It checks the signed order first, so it never drops another
+  live order.
+- Limitless fill prices and the Predict.fun digit limits now use exact math, so your program's `decimal`
+  precision cannot change them. A Limitless fill at a better price than your limit keeps that price.
+- `AsyncPredictefyStream` refuses redirects, so your API key never reaches another host.
+- An empty, blank or `..` ID now raises `ValidationError` before any request. Before, it could reach a
+  different route.
+- `arm_conditional_order` and `place_paper_order` refuse a missing or blank `idempotency_key`. Before,
+  arming created a new key, so a retry could arm a second order.
+- `iterate_markets`, `replay_history` and `serve_conditional` detect every repeated cursor. Before, a
+  longer cycle never ended.
+- Errors now have `request_id`. Quote it when you contact support.
+
+### Added
+
+- `GeminiDirectAdapter` accepts `nonce_mode`, so both types of Gemini API key now work. Pass
+  `"incremental"` for a key without a time-based nonce. The default stays `"timestamp"`.
+
 ## 1.0.0b22 (2026-12-24)
 
 Released in lockstep with `@predictefy/sdk` 1.0.0-beta.22.
@@ -40,6 +107,8 @@ None.
   journals are recounted when they are opened.
 - `DirectSession.record_fill` now accepts a fill that arrives after `cancel_order` and counts it against
   the lease budget. Before, it raised `Invalid WAL transition` and the spend was lost.
+- The PM scanner arbitrage check now accepts a `three_way_1x2` basket with the `all_no` shape (NO on all
+  three outcomes, which pays $2 per set). Before, a page that held one raised `INVALID_RESPONSE`.
 
 ### Added
 

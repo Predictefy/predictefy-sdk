@@ -135,7 +135,7 @@ Prove the configured key works:
 predictefy whoami
 ```
 
-The current API does not expose identity, scopes, plan, or credits through an SDK call. `whoami` says so and uses an authenticated capability request as its proof.
+`whoami` makes one authenticated request, then confirms that the key is valid and lists its scopes, such as `read` and `trade`. Add `--json` for the API response. It does not show your identity or plan, which the API does not expose. Your credit balance and usage come from `GET /v1/usage`.
 
 List SDK venues with summaries derived from each venue's honest `has` map:
 
@@ -263,7 +263,7 @@ predictefy events filter '<criteriaJson>' --events '<eventsJson>'
 
 ### Close-date bounds and echoes
 
-**2026-10-10, next client release.** Market list, search, screen, and page commands,
+Market list, search, screen, and page commands,
 plus `events` and `events page`, accept exclusive `--close-after` and `--close-before` bounds.
 Use epoch milliseconds, `YYYY-MM-DD` (UTC midnight), or RFC 3339 with `Z` or a
 `+HH:MM`/`-HH:MM` offset. `events series` rejects these bounds.
@@ -273,7 +273,7 @@ predictefy markets list --close-after 2026-10-05 --close-before 2026-10-07 --jso
 predictefy events page --close-after 2026-10-05 --limit 20 --json
 ```
 
-2026-10-11 (API close-bound echo, round 8): The close-bound echoes sit in page `meta`
+The close-bound echoes sit in page `meta`
 beside `meta.asOf` and `meta.provenance`.
 Each is present exactly when its matching query parameter was supplied and accepted. Each
 echo is the parsed bound applied by the server, normalized to UTC ISO with millisecond precision:
@@ -281,7 +281,7 @@ echo is the parsed bound applied by the server, normalized to UTC ISO with milli
 First, continuation, and empty pages follow this rule; equal bounds return an empty page with
 both echoes. Repeat the original bounds when passing a cursor.
 
-2026-10-11 (API close-bound echo, round 8): The TypeScript client refuses pages with missing
+The TypeScript client refuses pages with missing
 or different requested echoes, or echoes for unsent bounds, with non-retryable `CLOSE_BOUNDS_IGNORED`.
 The CLI inherits the SDK guard. Missing, null, non-string, misplaced, or mismatched echoes
 raise an SDK `PredictefyError` with code `CLOSE_BOUNDS_IGNORED`, status `0`, and `retryable: false`.
@@ -289,9 +289,6 @@ The error message names `meta.closeAfter` or `meta.closeBefore`.
 The command exits `1`; even `--json` prints the error instead of the rejected page. Existing row
 checks remain active. Older servers omit echoes, so bounded calls refuse their pages;
 commands without bounds remain compatible.
-
-The server ships and rolls first. Clients requiring echoes publish with the next SDK release
-in a separate PR stacked on the server PR.
 
 ### Live and historical market data
 
@@ -398,8 +395,10 @@ predictefy --venue kalshi events filter '{}' --events '[]'
 Show indicative price discrepancies:
 
 ```bash
-predictefy discrepancies --live --limit 20
+predictefy discrepancies --live --limit 10
 ```
+
+`--live` returns at most 10 rows, and the server refuses a larger `--limit`. Without `--live` the maximum is 100.
 
 Run the fail-closed qualification checks that turn one indicative discrepancy into an executable
 claim. `--size` is the required USDC size to walk:
@@ -591,11 +590,12 @@ predictefy funding steps --venue hyperliquid --owner 0xabc --field <key>=<value>
 ```
 
 Plan a withdraw-bridge-approve route between two venues. This verb names both venues itself, so it
-takes `--from-venue` and `--to-venue` rather than `--venue`:
+takes `--from-venue` and `--to-venue` rather than `--venue`. Hyperliquid to Polymarket is the only
+supported direction today:
 
 ```bash
-predictefy funding transfer-plan --from-venue polymarket --to-venue hyperliquid --amount 250 --owner 0xabc
-predictefy funding transfer-plan --from-venue polymarket --to-venue hyperliquid --amount 250 --owner 0xabc --exchange <name> --slippage 0.01
+predictefy funding transfer-plan --from-venue hyperliquid --to-venue polymarket --amount 250 --owner 0xabc
+predictefy funding transfer-plan --from-venue hyperliquid --to-venue polymarket --amount 250 --owner 0xabc --exchange <name> --slippage 0.01
 ```
 
 Quote and open a cross-chain bridge session, then report the payment hash once you have broadcast

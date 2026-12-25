@@ -8,7 +8,7 @@ Polymarket US, Myriad, Gemini, Rain, PredictFun, SX Bet, Pascal, XO Market, PRED
 PredictStreet, Novig). Smarkets is implemented but not served on this deployment, with no agreement:
 every `/api/smarkets/…` read answers `404 EXCHANGE_NOT_AVAILABLE`, so it is not served here.
 
-> **Release status:** `@predictefy/mcp@1.0.0-beta.22` is published on npm. `npx -y @predictefy/mcp`
+> **Release status:** `@predictefy/mcp@1.0.0-beta.23` is published on npm. `npx -y @predictefy/mcp`
 > tracks `latest`, which moves while the beta line moves: pin an exact version in a client config.
 
 It is a thin client over the **hosted** Predictefy API via `@predictefy/sdk` — it holds no
@@ -86,7 +86,8 @@ claude mcp add predictefy -e PREDICTEFY_API_KEY=pk_your_key_here -- npx -y @pred
   sports, cross-venue intelligence, Trader Intelligence, Data Feeds, PM Scanner, `run_sql`,
   `get_funding`, `get_account`, `get_usage`, and `trade_doctor`. All 10 trade tools, all 9 `paper_*` tools,
   `get_webhooks`, `manage_webhook`, and `create_billing_session` are omitted. An empty, blank,
-  or unrecognized `MCP_READ_ONLY` value, or a typo of `--read-only`, refuses to start. If trade
+  or unrecognized `MCP_READ_ONLY` value, or a typo of `--read-only` (such as `read-only` without the
+  dashes), refuses to start. If trade
   mode is also enabled (`MCP_ENABLE_TRADE=true` or `1`, or `enableTrade: true`), the server
   refuses to start. Programmatic callers pass `createMcpServer({ readOnly: true })`.
   (The live hosted remote endpoint `https://mcp.predictefy.com/mcp` below exposes **46 read
@@ -247,21 +248,21 @@ working alternative.
 
 ### Close-date bounds and echoes
 
-**2026-10-10, next client release.** `search_markets`, `screen_markets`, `get_events`,
+`search_markets`, `screen_markets`, `get_events`,
 and `get_catalog_metadata` with `kind: "markets"` or `kind: "events"` accept `closeAfter` and
 `closeBefore`. Supply strings containing epoch milliseconds, `YYYY-MM-DD` (UTC midnight), or
 RFC 3339 timestamps with `Z` or a `+HH:MM`/`-HH:MM` offset. Bounds are exclusive; undated markets
 are excluded, and events contain only matching member markets. Other catalog metadata kinds
 reject these bounds.
 
-2026-10-11 (API close-bound echo, round 8): The close-bound echoes sit in page `meta`
+The close-bound echoes sit in page `meta`
 beside `meta.asOf` and `meta.provenance`. Each field is present exactly when its matching query parameter
 was supplied and accepted. The echo is the parsed bound applied by the server, normalized to
 UTC ISO with millisecond precision: `2026-10-05` becomes `2026-10-05T00:00:00.000Z`.
 Unsupplied bounds add no echo. First, continuation, and empty pages follow the same rule;
 equal bounds return an empty page with both echoes.
 
-2026-10-11 (API close-bound echo, round 8): The TypeScript client refuses pages with missing
+The TypeScript client refuses pages with missing
 or different requested echoes, or echoes for unsent bounds, with non-retryable `CLOSE_BOUNDS_IGNORED`.
 These tools reuse the TypeScript SDK guard. Missing, null, non-string, misplaced, or mismatched
 requested echoes raise `CLOSE_BOUNDS_IGNORED` internally with status `0` and `retryable: false`,
@@ -269,9 +270,6 @@ naming the metadata field. MCP returns `isError: true` with that code and messag
 exposing the rejected page. Correct echoes retain existing row validation. Keep bounds on
 continuation requests. Older servers omit echoes, so bounded tool calls refuse their pages;
 calls without bounds remain compatible.
-
-The server ships and rolls first. Clients requiring echoes publish with the next SDK release
-in a separate PR stacked on the server PR.
 
 ### Intelligence
 
@@ -342,7 +340,7 @@ trade-scoped execution routes. `exec_venues`, `exec_quote`, `prepare_funding`, a
 `get_funding_artifacts` also work with a `read` key; the rest need the `trade` scope.
 `MCP_ENABLE_TRADE=false` disables the gated tools.
 They reach the **isolated** execution service
-(a separate origin from the reads API — hard rule 7) over HTTP, never in-process, and follows the
+(a separate origin from the reads API) over HTTP, never in-process, and follow the
 mandated **split** (search / quote / prepare / submit — **no one-shot spend**).
 
 Everything that can trade, or that hands back a signable collateral-moving artifact, lives here —
@@ -490,8 +488,10 @@ requests, note }`, where `requests` counts every page request the call made and 
 
 ## Notes for agents
 
-- Order books from `myriad`, `gemini`, and `rain` are
-  **emulated** (reconstructed top-of-book) — indicative, not executable. See `list_venues`.
+- Some order books are **emulated**: one level built from pool or on-chain prices, indicative and not
+  executable. They carry `sourceMetadata.synthetic: true`. `rain` V1 and `myriad` AMM markets are
+  emulated. `myriad` Order Book markets (`myriad:ob:*`) and `gemini` serve real depth. `rain` V2 markets
+  (`rain:v2:*`) serve real depth, or an emulated level when the venue returns no order book.
 - Cross-venue price gaps served by the platform are labeled **indicative price
   discrepancy** — never "arbitrage".
 - `get_trades` returns the server's honest `NOT_SUPPORTED` error on venues without a

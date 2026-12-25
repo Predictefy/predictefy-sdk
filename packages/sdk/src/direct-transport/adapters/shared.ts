@@ -111,6 +111,18 @@ export function receipt(response: VenueResponse): Record<string, unknown> {
   }
 }
 
+// Not 409: an order that gets it can already be live.
+const REFUSED_HTTP: readonly number[] = [400, 401, 403, 404, 422, 425, 429];
+
+/** Like `receipt`, but it also reads a reply whose HTTP status says that the venue refused the request. */
+export function refusableReceipt(
+  response: VenueResponse,
+  alsoRefused: readonly number[] = [],
+): { body: Record<string, unknown>; refused: boolean } {
+  const refused = [...REFUSED_HTTP, ...alsoRefused].includes(response.status);
+  return { body: receipt(refused ? { ...response, status: 200 } : response), refused };
+}
+
 export function quantity(value: unknown): number {
   check(typeof value === 'number' || (typeof value === 'string' && /^\d+(?:\.\d+)?$/.test(value)));
   const amount = Number(value);

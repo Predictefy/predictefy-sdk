@@ -146,7 +146,7 @@ def test_ed25519_with_a_long_form_der_length_signs_in_python(
     module = SimpleNamespace(ABI_VERSION=1, RECORD_LEN=192, KalshiSigner=native.KalshiSigner)
     monkeypatch.setitem(sys.modules, "predictefy_exec_core", module)
     direct = adapter(pem)
-    verify(ED25519_KEY, f"{NOW}DELETE{PATH}/abc", direct.sign_cancel("abc").headers[SIGNATURE])
+    verify(ED25519_KEY, f"{NOW}DELETE/trade-api/v2/portfolio/events/orders/abc", direct.sign_cancel("abc").headers[SIGNATURE])
     direct.close()
     assert result.backend == "python" and native.calls == 0
 
@@ -222,7 +222,7 @@ def adapter(pem: bytes, **kwargs: Any) -> KalshiDirectAdapter:
 def test_direct_adapter_supports_both_key_types(key: Any) -> None:
     direct = adapter(pem_of(key), native_signer=False)
     request = direct.sign_cancel("abc", "KXTEST")
-    verify(key, f"{NOW}DELETE{PATH}/abc", request.headers[SIGNATURE])
+    verify(key, f"{NOW}DELETE/trade-api/v2/portfolio/events/orders/abc", request.headers[SIGNATURE])
     direct.close()
 
 
@@ -233,7 +233,7 @@ def test_direct_adapter_skips_the_auto_loaded_native_signer_for_ed25519(
     module = SimpleNamespace(ABI_VERSION=1, RECORD_LEN=192, KalshiSigner=native.KalshiSigner)
     monkeypatch.setitem(sys.modules, "predictefy_exec_core", module)
     direct = adapter(ED25519_PEM)
-    verify(ED25519_KEY, f"{NOW}DELETE{PATH}/abc", direct.sign_cancel("abc").headers[SIGNATURE])
+    verify(ED25519_KEY, f"{NOW}DELETE/trade-api/v2/portfolio/events/orders/abc", direct.sign_cancel("abc").headers[SIGNATURE])
     direct.close()
     assert native.calls == 0
     # Without cryptography there is no Ed25519 backend, and the error says what to install.

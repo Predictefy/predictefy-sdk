@@ -27,6 +27,10 @@ The packages are on beta version lines: pin the exact version shown on npm or Py
 source is public under the MIT license at https://github.com/Predictefy/predictefy-sdk. See
 "SDKs and MCP" below for the client details. To place live orders, follow "Go-live quickstart" below.
 
+Reading data takes a key with the `read` scope. Live orders take a key with the `trade` scope and use
+a separate host, `https://exec.predictefy.com`. Both SDKs choose that host for you when they read from
+`https://data.predictefy.com`. The CLI does not: set `PREDICTEFY_EXEC_BASE_URL` before you trade with it.
+
 ### 1. Get an API key
 
 Keys are created at https://portal.predictefy.com/keys. Sign-up is free and needs no invite: every
@@ -337,6 +341,9 @@ for row in client.exec.list_venues():
         print(row["venue"], ready, row.get("submissionAuth", "hosted"))
 ```
 
+Both SDKs already use `https://exec.predictefy.com` when they read from the hosted API, so the explicit
+execution URL above is optional. The CLI has no default: set `PREDICTEFY_EXEC_BASE_URL` first.
+
 If your installed SDK has no `client.auth`, upgrade it or use the first `curl` call. Python needs 3.10
 or newer: an older Python makes pip report `No matching distribution found`. Keep `--pre` while the
 SDK is a `1.0.0-beta` pre-release.
@@ -381,7 +388,7 @@ Kalshi ([guide](https://docs.predictefy.com/guides/trading/kalshi/)):
   and `KALSHI-ACCESS-SIGNATURE` headers. In TypeScript, `client.exec.submitKalshiCallerSigned` does
   this. In Python, get the request with `client.exec.caller_auth_request`, then send the signed
   submit over HTTP.
-- **Otherwise:** without that value, a hosted submit takes `apiKeyId` and an RSA `privateKeyPem` for
+- **Otherwise:** without that value, a hosted submit takes `apiKeyId` and `privateKeyPem` for
   that one request. To keep the key on your machine, use `client.accounts.kalshi` in TypeScript.
 
 A status of `acked` means the order was relayed to the venue, not that it filled.
@@ -389,8 +396,18 @@ A status of `acked` means the order was relayed to the venue, not that it filled
 ## Execution
 
 Execution is a **separate, isolated, non-custodial service** — not the reads API, which never
-proxies it. The execution origin is an explicit opt-in (`PREDICTEFY_EXEC_BASE_URL` in the SDK, or
-copy it from the dashboard) and has no implicit default.
+proxies it. The default origin depends on the client:
+
+- **TypeScript and Python SDKs:** `https://exec.predictefy.com` when the client reads from
+  `https://data.predictefy.com`. With a custom `baseUrl` / `base_url` there is no default, so also pass
+  `execBaseUrl` / `exec_base_url`. Pass `null` / `None` to turn execution off.
+- **CLI:** no default. Commands that use the execution service need `PREDICTEFY_EXEC_BASE_URL`.
+
+`GET /v1/exec/venues` accepts a `read` or `trade` key. Every other `/v1/exec` route needs `trade`,
+including order status, and answers `403 SCOPE_MISSING` without it.
+
+To check a venue, read `buildOrder`, `submitOrder` and `cancelOrder` from `GET /api/{exchange}/has`. Then
+confirm `readiness.buildable` in `GET /v1/exec/venues`, which says whether orders can be built right now.
 
 The service builds an unsigned, venue-shaped artifact; **your** signer signs it in your own
 process; the service revalidates owner binding, artifact bounds, and spend caps, then relays it.
@@ -427,7 +444,7 @@ makes another resource look successful. Call `capabilities` before requesting a 
 
 With venue credentials configured, a dedicated list request for an owner-authenticated resource
 that has an SDK-local owner account read on a served venue (the accounts guide's Local owner resources
-table lists them; Kalshi RSA, Polymarket CLOB L2 and the Opinion caller key are examples) runs
+table lists them; Kalshi keys, Polymarket CLOB L2 and the Opinion caller key are examples) runs
 locally through the SDK and the credentials never transit the hosted API. Without them, a dedicated list request (`/balances`,
 `/positions`, `/open-orders`, `/fills`) for an owner-authenticated resource with a public address on
 a served venue reaches the hosted API and returns `400 ACCOUNTS_UNSUPPORTED`. For Polymarket and
@@ -528,8 +545,8 @@ Because these are beta lines the versions move; pin an exact one rather than tra
 The TypeScript client is ESM with bundled types on Node `>=20.19 <21 || >=22.12` (`npm install @predictefy/sdk`), exposes the same verb family per venue (`client.polymarket.fetchMarkets(…)`,
 `client.router.fetchMarkets(…)`, `client.exchange('hyperliquid').fetchTrades(…)`), throws typed
 errors (`UnauthorizedError`, `InsufficientCreditsError`, `NotSupportedError`,
-`RateLimitedError`, `PlatformUnavailableError`), and keeps execution behind an explicit
-`execBaseUrl`. The Python client (`pip install --pre predictefy`) needs Python 3.10+. Its REST client is synchronous,
+`RateLimitedError`, `PlatformUnavailableError`), and sends
+execution to `https://exec.predictefy.com` by default on the hosted API. The Python client (`pip install --pre predictefy`) needs Python 3.10+. Its REST client is synchronous,
 `AsyncPredictefyStream` adds async WebSocket streams, and it has three runtime dependencies (`httpx`, `websockets`, `orjson`),
 with snake_case method names (`client.polymarket.fetch_markets(…)`). The MCP server (`npx -y @predictefy/mcp`) exposes 61 tools by default: 52 read/intelligence/platform tools plus 9 paper tools for simulated orders. The 10 execution/collateral tools are off by default; set `MCP_ENABLE_TRADE=true` or `1` to enable them (71 tools in total). Unset or `MCP_ENABLE_TRADE=false` disables those tools. No tool both builds and submits an order.
 

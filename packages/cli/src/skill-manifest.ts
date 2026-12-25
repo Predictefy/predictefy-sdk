@@ -1,7 +1,7 @@
 export function skillManifest(readOnly: boolean): string {
   // WHY (2026-09-23, L12): Agents can discover sports while its API routes launch dark.
   const readOnlyNote = readOnly
-    ? '\n## Read-only mode\n\nThis installation is marked read-only. Do not run `webhooks create`, `webhooks delete`, `webhooks rotate`, temporary `webhooks listen`, `trade submit`, or `trade cancel`. Listening is read-only only when `--endpoint <id>` names an existing endpoint.\n'
+    ? '\n## Read-only mode\n\nThis installation is marked read-only. Do not run `webhooks create`, `webhooks delete`, `webhooks rotate`, temporary `webhooks listen`, `trade buy`, `trade sell`, `trade submit`, `trade cancel`, `trade modify`, `billing checkout`, `billing subscribe`, `billing portal`, `bridge session create`, or `bridge session payment`. Listening is read-only only when `--endpoint <id>` names an existing endpoint.\n'
     : '';
   return `---
 name: predictefy-cli

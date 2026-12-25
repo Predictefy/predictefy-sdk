@@ -22,7 +22,7 @@ import { fetchVenueJson, orderWrite, resolveFetch } from './shared.js';
 import { plainDecimal as geminiPlainDecimal } from './lossless-decimal.js';
 import { VenueVolumeSink, type VenueVolumeOptions } from './volume-sink.js';
 import { sdkVolumeAmount } from '../volume-observations.js';
-import type { GeminiTitanVenueCredentials } from './types.js';
+import type { GeminiNonceMode, GeminiTitanVenueCredentials } from './types.js';
 
 const GEMINI_BASE_URL = 'https://api.gemini.com';
 const ORDER_PATH = '/v1/prediction-markets/order';
@@ -538,6 +538,10 @@ function unsupported(verb: string, reason: string): NotSupportedError {
   });
 }
 
+function isGeminiNonceMode(value: unknown): value is GeminiNonceMode {
+  return value === 'incremental' || value === 'timestamp';
+}
+
 /**
  * Gemini Titan owner client. Credentials sign empty-body requests in this process and
  * are sent only to Gemini's venue-direct API.
@@ -825,16 +829,21 @@ export class GeminiTitanAccountClient {
 
   private nextNonce(): number {
     const now = Math.trunc(this.clock());
+    if (this.credentials?.nonceMode === 'timestamp') return Math.floor(now / 1000);
     this.lastNonce = Math.max(now, this.lastNonce + 1);
     return this.lastNonce;
   }
 
   private requireCredentials(): GeminiTitanVenueCredentials {
-    if (this.credentials?.apiKey && this.credentials.apiSecret) return this.credentials;
+    const configured = this.credentials?.apiKey && this.credentials.apiSecret;
+    const { nonceMode = 'incremental' } = this.credentials ?? {};
+    if (configured && isGeminiNonceMode(nonceMode)) return this.credentials!;
     throw new PredictefyError({
       status: 0,
       code: 'VENUE_CREDENTIALS_REQUIRED',
-      message: 'Gemini Titan apiKey and apiSecret are required for client-side owner operations',
+      message: configured
+        ? "Gemini nonceMode must be 'incremental' or 'timestamp'"
+        : 'Gemini Titan apiKey and apiSecret are required for client-side owner operations',
       retryable: false,
       exchange: 'gemini',
     });
@@ -902,6 +911,8 @@ export interface GeminiDirectAdapterOptions {
   nowMs?: () => number;
   tif?: GeminiDirectTimeInForce;
   makerOrCancel?: boolean;
+  /** Must match the nonce setting of the API key. Defaults to `incremental`. */
+  nonceMode?: GeminiNonceMode;
 }
 
 function directGeminiId(value: unknown): value is string {
@@ -1209,6 +1220,7 @@ export class GeminiDirectAdapter implements VenueDirectAdapter {
   readonly #now: () => number;
   readonly #tif: GeminiDirectTimeInForce;
   readonly #makerOrCancel: boolean;
+  readonly #nonceMode: GeminiNonceMode;
   #apiKey: string;
   #secret?: Buffer;
   #account?: string;
@@ -1228,6 +1240,7 @@ export class GeminiDirectAdapter implements VenueDirectAdapter {
         signer,
         tif = 'good-til-cancel',
         makerOrCancel = false,
+        nonceMode = 'incremental',
       } = options;
       this.origin = directGeminiOrigin(options.origin);
       this.#now = options.nowMs ?? Date.now;
@@ -1238,6 +1251,8 @@ export class GeminiDirectAdapter implements VenueDirectAdapter {
       this.#tif = tif;
       directCheck(typeof makerOrCancel === 'boolean');
       this.#makerOrCancel = makerOrCancel;
+      directCheck(isGeminiNonceMode(nonceMode));
+      this.#nonceMode = nonceMode;
       directCheck(typeof apiKey === 'string' && GEMINI_API_KEY_RE.test(apiKey));
       this.#apiKey = apiKey;
       if (account !== undefined) {
@@ -1285,6 +1300,11 @@ export class GeminiDirectAdapter implements VenueDirectAdapter {
   #nextNonce(): number {
     const now = this.#now();
     directCheck(Number.isSafeInteger(now) && now >= 0);
+    if (this.#nonceMode === 'timestamp') {
+      // Gemini checks this against its own clock, so two requests in one second may share it.
+      directCheck(now >= 1000);
+      return Math.floor(now / 1000);
+    }
     const next = Math.max(now, this.#lastNonce + 1);
     directCheck(Number.isSafeInteger(next) && next > this.#lastNonce);
     this.#lastNonce = next;

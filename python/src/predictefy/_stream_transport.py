@@ -96,7 +96,7 @@ async def websockets_connect(
     """Open a ``websockets`` connection with frame logging silenced."""
     from websockets.asyncio.client import connect
 
-    ws = await connect(
+    connector = connect(
         url,
         ping_interval=ping_interval,
         ping_timeout=ping_timeout,
@@ -105,4 +105,9 @@ async def websockets_connect(
         max_queue=max_queue,
         logger=_SILENT_LOGGER,
     )
-    return _WebsocketsTransport(ws)
+    # The first frame carries the API key, so the handshake must never follow a redirect to
+    # another host. Returning the error makes ``connect`` raise it (websockets 13.0 has no hook
+    # and never follows one).
+    if hasattr(connector, "process_redirect"):
+        connector.process_redirect = lambda exc: exc
+    return _WebsocketsTransport(await connector)

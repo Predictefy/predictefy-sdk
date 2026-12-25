@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Predictefy Unified Data and Execution API
-  version: 1.0.0-beta.22
+  version: 1.0.0-beta.23
   description: 'Read prediction-market data at `https://data.predictefy.com`. Set
     `{exchange}` to a venue ID such as `polymarket`. A venue is the exchange that
     lists the market. The API covers all 16 public venues plus `router` for operations
@@ -4317,6 +4317,9 @@ paths:
       responses:
         '200':
           description: Price candles.
+          headers:
+            ETag:
+              $ref: '#/components/headers/HistoryETag'
           content:
             application/json:
               schema:
@@ -4345,6 +4348,9 @@ paths:
                   isTrueCandle: true
                 meta:
                   provenance: venue-native
+                  asOf: '2026-11-26T12:00:00.000Z'
+        '304':
+          $ref: '#/components/responses/HistoryNotModified'
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
@@ -4492,6 +4498,9 @@ paths:
       responses:
         '200':
           description: An ascending page of raw order-book tape events.
+          headers:
+            ETag:
+              $ref: '#/components/headers/HistoryETag'
           content:
             application/json:
               schema:
@@ -4514,6 +4523,11 @@ paths:
                       properties:
                         truncated:
                           type: boolean
+                        asOf:
+                          type: string
+                          format: date-time
+                          description: When Predictefy received the newest event on
+                            this page. An empty page uses the response time.
                         cursor:
                           type: string
                           description: Present only when another page is available.
@@ -4538,6 +4552,9 @@ paths:
                   size: 75
                 meta:
                   truncated: false
+                  asOf: '2026-11-26T11:59:59.000Z'
+        '304':
+          $ref: '#/components/responses/HistoryNotModified'
         '400':
           $ref: '#/components/responses/BadRequest'
           description: 'VALIDATION_ERROR: invalid venue, outcomeId, time range, or
@@ -14183,6 +14200,7 @@ paths:
   /v1/billing/checkout:
     post:
       operationId: createCheckoutSession
+      x-required-scope: trade
       tags:
       - Billing & Webhooks
       summary: Start checkout for a credit pack
@@ -14258,6 +14276,7 @@ paths:
   /v1/billing/subscribe:
     post:
       operationId: createSubscriptionSession
+      x-required-scope: trade
       tags:
       - Billing & Webhooks
       summary: Start checkout for a subscription
@@ -14388,6 +14407,7 @@ paths:
   /v1/billing/portal:
     post:
       operationId: createBillingPortalSession
+      x-required-scope: trade
       tags:
       - Billing & Webhooks
       summary: Open the billing portal
@@ -14527,6 +14547,7 @@ paths:
   /v1/webhooks:
     post:
       operationId: createWebhook
+      x-required-scope: trade
       tags:
       - Billing & Webhooks
       summary: Register a webhook
@@ -14550,7 +14571,7 @@ paths:
         market matching run.
 
 
-        **Access.** Use a key with `read` permission. This request costs 1 credit.'
+        **Access.** Use a key with `trade` permission. This request costs 1 credit.'
       requestBody:
         required: true
         content:
@@ -14624,7 +14645,8 @@ paths:
             | --- | --- | --- | --- |
 
             | 403 | `SCOPE_MISSING` | This API key lacks the required permission.
-            | Use a key with read permission. |'
+            | Create a new API key with trading allowed, then retry with that key.
+            |'
           content:
             application/json:
               schema:
@@ -14649,6 +14671,7 @@ paths:
           description: PLATFORM_UNAVAILABLE
     get:
       operationId: listWebhooks
+      x-required-scope: trade
       tags:
       - Billing & Webhooks
       summary: List webhooks
@@ -14687,7 +14710,7 @@ paths:
           description: 'INSUFFICIENT_CREDITS: catalog weight'
         '403':
           $ref: '#/components/responses/Forbidden'
-          description: 'SCOPE_MISSING: API key lacks read scope'
+          description: 'SCOPE_MISSING: API key lacks trade scope'
         '404':
           $ref: '#/components/responses/NotFound'
           description: Returns 404 when this feature is not available.
@@ -14707,6 +14730,7 @@ paths:
   /v1/webhooks/{id}:
     delete:
       operationId: deleteWebhook
+      x-required-scope: trade
       tags:
       - Billing & Webhooks
       summary: Delete a webhook
@@ -14746,7 +14770,7 @@ paths:
           description: 'INSUFFICIENT_CREDITS: catalog weight'
         '403':
           $ref: '#/components/responses/Forbidden'
-          description: 'SCOPE_MISSING: API key lacks read scope'
+          description: 'SCOPE_MISSING: API key lacks trade scope'
         '404':
           $ref: '#/components/responses/WebhookNotFound'
           description: WEBHOOK_NOT_FOUND, or this feature is not available.
@@ -14998,6 +15022,7 @@ paths:
   /v1/webhooks/{id}/rotate:
     post:
       operationId: rotateWebhookSecret
+      x-required-scope: trade
       tags:
       - Billing & Webhooks
       summary: Replace a webhook signing secret
@@ -15005,7 +15030,7 @@ paths:
         the new secret from this response and update your receiver immediately. The
         next delivery and any queued retries use the new secret. To keep receiving
         events while you switch, register a second endpoint, verify its deliveries,
-        then delete the old one. Use a key with `read` permission. This request costs
+        then delete the old one. Use a key with `trade` permission. This request costs
         1 credit.
       parameters:
       - name: id
@@ -15057,7 +15082,7 @@ paths:
           description: 'INSUFFICIENT_CREDITS: catalog weight'
         '403':
           $ref: '#/components/responses/Forbidden'
-          description: 'SCOPE_MISSING: API key lacks read scope'
+          description: 'SCOPE_MISSING: API key lacks trade scope'
         '404':
           $ref: '#/components/responses/WebhookNotFound'
           description: WEBHOOK_NOT_FOUND, or this feature is not available.
@@ -21009,7 +21034,8 @@ components:
       description: 'API key from the Predictefy developer portal, sent as `Authorization:
         Bearer pk_live_…`. Anonymous requests answer 401 UNAUTHORIZED; a balance below
         the endpoint weight answers 402 INSUFFICIENT_CREDITS. Reads require their
-        documented read scopes. Every `/v1/exec` operation requires the `trade` scope,
+        documented scopes. Webhook management and API-key billing operations require
+        the `trade` scope. Every `/v1/exec` operation requires the `trade` scope,
         except `GET /v1/exec/venues`, which also accepts `read`.'
     apiKeyAuth:
       type: apiKey
@@ -21020,6 +21046,11 @@ components:
         key. Prefer `Authorization: Bearer pk_live_…`; when both headers are present,
         Bearer wins.'
   headers:
+    HistoryETag:
+      description: Weak validator for the returned history. Send it in `If-None-Match`
+        with the same request to check for changes.
+      schema:
+        type: string
     SportsETag:
       description: Weak snapshot validator. Screen/listing use the query fingerprint
         plus served fixture/revision pairs; The query fingerprint excludes limit and
@@ -22323,6 +22354,12 @@ components:
               message: The API is temporarily unavailable.
               retryable: true
               requestId: req_01JQ8G87K5TQNPB4RC9C6VRTYC
+    HistoryNotModified:
+      description: No response body. The history has not changed, so reuse your cached
+        response for the same request.
+      headers:
+        ETag:
+          $ref: '#/components/headers/HistoryETag'
     SportsNotModified:
       description: No response body. Reuse your cached response for the same request.
         The ETag matches the active results. Degraded responses always return 200.
@@ -31482,6 +31519,11 @@ components:
           description: venue-native means every returned bucket came from the venue;
             predictefy-store means every bucket came from stored history; merged means
             the response contains both.
+        asOf:
+          type: string
+          format: date-time
+          description: Start time of the newest returned candle. An empty response
+            uses the response time.
     AccountProvenance:
       title: Provenance
       type: object
