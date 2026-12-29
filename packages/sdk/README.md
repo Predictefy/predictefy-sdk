@@ -63,8 +63,8 @@ Guides:
 
 ## Quickstart
 
-> **Release status:** `@predictefy/sdk@1.0.0-beta.23` is published on npm. The current
-> Python SDK release is `predictefy==1.0.0b23` on PyPI.
+> **Beta versions:** This guide covers `@predictefy/sdk@1.0.0-beta.24` and the matching
+> Python SDK, `predictefy==1.0.0b24`.
 
 ```ts
 import Predictefy from '@predictefy/sdk';
@@ -128,12 +128,25 @@ Pass `apiKey` (or set the `PREDICTEFY_API_KEY` environment variable). The key is
 const client = new Predictefy({
   apiKey: 'pk_...', // falls back to PREDICTEFY_API_KEY
   baseUrl: 'https://data.predictefy.com', // default
+  timeoutMs: 30_000, // default deadline for each Predictefy API and execution request, including
+  //                   reading the response and any retry after a dropped connection. The one
+  //                   automatic retry after a 429 gets a new deadline, and the wait before it is
+  //                   not counted, so that call can take longer in total. A timeout throws
+  //                   NetworkError with code REQUEST_TIMEOUT and is not retried. A timed-out order
+  //                   write throws ExecutionOutcomeUnknownError instead: for single-order writes
+  //                   (createOrder, cancelOrder, modifyOrder), check the order first or repeat
+  //                   the call with the same idempotencyKey. Do not blindly repeat cancel sweeps
+  //                   (cancelOpenOrders, cancelAllOrders, cancelOrdersByMarket), because they
+  //                   fetch open orders again; inspect your open orders first.
+  //                   Not covered: history replay (pass `signal` to stop it) and the `watch*`
+  //                   streams. A request sent directly to a venue has its own fixed 30-second
+  //                   deadline, which this option does not change.
   retryOn429: true, // default: GET requests are retried once on 429 (waits 1s;
   //                   honors a Retry-After header if the server ever sends one —
   //                   it currently rate-limits on a one-second window without it).
   //                   POSTs (batch books, execution price, checkout) are NEVER
   //                   auto-retried: a replay could double upstream work/charges.
-  //                   A 429 whose envelope says `retryable: false` is surfaced at once:
+  //                   A 429 response that says `retryable: false` is surfaced at once:
   //                   the server's flag is authoritative, the SDK never retries against it.
   //                   Separately, GET requests also retry a transport failure (connection
   //                   reset, DNS, connect timeout) twice with a short backoff; POSTs are never
@@ -148,10 +161,20 @@ machine. They are used only for direct venue requests from that process and are 
 Predictefy reads, stream, or exec origins. Call-scoped execution relay credentials are covered
 separately below.
 
+SDK clients keep venue credentials and cached tokens out of `JSON.stringify` and Node.js inspection.
+Your original options and credentials remain ordinary objects. Keep them and signed requests out of logs.
+
 The optional `fetch` override is only for Predictefy-hosted requests. Direct venue traffic uses
 the separate `venueFetch` override, which defaults independently to the platform fetch. Treat
 `venueFetch` as credential-trusted: it can receive venue API keys, signatures, and authentication
 headers, so never point it at an observability proxy or another untrusted wrapper.
+
+Each direct venue request ends after 30 seconds, response included, and a response over 32 MiB is
+refused. If an order is sent but the answer is lost, the error is `retryable: false`: the order may be
+live or already filled. Check your open orders, fills and order history before you send it again. An
+order that filled at once is not in your open orders. For Rain, look up the transaction hash in the
+error message. The exception is a Kalshi order with your own `clientOrderId`, because Kalshi refuses a
+duplicate.
 
 ```ts
 import { Predictefy, PREDICTEFY_EXEC_BASE_URL, makeHyperliquidSigner } from '@predictefy/sdk';
@@ -319,7 +342,11 @@ const signer = makeHyperliquidSigner({
   agentFor: process.env.HL_MASTER_ADDRESS!,
 });
 const result = await client.exec.createOrder(
-  { venue: 'hyperliquid', owner: signer.owner /* remaining build params */ },
+  {
+    venue: 'hyperliquid',
+    idempotencyKey: 'your-stable-order-key', // save it first; reuse this exact key on a retry
+    owner: signer.owner /* remaining build params */,
+  },
   signer,
 );
 // Inspect result.warnings; funding is 'not_required' for first-party HIP-4 spot collateral.
@@ -771,8 +798,21 @@ console.log(armedVenues, openOrders);
 
 Order writes use `buildOrder` → your signer callback → `submitOrder`. The unsigned artifact
 is signed only in your process; Predictefy holds no user signing keys. The SDK always sends an
-`Idempotency-Key` for build, submit, and cancel calls, generating one when you do not provide
-`idempotencyKey`. `buildOrder`, `createOrder`, and `buildSignSubmit` preserve optional `warnings`
+`Idempotency-Key` for build, submit, and cancel calls. When you omit `idempotencyKey`, `buildOrder`,
+`createOrder` and `buildSignSubmit` use a nonblank `clientOrderId` as your key. Kalshi and many other
+venues reject an order that contains `clientOrderId`, so use `idempotencyKey` there. Otherwise the SDK
+generates a UUID. A generated key does not protect a retry, so supply your own and save it before the
+call. If the response to an order write is lost, or a 503 does not prove the order was refused, the
+SDK throws `ExecutionOutcomeUnknownError` with the `idempotencyKey` and any known `executionId`. Repeating the call with that key resumes the same
+execution. Without a key of your own, every failed order write is `retryable: false`, including 425, 429
+and 503 responses, because repeating the call unchanged could place a second order. A dry-run preview
+stores nothing, so a lost connection stays `retryable: true`.
+
+`cancelAllOrders`, `cancelOrdersByMarket` and `cancelOpenOrders` are never `retryable` once they start to
+cancel, even with your own `idempotencyKey`. Repeating one reads your open orders again, so it could cancel
+orders you placed since. List your open orders before you run it again.
+
+`buildOrder`, `createOrder`, and `buildSignSubmit` preserve optional `warnings`
 on their result; inspect them for pre-signing advisories. With `dryRun: true`, `buildOrder` returns
 a non-persisted preview discriminated by `dryRun: true`, with no `executionId` or `status`.
 
@@ -867,28 +907,40 @@ import {
 
 For `GeminiDirectAdapter` and `venueCredentials.gemini`, set `nonceMode` to match your API key, because Gemini refuses the wrong one. Use `'incremental'` (the default) for a normal key, and give each running process its own key. Use `'timestamp'` for a key with **Uses a time based nonce** enabled, and keep your clock within 30 seconds of Gemini's. The Python SDK has the same option as `nonce_mode`, but its default is `"timestamp"`.
 
-All 9 adapters validate explicit `origin` overrides to require HTTPS (HTTP is permitted only on loopback hosts for local testing) and fail closed with typed errors instead of echoing upstream response bodies.
+Kalshi and Polymarket Direct adapters require HTTPS origins, including for local tests.
+Their account clients allow HTTP only for local test servers on `localhost`, `127.0.0.1`, or `[::1]`.
+The other Direct adapters accept loopback HTTP origins for testing.
+To send HTTP requests, use a custom connection pool that supports HTTP.
+The SDK's default pool requires HTTPS even if you supply a custom transport.
+
+When SX Bet reports `TIMEOUT`, the SDK cannot tell whether SX Bet placed your order.
+In a Direct session, `placeOrder()` throws `Venue outcome unknown` and the order still counts against your session limit.
+Check the order status on SX Bet before retrying to avoid placing a duplicate order.
 
 ## Credits & errors
 
 Every request is metered against your credit balance (endpoint-weighted). Errors are
 typed — catch `PredictefyError` (the base class) and switch on the class or `.code`.
-Hosted Predictefy error envelopes preserve their server `code` and `message`. Direct signed venue
+Errors from the Predictefy API keep the server's `code` and `message`. When the server sends
+structured context, it is on `err.details` (for example, `err.details?.headRevision` on
+`REVISION_CONFLICT`, or `err.details?.issues` on `STRATEGY_INVALID`). Direct signed venue
 requests deliberately throw typed, generic messages without upstream response or transport text.
 
-| Error class                             | HTTP    | Codes (examples)                                                                            | Retryable                     | Notes                                                                                                                                                                                                                                                                                             |
-| --------------------------------------- | ------- | ------------------------------------------------------------------------------------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `UnauthorizedError`                     | 401     | `UNAUTHORIZED`, `AUTHENTICATION_ERROR`                                                      | no                            | Missing/unknown/revoked key                                                                                                                                                                                                                                                                       |
-| `InsufficientCreditsError`              | 402     | `INSUFFICIENT_CREDITS`                                                                      | no                            | `.topUpHint` tells you how to buy credits                                                                                                                                                                                                                                                         |
-| `ValidationError`                       | 400     | `VALIDATION_ERROR`, `BAD_REQUEST`                                                           | no                            | Bad params                                                                                                                                                                                                                                                                                        |
-| `NotFoundError`                         | 404     | `EXCHANGE_NOT_AVAILABLE`, `MARKET_NOT_FOUND`, `OUTCOME_NOT_FOUND`, …                        | no                            | Unknown venue/record                                                                                                                                                                                                                                                                              |
-| `NotSupportedError`                     | 400/501 | `NOT_SUPPORTED`                                                                             | no                            | Honest capability gap (e.g. no public trades tape)                                                                                                                                                                                                                                                |
-| `RateLimitedError`                      | 429     | `RATE_LIMITED`, `RATE_LIMIT_EXCEEDED`                                                       | server-declared (default yes) | GETs auto-retried once (1s wait) unless `retryOn429:false` or the envelope says `retryable: false` (then surfaced at once with `retryable` false); POSTs never auto-retried; `.retryAfterMs` set when a Retry-After header is present (forward-compat)                                            |
-| `PlatformUnavailableError`              | 503     | `PLATFORM_UNAVAILABLE`, `BILLING_UNAVAILABLE`, `CATALOG_UNAVAILABLE`, `HISTORY_UNAVAILABLE` | yes                           | Temporary outage ; retry with backoff                                                                                                                                                                                                                                                             |
-| `NetworkError`                          | 0/venue | `NETWORK_ERROR`, `INVALID_RESPONSE`, `VENUE_NETWORK_ERROR`, `VENUE_HTTP_ERROR`              | varies                        | Transport failure / non-envelope body; hosted GETs retry a transport failure (connection reset, DNS, connect timeout) twice with short backoff (POSTs and the history-replay stream make one attempt), and the message names the underlying cause; signed venue failures are generic and redacted |
-| `FundingUnavailableError`               | 0/404   | `FUNDING_UNAVAILABLE`                                                                       | no                            | Required server funding capability is absent; `.orderError` preserves a failed no-transfer order attempt                                                                                                                                                                                          |
-| `HyperliquidFundingReconciliationError` | 0       | `HYPERLIQUID_FUNDING_NEEDS_RECONCILIATION`                                                  | no                            | Compatibility type for historical auto-transfer clients; current first-party HIP-4 auto-funding never transfers                                                                                                                                                                                   |
-| `HyperliquidFundingTimeoutError`        | 0       | `HYPERLIQUID_FUNDING_TIMEOUT`                                                               | no                            | Compatibility subtype for historical auto-transfer clients; current first-party HIP-4 auto-funding never polls a destination balance                                                                                                                                                              |
+| Error class                             | HTTP      | Codes (examples)                                                                                  | Retryable                                                                       | Notes                                                                                                                                                                                                                                                                                                               |
+| --------------------------------------- | --------- | ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `UnauthorizedError`                     | 401       | `UNAUTHORIZED`, `AUTHENTICATION_ERROR`                                                            | no                                                                              | Missing/unknown/revoked key                                                                                                                                                                                                                                                                                         |
+| `InsufficientCreditsError`              | 402       | `INSUFFICIENT_CREDITS`                                                                            | no                                                                              | `.topUpHint` tells you how to buy credits                                                                                                                                                                                                                                                                           |
+| `PlanRequiredError`                     | 402/403   | `PLAN_REQUIRED`                                                                                   | no                                                                              | Your plan does not include this feature; `.upgradeHint` tells you how to upgrade. Buying credits does not help                                                                                                                                                                                                      |
+| `ValidationError`                       | 400       | `VALIDATION_ERROR`, `BAD_REQUEST`                                                                 | no                                                                              | Bad params                                                                                                                                                                                                                                                                                                          |
+| `NotFoundError`                         | 404       | `EXCHANGE_NOT_AVAILABLE`, `MARKET_NOT_FOUND`, `OUTCOME_NOT_FOUND`, …                              | no                                                                              | Unknown venue/record                                                                                                                                                                                                                                                                                                |
+| `NotSupportedError`                     | 400/501   | `NOT_SUPPORTED`                                                                                   | no                                                                              | Honest capability gap (e.g. no public trades tape)                                                                                                                                                                                                                                                                  |
+| `RateLimitedError`                      | 429       | `RATE_LIMITED`, `RATE_LIMIT_EXCEEDED`                                                             | server-declared (default yes); order writes only with your own `idempotencyKey` | GETs auto-retried once (1s wait) unless `retryOn429:false` or the server's error response says `retryable: false` (then surfaced at once with `retryable` false); POSTs never auto-retried; `.retryAfterMs` set when a Retry-After header is present (forward-compat)                                               |
+| `PlatformUnavailableError`              | 503       | `PLATFORM_UNAVAILABLE`, `BILLING_UNAVAILABLE`, `CATALOG_UNAVAILABLE`, `HISTORY_UNAVAILABLE`       | reads, and order writes with your own `idempotencyKey`                          | Temporary outage. Retry with backoff unless the server says `retryable: false`. Do not automatically retry an order write sent without your own `idempotencyKey`: `.retryable` is false, because repeating it could place a second order                                                                            |
+| `NetworkError`                          | 0/venue   | `NETWORK_ERROR`, `REQUEST_TIMEOUT`, `INVALID_RESPONSE`, `VENUE_NETWORK_ERROR`, `VENUE_HTTP_ERROR` | varies                                                                          | Transport failure or a response in an unexpected format; hosted GETs retry a transport failure (connection reset, DNS, connect timeout) twice with short backoff (POSTs and the history-replay stream make one attempt), and the message names the underlying cause; signed venue failures are generic and redacted |
+| `ExecutionOutcomeUnknownError`          | 0/200/5xx | `EXECUTION_OUTCOME_UNKNOWN`                                                                       | only with your own `idempotencyKey`                                             | Extends `NetworkError`. An order write lost its response and may have taken effect; carries `.idempotencyKey` and `.executionId` (null when unknown)                                                                                                                                                                |
+| `FundingUnavailableError`               | 0/404     | `FUNDING_UNAVAILABLE`                                                                             | no                                                                              | Required server funding capability is absent; `.orderError` preserves a failed no-transfer order attempt                                                                                                                                                                                                            |
+| `HyperliquidFundingReconciliationError` | 0         | `HYPERLIQUID_FUNDING_NEEDS_RECONCILIATION`                                                        | no                                                                              | Compatibility type for historical auto-transfer clients; current first-party HIP-4 auto-funding never transfers                                                                                                                                                                                                     |
+| `HyperliquidFundingTimeoutError`        | 0         | `HYPERLIQUID_FUNDING_TIMEOUT`                                                                     | no                                                                              | Compatibility subtype for historical auto-transfer clients; current first-party HIP-4 auto-funding never polls a destination balance                                                                                                                                                                                |
 
 Out of credits? Buy a pack via Stripe Checkout:
 
@@ -1042,6 +1094,65 @@ against stale prices. See
 [Paper trading](https://docs.predictefy.com/guides/paper-trading/) for the fill model, what it
 deliberately does not simulate, and the full error table.
 
+## Trading Agent Studio
+
+`client.agents` manages strategies, backtests, simulated runs and the kill switch. Runs send alerts or
+place paper orders, never real ones. While these endpoints are not enabled, calls throw
+`NotFoundError` with the code `NOT_ENABLED`.
+
+```ts
+await client.agents.killRun(runId, {
+  idempotencyKey: 'stop-run-2026-12-26-1', // reuse this exact key on a retry
+  confirm: true,
+});
+```
+
+### AI Strategy Builder
+
+Use `AgentsAssistantClient` with the portal origin and a signed-in fetch function. The assistant
+requires a portal session. Pass `newAgent: {}` to let the server choose a template, or provide
+`newAgent: { templateSlug }`. The server can ask for clarification and return a null proposal.
+
+```ts
+import { AgentsAssistantClient } from '@predictefy/sdk';
+
+const assistant = new AgentsAssistantClient({ baseUrl: portalOrigin, fetch: portalFetch });
+const { reply, proposal } = await assistant.sendAssistantMessage({
+  newAgent: {},
+  message: 'Buy Up at 90 cents in the last 30 seconds of each five-minute market.',
+  idempotencyKey: draftKey,
+});
+```
+
+Review `proposal.after` and `proposal.riskImpact` before saving. A directional strategy can
+target a series with `intervalSeconds: 300` and `outcomeRole: 'up'`. After approval, call
+`assistant.applyProposal(proposal.id, { expectedParentRevision: proposal.baseRevision, idempotencyKey: applyKey })`.
+For a new strategy, the base revision is null. Use a separate key for each action.
+
+### Idempotency keys
+
+Every `client.agents` method that takes `idempotencyKey` requires it, and the SDK never creates one. The
+API keeps each key for 24 hours from the first request:
+
+- **Same key, same request:** if the first request succeeded, the API returns its stored response and does
+  not repeat the action.
+- **Same key, different request body on the same endpoint:** the call fails with HTTP `422` and the code
+  `IDEMPOTENCY_KEY_REUSED`.
+- **Same key after 24 hours:** the key counts as new, so the action runs again.
+
+A key belongs to one endpoint and one resource. For example, using the key of one run's stop on another
+run stops that run too. Use a new key for each new action, because an old key can return an earlier result
+and do nothing. Reuse a key only to retry the same request.
+
+A key must have 1 to 200 visible printable ASCII characters with no whitespace or commas. For example,
+`stop-1` is valid, but `stop 1` and `stop,1` are not. The SDK does not trim or change the key. It rejects
+a key that is exactly `null` or `undefined`, in any letter case, because that text usually means a missing
+value. A longer key that contains one of these words, such as `null-order-1`, is valid. For an invalid
+key, the SDK throws `ValidationError` with the code `INVALID_IDEMPOTENCY_KEY` and sends no request.
+
+The Python SDK also rejects a key that is exactly `none`. If you share keys between the two SDKs, do not
+use `none`.
+
 ## Conditional orders (TP/SL)
 
 A conditional order attaches a **trigger rule** to an execution you have already built, so the
@@ -1192,6 +1303,26 @@ Streaming is seven `watch*` helpers over the hosted WebSocket: `watchOrderBook`,
 `watchAllOrderBooks`, `watchTrades`, `watchPrices`, `watchArbitrage`, and `watchFeedTicker`. Each
 authenticates over the safe first-frame handshake rather than a `?apiKey=` URL, and each returns a
 close function that unsubscribes and closes the socket.
+
+Every helper reconnects and resubscribes after a dropped socket, with exponential backoff. For the
+helpers other than `watchArbitrage`:
+
+- The defaults are 10 retries, starting at 500 ms and capped at 30 s. The budget resets when
+  a connection lasts 60 s after the server accepts a subscription. Change them with `reconnect: { maxRetries, initialBackoffMs,
+maxBackoffMs }`, or pass `reconnect: false` to turn reconnecting off.
+- `onResync` runs once per reconnect, after the server has answered every subscription and accepted
+  at least one. A refused subscription goes to `onError`. Updates sent during the gap are not
+  replayed.
+- A bad key (`4001`), no credits (`4002`) or the connection cap (`4004`) stops the stream and reports
+  `STREAM_CLOSED` to `onError`, also with `reconnect: false`. A spent budget reports
+  `STREAM_RECONNECT_EXHAUSTED`.
+- If you pass `onClose` without `reconnect`, the SDK leaves reconnecting to you, as in earlier
+  releases, and `onClose` receives the close code. Pass `reconnect: {}` to get both.
+
+`watchArbitrage` also stops on `4001`, `4002` and `4004` and reports `STREAM_CLOSED` to `onError`.
+
+`watchTrades` accepts `status: 'pending'` for Polymarket only and throws `NotSupportedError` for any
+other venue.
 
 The socket compresses frames with `permessage-deflate` where the runtime allows it. Node 24+ and
 browsers do this natively. On Node 20 and 22 the built-in `WebSocket` cannot, so the SDK uses the

@@ -709,6 +709,9 @@ def test_refusal_raises_typed_error_and_releases_the_reservation(tmp_path, adapt
         assert error.spenders == POLYMARKET_PUSD_SPENDERS[False]
         assert error.message == error.prompt and error.spenders[0] in error.prompt
         assert error.requires_explicit_wallet_authorization is True
+        assert "whether to grant this approval is the wallet owner's decision" in error.prompt
+        advice = ("uint256", "authorize", "approve max", "grant a max")
+        assert not any(phrase in error.prompt.lower() for phrase in advice)
         assert not rt.session.recover_pending() and not rt.wal.recover().reservations
         assert rt.session.place_order(replace(POLY, id="two")) == OrderResult(True, "v")
         assert rt.session.flush_drop_copies()
@@ -951,3 +954,60 @@ def test_error_and_error_message_are_read_together(adapter):
 
 def test_error_is_a_public_export():
     assert "PolymarketMaxPusdApprovalRequiredError" in predictefy.__all__
+
+
+# ---------------------------------------------------------------------------
+# DIRT-01: Kalshi and Polymarket Direct adapters reject remote plain http://
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad_origin", [
+    "http://api.elections.kalshi.com",
+    "http://clob.polymarket.com",
+    "http://example.com:8080",
+    "http://10.0.0.1:8080",
+    "http://0.0.0.0:8080",
+    "http://127.0.0.2:8080",
+    "http://127.0.0.1.evil.com",
+    "http://localhost.evil.com",
+    "http://user:pass@localhost:8080",
+    "https://user:pass@clob.polymarket.com",
+    "https://clob.polymarket.com/v1",
+    "https://clob.polymarket.com/",
+    "https://clob.polymarket.com?x=1",
+    "https://clob.polymarket.com#frag",
+    "ws://localhost:8080",
+    "ftp://clob.polymarket.com",
+    "https://",
+    "https://clob.polymarket.com:0",
+    " https://clob.polymarket.com",
+    "https://clob.polymarket.com\n",
+    "",
+    None,
+])
+def test_kalshi_and_polymarket_reject_remote_http_and_malformed_origins(golden, bad_origin):
+    with pytest.raises(ValueError, match="https://") as k_err:
+        kalshi(origin=bad_origin)
+    assert "pass" not in str(k_err.value)
+    with pytest.raises(ValueError, match="https://") as p_err:
+        poly(golden, origin=bad_origin)
+    assert "pass" not in str(p_err.value)
+
+
+@pytest.mark.parametrize("allowed_origin", [
+    "https://api.elections.kalshi.com",
+    "https://clob.polymarket.com:8443",
+    "http://localhost",
+    "http://localhost:8080",
+    "http://127.0.0.1:8080",
+    "http://[::1]:8080",
+])
+def test_kalshi_and_polymarket_accept_https_and_loopback_http_origins(golden, allowed_origin):
+    k = kalshi(origin=allowed_origin)
+    p = poly(golden, origin=allowed_origin)
+    try:
+        assert k.origin == allowed_origin
+        assert p.origin == allowed_origin
+    finally:
+        k.close()
+        p.close()

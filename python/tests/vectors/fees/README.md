@@ -9,6 +9,11 @@ bites.
 2026-10-18: PRED buys pay the published base-rate fee in outcome shares.
 The adapter leaves PRED sells unproven because its buy model cannot price them.
 
+2026-12-26: `predictfun` rows pin the legacy formula, which is the answer when a caller supplies no
+market metadata. A TypeScript caller can pass `sourceMetadata` to price a market on the newer
+`PREDICT` protocol, or to value a stated `LEGACY` buy as the outcome shares it withholds. Incomplete
+`PREDICT` metadata proves no fee. The Python port has no such argument, so these files do not cover that curve.
+
 | File | Pins |
 | --- | --- |
 | `fees-v1.json` | `feeForFill(venue, price, shares)` — the three-argument call, on a grid of 15 venues x 8 prices x 4 sizes |
@@ -82,8 +87,9 @@ a 1-share fill is where a ceil-to-the-cent rule charges proportionally the most.
    from the order in aggregate. A multi-level walk pays each level separately;
    vector 010 one directory up pins that.
 6. **Order-level charges are out of scope of this file.** `perOrderFee` (myriad's
-   flat $0.0085, opinion's $0.25 minimum) applies once per order, not per fill.
-   This grid is `feeForFill` only; `fees-v2.json` below pins the order-level half.
+   flat $0.0085, opinion's $0.25 order floor) applies once per order, not per fill.
+   Opinion also bills its $0.25 minimum on every taker fill, so its `fee` here is
+   never below $0.25. This grid is `feeForFill` only; `fees-v2.json` below pins the order-level half.
 
 ## `fees-v2.json` — the side, and the charges that are not per fill
 
@@ -106,6 +112,8 @@ v1 cannot say, both of which were live bugs (Codex #1371 F1, F2):
    Summing per-fill fees dropped both, so an Opinion order filling one share at
    $0.50 was charged **$0.005** where the venue charges **$0.25**.
    `feeForOrder` combines them: `total = max(perFillFee, orderMinimum) + fixedFee`.
+   2026-12-26: opinion bills its minimum per matched fill, so `feeForFill` now
+   applies it to each taker fill before summing, and `orderMinimum` is only a floor.
 
 ```jsonc
 {
@@ -114,7 +122,7 @@ v1 cannot say, both of which were live bugs (Codex #1371 F1, F2):
   "rows": [
     {
       "venue": "opinion", "price": 0.25, "shares": 100, "side": "buy",
-      "fee": 0.25,          // feeForFill(venue, price, shares, side)
+      "fee": 0.25,          // feeForFill: the curve gives 0.1875, the per-fill minimum 0.25
       "feeModel": "verified",
       "orderMinimum": 0.25,     // the venue's published per-ORDER floor
       "fixedFee": 0,            // its flat per-transaction charge
@@ -135,9 +143,8 @@ v1 cannot say, both of which were live bugs (Codex #1371 F1, F2):
 | shares | 1, 100, 1000 |
 | side | `buy`, `sell` |
 
-450 rows (15 x 5 x 3 x 2). The prices and sizes are chosen so opinion's minimum
-lands on all three sides of the `max()`: binding at 1 share, **exactly tied** at
-100 x $0.25, and cleared at 1000 x $0.50. $0.54 is limitless's bracket row — see
+450 rows (15 x 5 x 3 x 2). The prices and sizes are chosen so opinion's per-fill
+minimum binds at 1 share and is cleared at 1000 x $0.50. Both suites pin the exact tie (50 x $0.50) outside the grid. $0.54 is limitless's bracket row, see
 rule 6 below — and is the axis's only price that is not also a v1 price.
 
 ### Rules for a replayer

@@ -134,4 +134,15 @@ describe('Hyperliquid sendAsset', () => {
       });
     }
   });
+
+  it('refuses a destination that would lose the transferred funds', () => {
+    // One letter of a valid checksummed address changed case.
+    const checksummed = '0xaf88d065e77c8cC2239327C5EDb3A432268e5831';
+    const broken = checksummed.replace('cC22', 'cc22');
+    expect(() => buildSendAsset({ ...params, destination: checksummed })).not.toThrow();
+    expect(() => buildSendAsset({ ...params, destination: broken })).toThrow(/checksum/);
+    expect(() => buildSendAsset({ ...params, destination: `0x${'0'.repeat(40)}` })).toThrow(
+      /zero address/,
+    );
+  });
 });

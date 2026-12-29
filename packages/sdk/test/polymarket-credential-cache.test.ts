@@ -1,5 +1,6 @@
 // Polymarket CLOB credential cache: a bounded O(1) LRU so derived API secrets are not retained
 // for every (address, nonce) ever queried.
+import { inspect } from 'node:util';
 import { describe, expect, it } from '@jest/globals';
 // Viem is a test-only wallet oracle; the shipped SDK keeps a structural signer seam.
 // eslint-disable-next-line no-restricted-imports
@@ -149,6 +150,15 @@ describe('PolymarketAccountClient credential cache', () => {
       );
     },
   );
+
+  it('keeps derived credentials out of logs after caching them', async () => {
+    const { client } = countingClient();
+    await client.getOrCreateApiCredentials(account.address, signer);
+    for (const output of [JSON.stringify(client), inspect(client, { depth: null })]) {
+      expect(output).not.toContain(derived.apiKey);
+      expect(output).not.toContain(derived.secret);
+    }
+  });
 
   it('evicts the least recently used nonce and re-derives it', async () => {
     const { client, nonces } = countingClient(2);

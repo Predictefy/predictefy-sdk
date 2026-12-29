@@ -321,6 +321,64 @@ describe('watchArbitrage reconnect state machine', () => {
     expect(errors).toHaveLength(1);
   });
 
+  it.each([4001, 4002, 4004])('never retries close code %i and says why', (code) => {
+    const errors: StreamErrorFrame[] = [];
+    const client = new Predictefy({ apiKey: 'pk_live_x', webSocket: Ctor });
+    client.watchArbitrage(undefined, { onError: (error) => errors.push(error) });
+    socketAt(0).emitClose({ code });
+    expect(jest.getTimerCount()).toBe(0);
+    jest.advanceTimersByTime(600_000);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({ code: 'STREAM_CLOSED', channel: 'arbitrage' });
+    expect(errors[0]!.message).toContain(String(code));
+  });
+
+  it('waits out the auth rate limit (4008) instead of spending the budget inside it', () => {
+    const client = new Predictefy({ apiKey: 'pk_live_x', webSocket: Ctor });
+    const close = client.watchArbitrage();
+    socketAt(0).emitClose({ code: 4008 });
+    jest.advanceTimersByTime(59_999);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    jest.advanceTimersByTime(1);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    close();
+  });
+
+  it('keeps the process alive during the backoff', () => {
+    const client = new Predictefy({ apiKey: 'pk_live_x', webSocket: Ctor });
+    const setTimer = jest.spyOn(globalThis, 'setTimeout');
+    const close = client.watchArbitrage();
+    socketAt(0).emitClose({ code: 1006 });
+    // The dropped socket no longer holds the event loop open, so this timer has to.
+    const backoff = setTimer.mock.results.at(-1)?.value as NodeJS.Timeout;
+    expect(backoff.hasRef()).toBe(true);
+    close();
+  });
+
+  it('honors windows longer than a timer can hold instead of firing at once', () => {
+    const client = new Predictefy({ apiKey: 'pk_live_x', webSocket: Ctor });
+    const setTimer = jest.spyOn(globalThis, 'setTimeout');
+    const statuses: ArbitrageStalenessStatus[] = [];
+    const close = client.watchArbitrage(undefined, {
+      onStalenessChange: (status) => statuses.push(status),
+      reconnect: {
+        initialBackoffMs: Number.MAX_SAFE_INTEGER,
+        maxBackoffMs: Number.MAX_SAFE_INTEGER,
+        heartbeatTimeoutMs: Number.MAX_SAFE_INTEGER,
+      },
+      staleness: { staleAfterMs: Number.MAX_SAFE_INTEGER },
+    });
+    socketAt(0).emit(arbitrageFrame(new Date().toISOString()));
+    socketAt(0).emitClose({ code: 1006 });
+    // Node turns a delay above 2^31 - 1 into 1 ms; the fake clock does not, so check the delays.
+    const delays = setTimer.mock.calls.map(([, ms]) => ms ?? 0);
+    expect(delays.length).toBeGreaterThanOrEqual(3);
+    expect(Math.max(...delays)).toBeLessThanOrEqual(2_147_483_647);
+    expect(statuses).toEqual([]);
+    close();
+  });
+
   it('close() cancels a pending reconnect and prevents another socket', () => {
     const errors: StreamErrorFrame[] = [];
     const client = new Predictefy({ apiKey: 'pk_live_x', webSocket: Ctor });

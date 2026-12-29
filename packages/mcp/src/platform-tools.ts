@@ -14,7 +14,15 @@ import type { Predictefy } from '@predictefy/sdk';
 import type { ExecClient } from './exec-client.js';
 import { MAX_LIST_LIMIT, capPayload, clampLimit, runWithinBudget } from './guardrails.js';
 import { isLocalSigningVenue } from './local-signer.js';
-import { DESTRUCTIVE, MUTATING, READ_ONLY, type ToolRunner, csvList } from './tool-shared.js';
+import {
+  DESTRUCTIVE,
+  MUTATING,
+  READ_ONLY,
+  type ToolRunner,
+  csvList,
+  requireNonBlank,
+  requirePathSegment,
+} from './tool-shared.js';
 
 export interface PlatformToolDeps {
   /** The shared per-call rails (time budget, typed-error mapping, key redaction). */
@@ -275,6 +283,48 @@ export function tradeDoctorReport(
   return { scopes, venues, issues };
 }
 
+/** Validate a webhook registration target URL before previewing or sending it upstream.
+ *  Never echoes the raw URL on failure so embedded credentials cannot leak into errors. */
+function requireWebhookUrl(rawUrl: string | undefined): string {
+  const text = requireNonBlank(rawUrl, 'url', 'action=create needs a url.');
+  if (text !== text.trim() || /[\x00-\x1f\x7f]/.test(text)) {
+    throw new Error(
+      'action=create url must not have leading/trailing whitespace or control chars.',
+    );
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(text);
+  } catch {
+    throw new Error('action=create url must be a valid https URL.');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error('action=create url must use the https protocol.');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('action=create url must not contain embedded credentials.');
+  }
+  return text;
+}
+
+/** Strip query parameters and fragments from a validated webhook URL before echoing it
+ *  in a dry-run preview, so query credentials (such as ?token=...) are never echoed. */
+function previewWebhookUrl(rawUrl: string): {
+  url: string;
+  strippedQueryOrFragment: boolean;
+} {
+  const parsed = new URL(rawUrl);
+  const strippedQueryOrFragment =
+    parsed.search.length > 0 ||
+    parsed.hash.length > 0 ||
+    rawUrl.includes('?') ||
+    rawUrl.includes('#');
+  return {
+    url: `${parsed.origin}${parsed.pathname}`,
+    strippedQueryOrFragment,
+  };
+}
+
 /** Register the account usage, trading setup, webhook + billing tools. */
 export function registerPlatformTools(server: McpServer, deps: PlatformToolDeps): void {
   // 2026-10-08: API credits belong to this key's account, separate from venue wallets.
@@ -366,9 +416,11 @@ export function registerPlatformTools(server: McpServer, deps: PlatformToolDeps)
     async (args) =>
       deps.run(async () => {
         if (args.kind === 'deliveries') {
-          if (args.id === undefined) throw new Error('kind=deliveries needs a webhook id.');
+          const id = requirePathSegment(args.id, 'id', {
+            missingMessage: 'kind=deliveries needs a webhook id.',
+          });
           return capPayload(
-            await deps.api.webhooks.deliveries(args.id, {
+            await deps.api.webhooks.deliveries(id, {
               after: args.after,
               limit: clampLimit(args.limit, MAX_LIST_LIMIT, 50),
             }),
@@ -419,33 +471,39 @@ export function registerPlatformTools(server: McpServer, deps: PlatformToolDeps)
     async (args) =>
       deps.run(async () => {
         if (args.action === 'create') {
-          if (args.url === undefined) throw new Error('action=create needs a url.');
+          const url = requireWebhookUrl(args.url);
           const events = csvList(args.events);
           if (events === undefined) throw new Error('action=create needs at least one event name.');
           // Create writes real state AND mints a one-time secret, so it previews by default just
           // like delete and exec_submit — an accidental call must never register a live target.
           if (args.confirm !== true) {
+            const preview = previewWebhookUrl(url);
             return capPayload(
-              { dryRun: true, willCreate: false, url: args.url, events },
+              { dryRun: true, willCreate: false, url: preview.url, events },
               {
                 note:
-                  'DRY RUN — nothing was registered. Re-call manage_webhook with confirm:true to ' +
-                  'create this endpoint and receive its one-time signing secret.',
+                  'DRY RUN: nothing was registered. Re-call manage_webhook with confirm:true to ' +
+                  'create this endpoint and receive its one-time signing secret.' +
+                  (preview.strippedQueryOrFragment
+                    ? ' Query parameters and fragments were omitted from the preview URL.'
+                    : ''),
               },
             );
           }
-          const created = await deps.api.webhooks.create({ url: args.url, events });
+          const created = await deps.api.webhooks.create({ url, events });
           return capPayload(created, {
             instruction:
               'The `secret` above is returned ONCE and never again — store it now. Use it to ' +
               'verify delivery signatures.',
           });
         }
-        if (args.id === undefined) throw new Error(`action=${args.action} needs an endpoint id.`);
+        const id = requirePathSegment(args.id, 'id', {
+          missingMessage: `action=${args.action} needs an endpoint id.`,
+        });
         if (args.action === 'rotate') {
           if (args.confirm !== true) {
             return capPayload(
-              { dryRun: true, willRotate: false, id: args.id },
+              { dryRun: true, willRotate: false, id },
               {
                 note:
                   'DRY RUN: nothing was rotated. Re-call manage_webhook with confirm:true to ' +
@@ -455,7 +513,7 @@ export function registerPlatformTools(server: McpServer, deps: PlatformToolDeps)
               },
             );
           }
-          const rotated = await deps.api.webhooks.rotate(args.id);
+          const rotated = await deps.api.webhooks.rotate(id);
           return capPayload(rotated, {
             instruction:
               'The `secret` above is returned ONCE and never again; store it now. Use it to ' +
@@ -466,7 +524,7 @@ export function registerPlatformTools(server: McpServer, deps: PlatformToolDeps)
         // way exec_submit does — an accidental tool call must never destroy state.
         if (args.confirm !== true) {
           return capPayload(
-            { dryRun: true, willDelete: false, id: args.id },
+            { dryRun: true, willDelete: false, id },
             {
               note:
                 'DRY RUN — nothing was deleted. Re-call manage_webhook with confirm:true to ' +
@@ -474,8 +532,8 @@ export function registerPlatformTools(server: McpServer, deps: PlatformToolDeps)
             },
           );
         }
-        await deps.api.webhooks.delete(args.id);
-        return capPayload({ deleted: true, id: args.id });
+        await deps.api.webhooks.delete(id);
+        return capPayload({ deleted: true, id });
       }),
   );
 
@@ -507,17 +565,10 @@ export function registerPlatformTools(server: McpServer, deps: PlatformToolDeps)
             ? await billing.createBillingPortalSession()
             : args.kind === 'subscribe'
               ? await billing.subscribe({
-                  planId: (() => {
-                    if (args.planId === undefined)
-                      throw new Error('kind=subscribe needs a planId.');
-                    return args.planId;
-                  })(),
+                  planId: requireNonBlank(args.planId, 'planId', 'kind=subscribe needs a planId.'),
                 })
               : await billing.checkout({
-                  packId: (() => {
-                    if (args.packId === undefined) throw new Error('kind=checkout needs a packId.');
-                    return args.packId;
-                  })(),
+                  packId: requireNonBlank(args.packId, 'packId', 'kind=checkout needs a packId.'),
                 });
         return capPayload(session, {
           instruction:

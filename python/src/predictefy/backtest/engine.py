@@ -40,11 +40,11 @@ from __future__ import annotations
 
 import math
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Iterable, Literal, Optional, Sequence
 
 from .events import CandleEvent, Event, TobEvent, TradeEvent, availability_ts, resolution_ms
-from .fees import fee_for_fill, fill_fee_model, order_fee_from, per_order_fee
+from .fees import fee_for_fill, fill_fee_model, is_finite_number, order_fee_from, per_order_fee
 from .fill_model import (
     MAX_MODEL_SHARES,
     MODEL_SHARE_STEP,
@@ -56,7 +56,10 @@ from .fill_model import (
     SimOrder,
     Side,
     Tif,
-    apply_fill_model,
+    _apply_fill_model,
+    _book_side_for,
+    _micro_shares,
+    is_crossed,
 )
 from .portfolio import Portfolio
 from .report import BacktestResult
@@ -65,7 +68,7 @@ from .strategy import LookAheadError, Strategy
 #: Below numeric(20,6)'s last decimal place — float residue, not a share.
 EPSILON = 1e-9
 
-#: Rule 3's lot memory for ONE book timestamp, exactly as the fill model returns it:
+#: Rule 3's lot memory for the standing quotes, exactly as the fill model returns it:
 #: keyed by BOOK SIDE first, then by level price. It was annotated `dict[float, float]`
 #: at all three sites here while the runtime value has been side-keyed since vectors
 #: 013/014 — a locked book quotes the same price on both sides, and keyed by price alone
@@ -77,24 +80,42 @@ LevelConsumption = dict[BookSide, dict[float, float]]
 
 OrderStatus = Literal["open", "filled", "canceled", "rejected"]
 
-def order_fee_reserve(venue: str) -> float:
+def order_fee_reserve(venue: str, fill_fees: float) -> float:
     """The cash an order must hold back for `venue`'s ORDER-LEVEL charge.
 
-    A CONSTANT, and reserved as one: what that charge costs does not depend on the
-    prices an order's fills print at, so estimating it from the order's limit — and
-    letting per-fill fees eat the estimate — leaves the closing charge unfunded. The
-    bound is the minimum plus the fixed component, which is what `order_fee_total` can
-    add over the fills' own fees. The components are `fees.py`'s (`per_order_fee`, the
+    `fill_fees` is what the order already reserves for its fills. The closing charge is
+    `max(fills, minimum) + fixed`, so only the part of the minimum above `fill_fees` needs
+    more cash. Opinion's fills each carry the minimum, so a buy reserves it once, not
+    twice. A sell reserves nothing for its fills and holds the whole minimum, which its fills
+    then draw down (`fee_draw`). The components are `fees.py`'s (`per_order_fee`, the
     ONE per-order table — this engine kept a second copy until the fee-API adoption
     round); None means the venue has neither.
     """
     components = per_order_fee(venue)
     if components is None:
         return 0.0
-    return (components.fixed or 0.0) + (components.min_fee or 0.0)
+    return (components.fixed or 0.0) + max(0.0, (components.min_fee or 0.0) - fill_fees)
 
 
-def order_fee_total(venue: str, price: float, side: Side, fills_fee: float) -> float:
+def fee_draw(
+    venue: str, fee: float, fee_paid: float, reserved_fee: float, reserved_order_fee: float
+) -> tuple[float, float]:
+    """How much of one fill's `fee` its own order's two reservations cover.
+
+    Returns `(from reserved_fee, from reserved_order_fee)`. A fill fee counts toward the
+    order minimum, so paying it frees that part of the order-level reservation. What the
+    order could still owe at close, a fixed charge included, stays held. `fee_paid` is
+    what the order's earlier fills were charged.
+    """
+    from_fills = min(fee, reserved_fee)
+    still_due = order_fee_reserve(venue, fee_paid + fee + reserved_fee - from_fills)
+    from_order = min(fee - from_fills, max(0.0, reserved_order_fee - still_due))
+    return from_fills, from_order
+
+
+def order_fee_total(
+    venue: str, price: float, side: Side, fills_fee: float, had_taker_fill: bool
+) -> float:
     """The WHOLE fee one order pays on `venue`, given what its fills were charged.
 
     `max(fills_fee, min_fee) + fixed` — but the rule and the table both live in
@@ -102,10 +123,12 @@ def order_fee_total(venue: str, price: float, side: Side, fills_fee: float) -> f
     either. This is the ONE seam through which order-level fees enter the engine, and it
     is a call to the package and nothing else (fee-API adoption round D5). The order's
     price and side supply the fill provenance the package attaches to the fee; the
-    order-level parts are due because the order is ending. Named so it does not shadow
-    the package's public `fee_for_order`, which has a different signature.
+    order-level parts are due because the order is ending, unless every fill was a maker's:
+    both venues that publish them bill takers only. `had_taker_fill` says so explicitly,
+    because a taker fill at a $0 ask pays no fee and still owes them. Named so it does not
+    shadow the package's public `fee_for_order`, which has a different signature.
     """
-    return order_fee_from(venue, fills_fee, fill_fee_model(venue, price, side), True).total
+    return order_fee_from(venue, fills_fee, fill_fee_model(venue, price, side), had_taker_fill).total
 
 
 @dataclass(slots=True)
@@ -127,9 +150,8 @@ class Order:
     #: (a passive quote waits for a cross instead of walking the ladder).
     resting: bool = False
     #: The market update this order was last EVALUATED against: the book, plus which of
-    #: a bar's synthetic marks it was. Rule 3's participation cap is per book update, so
-    #: the same update never grants a second allowance — while a bar's four marks stay
-    #: four updates, even where two of them repeat a price under one close stamp.
+    #: a bar's synthetic marks it was. Each mark has its own slice of traded volume,
+    #: even where two marks repeat a price under one close stamp.
     last_update: Optional[tuple[Book, int]] = None
     #: Observations that caused this order stay forbidden for its entire lifetime.
     #: Evaluating another book must never overwrite this causal protection.
@@ -137,12 +159,15 @@ class Order:
     #: Cash this order reserved for the fees its own FILLS will be charged (buys only:
     #: a sell nets those out of its proceeds). Released as each fee is charged.
     reserved_fee: float = 0.0
-    #: Cash held back for the venue's ORDER-LEVEL charge — a constant, spent only when
-    #: the order closes, and never available to pay a per-fill fee.
+    #: Cash held back for the venue's ORDER-LEVEL charge. A fill fee that counts toward
+    #: the order minimum draws it down (`fee_draw`); the rest is held until the close.
     reserved_order_fee: float = 0.0
     #: Fees this order's FILLS have been charged — the base the order-level minimum
     #: or fixed charge is settled against when the order stops working.
     fee_paid: float = 0.0
+    #: True once any fill took liquidity. The order-level charge bills takers only, and a
+    #: taker fill can cost $0, so `fee_paid` cannot stand in for this.
+    had_taker_fill: bool = False
     reject_reason: Optional[str] = None
 
     @property
@@ -248,17 +273,22 @@ class Backtest:
         self._feed = feed
         self._strategy = strategy
         self._venue = venue
+        # The report labels a fee nothing proves `unverified` and says so, so a backtest keeps
+        # running on those venues instead of rejecting every order. An explicit choice wins.
         self._config = config or FillModelConfig()
+        if self._config.allow_unmodeled_fees is None:
+            self._config = replace(self._config, allow_unmodeled_fees=True)
         self._adaptive_path = adaptive_path
         self.portfolio = Portfolio(initial_cash=initial_cash)
         self.open_orders: list[Order] = []
         self._orders: list[Order] = []
         self._fills: list[Fill] = []
         self._next_order_id = 0
-        #: The most recent real book, and the consumption ledger for THAT timestamp
-        #: (rule 3: one displayed lot cannot fill two orders).
+        #: Real feeds show one price per side. Each lot tracks total shares and the
+        #: micro-shares each working order took. Both survive republication together.
         self._book: Optional[Book] = None
         self._consumed: LevelConsumption = {}
+        self._own_micro: dict[BookSide, dict[str, int]] = {"ask": {}, "bid": {}}
         #: The book the event being handled CARRIED, if it carried one. An order placed
         #: while a book event is delivered may not fill against that book (see `_place`).
         self._event_book: Optional[Book] = None
@@ -269,6 +299,8 @@ class Backtest:
         self._counts_by_quality: dict[str, int] = {}
         self._degraded_bars = 0
         self._stale_skips = 0
+        #: Accepted quotes whose best bid was above their best ask. Nothing fills on them.
+        self._crossed_books = 0
         #: Events that could not be matched at all because no book had arrived yet.
         self._no_book_events = 0
         #: Bars that reached working orders carrying no traded volume — no liquidity.
@@ -321,10 +353,11 @@ class Backtest:
         )
         self._orders.append(order)
         if (
-            not math.isfinite(size)
+            not is_finite_number(size)
             or size <= EPSILON
             or size < MODEL_SHARE_STEP
             or size > MAX_MODEL_SHARES
+            or not is_finite_number(price)
             or not 0 < price <= 1
             # The fill model refuses an unknown time in force, which would abort the run.
             or tif not in ("GTC", "IOC", "FOK")
@@ -347,12 +380,12 @@ class Backtest:
         # of cash, so it reserves what they would come to if it filled in full at its own
         # limit; a sell nets those out of its proceeds and reserves none of them, which
         # is what lets a fully invested account still liquidate. The venue's ORDER-LEVEL
-        # charge is reserved by both sides as a constant, because it is taken when the
+        # charge is reserved by both sides, because it is taken when the
         # order stops working whether or not the proceeds covered it. An order that
         # could not pay is refused here rather than filling into an overdraft (the
         # TypeScript paper intake reserves the same sum on the buy side).
         fill_fees = fee_for_fill(self._venue, price, size).fee if side == "buy" else 0.0
-        order_fee = order_fee_reserve(self._venue)
+        order_fee = order_fee_reserve(self._venue, fill_fees)
         fee = fill_fees + order_fee
         if not self.portfolio.can_reserve(side, price, size, fee):
             order.status = "rejected"
@@ -385,7 +418,9 @@ class Backtest:
             # actually traded. Settled here, where the order stops working, because
             # until now it could still have filled more and cleared the floor itself.
             surcharge = (
-                order_fee_total(self._venue, order.price, order.side, order.fee_paid)
+                order_fee_total(
+                    self._venue, order.price, order.side, order.fee_paid, order.had_taker_fill
+                )
                 - order.fee_paid
             )
             if surcharge > EPSILON:
@@ -398,6 +433,7 @@ class Backtest:
         order.reserved_fee = 0.0
         order.reserved_order_fee = 0.0
         order.status = status
+        self._own_micro[_book_side_for(order.side)].pop(order.order_id, None)
         if order in self.open_orders:
             self.open_orders.remove(order)
 
@@ -451,10 +487,7 @@ class Backtest:
                 # The order's cause stays forbidden even after other books were tried.
                 continue
             if order.last_update is not None and order.last_update == update:
-                # Rule 3's participation cap is per BOOK UPDATE. Trade prints, and any
-                # other event that arrives while the book stands, are not book updates:
-                # re-evaluating here would hand this order a fresh allowance every event
-                # until it had taken the whole displayed lot.
+                # A print against the same book needs no second evaluation.
                 continue
             order.last_update = update
             sim = SimOrder(
@@ -464,14 +497,21 @@ class Backtest:
                 tif=order.tif,
                 resting=order.resting,
             )
-            result = apply_fill_model(
-                sim, book, self._venue, now_ms, consumed=consumed, config=self._config
+            # Synthetic candle marks each have fresh volume, independent of real quotes.
+            own = self._own_micro[_book_side_for(order.side)] if window_open_ts is None else None
+            taken = own.get(order.order_id, 0) if own is not None else 0
+            result = _apply_fill_model(
+                sim, book, self._venue, now_ms, consumed, self._config, prior_fills=None,
+                own_micro=taken,
             )
 
-            if result.skip_reason == "stale_book":
+            if result.skip_reason in ("stale_book", "future_book"):
                 # Rule 5: the book could not be read, so this was never a chance to fill
                 # that the order declined. It waits, whatever its time in force.
                 self._stale_skips += 1
+                continue
+            if result.skip_reason == "crossed_book":
+                # `_absorb` counted this quote once. The order waits for an honest book.
                 continue
 
             if not self._can_pay(order, result.fills):
@@ -487,6 +527,8 @@ class Backtest:
             # once the fills above are booked.
             consumed.clear()
             consumed.update(result.consumed)
+            if own is not None and result.filled_size:
+                own[order.order_id] = taken + _micro_shares(result.filled_size)
             # Rule 2 applies from the SECOND evaluation on: the order has arrived and is
             # now a passive quote, which waits for a cross instead of walking the ladder.
             order.resting = True
@@ -496,7 +538,12 @@ class Backtest:
                 self._close_order(order, "canceled")
             elif result.disposition == "rejected":
                 self._close_order(order, "rejected")
-                order.reject_reason = order.reject_reason or "fok_insufficient_depth"
+                # A strict config refuses an unpriced fee, which says nothing about depth.
+                order.reject_reason = order.reject_reason or (
+                    "unmodeled_fee"
+                    if result.skip_reason == "unmodeled_fee"
+                    else "fok_insufficient_depth"
+                )
 
     def _can_pay(self, order: Order, fills: Sequence[SimFill]) -> bool:
         """Whether the account can afford EVERY fill one evaluation produced.
@@ -512,11 +559,18 @@ class Backtest:
         comes out of the same account.
         """
         free = self.portfolio.available_cash
+        fee_paid = order.fee_paid
         reserved_fee = order.reserved_fee
+        reserved_order_fee = order.reserved_order_fee
         for fill in fills:
-            # What this fill releases of its OWN order's reservation, and what it costs.
-            spent_fee = min(fill.fee, reserved_fee)
-            reserved_fee -= spent_fee
+            # What this fill releases of its OWN order's reservations, and what it costs.
+            from_fills, from_order = fee_draw(
+                self._venue, fill.fee, fee_paid, reserved_fee, reserved_order_fee
+            )
+            fee_paid += fill.fee
+            reserved_fee -= from_fills
+            reserved_order_fee -= from_order
+            spent_fee = from_fills + from_order
             if order.side == "buy":
                 free += (order.price - fill.price) * fill.size + spent_fee - fill.fee
             else:
@@ -530,12 +584,16 @@ class Backtest:
         # The fee reservation is released as the fee is CHARGED: money that has already
         # left cash must not go on being held against it, or the same dollar is counted
         # twice and the next order is refused funds the account has.
-        spent_fee = min(fill.fee, order.reserved_fee)
-        order.reserved_fee -= spent_fee
-        self.portfolio.release(order.side, order.price, fill.size, spent_fee)
+        from_fills, from_order = fee_draw(
+            self._venue, fill.fee, order.fee_paid, order.reserved_fee, order.reserved_order_fee
+        )
+        order.reserved_fee -= from_fills
+        order.reserved_order_fee -= from_order
+        self.portfolio.release(order.side, order.price, fill.size, from_fills + from_order)
         self.portfolio.apply_fill(ts, order.side, fill.price, fill.size, fill.fee)
         order.filled += fill.size
         order.fee_paid += fill.fee
+        order.had_taker_fill = order.had_taker_fill or fill.liquidity == "taker"
         self._fills.append(
             Fill(
                 ts=ts,
@@ -568,6 +626,23 @@ class Backtest:
 
     # -- per-event market state --------------------------------------------------
 
+    def _carry_lot(self, side: BookSide, price: Optional[float], size: Optional[float]) -> None:
+        """Carry the shared and per-order takes for one top-of-book price."""
+        lots = self._consumed.get(side)
+        if not lots:
+            return
+        own = self._own_micro[side]
+        if price is None or price not in lots or size == 0:
+            del self._consumed[side]
+            own.clear()
+        elif is_finite_number(size) and 0 < size < lots[price]:
+            # Shrink both ledgers to the remaining display. Unknown size proves
+            # nothing about a withdrawal, so it leaves both ledgers intact.
+            limit = _micro_shares(size)
+            lots[price] = limit / 1_000_000
+            for order_id, taken in own.items():
+                own[order_id] = min(taken, limit)
+
     def _absorb(self, ev: Event) -> bool:
         """Count the input row; absorb new information and return whether it is accepted."""
         self._counts_by_kind[ev.k] = self._counts_by_kind.get(ev.k, 0) + 1
@@ -597,17 +672,26 @@ class Backtest:
             self._replayed_rows += 1
             return False
         if isinstance(ev, TobEvent):
+            bid, ask = _book_price(ev.bid), _book_price(ev.ask)
             book = Book(
                 ts_recv=ev.ts,
-                bids=[BookLevel(ev.bid, ev.bid_size)] if _quoted(ev.bid, ev.bid_size) else [],
-                asks=[BookLevel(ev.ask, ev.ask_size)] if _quoted(ev.ask, ev.ask_size) else [],
+                bids=[BookLevel(bid, ev.bid_size)] if _quoted(bid, ev.bid_size) else [],
+                asks=[BookLevel(ask, ev.ask_size)] if _quoted(ask, ev.ask_size) else [],
             )
             self._repeated_liquidity = not self._first_sighting(_book_key(book), ts)
             self._saw_tob = True
             self._event_book = book
+            # The model reports an unreadable price itself, so only real prices are compared.
+            if is_finite_number(bid) and is_finite_number(ask) and is_crossed(book):
+                # As in Agent Studio, a crossed quote ends the book before it, says nothing about
+                # the lots orders already took, and marks no position. It stays as the standing
+                # book, so the model declines every order until the next honest one.
+                self._crossed_books += 1
+                self._book = book
+                return True
             if not self._repeated_liquidity:
-                # Only a new timestamp/ladder identity replaces the book and renews its lot.
-                self._consumed = {}
+                self._carry_lot("bid", bid, ev.bid_size)
+                self._carry_lot("ask", ask, ev.ask_size)
                 self._book = book
             self.portfolio.mark_price(ev.mid if ev.mid is not None else _mid_of(ev))
             return True
@@ -736,6 +820,7 @@ class Backtest:
             counts_by_quality=dict(self._counts_by_quality),
             degraded_bars=self._degraded_bars,
             stale_skips=self._stale_skips,
+            crossed_books=self._crossed_books,
             no_book_events=self._no_book_events,
             no_liquidity_bars=self._no_liquidity_bars,
             replayed_rows=self._replayed_rows,
@@ -778,6 +863,13 @@ def _book_key(book: Book) -> tuple[object, ...]:
         tuple((level.price, level.size) for level in book.bids),
         tuple((level.price, level.size) for level in book.asks),
     )
+
+
+def _book_price(price: Optional[float]) -> Optional[float]:
+    """Match paper's six-place price key without rounding invalid inputs into range."""
+    if not is_finite_number(price) or not 0 <= price <= 1:
+        return price
+    return math.floor(price * 1_000_000 + 0.5) / 1_000_000
 
 
 def _quoted(price: Optional[float], size: Optional[float]) -> bool:

@@ -78,7 +78,6 @@ def test_routing_keys_lowercase_venue_and_feed_but_keep_id_case() -> None:
         ("PolyMarket", "all", {"status": "all"}),
         ("polymarket", "confirmed", None),
         ("polymarket", None, None),
-        ("kalshi", "pending", None),
         ("sxbet", "all", None),
     ],
 )
@@ -93,6 +92,15 @@ def test_trades_filters_only_for_polymarket_all_or_pending(
         "venue": venue.lower(),
         "marketId": "M1",
     }
+
+
+@pytest.mark.parametrize("venue", ["kalshi", "Kalshi", "sxbet", "polymarket-mux"])
+def test_trades_refuses_pending_where_no_pending_lane_exists(venue: str) -> None:
+    # Omitting the filter would make the server serve confirmed trades instead.
+    with pytest.raises(PredictefyStreamError) as info:
+        proto.subscribe_trades_frame(venue, "M1", "pending")
+    assert info.value.code == "NOT_SUPPORTED"
+    assert "pending" in str(info.value)
 
 
 def test_trades_rejects_unknown_status() -> None:
@@ -257,10 +265,20 @@ def test_parse_trade_frame_keeps_null_price_and_drop_reason() -> None:
     assert (frame.provenance, frame.status, frame.drop_reason) == ("mempool", "dropped", "reverted")
     assert frame.block_number == 77 and frame.seen_at == "2026-12-10T00:00:00Z"
     bogus = proto.parse_server_frame(
-        '{"type":"trade","venue":"p","marketId":"m","data":{"price":0.5},"dropReason":"cosmic","status":"x"}'
+        '{"type":"trade","venue":"p","marketId":"m","data":{"price":0.5},"dropReason":"cosmic"}'
     )
     assert isinstance(bogus, StreamTradeEvent)
     assert bogus.price == 0.5 and bogus.drop_reason is None and bogus.status is None
+
+
+@pytest.mark.parametrize(
+    "status", ["bogus", "pending_unknown", "Confirmed", "", None, 42, ["confirmed"], {}]
+)
+def test_parse_trade_frame_rejects_unknown_status(status: Any) -> None:
+    # Dropping only the bad status would make the frame look like a native confirmed trade.
+    frame = {"type": "trade", "venue": "p", "marketId": "m", "data": {"price": 0.5}}
+    assert isinstance(proto.parse_server_frame(json.dumps(frame)), StreamTradeEvent)
+    assert proto.parse_server_frame(json.dumps({**frame, "status": status})) is None
 
 
 @pytest.mark.parametrize(

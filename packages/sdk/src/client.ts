@@ -6,13 +6,33 @@
 // Every method is a thin typed call over the hosted REST API — zero venue logic here.
 import { keccak256, toUtf8Bytes } from 'ethers';
 import { recordCursor } from './cursor.js';
-import { HttpClient, sleepUntilAborted, type SuccessEnvelope } from './http.js';
-import { NetworkError, PredictefyError, ValidationError } from './errors.js';
+import {
+  HttpClient,
+  serializeQueryScalar,
+  sleepUntilAborted,
+  type SuccessEnvelope,
+} from './http.js';
+import {
+  execWriteError,
+  NetworkError,
+  NotSupportedError,
+  PredictefyError,
+  ValidationError,
+  type ExecWriteKey,
+} from './errors.js';
 import { executionArtifactDigest, signClobOrder } from './signers.js';
 import { AccountClient } from './account/index.js';
+import { AgentsClient } from './agents.js';
 import { FundingClient } from './funding/index.js';
 import { SdkVolumeReporter } from './volume-reporter.js';
 import { resolveDefaultWebSocket } from './default-websocket.js';
+import {
+  fatalCloseError,
+  reconnectDelayMs,
+  runReconnectingStream,
+  type StreamHandle,
+  type WatchReconnectOptions,
+} from './stream-reconnect.js';
 import { createVenueAccountsClient, type VenueAccountsClient } from './venue-accounts/index.js';
 import { signKalshiCallerRequest } from './venue-accounts/kalshi-caller-signed.js';
 import { signNovigCallerRequest } from './venue-accounts/novig-caller-signed.js';
@@ -249,6 +269,7 @@ import type {
   ExecSubmitOrderParams,
   ExecTrade,
   ExecVenueCapability,
+  ExecOrderStatus,
   ExecutionDTO,
   // Conditional (take-profit / stop-loss) orders
   ConditionalCancelParams,
@@ -300,9 +321,7 @@ import type { VenueCredentials } from './venue-accounts/index.js';
 // A8 capability map (grouped separately to keep the parallel SDK edits rebase-clean).
 import type { ExchangeHas } from './types.js';
 
-/** The hosted Predictefy Unified Data API.
- *  Legacy Railway host: https://data.predictefy.com remains supported
- *  when callers pass it explicitly through `baseUrl`. */
+/** The hosted Predictefy Unified Data API. */
 export const DEFAULT_BASE_URL = 'https://data.predictefy.com';
 
 /** The hosted Predictefy WebSocket streaming service (order books/trades + Data
@@ -341,6 +360,13 @@ export interface PredictefyOptions {
   /** Auto-retry GET requests once on 429, honoring Retry-After (default true).
    *  POSTs (batch books, execution price, checkout) are never auto-retried. */
   retryOn429?: boolean;
+  /** Deadline in ms for each hosted API and execution request, reading the body and retries after a
+   *  dropped connection included (default 30_000). The one automatic retry after a 429 gets a new
+   *  deadline, and the wait before it is not counted. A timeout throws NetworkError with code
+   *  REQUEST_TIMEOUT, or ExecutionOutcomeUnknownError for an order write, and is never retried
+   *  automatically. History replay, the `watch*` streams and requests sent directly to a venue are
+   *  not covered. */
+  timeoutMs?: number;
   /** Injectable transport for Predictefy-hosted requests. It never receives venue credentials. */
   fetch?: typeof fetch;
   /** User-Agent for API, exec and history replay requests (default `predictefy-sdk/<version>`).
@@ -396,8 +422,9 @@ function unwrapList<T>(env: SuccessEnvelope<T[]>): PageOf<T> {
   const out = env.data as PageOf<T>;
   if (env.page !== undefined) out.page = env.page;
   if (env.meta !== undefined) out.meta = env.meta;
-  const next = env.nextCursor ?? env.page?.nextCursor;
-  if (typeof next === 'string') out.nextCursor = next;
+  // A malformed cursor is refused, because dropping it would end a walk early without an error.
+  const next = optionalCursor(env.nextCursor ?? env.page?.nextCursor, 'nextCursor');
+  if (next !== undefined) out.nextCursor = next;
   return out;
 }
 
@@ -476,7 +503,7 @@ function assertNativeDetailProfile(
   meta: ResponseMeta | undefined,
 ): void {
   if (
-    requested !== undefined &&
+    requested != null && // buildQuery never sends null, so there is nothing to acknowledge
     (requested !== 'polymarket-native-catalog-v1' || meta?.detailProfile !== requested)
   ) {
     throw new PredictefyError({
@@ -488,12 +515,35 @@ function assertNativeDetailProfile(
   }
 }
 
+// Python str.strip() and re \s include four extra separators and differ from JS \s.
+const EVENT_NON_WHITESPACE = /[^\p{White_Space}\u001c-\u001f]+/gu;
+
+function resolveEventKeyword({ query, q }: FetchEventsParams): string | undefined {
+  const normalize = (raw: unknown) =>
+    typeof raw === 'string' ? raw.match(EVENT_NON_WHITESPACE)?.join(' ').toLowerCase() : undefined;
+  if (query == null) return normalize(q);
+  const keyword = normalize(query);
+  return q == null || normalize(q) === keyword ? keyword : undefined;
+}
+
+function hasInvalidEventSummary(event: UnifiedEvent): boolean {
+  const summary = event?.catalogSummary;
+  const firstMarketId = Array.isArray(event?.markets) ? event.markets[0]?.marketId : undefined;
+  return (
+    summary?.scope !== 'eligible-members-v1' ||
+    summary.membershipComplete !== true ||
+    typeof firstMarketId !== 'string' ||
+    firstMarketId.search(EVENT_NON_WHITESPACE) === -1 ||
+    summary.representativeMarketId !== firstMarketId
+  );
+}
+
 function assertNativeIdentityLookup(
   query: FetchMarketParams,
   meta: ResponseMeta | undefined,
   market: UnifiedMarket,
 ): void {
-  if (query.nativeLookupKind === undefined && query.nativeLookupValue === undefined) return;
+  if (query.nativeLookupKind == null && query.nativeLookupValue == null) return;
   const kind = query.nativeLookupKind;
   const value =
     typeof query.nativeLookupValue === 'string'
@@ -523,7 +573,8 @@ function assertNativeIdentityLookup(
 
 /** 2026-10-06 (review round 9): The params with closeAfter/closeBefore replaced by the exact
  *  strings http.ts sends (Date as toISOString(), anything else String()), copied before the
- *  request, so a Date or params object the caller changes in flight cannot move the check. */
+ *  request, so a Date or params object the caller changes in flight cannot move the check.
+ *  A NaN, infinite or invalid Date bound is refused here, because http.ts only sees the text. */
 function freezeCloseBounds<T extends Pick<FetchMarketsParams, 'closeAfter' | 'closeBefore'>>(
   params: T,
 ): T {
@@ -531,10 +582,10 @@ function freezeCloseBounds<T extends Pick<FetchMarketsParams, 'closeAfter' | 'cl
   // so it sends an empty query and is checked as an unbounded request.
   const frozen = { ...params };
   if (frozen.closeAfter !== undefined && frozen.closeAfter !== null) {
-    frozen.closeAfter = sentBound(frozen.closeAfter);
+    frozen.closeAfter = serializeQueryScalar('closeAfter', frozen.closeAfter);
   }
   if (frozen.closeBefore !== undefined && frozen.closeBefore !== null) {
-    frozen.closeBefore = sentBound(frozen.closeBefore);
+    frozen.closeBefore = serializeQueryScalar('closeBefore', frozen.closeBefore);
   }
   return frozen;
 }
@@ -654,7 +705,8 @@ function sportsList<T, M>(env: SuccessEnvelope<T[], M>): SportsListOf<T, M> {
 function sportsPage<T>(env: SuccessEnvelope<T[], SportsScreenMeta>): SportsPageOf<T> {
   if (!isPlainObject(env.page)) throw invalidResponseError();
   const out: SportsPageOf<T> = Object.assign(sportsList(env), { page: env.page as SportsPage });
-  if (typeof env.nextCursor === 'string') out.nextCursor = env.nextCursor;
+  const next = optionalCursor(env.nextCursor ?? env.page.nextCursor, 'nextCursor');
+  if (next !== undefined) out.nextCursor = next;
   return out;
 }
 
@@ -666,7 +718,7 @@ function sportsQuery(params: object): Record<string, unknown> {
       query[key] = value.join(',');
     } else if (key === 'avgWeights' && value != null) {
       query[key] = Object.entries(value as Record<string, number>)
-        .map(([venue, weight]) => `${venue}:${weight}`)
+        .map(([venue, weight]) => `${venue}:${serializeQueryScalar(key, weight)}`)
         .join(',');
     } else {
       query[key] = value;
@@ -735,6 +787,38 @@ function requireIdempotencyKey(key: unknown, method: string): string {
   return trimmed;
 }
 
+/** The key for one order write. A missing key is minted and marked as such, so a failure can never
+ *  invite a retry that would mint another. A blank or stringified-missing key is refused. */
+function execWriteKey(key: unknown, method: string): ExecWriteKey {
+  return key === undefined || key === null
+    ? { value: idempotencyKey(), callerSupplied: false }
+    : { value: requireIdempotencyKey(key, method), callerSupplied: true };
+}
+
+/** An order build also accepts the caller's own `clientOrderId` as its key. */
+function execOrderKey(params: ExecOrderInput, method: string): ExecWriteKey {
+  const { clientOrderId } = params as { clientOrderId?: unknown };
+  const fallback =
+    typeof clientOrderId === 'string' && clientOrderId.trim() ? clientOrderId : undefined;
+  return execWriteKey(params.idempotencyKey ?? fallback, method);
+}
+
+/** Optional base key for a cancel sweep: omitted stays on `fallback`, blank/invalid fails before
+ *  any HTTP call. Unlike single-order keys, a sweep key never makes repeating a sweep safe. */
+function optionalSweepKey(key: unknown, method: string, fallback: string): string {
+  if (key === undefined || key === null) return fallback;
+  const trimmed = typeof key === 'string' ? key.trim() : '';
+  if (!trimmed || /^(undefined|null)$/i.test(trimmed)) {
+    throw new ValidationError({
+      status: 400,
+      code: 'INVALID_IDEMPOTENCY_KEY',
+      message: `${method}: idempotencyKey must be a non-empty string when provided`,
+      retryable: false,
+    });
+  }
+  return trimmed;
+}
+
 function signedBody(signed: unknown): Record<string, unknown> {
   if (signed && typeof signed === 'object' && !Array.isArray(signed)) {
     return signed as Record<string, unknown>;
@@ -796,6 +880,43 @@ function persistedBuildData(result: ExecBuildOrderResult, venue: string): Execut
     throw invalidExecutionBuild('A dry-run preview cannot be signed or submitted', venue);
   }
   return result;
+}
+
+/** Every status past `built`. An object literal, so a status added to the type must be added here. */
+const PROGRESSED_STATUSES: Record<Exclude<ExecOrderStatus, 'built'>, true> = {
+  signed: true,
+  submitted: true,
+  acked: true,
+  partly_filled: true,
+  filled: true,
+  failed: true,
+  expired: true,
+  canceled: true,
+};
+
+/** Whether a cancel or modify build still has to be signed and submitted. False means a replay of
+ *  an execution that already progressed. Any other answer, including an execution of another venue,
+ *  throws: returning it would report a cancel or modify that never happened. */
+function needsSubmit(
+  built: ExecutionDTO | null | undefined,
+  intent: 'cancel' | 'modify',
+  venue: string,
+  method: string,
+): boolean {
+  if (
+    typeof built?.executionId === 'string' &&
+    built.executionId.trim() !== '' &&
+    built.venue === venue &&
+    built.intent === intent
+  ) {
+    if (built.status === 'built') return true;
+    if (Object.hasOwn(PROGRESSED_STATUSES, String(built.status))) return false;
+  }
+  throw invalidExecutionBuild(
+    `${method}: the service did not return a valid ${intent} execution. Nothing was signed or ` +
+      'submitted, so the order may still be live',
+    venue,
+  );
 }
 
 function assertStructuralSigningVenue(venue: string): void {
@@ -1172,6 +1293,63 @@ export class ExecClient {
     return execResult(response.data, response.warnings);
   }
 
+  /** Send one order write (build, submit, cancel, modify). `executionId` names the execution a
+   *  caller must check when the response is lost; see execWriteError. */
+  private async write<T extends object>(
+    venue: string,
+    suffix: string,
+    body: unknown,
+    key: ExecWriteKey,
+    executionId: string | null,
+    extraHeaders?: Record<string, string>,
+  ): Promise<ExecResult<T>> {
+    try {
+      return await this.postResult<T>(venue, suffix, body, key.value, extraHeaders);
+    } catch (error) {
+      const relays = suffix === '/orders/submit';
+      throw execWriteError(error, { venue, executionId, key, relays });
+    }
+  }
+
+  /** The build key must reach the service unchanged: replay lookup and the venue client order id
+   *  (Hyperliquid's cloid) are both derived from it. */
+  private async writeBuild(
+    params: ExecOrderInput,
+    key: ExecWriteKey,
+  ): Promise<ExecBuildOrderResult> {
+    const { venue, idempotencyKey: _key, ...body } = params;
+    type Built = ExecutionDTO | ExecDryRunBuild | ExecDryRunGroupBuild;
+    // A preview stores nothing, so its failures keep the ordinary transport semantics.
+    return params.dryRun === true
+      ? this.postResult<Built>(venue, '/orders/build', body, key.value)
+      : this.write<Built>(venue, '/orders/build', body, key, null);
+  }
+
+  private async writeSubmit(
+    params: ExecSubmitOrderParams,
+    key: ExecWriteKey,
+  ): Promise<ExecutionDTO> {
+    const { venue, idempotencyKey: _key, ...body } = params;
+    return this.write<ExecutionDTO>(venue, '/orders/submit', body, key, params.executionId);
+  }
+
+  private async writeCancel(
+    params: ExecCancelOrderParams,
+    key: ExecWriteKey,
+  ): Promise<ExecutionDTO> {
+    const { venue, executionId, body = {} } = params;
+    const suffix = `/orders/${encodeURIComponent(executionId)}/cancel`;
+    return this.write<ExecutionDTO>(venue, suffix, body, key, executionId);
+  }
+
+  private async writeBatchCancel(
+    params: ExecBatchCancelParams,
+    key: ExecWriteKey,
+  ): Promise<ExecutionDTO> {
+    const { venue, executionIds } = params;
+    return this.write<ExecutionDTO>(venue, '/orders/batch-cancel', { executionIds }, key, null);
+  }
+
   /** Build an unsigned persisted execution, or a non-persisted preview when `dryRun` is true. */
   async buildOrder<P extends ExecOrderInput & { dryRun: true; orders: ExecMultiOrderLeg[] }>(
     params: P,
@@ -1187,13 +1365,7 @@ export class ExecClient {
   ): Promise<ExecExecutionResult>;
   async buildOrder<P extends ExecOrderInput>(params: P): Promise<ExecBuildOrderResult>;
   async buildOrder(params: ExecOrderInput): Promise<ExecBuildOrderResult> {
-    const { venue, idempotencyKey: key, ...body } = params;
-    return this.postResult<ExecutionDTO | ExecDryRunBuild | ExecDryRunGroupBuild>(
-      venue,
-      '/orders/build',
-      body,
-      key,
-    );
+    return this.writeBuild(params, execOrderKey(params, 'buildOrder'));
   }
 
   /**
@@ -1219,8 +1391,7 @@ export class ExecClient {
 
   /** POST /v1/exec/:venue/orders/submit — submits a client-signed artifact. */
   async submitOrder(params: ExecSubmitOrderParams): Promise<ExecutionDTO> {
-    const { venue, idempotencyKey: key, ...body } = params;
-    return this.post<ExecutionDTO>(venue, '/orders/submit', body, key);
+    return this.writeSubmit(params, execWriteKey(params.idempotencyKey, 'submitOrder'));
   }
 
   /** Reserve stored notional before one caller-direct venue submission. */
@@ -1256,9 +1427,19 @@ export class ExecClient {
     submitFields: ExecClobSubmitFields = {},
   ): Promise<ExecExecutionResult> {
     assertStructuralSigningVenue(params.venue);
-    const result = await this.buildOrder(params);
+    const key = execOrderKey(params, 'buildSignSubmit');
+    const result = await this.writeBuild(params, key);
     const built = persistedBuildData(result, params.venue);
+    // A replayed build that already progressed is returned as is: never sign or submit it again.
+    if (built.status !== 'built') return execResult(built, result.warnings);
     assertStructuralSigningVenue(built.venue);
+    // The submit goes to `built.venue` with the caller's venue credentials, as in createOrder.
+    if (built.venue !== params.venue) {
+      throw invalidExecutionBuild(
+        'Execution build venue does not match the requested venue',
+        params.venue,
+      );
+    }
     // Intent comes from the CALLER's own params, never from the artifact being checked.
     // PRED signs with the EOA controlling its Safe; every other venue signs as `owner`.
     const digest = executionArtifactDigest(built);
@@ -1279,14 +1460,16 @@ export class ExecClient {
       ...(params.funder === undefined ? {} : { funder: params.funder }),
     });
     return execResult(
-      await this.submitOrder({
-        ...submitFields,
-        venue: built.venue,
-        idempotencyKey: params.idempotencyKey,
-        executionId: built.executionId,
-        signature,
-        owner: params.owner,
-      }),
+      await this.writeSubmit(
+        {
+          ...submitFields,
+          venue: built.venue,
+          executionId: built.executionId,
+          signature,
+          owner: params.owner,
+        },
+        key,
+      ),
       result.warnings,
     );
   }
@@ -1296,6 +1479,10 @@ export class ExecClient {
    * its spot source and destination match, so the SDK validates the collateral descriptor and
    * returns a typed no-op without reading a balance or signing a transfer. Build warnings remain
    * on the result; the signer still receives only `unsigned`.
+   *
+   * Pass an `idempotencyKey` you have stored before the call. Build and submit both use it, so
+   * repeating the same call after a lost response resumes that one execution. Without it, a lost
+   * response throws ExecutionOutcomeUnknownError with `retryable: false`.
    */
   async createOrder<P extends ExecOrderInput & { dryRun: true }>(
     params: P,
@@ -1317,7 +1504,8 @@ export class ExecClient {
     signer: ExecSigner,
     options: ExecCreateOrderOptions = {},
   ): Promise<ExecCreateOrderResult> {
-    const result = await this.buildOrder(params);
+    const key = execOrderKey(params, 'createOrder');
+    const result = await this.writeBuild(params, key);
     if (result.dryRun === true) return result;
     const built = result;
     // Idempotent build replay: only a fresh `built` row may be signed, funded, or submitted.
@@ -1353,46 +1541,49 @@ export class ExecClient {
     }
     const signed = await signer(built.unsigned);
 
-    const submitted = await this.submitOrder({
-      venue: built.venue,
-      idempotencyKey: params.idempotencyKey,
-      executionId: built.executionId,
-      ...signedBody(signed),
-    });
+    const submitted = await this.writeSubmit(
+      // Signer payload rides first so it can never override the validated venue or executionId.
+      { ...signedBody(signed), venue: built.venue, executionId: built.executionId },
+      key,
+    );
     return execResult(funding ? { ...submitted, funding } : submitted, result.warnings);
   }
 
   /** Build an unsigned cancel intent for an existing execution. */
   async buildCancel(params: ExecCancelOrderParams): Promise<ExecutionDTO> {
-    return this.post<ExecutionDTO>(
-      params.venue,
-      `/orders/${encodeURIComponent(params.executionId)}/cancel`,
-      params.body ?? {},
-      params.idempotencyKey,
-    );
+    return this.writeCancel(params, execWriteKey(params.idempotencyKey, 'buildCancel'));
   }
 
   /** Build ONE unsigned batch-cancel intent for 1-20 owned executions. Submit the returned
    *  execution with `submitOrder` and the caller's own transient venue credentials. */
   async buildBatchCancel(params: ExecBatchCancelParams): Promise<ExecutionDTO> {
-    return this.post<ExecutionDTO>(
-      params.venue,
-      '/orders/batch-cancel',
-      { executionIds: params.executionIds },
-      params.idempotencyKey,
-    );
+    return this.writeBatchCancel(params, execWriteKey(params.idempotencyKey, 'buildBatchCancel'));
   }
 
   /** Build, client-sign, then submit a cancel intent for an existing execution. */
   async cancelOrder(params: ExecCancelOrderParams, signer: ExecSigner): Promise<ExecutionDTO> {
-    const built = await this.buildCancel(params);
+    const key = execWriteKey(params.idempotencyKey, 'cancelOrder');
+    const built = await this.writeCancel(params, key);
+    // A replayed build that already progressed is returned as is: never sign or submit it again.
+    if (!needsSubmit(built, 'cancel', params.venue, 'cancelOrder')) return built;
     const signed = await signer(built.unsigned);
-    return this.submitOrder({
-      venue: built.venue,
-      idempotencyKey: params.idempotencyKey,
-      executionId: built.executionId,
-      ...signedBody(signed),
-    });
+    return this.writeSubmit(
+      // Signer payload rides first so it can never override the validated venue or executionId.
+      { ...signedBody(signed), venue: built.venue, executionId: built.executionId },
+      key,
+    );
+  }
+
+  /** One page of open orders for a cancel sweep. Once the sweep has sent a cancel (`wrote`), a
+   *  failed read must not invite a repeat, because a new sweep could cancel orders placed since. */
+  private async sweepPage(params: ExecListParams, wrote: boolean): Promise<PageOf<ExecutionDTO>> {
+    try {
+      return await this.fetchOpenOrders(params);
+    } catch (error) {
+      if (!wrote) throw error;
+      const key: ExecWriteKey = { value: '', callerSupplied: false, sweep: true };
+      throw execWriteError(error, { venue: params.venue, executionId: null, key, sent: false });
+    }
   }
 
   /** Cancel every open Limitless order Predictefy tracks for you in one market. Only your own
@@ -1406,7 +1597,10 @@ export class ExecClient {
    *  Idempotency, billing, ownership and audit are the shared single-cancel machinery; no server
    *  route exists, and Limitless cancel intents need no client signature. Available only when the
    *  deployment enables Limitless order types: the shared batch-cancel route answers 501 while
-   *  the lane has no batch verb. */
+   *  the lane has no batch verb.
+   *
+   *  A failed cancel is never `retryable`: a repeat reads your open orders again and could cancel
+   *  orders placed since. List your open orders first. */
   async cancelAllOrders(params: ExecCancelAllLimitlessOrdersParams): Promise<ExecutionDTO[]> {
     const marketSlug = params.marketSlug?.trim();
     if (!marketSlug) {
@@ -1417,15 +1611,19 @@ export class ExecClient {
         retryable: false,
       });
     }
+    optionalSweepKey(
+      (params as { idempotencyKey?: unknown }).idempotencyKey,
+      'cancelAllOrders',
+      'cancel-all',
+    );
     const cancelled: ExecutionDTO[] = [];
     const seen = new Set<string>();
     let cursor: string | undefined;
     do {
-      const page = await this.fetchOpenOrders({
-        venue: params.venue,
-        cursor,
-        limit: params.pageLimit ?? 200,
-      });
+      const page = await this.sweepPage(
+        { venue: params.venue, cursor, limit: params.pageLimit ?? 200 },
+        cancelled.length > 0,
+      );
       // Group by the stored owner BEFORE chunking: the lane refuses one batch that mixes wallets
       // or profiles, so a naive 20-item chunk could make the first intent fail and stop the rest.
       const groups = new Map<string, string[]>();
@@ -1449,21 +1647,19 @@ export class ExecClient {
         for (let index = 0; index < ids.length; index += 20) {
           const chunk = ids.slice(index, index + 20);
           const buildKey = `cancel-all:${marketSlug}:${batchCancelKeyDigest(params.venue, marketSlug, chunk)}`;
-          const built = await this.buildBatchCancel({
-            venue: params.venue,
-            executionIds: chunk,
-            idempotencyKey: buildKey,
-          });
-          if (built.status !== 'built') {
+          const built = await this.writeBatchCancel(
+            { venue: params.venue, executionIds: chunk },
+            { value: buildKey, callerSupplied: false, sweep: true },
+          );
+          if (!needsSubmit(built, 'cancel', params.venue, 'cancelAllOrders')) {
             cancelled.push(built);
             continue;
           }
           cancelled.push(
-            await this.submitOrder({
-              venue: params.venue,
-              executionId: built.executionId,
-              idempotencyKey: `${buildKey}:submit`,
-            }),
+            await this.writeSubmit(
+              { venue: params.venue, executionId: built.executionId },
+              { value: `${buildKey}:submit`, callerSupplied: false, sweep: true },
+            ),
           );
         }
       }
@@ -1478,9 +1674,11 @@ export class ExecClient {
    * Reads your open orders page by page, sends batch-cancel requests of at most 20, and attaches
    * your `submit` fields to each request (Polymarket: owner and CLOB credentials). Client-direct
    * acknowledgments and orders with no venue order id are skipped; a venue without batch cancel
-   * answers 501. Retries are safe: each batch derives a stable idempotency key from its complete
-   * ordered execution id list. A missing or blank `marketId` throws before any request is sent;
-   * use {@link cancelOpenOrders} to sweep every market on purpose.
+   * answers 501. A missing or blank `marketId` throws before any request is sent; use
+   * {@link cancelOpenOrders} to sweep every market on purpose.
+   *
+   * A failed cancel is never `retryable`, even with your own `idempotencyKey`: a repeat reads your
+   * open orders again and could cancel orders placed since. List your open orders first.
    */
   async cancelOrdersByMarket(
     params: ExecCancelOrdersByMarketParams,
@@ -1495,27 +1693,31 @@ export class ExecClient {
         retryable: false,
       });
     }
-    return this.cancelOpenOrders({ ...params, marketId });
+    const idempotencyKey =
+      params.idempotencyKey === undefined || params.idempotencyKey === null
+        ? undefined
+        : optionalSweepKey(params.idempotencyKey, 'cancelOrdersByMarket', 'cancel-open');
+    return this.cancelOpenOrders({ ...params, marketId, idempotencyKey });
   }
 
   /**
    * Cancel every open order you own at one venue, on any venue whose batch cancel is enabled.
-   * Same paging, batching and skip rules as {@link cancelOrdersByMarket}, with no market filter.
+   * Same paging, batching, skip and retry rules as {@link cancelOrdersByMarket}, with no market
+   * filter.
    * This never calls a venue-wide cancel endpoint, so orders outside Predictefy are untouched.
    */
   async cancelOpenOrders(params: ExecCancelOpenOrdersParams): Promise<ExecBatchCancelResult> {
+    const baseKey = optionalSweepKey(params.idempotencyKey, 'cancelOpenOrders', 'cancel-open');
     const batches: ExecutionDTO[] = [];
     const skipped: string[] = [];
-    const baseKey = params.idempotencyKey ?? 'cancel-open';
     let batchIndex = 0;
     const seen = new Set<string>();
     let cursor: string | undefined;
     do {
-      const page = await this.fetchOpenOrders({
-        venue: params.venue,
-        cursor,
-        limit: params.limit ?? 100,
-      });
+      const page = await this.sweepPage(
+        { venue: params.venue, cursor, limit: params.limit ?? 100 },
+        batches.length > 0,
+      );
       const eligible: ExecutionDTO[] = [];
       for (const order of page) {
         if (params.marketId !== undefined && order.marketId !== params.marketId) continue;
@@ -1538,25 +1740,25 @@ export class ExecClient {
         const chunk = eligible.slice(index, index + 20);
         batchIndex += 1;
         const executionIds = chunk.map((order) => order.executionId);
-        const idempotencyKey = `${baseKey}:${batchIndex}:${batchCancelKeyDigest(
-          params.venue,
-          params.marketId ?? null,
-          executionIds,
-        )}`;
-        const built = await this.buildBatchCancel({
-          venue: params.venue,
-          executionIds,
-          idempotencyKey,
-        });
+        const digest = batchCancelKeyDigest(params.venue, params.marketId ?? null, executionIds);
+        const key: ExecWriteKey = {
+          value: `${baseKey}:${batchIndex}:${digest}`,
+          callerSupplied: false,
+          sweep: true,
+        };
+        const built = await this.writeBatchCancel({ venue: params.venue, executionIds }, key);
+        // A replayed build that already progressed is kept as is: never submit it again.
+        if (!needsSubmit(built, 'cancel', params.venue, 'cancelOpenOrders')) {
+          batches.push(built);
+          continue;
+        }
         batches.push(
-          await this.submitOrder({
-            // Submit fields ride FIRST: the batch's own execution and derived key are pinned
-            // after them, so a stray key in `submit` can never redirect or re-key this POST.
-            ...params.submit,
-            venue: params.venue,
-            executionId: built.executionId,
-            idempotencyKey,
-          }),
+          await this.writeSubmit(
+            // Submit fields ride FIRST: the batch's own execution is pinned after them, and
+            // writeSubmit drops a stray key, so `submit` can never redirect or re-key this POST.
+            { ...params.submit, venue: params.venue, executionId: built.executionId },
+            key,
+          ),
         );
       }
       recordCursor(seen, page.nextCursor);
@@ -1567,20 +1769,23 @@ export class ExecClient {
 
   /** Build, client-sign, then submit a Hyperliquid modify intent for a resting execution. */
   async modifyOrder(params: ExecModifyOrderParams, signer: ExecSigner): Promise<ExecutionDTO> {
-    const { venue, executionId, idempotencyKey: key, ...body } = params;
-    const built = await this.post<ExecutionDTO>(
+    const { venue, executionId, idempotencyKey: callerKey, ...body } = params;
+    const key = execWriteKey(callerKey, 'modifyOrder');
+    const built = await this.write<ExecutionDTO>(
       venue,
       `/orders/${encodeURIComponent(executionId)}/modify`,
       body,
       key,
+      executionId,
     );
+    // A replayed build that already progressed is returned as is: never sign or submit it again.
+    if (!needsSubmit(built, 'modify', venue, 'modifyOrder')) return built;
     const signed = await signer(built.unsigned);
-    return this.submitOrder({
-      venue: built.venue,
-      idempotencyKey: key,
-      executionId: built.executionId,
-      ...signedBody(signed),
-    });
+    return this.writeSubmit(
+      // Signer payload rides first so it can never override the validated venue or executionId.
+      { ...signedBody(signed), venue: built.venue, executionId: built.executionId },
+      key,
+    );
   }
 
   /** GET /v1/exec/:venue/orders/:executionId — one execution plus any fills. */
@@ -1642,25 +1847,46 @@ export class ExecClient {
   async submitKalshiCallerSigned(
     params: ExecKalshiCallerSignedSubmitParams,
   ): Promise<ExecutionDTO> {
-    const { venue, executionId, apiKeyId, privateKey, subaccount, idempotencyKey: key } = params;
-    const request = await this.callerAuthRequest({
-      venue,
-      executionId,
-      purpose: 'submit',
-      ...(subaccount === undefined ? {} : { subaccount }),
-    });
+    return this.writeKalshiSubmit(
+      params,
+      execWriteKey(params.idempotencyKey, 'submitKalshiCallerSigned'),
+    );
+  }
+
+  /** Read the request the caller must sign for `purpose: 'submit'`. Nothing is sent to the venue
+   *  yet, but a call without its own key still must not invite a repeat. */
+  private async submitAuthRequest(
+    params: { venue: string; executionId: string; subaccount?: number },
+    key: ExecWriteKey,
+  ): Promise<ExecCallerAuthRequest> {
+    const { venue, executionId } = params;
+    try {
+      return await this.callerAuthRequest({ ...params, purpose: 'submit' });
+    } catch (error) {
+      throw execWriteError(error, { venue, executionId, key, sent: false });
+    }
+  }
+
+  private async writeKalshiSubmit(
+    params: ExecKalshiCallerSignedSubmitParams,
+    key: ExecWriteKey,
+  ): Promise<ExecutionDTO> {
+    const { venue, executionId, apiKeyId, privateKey, subaccount } = params;
+    const request = await this.submitAuthRequest({ venue, executionId, subaccount }, key);
     const headers = await signKalshiCallerRequest({
       apiKeyId,
       privateKey,
       method: request.method,
       path: request.path,
     });
-    return (
-      await this.http.request<ExecutionDTO>('POST', this.path(venue, '/orders/submit'), {
-        body: { executionId, ...(subaccount === undefined ? {} : { subaccount }) },
-        headers: { 'idempotency-key': key ?? idempotencyKey(), ...headers },
-      })
-    ).data;
+    return this.write<ExecutionDTO>(
+      venue,
+      '/orders/submit',
+      { executionId, ...(subaccount === undefined ? {} : { subaccount }) },
+      key,
+      executionId,
+      headers,
+    );
   }
 
   /**
@@ -1692,19 +1918,16 @@ export class ExecClient {
   async cancelKalshiCallerSigned(
     params: ExecKalshiCallerSignedCancelParams,
   ): Promise<ExecutionDTO> {
-    const { venue, executionId, apiKeyId, privateKey, idempotencyKey: key } = params;
-    const cancel = await this.post<ExecutionDTO>(
-      venue,
-      `/orders/${encodeURIComponent(executionId)}/cancel`,
-      {},
+    const { venue, executionId, apiKeyId, privateKey } = params;
+    // One key covers build and submit, so a lost submit reports the key that resumes this cancel.
+    const key = execWriteKey(params.idempotencyKey, 'cancelKalshiCallerSigned');
+    const cancel = await this.writeCancel({ venue, executionId }, key);
+    // A replayed build that already progressed is returned as is: never sign or submit it again.
+    if (!needsSubmit(cancel, 'cancel', venue, 'cancelKalshiCallerSigned')) return cancel;
+    return this.writeKalshiSubmit(
+      { venue, executionId: cancel.executionId, apiKeyId, privateKey },
       key,
     );
-    return this.submitKalshiCallerSigned({
-      venue,
-      executionId: cancel.executionId,
-      apiKeyId,
-      privateKey,
-    });
   }
 
   /** Sign one Novig V3 request from the exact instructions Core returned. The private key never
@@ -1730,18 +1953,30 @@ export class ExecClient {
    * three Novig-* headers plus the same bodyString for Core's byte-for-byte check.
    */
   async submitNovigCallerSigned(params: ExecNovigCallerSignedSubmitParams): Promise<ExecutionDTO> {
-    const { venue, executionId, idempotencyKey: key } = params;
-    const request = await this.callerAuthRequest({ venue, executionId, purpose: 'submit' });
+    return this.writeNovigSubmit(
+      params,
+      execWriteKey(params.idempotencyKey, 'submitNovigCallerSigned'),
+    );
+  }
+
+  private async writeNovigSubmit(
+    params: ExecNovigCallerSignedSubmitParams,
+    key: ExecWriteKey,
+  ): Promise<ExecutionDTO> {
+    const { venue, executionId } = params;
+    const request = await this.submitAuthRequest({ venue, executionId }, key);
     const headers = await this.signNovigRequest(request, params);
-    return (
-      await this.http.request<ExecutionDTO>('POST', this.path(venue, '/orders/submit'), {
-        body: {
-          executionId,
-          ...(request.bodyString === undefined ? {} : { bodyString: request.bodyString }),
-        },
-        headers: { 'idempotency-key': key ?? idempotencyKey(), ...headers },
-      })
-    ).data;
+    return this.write<ExecutionDTO>(
+      venue,
+      '/orders/submit',
+      {
+        executionId,
+        ...(request.bodyString === undefined ? {} : { bodyString: request.bodyString }),
+      },
+      key,
+      executionId,
+      headers,
+    );
   }
 
   /** Read Novig V3 order truth with a caller-signed GET. The body stays empty. */
@@ -1760,38 +1995,30 @@ export class ExecClient {
 
   /** Cancel one owned Novig V3 execution, then sign its bodyless DELETE. */
   async cancelNovigCallerSigned(params: ExecNovigCallerSignedCancelParams): Promise<ExecutionDTO> {
-    const { venue, executionId, idempotencyKey: key } = params;
-    const cancel = await this.post<ExecutionDTO>(
-      venue,
-      `/orders/${encodeURIComponent(executionId)}/cancel`,
-      {},
+    const { venue, executionId, keyId, privateKey } = params;
+    const key = execWriteKey(params.idempotencyKey, 'cancelNovigCallerSigned');
+    const cancel = await this.writeCancel({ venue, executionId }, key);
+    // A replayed build that already progressed is returned as is: never sign or submit it again.
+    if (!needsSubmit(cancel, 'cancel', venue, 'cancelNovigCallerSigned')) return cancel;
+    return this.writeNovigSubmit(
+      { venue, executionId: cancel.executionId, keyId, privateKey },
       key,
     );
-    return this.submitNovigCallerSigned({
-      venue,
-      executionId: cancel.executionId,
-      keyId: params.keyId,
-      privateKey: params.privateKey,
-    });
   }
 
   /** Cancel 1-20 owned Novig V3 executions with one signed DELETE /v3/orders/batch. */
   async cancelNovigBatchCallerSigned(
     params: ExecNovigCallerSignedBatchCancelParams,
   ): Promise<ExecutionDTO> {
-    const { venue, executionIds, idempotencyKey: key } = params;
-    const cancel = await this.post<ExecutionDTO>(
-      venue,
-      '/orders/batch-cancel',
-      { executionIds },
+    const { venue, executionIds, keyId, privateKey } = params;
+    const key = execWriteKey(params.idempotencyKey, 'cancelNovigBatchCallerSigned');
+    const cancel = await this.writeBatchCancel({ venue, executionIds }, key);
+    // A replayed build that already progressed is returned as is: never sign or submit it again.
+    if (!needsSubmit(cancel, 'cancel', venue, 'cancelNovigBatchCallerSigned')) return cancel;
+    return this.writeNovigSubmit(
+      { venue, executionId: cancel.executionId, keyId, privateKey },
       key,
     );
-    return this.submitNovigCallerSigned({
-      venue,
-      executionId: cancel.executionId,
-      keyId: params.keyId,
-      privateKey: params.privateKey,
-    });
   }
 
   private async fetchOrders(
@@ -1908,7 +2135,8 @@ export class ExecClient {
     page.meta = { ...response.meta, rawCount: rows.length };
     // The cursor rides inside `meta` here, not top-level, so unwrapList would leave it unset.
     // A null cursor is DROPPED so `if (page.nextCursor)` reads like every other paged verb.
-    if (response.meta?.nextCursor != null) page.nextCursor = response.meta.nextCursor;
+    const nextCursor = optionalCursor(response.meta?.nextCursor, 'meta.nextCursor');
+    if (nextCursor !== undefined) page.nextCursor = nextCursor;
     return page;
   }
 
@@ -2104,9 +2332,9 @@ export class ExchangeClient {
     // for up to ten minutes (600,000 ms); a host under load may keep a page for less,
     // and the expiry error states the actual lifetime it had.
     // The computed path accepts up to 86,400,000 ms; 0 disables its per-hop expiry.
-    const base = params.snapshotTTL === undefined ? { ...params, snapshotTTL: 0 } : params;
+    const base = params.snapshotTTL == null ? { ...params, snapshotTTL: 0 } : params;
     const seen = new Set<string>();
-    let cursor = base.cursor;
+    let cursor = base.cursor ?? undefined;
     for (;;) {
       recordCursor(seen, cursor);
       const page = await this.fetchMarkets(cursor === undefined ? base : { ...base, cursor });
@@ -2157,7 +2385,7 @@ export class ExchangeClient {
         searchCorpus: 'member-question-title-v1',
         searchMode: 'lexical',
         searchMatch: 'word',
-        query: query.query?.trim().toLowerCase().replace(/\s+/g, ' '),
+        query: resolveEventKeyword(query),
         searchSynonymsRevision: 'search-synonyms-v1',
         aggregateScope: 'eligible-members-v1',
         aggregatePolicy: 'all-known-compatible-units-v1',
@@ -2173,12 +2401,7 @@ export class ExchangeClient {
         ) ||
         page.nextCursor != null ||
         page.page?.nextCursor != null ||
-        page.some(
-          (event) =>
-            event.catalogSummary?.scope !== 'eligible-members-v1' ||
-            event.catalogSummary.membershipComplete !== true ||
-            event.catalogSummary.representativeMarketId !== event.markets[0]?.marketId,
-        )
+        page.some(hasInvalidEventSummary)
       ) {
         throw new PredictefyError({
           status: 0,
@@ -2211,12 +2434,7 @@ export class ExchangeClient {
         envelope.page?.nextCursor !== null ||
         !Number.isSafeInteger(page.page?.total) ||
         (page.page?.total ?? -1) < 0 ||
-        page.some(
-          (event) =>
-            event.catalogSummary?.scope !== 'eligible-members-v1' ||
-            event.catalogSummary.membershipComplete !== true ||
-            event.catalogSummary.representativeMarketId !== event.markets[0]?.marketId,
-        )
+        page.some(hasInvalidEventSummary)
       ) {
         throw new PredictefyError({
           status: 0,
@@ -2316,7 +2534,8 @@ export class ExchangeClient {
     params: FetchOrderBookParams | string,
   ): Promise<OrderBook | ArchivedOrderBookSeries> {
     const query = typeof params === 'string' ? { outcomeId: params } : params;
-    const isRange = query.since !== undefined && query.until !== undefined;
+    // A null selector is never sent, so it does not make this a range read.
+    const isRange = query.since != null && query.until != null;
     const response = await this.http.request<OrderBook | OrderBook[], ArchivedOrderBookSeriesMeta>(
       'GET',
       this.path('fetchOrderBook'),
@@ -2355,9 +2574,15 @@ export class ExchangeClient {
   async fetchTrades(params: FetchTradesParams | string): Promise<TradePage> {
     const query = typeof params === 'string' ? { outcomeId: params } : params;
     // 2026-10-29: TradePageMeta types archive coverage as {from,to}|null.
-    return unwrapList(
+    const page = unwrapList(
       await this.http.request<Trade[]>('GET', this.path('fetchTrades'), { query }),
     ) as TradePage;
+    // Archive trade pages carry their continuation cursor inside meta.nextCursor.
+    if (page.nextCursor === undefined) {
+      const metaCursor = optionalCursor(page.meta?.nextCursor, 'meta.nextCursor');
+      if (metaCursor !== undefined) page.nextCursor = metaCursor;
+    }
+    return page;
   }
 
   /** GET /v1/traders/{venue}/markets/{marketId}/trades — wallet-attributed tape. */
@@ -2600,7 +2825,7 @@ export class ExchangeClient {
   /** GET /api/router/fetchArbitrage — assess discrepancy clusters against live books. */
   async fetchArbitrage(params: FetchArbitrageParams = {}): Promise<PageOf<ArbitrageAssessment>> {
     const { stake } = params;
-    if (stake !== undefined) {
+    if (stake != null) {
       // WHY (2026-09-29, SPORTS-3.1): Round-trip cents so binary floats like 0.29 stay valid.
       if (
         !Number.isFinite(stake) ||
@@ -2627,7 +2852,7 @@ export class ExchangeClient {
     return unwrapList(
       await this.http.request<ArbitrageAssessment[]>('GET', this.path('fetchArbitrage'), {
         // WHY (2026-09-29, SPORTS-3.1): Fixed cents satisfy the wire grammar; omission stays exact.
-        query: stake === undefined ? params : { ...params, stake: stake.toFixed(2) },
+        query: stake == null ? params : { ...params, stake: stake.toFixed(2) },
       }),
     );
   }
@@ -2645,11 +2870,11 @@ export class ExchangeClient {
     // discard the partial walk and restart from page 1.
     const base = {
       ...params,
-      limit: params.limit ?? (params.stake === undefined ? 500 : 100),
+      limit: params.limit ?? (params.stake == null ? 500 : 100),
       snapshotTTL: params.snapshotTTL ?? 0,
     };
     const seen = new Set<string>();
-    let cursor = base.cursor;
+    let cursor = base.cursor ?? undefined;
     for (;;) {
       recordCursor(seen, cursor);
       const page = await this.fetchArbitrage(cursor === undefined ? base : { ...base, cursor });
@@ -3038,6 +3263,12 @@ function streamName(name: string): string {
   return typeof name === 'string' ? name.toLowerCase() : name;
 }
 
+/** Venue and feed names match in any case: the server lowercases them in every frame, so an exact
+ *  comparison would drop every update for a caller who wrote 'Polymarket'. */
+function sameKey(received: unknown, requested: string): received is string {
+  return typeof received === 'string' && received.toLowerCase() === requested.toLowerCase();
+}
+
 /** Parse a raw stream frame into an OrderBookUpdate iff it is a snapshot/update
  *  book frame for the wanted venue (and marketId, when following a single market).
  *  Returns null for acks, errors, non-JSON, and other subscriptions' frames. */
@@ -3047,7 +3278,7 @@ function parseBookFrame(
   marketId?: string,
 ): OrderBookUpdate | null {
   const update = parseAnyBookFrame(event);
-  if (!update || update.venue !== venue) return null;
+  if (!update || !sameKey(update.venue, venue)) return null;
   if (marketId !== undefined && update.marketId !== marketId) return null;
   return update;
 }
@@ -3068,8 +3299,8 @@ function parseAnyBookFrame(event: { data?: unknown } | undefined): OrderBookUpda
 }
 
 /** Parse a raw stream frame into a TradeUpdate iff it is a live 'trade' frame for
- *  the wanted (venue, marketId). Returns null for acks, errors, non-JSON, and other
- *  subscriptions' frames on the shared socket. */
+ *  the wanted (venue, marketId). Returns null for acks, errors, non-JSON, unknown trade
+ *  statuses, and other subscriptions' frames on the shared socket. */
 function parseTradeFrame(
   event: { data?: unknown } | undefined,
   venue: string,
@@ -3095,16 +3326,23 @@ function parseTradeFrame(
     dropReason?: unknown;
   };
   if (m.type !== 'trade') return null; // acks/errors/books are not trades
-  if (m.venue !== venue || m.marketId !== marketId || !m.data) return null;
+  if (!sameKey(m.venue, venue) || m.marketId !== marketId || !m.data) return null;
+  // Native trades omit `status` and count as confirmed, so a bad status must reject the frame.
+  if (
+    m.status !== undefined &&
+    m.status !== 'pending' &&
+    m.status !== 'confirmed' &&
+    m.status !== 'dropped'
+  ) {
+    return null;
+  }
   return {
     venue: m.venue,
     marketId: m.marketId,
     ...(m.provenance === 'chain-scan' || m.provenance === 'mempool'
       ? { provenance: m.provenance }
       : {}),
-    ...(m.status === 'pending' || m.status === 'confirmed' || m.status === 'dropped'
-      ? { status: m.status }
-      : {}),
+    ...(m.status !== undefined ? { status: m.status } : {}),
     ...(typeof m.seenAt === 'string' ? { seenAt: m.seenAt } : {}),
     ...(typeof m.blockNumber === 'number' ? { blockNumber: m.blockNumber } : {}),
     ...(m.dropReason === 'timeout' || m.dropReason === 'reverted'
@@ -3112,6 +3350,18 @@ function parseTradeFrame(
       : {}),
     trade: m.data,
   };
+}
+
+/** Whether a trade belongs to the requested status. Only mempool frames carry a status. 'pending'
+ *  follows a mempool trade through its later 'confirmed' or 'dropped' frame, so it keeps every frame
+ *  that has one. The default keeps confirmed trades only. */
+function matchesTradeStatus(
+  status: TradeUpdate['status'],
+  requested: WatchTradesParams['status'],
+): boolean {
+  if (requested === 'all') return true;
+  if (requested === 'pending') return status !== undefined;
+  return status === undefined || status === 'confirmed';
 }
 
 /** Parse a raw stream frame into a PriceUpdate iff it is a live 'price' frame for the
@@ -3138,7 +3388,7 @@ function parsePriceFrame(
     data?: StreamPriceFrame;
   };
   if (m.type !== 'price') return null; // acks/errors/books are not price frames
-  if (m.venue !== venue || m.marketId !== marketId) return null;
+  if (!sameKey(m.venue, venue) || m.marketId !== marketId) return null;
   if (typeof m.marketAddress !== 'string' || !m.data) return null;
   return { venue: m.venue, marketId: m.marketId, marketAddress: m.marketAddress, frame: m.data };
 }
@@ -3255,14 +3505,6 @@ function transportErrorMessage(event?: { message?: unknown }): string {
   return typeof message === 'string' && message.length > 0 ? message : 'stream socket error';
 }
 
-/** A live stream socket plus the disposer its watcher's close() must call FIRST. */
-interface StreamHandle {
-  ws: SdkWebSocket;
-  /** True once close() ran — guards late frames on sockets without removeEventListener. */
-  disposed: () => boolean;
-  dispose: () => void;
-}
-
 /** Attach the transport lifecycle listeners EVERY watcher needs. Without them a
  *  dropped socket is silent: the callback simply stops firing, so a dead stream is
  *  indistinguishable from a quiet market and the caller waits forever. A deliberate
@@ -3335,6 +3577,8 @@ export class Predictefy {
   readonly feeds: FeedsClient;
   /** Developer webhook-endpoint management (account-scoped CRUD). */
   readonly webhooks: WebhooksClient;
+  /** Trading Agent Studio: strategies, backtests, paper runs and the kill switch. */
+  readonly agents: AgentsClient;
   /**
    * Unified Account Intelligence. Public reads use the hosted API; configured
    * owner-authenticated reads route locally through client.accounts.
@@ -3350,9 +3594,10 @@ export class Predictefy {
 
   private readonly http: HttpClient;
   /** Kept for the NDJSON replay path, which builds its own request off the same origin. */
-  private readonly baseUrl: string;
-  private readonly execBaseUrl?: string | null;
+  readonly #baseUrl: string;
+  readonly #execBaseUrl?: string | null;
   private readonly retryOn429?: boolean;
+  private readonly timeoutMs?: number;
   private readonly fetchFn?: typeof fetch;
   private readonly sleepFn?: (ms: number) => Promise<void>;
   private readonly userAgent?: string;
@@ -3363,7 +3608,7 @@ export class Predictefy {
    *  `Object.keys` and spread cannot reach it, so a client printed while debugging never
    *  carries the key into a log, an issue or an agent transcript. */
   readonly #apiKey?: string;
-  private readonly streamUrl: string;
+  readonly #streamUrl: string;
   private readonly webSocketCtor?: WebSocketCtor;
 
   constructor(options: PredictefyOptions = {}) {
@@ -3373,28 +3618,30 @@ export class Predictefy {
       (typeof process !== 'undefined' ? process.env.PREDICTEFY_API_KEY : undefined);
     this.#apiKey = apiKey;
     this.retryOn429 = options.retryOn429;
+    this.timeoutMs = options.timeoutMs;
     this.fetchFn = options.fetch;
     this.sleepFn = options.sleep;
     this.userAgent = options.userAgent;
-    this.streamUrl = options.streamUrl ?? DEFAULT_STREAM_URL;
+    this.#streamUrl = options.streamUrl ?? DEFAULT_STREAM_URL;
     this.webSocketCtor = options.webSocket;
-    this.baseUrl = options.baseUrl ?? DEFAULT_BASE_URL;
+    this.#baseUrl = options.baseUrl ?? DEFAULT_BASE_URL;
     // Hosted reads imply hosted execution. Only an omitted value defaults: `null` opts out, and a
     // custom `baseUrl` never sends the API key to the hosted execution origin.
-    this.execBaseUrl =
-      options.execBaseUrl === undefined && this.baseUrl.replace(/\/+$/, '') === DEFAULT_BASE_URL
+    this.#execBaseUrl =
+      options.execBaseUrl === undefined && this.#baseUrl.replace(/\/+$/, '') === DEFAULT_BASE_URL
         ? PREDICTEFY_EXEC_BASE_URL
         : options.execBaseUrl;
     this.volumeReporter = new SdkVolumeReporter({
       apiKey,
-      baseUrl: this.baseUrl,
+      baseUrl: this.#baseUrl,
       fetch: options.fetch,
       userAgent: options.userAgent,
     });
     this.http = new HttpClient({
-      baseUrl: this.baseUrl,
+      baseUrl: this.#baseUrl,
       apiKey,
       retryOn429: options.retryOn429,
+      timeoutMs: options.timeoutMs,
       fetchFn: options.fetch,
       sleep: options.sleep,
       userAgent: options.userAgent,
@@ -3423,6 +3670,7 @@ export class Predictefy {
     this.bet = new BetClient(() => this.exec);
     this.feeds = new FeedsClient(this.http);
     this.webhooks = new WebhooksClient(this.http);
+    this.agents = new AgentsClient(this.http);
     this.funding = new FundingClient(this.http, options.fetch);
     this.accounts = createVenueAccountsClient({
       venueCredentials: options.venueCredentials,
@@ -3481,7 +3729,7 @@ export class Predictefy {
    *  Ready by default on the hosted API. Throws `EXEC_BASE_URL_REQUIRED` when `execBaseUrl` is
    *  `null`, or when a custom `baseUrl` has none; the reads API does NOT proxy execution. */
   get exec(): ExecClient {
-    if (!this.execBaseUrl) {
+    if (!this.#execBaseUrl) {
       throw new PredictefyError({
         status: 0,
         code: 'EXEC_BASE_URL_REQUIRED',
@@ -3491,9 +3739,10 @@ export class Predictefy {
     }
     this.execClient ??= new ExecClient(
       new HttpClient({
-        baseUrl: this.execBaseUrl,
+        baseUrl: this.#execBaseUrl,
         apiKey: this.#apiKey,
         retryOn429: this.retryOn429,
+        timeoutMs: this.timeoutMs,
         fetchFn: this.fetchFn,
         sleep: this.sleepFn,
         userAgent: this.userAgent,
@@ -3675,7 +3924,10 @@ export class Predictefy {
     const env = await this.http.request<SportsFacets, SportsMeta>('GET', '/v1/sports/facets', {
       query: sportsQuery({ sport, competition }),
     });
-    return { ...env.data, meta: env.meta! };
+    if (!isPlainObject(env.data) || !isPlainObject(env.meta)) {
+      throw invalidResponseError('unexpected response body from API');
+    }
+    return { ...env.data, meta: env.meta };
   }
 
   /** GET /v1/sports/screen. Metered with the sports_screen weight.
@@ -3758,7 +4010,10 @@ export class Predictefy {
       'GET',
       `/v1/sports/fixtures/${encodeURIComponent(fixtureId)}`,
     );
-    return { ...env.data, meta: env.meta! };
+    if (!isPlainObject(env.data) || !isPlainObject(env.meta)) {
+      throw invalidResponseError('unexpected response body from API');
+    }
+    return { ...env.data, meta: env.meta };
   }
 
   /** GET /v1/sports/fixtures/:fixtureId/compare. Metered with the sports_screen weight.
@@ -3813,7 +4068,10 @@ export class Predictefy {
       `/v1/sports/fixtures/${encodeURIComponent(fixtureId)}/history`,
       { query: sportsQuery({ marketType, period, lineTeam, line, venues, from, to, interval }) },
     );
-    const meta = env.meta!;
+    if (!isPlainObject(env.data) || !isPlainObject(env.meta)) {
+      throw invalidResponseError('unexpected response body from API');
+    }
+    const meta = env.meta;
     return { ...env.data, meta: { ...meta, degradedReason: meta.degradedReason ?? null } };
   }
 
@@ -4009,7 +4267,7 @@ export class Predictefy {
    *  `http`. */
   private replayTransport(): HistoryReplayTransport {
     return {
-      baseUrl: this.baseUrl,
+      baseUrl: this.#baseUrl,
       apiKey: this.#apiKey,
       fetch: this.fetchFn,
       userAgent: this.userAgent,
@@ -4052,11 +4310,17 @@ export class Predictefy {
       '/v1/usage',
       { query: params },
     );
+    if (
+      !isPlainObject(response.data) ||
+      (response.page !== undefined && !isPlainObject(response.page))
+    ) {
+      throw invalidResponseError('unexpected response body from API');
+    }
     // The route reports the ledger's page beside `data` rather than inside it; lifted onto
     // the snapshot so a caller walks the ledger without unpacking a second envelope.
     const snapshot: UsageSnapshot = { ...response.data, hasMore: response.page?.hasMore === true };
-    const next = response.nextCursor ?? response.page?.nextCursor;
-    if (typeof next === 'string') snapshot.nextCursor = next;
+    const next = optionalCursor(response.nextCursor ?? response.page?.nextCursor, 'nextCursor');
+    if (next !== undefined) snapshot.nextCursor = next;
     return snapshot;
   }
 
@@ -4075,72 +4339,39 @@ export class Predictefy {
    *   const close = client.watchFeedTicker(
    *     { feed: 'binance', symbol: 'BTC/USDT' },
    *     (ticker) => console.log(ticker.last),
-   *     { onError: (e) => console.error(e.code, e.message), onClose: () => reconnect() },
+   *     { onError: (e) => console.error(e.code, e.message) },
    *   );
    *   // later: close();
    */
   watchFeedTicker(
     params: WatchFeedTickerParams,
     onTicker?: (ticker: FeedTicker) => void,
-    options: WatchStreamOptions = {},
+    options: WatchReconnectOptions = {},
   ): () => void {
-    const Ctor = this.webSocketCtor ?? resolveDefaultWebSocket();
-    if (!Ctor) {
-      throw new PredictefyError({
-        status: 0,
-        code: 'NO_WEBSOCKET',
-        message:
-          'no WebSocket implementation found — pass options.webSocket (Node <22 / custom runtime)',
-        retryable: false,
-      });
-    }
-    this.requireStreamAuth();
     const { symbol } = params;
     const feed = streamName(params.feed);
-    const ws = new Ctor(this.streamUrl);
-    // This path builds its own socket, so it attaches the lifecycle listeners itself.
-    const { disposed, dispose } = attachStreamLifecycle(ws, options);
-
-    ws.addEventListener('open', () => {
-      // First-frame auth (header auth is unavailable to a browser WebSocket); the URL
-      // never carries the key (it would leak into proxy/observability logs).
-      if (this.#apiKey) ws.send(JSON.stringify({ op: 'auth', apiKey: this.#apiKey }));
-      ws.send(JSON.stringify({ op: 'subscribeFeedTicker', feed, symbol }));
-    });
-
-    ws.addEventListener('message', (event) => {
-      if (disposed() || !event || typeof event.data !== 'string') return;
-      let msg: unknown;
-      try {
-        msg = JSON.parse(event.data);
-      } catch {
-        return; // ignore non-JSON frames
-      }
-      if (msg === null) return;
-      const m = msg as { type?: string; feed?: string; symbol?: string; data?: FeedTicker };
-      if (m.type === 'feedTicker' && m.feed === feed && m.symbol === symbol && m.data) {
+    return this.watchStream(
+      'watchFeedTicker',
+      { op: 'subscribeFeedTicker', feed, symbol },
+      [{ op: 'unsubscribeFeedTicker', feed, symbol }],
+      (event) => {
+        if (!event || typeof event.data !== 'string') return false;
+        let msg: unknown;
+        try {
+          msg = JSON.parse(event.data);
+        } catch {
+          return false; // ignore non-JSON frames
+        }
+        if (msg === null) return false;
+        const m = msg as { type?: string; feed?: string; symbol?: string; data?: FeedTicker };
+        if (m.type !== 'feedTicker' || !sameKey(m.feed, feed) || m.symbol !== symbol || !m.data) {
+          return false;
+        }
         onTicker?.(m.data);
-        return;
-      }
-      // A NOT_SUPPORTED/PLAN_UPGRADE_REQUIRED frame leaves the socket open and the
-      // ticker silent — forward it instead of dropping it.
-      const error = parseStreamErrorFrame(event);
-      if (error) options.onError?.(error);
-    });
-
-    return () => {
-      dispose();
-      try {
-        ws.send(JSON.stringify({ op: 'unsubscribeFeedTicker', feed, symbol }));
-      } catch {
-        /* socket already closing */
-      }
-      try {
-        ws.close();
-      } catch {
-        /* already closed */
-      }
-    };
+        return true;
+      },
+      options,
+    );
   }
 
   /** The hosted stream authenticates on the FIRST frame and closes an unauthenticated
@@ -4177,7 +4408,7 @@ export class Predictefy {
       });
     }
     this.requireStreamAuth();
-    const ws = new Ctor(this.streamUrl);
+    const ws = new Ctor(this.#streamUrl);
     const handle = attachStreamLifecycle(ws, options);
     const frames = Array.isArray(subscribeFrame) ? subscribeFrame : [subscribeFrame];
     ws.addEventListener('open', () => {
@@ -4187,57 +4418,60 @@ export class Predictefy {
     return handle;
   }
 
+  /** Run one watcher that reconnects and resubscribes after a drop. `onData` returns false for a
+   *  frame that is not this watcher's data. */
+  private watchStream(
+    name: string,
+    subscribe: Record<string, unknown> | Array<Record<string, unknown>>,
+    unsubscribe: Array<Record<string, unknown>>,
+    onData: (event: { data?: unknown } | undefined) => boolean,
+    options: WatchReconnectOptions,
+  ): () => void {
+    return runReconnectingStream({
+      name,
+      options,
+      subscribe: Array.isArray(subscribe) ? subscribe : [subscribe],
+      unsubscribe,
+      onData,
+      open: (lifecycle) => this.openStream(subscribe, lifecycle),
+      parseError: parseStreamErrorFrame,
+    });
+  }
+
   /**
    * Stream ONE market's live order book with watchOrderBook semantics over the
    * hosted WebSocket. Keyless venues stream today (Polymarket, Hyperliquid);
    * venues needing venue credentials answer a NOT_SUPPORTED frame, which reaches
    * `options.onError` — without it the callback simply never fires. Every frame is
-   * a FULL book. Returns a close() that unsubscribes and closes the socket.
+   * a FULL book. A dropped socket reconnects and resubscribes automatically (see
+   * WatchReconnectOptions). Returns a close() that unsubscribes and closes the socket.
    *
    *   const close = client.watchOrderBook(
    *     { venue: 'polymarket', marketId: '0xabc…' },
    *     ({ book }) => console.log(book.bids[0], book.asks[0]),
-   *     { onError: (e) => console.error(e.code, e.message), onClose: () => reconnect() },
+   *     { onError: (e) => console.error(e.code, e.message) },
    *   );
    *   // later: close();
    */
   watchOrderBook(
     params: WatchOrderBookParams,
     onBook?: (update: OrderBookUpdate) => void,
-    options: WatchStreamOptions = {},
+    options: WatchReconnectOptions = {},
   ): () => void {
     const { marketId } = params;
     const venue = streamName(params.venue);
-    const { ws, disposed, dispose } = this.openStream(
+    return this.watchStream(
+      'watchOrderBook',
       { op: 'subscribe', channel: 'orderbook', venue, marketId },
+      [{ op: 'unsubscribe', channel: 'orderbook', venue, marketId }],
+      (event) => {
+        const update = parseBookFrame(event, venue, marketId);
+        if (!update) return false;
+        onBook?.(update);
+        return true;
+      },
       options,
     );
-
-    ws.addEventListener('message', (event) => {
-      if (disposed()) return;
-      const update = parseBookFrame(event, venue, marketId);
-      if (update) {
-        onBook?.(update);
-        return;
-      }
-      // A NOT_SUPPORTED denial is otherwise indistinguishable from a quiet market.
-      const error = parseStreamErrorFrame(event);
-      if (error) options.onError?.(error);
-    });
-
-    return () => {
-      dispose();
-      try {
-        ws.send(JSON.stringify({ op: 'unsubscribe', channel: 'orderbook', venue, marketId }));
-      } catch {
-        /* socket already closing */
-      }
-      try {
-        ws.close();
-      } catch {
-        /* already closed */
-      }
-    };
   }
 
   /**
@@ -4247,7 +4481,7 @@ export class Predictefy {
   watchOrderBooks(
     params: WatchOrderBooksParams,
     onBook?: (update: OrderBookUpdate) => void,
-    options: WatchStreamOptions = {},
+    options: WatchReconnectOptions = {},
   ): () => void {
     const { marketIds } = params;
     const venue = streamName(params.venue);
@@ -4268,42 +4502,19 @@ export class Predictefy {
       });
     }
 
-    const frames = marketIds.map((marketId) => ({
-      op: 'subscribe',
-      channel: 'orderbook',
-      venue,
-      marketId,
-    }));
-    const { ws, disposed, dispose } = this.openStream(frames, options);
     const wanted = new Set(marketIds);
-
-    ws.addEventListener('message', (event) => {
-      if (disposed()) return;
-      const update = parseBookFrame(event, venue);
-      if (update) {
-        if (wanted.has(update.marketId)) onBook?.(update);
-        return;
-      }
-      // A NOT_SUPPORTED denial is otherwise indistinguishable from a quiet market.
-      const error = parseStreamErrorFrame(event);
-      if (error) options.onError?.(error);
-    });
-
-    return () => {
-      dispose();
-      for (const marketId of marketIds) {
-        try {
-          ws.send(JSON.stringify({ op: 'unsubscribe', channel: 'orderbook', venue, marketId }));
-        } catch {
-          /* socket already closing */
-        }
-      }
-      try {
-        ws.close();
-      } catch {
-        /* already closed */
-      }
-    };
+    return this.watchStream(
+      'watchOrderBooks',
+      marketIds.map((marketId) => ({ op: 'subscribe', channel: 'orderbook', venue, marketId })),
+      marketIds.map((marketId) => ({ op: 'unsubscribe', channel: 'orderbook', venue, marketId })),
+      (event) => {
+        const update = parseBookFrame(event, venue);
+        if (!update || !wanted.has(update.marketId)) return false;
+        onBook?.(update);
+        return true;
+      },
+      options,
+    );
   }
 
   /**
@@ -4322,7 +4533,7 @@ export class Predictefy {
   watchAllOrderBooks(
     params: WatchAllOrderBooksParams,
     onBook?: (update: OrderBookUpdate) => void,
-    options: WatchStreamOptions = {},
+    options: WatchReconnectOptions = {},
   ): () => void {
     const venues = (params.venues ?? [params.venue])
       .filter((venue): venue is string => typeof venue === 'string' && venue.length > 0)
@@ -4344,37 +4555,19 @@ export class Predictefy {
       });
     }
 
-    const frames = venues.map((venue) => ({ op: 'subscribeAll', channel: 'orderbook', venue }));
-    const { ws, disposed, dispose } = this.openStream(frames, options);
-    const wanted = new Set(venues);
-
-    ws.addEventListener('message', (event) => {
-      if (disposed()) return;
-      const update = parseAnyBookFrame(event);
-      if (update) {
-        if (wanted.has(update.venue)) onBook?.(update);
-        return;
-      }
-      // A NOT_SUPPORTED denial is otherwise indistinguishable from a quiet market.
-      const error = parseStreamErrorFrame(event);
-      if (error) options.onError?.(error);
-    });
-
-    return () => {
-      dispose();
-      for (const venue of venues) {
-        try {
-          ws.send(JSON.stringify({ op: 'unsubscribeAll', channel: 'orderbook', venue }));
-        } catch {
-          /* socket already closing */
-        }
-      }
-      try {
-        ws.close();
-      } catch {
-        /* already closed */
-      }
-    };
+    const wanted = new Set(venues.map((venue) => venue.toLowerCase()));
+    return this.watchStream(
+      'watchAllOrderBooks',
+      venues.map((venue) => ({ op: 'subscribeAll', channel: 'orderbook', venue })),
+      venues.map((venue) => ({ op: 'unsubscribeAll', channel: 'orderbook', venue })),
+      (event) => {
+        const update = parseAnyBookFrame(event);
+        if (!update || !wanted.has(update.venue.toLowerCase())) return false;
+        onBook?.(update);
+        return true;
+      },
+      options,
+    );
   }
 
   /**
@@ -4404,49 +4597,39 @@ export class Predictefy {
   watchTrades(
     params: WatchTradesParams,
     onTrade?: (update: TradeUpdate) => void,
-    options: WatchStreamOptions = {},
+    options: WatchReconnectOptions = {},
   ): () => void {
-    const { marketId } = params;
+    const { marketId, status } = params;
     const venue = streamName(params.venue);
-    const { ws, disposed, dispose } = this.openStream(
+    // Only Polymarket reports pending trades. Refused here, as in the Python SDK, so that no other
+    // venue's confirmed trades can be taken for pending ones.
+    if (status === 'pending' && venue !== 'polymarket') {
+      throw new NotSupportedError({
+        status: 0,
+        code: 'NOT_SUPPORTED',
+        message: `status 'pending' is available for polymarket only, not '${params.venue}'`,
+        retryable: false,
+      });
+    }
+    return this.watchStream(
+      'watchTrades',
       {
         op: 'subscribe',
         channel: 'trades',
         venue,
         marketId,
         // Older servers reject unknown keys, so only non-default statuses send filters.
-        ...(params.status === 'all' || params.status === 'pending'
-          ? { filters: { status: params.status } }
-          : {}),
+        ...(status === 'all' || status === 'pending' ? { filters: { status } } : {}),
+      },
+      [{ op: 'unsubscribe', channel: 'trades', venue, marketId }],
+      (event) => {
+        const update = parseTradeFrame(event, venue, marketId);
+        if (!update || !matchesTradeStatus(update.status, status)) return false;
+        onTrade?.(update);
+        return true;
       },
       options,
     );
-
-    ws.addEventListener('message', (event) => {
-      if (disposed()) return;
-      const update = parseTradeFrame(event, venue, marketId);
-      if (update) {
-        onTrade?.(update);
-        return;
-      }
-      // A NOT_SUPPORTED denial is otherwise indistinguishable from a quiet tape.
-      const error = parseStreamErrorFrame(event);
-      if (error) options.onError?.(error);
-    });
-
-    return () => {
-      dispose();
-      try {
-        ws.send(JSON.stringify({ op: 'unsubscribe', channel: 'trades', venue, marketId }));
-      } catch {
-        /* socket already closing */
-      }
-      try {
-        ws.close();
-      } catch {
-        /* already closed */
-      }
-    };
   }
 
   /**
@@ -4466,40 +4649,22 @@ export class Predictefy {
   watchPrices(
     params: WatchPricesParams,
     onPrice?: (update: PriceUpdate) => void,
-    options: WatchStreamOptions = {},
+    options: WatchReconnectOptions = {},
   ): () => void {
     const { marketId, marketAddress } = params;
     const venue = streamName(params.venue);
-    const { ws, disposed, dispose } = this.openStream(
+    return this.watchStream(
+      'watchPrices',
       { op: 'subscribePrice', venue, marketId, marketAddress },
+      [{ op: 'unsubscribePrice', venue, marketId, marketAddress }],
+      (event) => {
+        const update = parsePriceFrame(event, venue, marketId);
+        if (!update) return false;
+        onPrice?.(update);
+        return true;
+      },
       options,
     );
-
-    ws.addEventListener('message', (event) => {
-      if (disposed()) return;
-      const update = parsePriceFrame(event, venue, marketId);
-      if (update) {
-        onPrice?.(update);
-        return;
-      }
-      // A NOT_SUPPORTED denial is otherwise indistinguishable from a quiet market.
-      const error = parseStreamErrorFrame(event);
-      if (error) options.onError?.(error);
-    });
-
-    return () => {
-      dispose();
-      try {
-        ws.send(JSON.stringify({ op: 'unsubscribePrice', venue, marketId, marketAddress }));
-      } catch {
-        /* socket already closing */
-      }
-      try {
-        ws.close();
-      } catch {
-        /* already closed */
-      }
-    };
   }
 
   /**
@@ -4541,7 +4706,10 @@ export class Predictefy {
       fallback: number,
       minimum: number,
     ): number =>
-      value !== undefined && Number.isFinite(value) && value >= minimum ? value : fallback;
+      // A delay above MAX_TIMER_MS would fire at once, so a huge window means the longest one.
+      value !== undefined && Number.isFinite(value) && value >= minimum
+        ? Math.min(value, MAX_TIMER_MS)
+        : fallback;
 
     // Defaults favor quick recovery without hammering the hosted stream.
     const maxRetries = Math.floor(validReconnectNumber(options.reconnect?.maxRetries, 5, 0));
@@ -4718,18 +4886,20 @@ export class Predictefy {
       stalenessTimer = undefined;
     };
 
-    const reportExhaustion = (): void => {
+    const reportTerminal = (error: StreamErrorFrame): void => {
       if (disposed || terminalReported) return;
       terminalReported = true;
       clearReconnectTimer();
       clearHeartbeatTimer();
-      options.onError?.({
+      options.onError?.({ ...error, channel: 'arbitrage' });
+    };
+
+    const reportExhaustion = (): void =>
+      reportTerminal({
         type: 'error',
         code: 'STREAM_RECONNECT_EXHAUSTED',
         message: `watchArbitrage exhausted ${maxRetries} reconnect attempts`,
-        channel: 'arbitrage',
       });
-    };
 
     const retireConnection = (connection: ArbitrageConnection): boolean => {
       if (current !== connection) return false;
@@ -4741,7 +4911,7 @@ export class Predictefy {
       return true;
     };
 
-    const scheduleReconnect = (): void => {
+    const scheduleReconnect = (closeCode?: number): void => {
       if (disposed || terminalReported || reconnectTimer !== undefined) return;
       if (reconnectAttempts >= maxRetries) {
         reportExhaustion();
@@ -4749,9 +4919,15 @@ export class Predictefy {
       }
 
       reconnectAttempts += 1;
-      const exponentialCap = initialBackoffMs * 2 ** (reconnectAttempts - 1);
-      const delayMs = Math.random() * Math.min(maxBackoffMs, exponentialCap);
-      const timer = setTimeout(() => {
+      const delayMs = reconnectDelayMs(
+        reconnectAttempts,
+        initialBackoffMs,
+        maxBackoffMs,
+        closeCode,
+      );
+      // Not unref'd: no socket is open now, so a process whose only work is this stream would
+      // exit during the backoff.
+      reconnectTimer = setTimeout(() => {
         reconnectTimer = undefined;
         if (disposed || terminalReported) return;
         try {
@@ -4761,11 +4937,13 @@ export class Predictefy {
           scheduleReconnect();
         }
       }, delayMs);
-      reconnectTimer = timer;
-      unrefTimer(timer);
     };
 
-    const disconnect = (connection: ArbitrageConnection, forceClose: boolean): void => {
+    const disconnect = (
+      connection: ArbitrageConnection,
+      forceClose: boolean,
+      closeCode?: number,
+    ): void => {
       if (disposed || !retireConnection(connection)) return;
       if (forceClose) {
         try {
@@ -4774,7 +4952,9 @@ export class Predictefy {
           /* stale socket already closed */
         }
       }
-      scheduleReconnect();
+      const fatal = fatalCloseError('watchArbitrage', closeCode);
+      if (fatal) reportTerminal(fatal);
+      else scheduleReconnect(closeCode);
     };
 
     const armHeartbeat = (connection: ArbitrageConnection): void => {
@@ -4786,7 +4966,11 @@ export class Predictefy {
 
     const armStaleness = (publishedAt: string, publishedAtMs: number): void => {
       clearStalenessTimer();
-      const delayMs = Math.max(0, publishedAtMs + staleAfterMs - Date.now());
+      // Capped again: a server clock ahead of ours can push the sum past the longest timer.
+      const delayMs = Math.min(
+        Math.max(0, publishedAtMs + staleAfterMs - Date.now()),
+        MAX_TIMER_MS,
+      );
       const timer = setTimeout(() => {
         stalenessTimer = undefined;
         if (
@@ -4869,7 +5053,7 @@ export class Predictefy {
       const connection: ArbitrageConnection = { handle, onMessage };
       current = connection;
       handle.ws.addEventListener('message', onMessage);
-      handle.ws.addEventListener('close', () => disconnect(connection, false));
+      handle.ws.addEventListener('close', (event) => disconnect(connection, false, event?.code));
 
       // Start immediately so a socket whose 'open' event never arrives also recovers.
       armHeartbeat(connection);

@@ -27,6 +27,7 @@ from predictefy import (
     StoredTriggerSpec,
     TpslTriggerSpec,
     TriggerSpecParams,
+    ValidationError,
 )
 
 EXEC_URL = "https://exec.test"
@@ -509,6 +510,30 @@ def test_arm_conditional_order_posts_the_trigger_under_the_callers_own_key() -> 
     assert seen["body"]["fireMode"] == "client"
     assert seen["body"]["trigger"]["tpsl"] == "sl"
     assert armed["status"] == "armed"
+
+
+@pytest.mark.parametrize("key", ["", "   ", "\t\n", "undefined", "None", None, 7, []])
+def test_arm_conditional_order_refuses_a_blank_or_malformed_key(key: object) -> None:
+    # A blank key used to be replaced by a fresh one, so a retry armed a SECOND conditional order.
+    handler, seen = _record(
+        lambda: httpx.Response(201, json={"success": True, "data": CONDITIONAL_ORDER})
+    )
+
+    with pytest.raises(ValidationError) as caught:
+        _exec_client(handler).arm_conditional_order(
+            "kalshi",
+            EXECUTION_ID,
+            {
+                "fireMode": "client",
+                "trigger": {"tpsl": "sl", "price": 0.4},
+                "expiresAt": "2026-11-01T00:00:00.000Z",
+            },
+            idempotency_key=key,  # type: ignore[arg-type]
+        )
+
+    assert caught.value.code == "INVALID_IDEMPOTENCY_KEY"
+    assert caught.value.retryable is False
+    assert seen == {}
 
 
 def test_arm_conditional_order_carries_the_hosted_artifact_verbatim() -> None:

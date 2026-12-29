@@ -139,6 +139,32 @@ const LOCAL_FILL_UNITS: Readonly<
   },
 };
 
+/**
+ * One encoded path id. A lone surrogate makes encodeURIComponent throw a raw URIError, a missing id
+ * would be sent as the text "undefined", and no account id holds a NUL. Dots are never encoded, so
+ * "." and ".." would name another route. HttpClient refuses those and blank segments too, but only
+ * here does the error say which parameter is wrong.
+ */
+function pathId(value: unknown, name: string): string {
+  if (
+    typeof value === 'string' &&
+    !value.includes('\0') &&
+    !['', '.', '..'].includes(value.trim())
+  ) {
+    try {
+      return encodeURIComponent(value);
+    } catch {
+      // Malformed UTF-16 gets the same typed refusal below.
+    }
+  }
+  throw new ValidationError({
+    status: 400,
+    code: 'INVALID_PATH_SEGMENT',
+    message: `${name} must be a well-formed, non-blank string without NUL characters, and not "." or ".."`,
+    retryable: false,
+  });
+}
+
 function validCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
@@ -218,11 +244,11 @@ export class AccountClient {
   }
 
   private venuePath(venue: string, suffix: string): string {
-    return `/v1/accounts/${encodeURIComponent(venue)}${suffix}`;
+    return `/v1/accounts/${pathId(venue, 'venue')}${suffix}`;
   }
 
   private accountPath(params: AccountSnapshotParams, suffix = ''): string {
-    return this.venuePath(params.venue, `/${encodeURIComponent(params.accountId)}${suffix}`);
+    return this.venuePath(params.venue, `/${pathId(params.accountId, 'accountId')}${suffix}`);
   }
 
   private async fetchHostedList<T>(
@@ -236,15 +262,34 @@ export class AccountClient {
         this.accountPath(params, `/${resource}`),
         { query: { limit: params.limit, cursor: params.cursor } },
       )) as {
-        data: T[];
-        nextCursor?: string;
-        meta?: AccountListMeta;
-        totalCount?: number;
+        data: unknown;
+        nextCursor?: unknown;
+        page?: unknown;
+        meta?: unknown;
+        totalCount?: unknown;
       };
+      const isRecord = (v: unknown): v is Record<string, unknown> =>
+        typeof v === 'object' && v !== null && !Array.isArray(v);
+      const invalid = (message: string): NetworkError =>
+        new NetworkError({ status: 200, code: 'INVALID_RESPONSE', message, retryable: false });
+      if (!Array.isArray(env.data)) {
+        throw invalid('unexpected list response body from API');
+      }
+      if (env.meta !== undefined && !isRecord(env.meta)) {
+        throw invalid('unexpected list response body from API');
+      }
+      if (env.page !== undefined && !isRecord(env.page)) {
+        throw invalid('unexpected list response body from API');
+      }
+      const rawCursor =
+        env.nextCursor ?? (env.page as { nextCursor?: unknown } | undefined)?.nextCursor;
+      if (rawCursor !== undefined && rawCursor !== null && typeof rawCursor !== 'string') {
+        throw invalid('unexpected nextCursor cursor in API response');
+      }
       return {
-        rows: env.data,
-        nextCursor: env.nextCursor ?? null,
-        meta: env.meta,
+        rows: env.data as T[],
+        nextCursor: rawCursor ?? null,
+        meta: env.meta as AccountListMeta | undefined,
         ...(validCount(env.totalCount) ? { totalCount: env.totalCount } : {}),
       };
     });
@@ -320,6 +365,7 @@ export class AccountClient {
         retryable: error.retryable,
         requestId: error.requestId,
         exchange: error.exchange,
+        details: error.details,
       });
     }
   }

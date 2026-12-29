@@ -18,6 +18,7 @@ import {
   type DropCopy,
   type OrderResult,
   type Reservation,
+  type VenueDirectAdapter,
   type VenueTransport,
   type WalRecord,
 } from '../src/direct-transport/index.js';
@@ -51,9 +52,11 @@ let path: string;
 let wal: DirectWal;
 let session: DirectSession | undefined;
 let engine: DirectEngine;
+let leaseClient: DirectLeaseClient;
 let result: OrderResult;
 let canceled: boolean;
 const request = jest.fn<VenueTransport['request']>();
+const signOrder = jest.fn<VenueDirectAdapter['signOrder']>();
 const held = () => scaledToNumber(wal.leaseState('lease').reserved);
 
 beforeEach(() => {
@@ -61,6 +64,7 @@ beforeEach(() => {
   result = { accepted: true, venueOrderId: 'v1' };
   canceled = true;
   request.mockResolvedValue({ status: 200, body: Buffer.alloc(0), reused: true });
+  signOrder.mockReturnValue({ method: 'POST', path: '/orders' });
   dir = mkdtempSync(join(tmpdir(), 'direct-kalshi-'));
   path = join(dir, 'orders');
   wal = new DirectWal(path);
@@ -94,8 +98,8 @@ function specFor(venue: string, outcomeId: string) {
   return { alg: 'Ed25519' as const, kid: 'test', payload, sig };
 }
 
-async function start(exposureSlice: number, venue = 'kalshi') {
-  const leaseClient = new DirectLeaseClient({
+async function start(exposureSlice: number, venue = 'kalshi', maxPerOrderUsd?: number) {
+  leaseClient = new DirectLeaseClient({
     baseUrl: 'https://exec.example',
     fetchFn: async () =>
       Response.json(
@@ -114,6 +118,10 @@ async function start(exposureSlice: number, venue = 'kalshi') {
     monotonicNow: () => 0,
     wallNow: () => now,
   });
+  if (maxPerOrderUsd !== undefined) {
+    const grant = leaseClient.acquire.bind(leaseClient);
+    leaseClient.acquire = async (params) => ({ ...(await grant(params)), maxPerOrderUsd });
+  }
   engine = new DirectEngine({
     leaseClient,
     accountId: 'account',
@@ -136,7 +144,7 @@ async function start(exposureSlice: number, venue = 'kalshi') {
     adapter: {
       venue,
       origin,
-      signOrder: () => ({ method: 'POST', path: '/orders' }),
+      signOrder,
       parseOrder: () => result,
       signCancel: (id) => ({ method: 'DELETE', path: '/orders/' + id }),
       parseCancel: () => canceled,
@@ -492,5 +500,58 @@ describe('Kalshi Direct opening collateral', () => {
     for (const venue of ['', ' ', null, 7])
       expect(() => wal.append({ ...reserve, venue } as never)).toThrow('Invalid WAL record');
     expect(wal.recover().lastSeq).toBe(0);
+  });
+});
+
+describe('Direct per-order cap', () => {
+  const buy = (usd: number, id = 'one'): DirectOrder => ({
+    ...order,
+    id,
+    side: 'buy',
+    price: 0.5,
+    size: usd * 2,
+  });
+  const refused = { code: 'max_per_order_exceeded', retryable: false };
+
+  it('dispatches a $100 order under a $100 cap and refuses $101', async () => {
+    await start(500, 'polymarket', 100);
+    await expect(session!.placeOrder(buy(101))).rejects.toMatchObject(refused);
+    expect(signOrder).not.toHaveBeenCalled();
+    expect(wal.recover().lastSeq).toBe(0);
+    await expect(session!.placeOrder(buy(100))).resolves.toEqual(result);
+    expect(request).toHaveBeenCalledTimes(1);
+    await expect(session!.cancelOrder('v1')).resolves.toBe(true);
+  });
+
+  it('refuses a whole $500 batch when one order is $150', async () => {
+    await start(500, 'polymarket', 100);
+    const batch = [100, 100, 150, 100, 50].map((usd, i) => buy(usd, `o${i}`));
+    await expect(session!.placeOrderBatch(batch)).rejects.toMatchObject(refused);
+    expect(signOrder).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
+    expect(wal.recover().lastSeq).toBe(0);
+  });
+
+  it('refuses a $198 Kalshi sell of 200 YES at $0.01', async () => {
+    await start(500, 'kalshi', 100);
+    await expect(session!.placeOrder({ ...order, size: 200 })).rejects.toMatchObject(refused);
+    expect(signOrder).not.toHaveBeenCalled();
+    expect(wal.recover().lastSeq).toBe(0);
+  });
+
+  it('refuses to send and frees the hold when a renewal lowers the cap during signing', async () => {
+    await start(500, 'polymarket', 100);
+    leaseClient.renew = async () => ({
+      ...engine.getSnapshot().lease!,
+      serverNowMs: now,
+      maxPerOrderUsd: 50,
+    });
+    signOrder.mockImplementation(async () => {
+      await engine.renewNow();
+      return { method: 'POST', path: '/orders' };
+    });
+    await expect(session!.placeOrder(buy(100))).rejects.toMatchObject(refused);
+    expect(request).not.toHaveBeenCalled();
+    expect(held()).toBe(0);
   });
 });

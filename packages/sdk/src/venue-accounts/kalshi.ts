@@ -11,6 +11,7 @@ import type {
   VenueDirectAdapter,
 } from '../direct-transport/direct-session.js';
 import type { MarketExecutionSpec } from '../direct-transport/market-spec.js';
+import { originOf } from '../direct-transport/venue-origin.js';
 import type { VenueResponse } from '../direct-transport/warm-pool.js';
 import { validId } from '../direct-transport/wal-state.js';
 import {
@@ -56,7 +57,7 @@ import {
 import type { SdkVolumeObservedFill } from '../volume-observations.js';
 import type { SdkVolumeReporter } from '../volume-reporter.js';
 import { lowerStringField, recordArray, stringField } from '../account/normalize-shared.js';
-import { buildQuery, fetchVenueJson, orderWrite, resolveFetch } from './shared.js';
+import { accountBaseUrl, buildQuery, fetchVenueJson, orderWrite, resolveFetch } from './shared.js';
 
 // Kalshi REST hosts. From 2026-12-24 Kalshi serves every GET from a dedicated read host, while
 // POST, PUT and DELETE stay on the trading host (docs.kalshi.com changelog, VW-20261223-1).
@@ -359,6 +360,12 @@ function reportPortfolioFills(
   });
 }
 
+/** A dot segment would be normalized out of the URL, so the request would miss the signed path. */
+function assertOrderId(orderId: string): void {
+  if (!orderId) throw validation('Kalshi orderId is required');
+  if (orderId === '.' || orderId === '..') throw validation('Kalshi orderId is invalid');
+}
+
 function assertDistinct(values: string[], message: string): void {
   if (new Set(values).size !== values.length) throw validation(message);
 }
@@ -395,6 +402,11 @@ function isOrderInProgressText(value: unknown): boolean {
   return typeof value === 'string' && value.trim().toLowerCase() === ORDER_IN_PROGRESS_CODE;
 }
 
+/** Drop a venue code that echoes a credential. A rewritten code would be a different code. */
+function safeVenueCode(code: string, fallback: string, redact: (text: string) => string): string {
+  return isOrderInProgressText(code) || redact(code) === code ? code : fallback;
+}
+
 /** Map a venue-authored per-item error. `order_in_progress` stays pending/unknown, never rejected. */
 function mapItemError(
   raw: KalshiErrorEntry | string | null | undefined,
@@ -410,7 +422,10 @@ function mapItemError(
       message: raw.trim() ? redact(raw) : 'Kalshi rejected this batch item without a message',
     };
   }
-  const code = typeof raw.code === 'string' && raw.code ? raw.code : 'VENUE_BATCH_ITEM_ERROR';
+  const code =
+    typeof raw.code === 'string' && raw.code
+      ? safeVenueCode(raw.code, 'VENUE_BATCH_ITEM_ERROR', redact)
+      : 'VENUE_BATCH_ITEM_ERROR';
   const message =
     typeof raw.message === 'string' && raw.message
       ? raw.message
@@ -536,7 +551,11 @@ export function buildKalshiRequestHeaders(args: {
   path: string;
   clock?: () => number;
 }): Record<string, string> {
-  const timestamp = (args.clock ?? Date.now)().toString();
+  const now = (args.clock ?? Date.now)();
+  if (!Number.isSafeInteger(now) || now < 0) {
+    throw validation('Kalshi clock must return a non-negative integer in milliseconds');
+  }
+  const timestamp = now.toString();
   const method = args.method.toUpperCase();
   const pathWithoutQuery = args.path.split('?')[0] ?? args.path;
   const signature = signKalshiMessage(
@@ -556,9 +575,9 @@ export function buildKalshiRequestHeaders(args: {
  */
 export class KalshiAccountClient {
   private readonly fetchImpl: typeof fetch;
-  private readonly baseUrl: string;
-  private readonly readBaseUrl: string;
-  private readonly credentials?: KalshiVenueCredentials;
+  readonly #baseUrl: string;
+  readonly #readBaseUrl: string;
+  readonly #credentials?: KalshiVenueCredentials;
   private readonly clock?: () => number;
   private readonly volumeReporter?: SdkVolumeReporter;
   private readonly volumeAccountAlias?: string;
@@ -578,9 +597,9 @@ export class KalshiAccountClient {
   ) {
     this.fetchImpl = resolveFetch(opts.fetchImpl);
     const hosts = resolveKalshiHosts(opts.baseUrl, opts.readBaseUrl);
-    this.baseUrl = hosts.baseUrl;
-    this.readBaseUrl = hosts.readBaseUrl;
-    this.credentials = opts.credentials;
+    this.#baseUrl = accountBaseUrl(hosts.baseUrl);
+    this.#readBaseUrl = accountBaseUrl(hosts.readBaseUrl);
+    this.#credentials = opts.credentials;
     this.clock = opts.clock;
     this.volumeReporter = opts.volumeReporter;
     this.volumeAccountAlias = opts.volumeAccountAlias;
@@ -588,7 +607,7 @@ export class KalshiAccountClient {
 
   /** Whether this SDK instance can use the local owner-authenticated path. */
   isConfigured(): boolean {
-    return Boolean(this.credentials?.apiKeyId && this.credentials.privateKeyPem);
+    return Boolean(this.#credentials?.apiKeyId && this.#credentials.privateKeyPem);
   }
 
   /**
@@ -672,7 +691,7 @@ export class KalshiAccountClient {
     }
     if (
       params.expiresAt !== undefined &&
-      (!Number.isInteger(params.expiresAt) || params.expiresAt <= 0)
+      (!Number.isSafeInteger(params.expiresAt) || params.expiresAt <= 0)
     ) {
       throw validation('Kalshi expiresAt must be a positive Unix timestamp in seconds');
     }
@@ -712,7 +731,7 @@ export class KalshiAccountClient {
 
   /** Cancel a V2 order directly at Kalshi. */
   async cancelOrder(orderId: string): Promise<KalshiCancelResult> {
-    if (!orderId) throw validation('Kalshi orderId is required');
+    assertOrderId(orderId);
     const raw = await this.write<KalshiCancelV2Response>(
       `/portfolio/events/orders/${encodeURIComponent(orderId)}`,
       'DELETE',
@@ -922,7 +941,7 @@ export class KalshiAccountClient {
    * already filled count plus the desired resting remaining count.
    */
   async amendOrder(orderId: string, params: KalshiAmendOrderParams): Promise<KalshiOrderV2> {
-    if (!orderId) throw validation('Kalshi orderId is required');
+    assertOrderId(orderId);
     this.validateOrderSurface(params.marketId, params.outcomeId, params.side);
     const body = {
       ticker: params.marketId,
@@ -970,7 +989,7 @@ export class KalshiAccountClient {
     });
     return fetchVenueJson<KalshiPortfolioResponse>(
       this.fetchImpl,
-      `${this.readBaseUrl}${path}${qs ? `?${qs}` : ''}`,
+      `${this.#readBaseUrl}${path}${qs ? `?${qs}` : ''}`,
       {
         method: 'GET',
         headers: { accept: 'application/json', ...headers },
@@ -1017,7 +1036,7 @@ export class KalshiAccountClient {
     const redact = this.redactor(headers);
     let response: Response;
     try {
-      response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+      response = await this.fetchImpl(`${this.#baseUrl}${path}`, {
         method,
         headers: {
           accept: 'application/json',
@@ -1059,7 +1078,7 @@ export class KalshiAccountClient {
     const code = stringOrderInProgress
       ? ORDER_IN_PROGRESS_CODE
       : typeof detail?.code === 'string'
-        ? detail.code
+        ? safeVenueCode(detail.code, 'VENUE_HTTP_ERROR', redact)
         : 'VENUE_HTTP_ERROR';
     const reason =
       nonemptyText(detail?.message) ??
@@ -1089,7 +1108,7 @@ export class KalshiAccountClient {
   }
 
   private requireCredentials(): KalshiVenueCredentials {
-    if (this.credentials?.apiKeyId && this.credentials.privateKeyPem) return this.credentials;
+    if (this.#credentials?.apiKeyId && this.#credentials.privateKeyPem) return this.#credentials;
     throw new PredictefyError({
       status: 0,
       code: 'VENUE_CREDENTIALS_REQUIRED',
@@ -1199,9 +1218,9 @@ export class KalshiDirectAdapter implements VenueDirectAdapter {
   #closed = false;
 
   constructor(options: KalshiDirectAdapterOptions) {
+    this.origin = originOf(options?.origin ?? 'https://api.elections.kalshi.com');
     try {
       const { apiKeyId, privateKeyPem, nativeSigner, orderApi = 'events' } = options;
-      this.origin = options.origin ?? 'https://api.elections.kalshi.com';
       directCheck(orderApi === 'legacy' || orderApi === 'events');
       this.#events = orderApi === 'events';
       this.#path = '/trade-api/v2/portfolio/' + (this.#events ? 'events/orders' : 'orders');

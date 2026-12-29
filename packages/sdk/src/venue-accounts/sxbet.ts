@@ -70,8 +70,8 @@ import {
 } from './sxbet-proxy.js';
 import { sxbetSdkConfig, type SxbetApiVersion, type SxbetSdkConfig } from './sxbet-version.js';
 import type { SxbetCreateOrderParams, SxbetOrder, SxbetVenueCredentials } from './types.js';
-import { EVM_ADDRESS_RE, fetchVenueJson, resolveFetch } from './shared.js';
-import { plainDecimal } from './lossless-decimal.js';
+import { EVM_ADDRESS_RE, fetchVenueJson, orderWrite, resolveFetch } from './shared.js';
+import { plainDecimal, subtractDecimal } from './lossless-decimal.js';
 import { VenueVolumeSink, type VenueVolumeOptions } from './volume-sink.js';
 import { sdkVolumeAmount } from '../volume-observations.js';
 
@@ -249,6 +249,9 @@ function venueMessage(code: string): string {
       return `SX Bet rejected the request with ${code}`;
   }
 }
+
+/** The default salt is random, so repeating an order call after a lost answer signs a second one. */
+const RECONCILE_ORDERS = 'check your SX Bet orders and trades';
 
 function venueError(code: string): ValidationError {
   const ErrorType = code === 'INSUFFICIENT_KYC' ? SxbetKycRequiredError : ValidationError;
@@ -546,12 +549,12 @@ function checkedHash(value: unknown, label: string): string {
 /** Client-side signer and venue-direct REST client for SX Bet. */
 export class SxbetAccountClient {
   private readonly volume: VenueVolumeSink;
-  private readonly credentials?: SxbetVenueCredentials;
+  readonly #credentials?: SxbetVenueCredentials;
   private readonly fetchImpl: typeof fetch;
-  private readonly baseUrl: string;
+  readonly #baseUrl: string;
   private readonly clock: () => number;
   private readonly chainId: number;
-  private wallet?: Wallet;
+  #wallet?: Wallet;
   private metadataPromise?: Promise<SxbetMetadata>;
   private metadataV3Promise?: Promise<SxbetMetadataV3>;
   private inFlightFills = 0;
@@ -570,18 +573,18 @@ export class SxbetAccountClient {
     } = {},
   ) {
     this.volume = new VenueVolumeSink('sxbet', opts);
-    this.credentials = opts.credentials;
+    this.#credentials = opts.credentials;
     this.fetchImpl = resolveFetch(opts.fetchImpl);
     // Explicit option wins; otherwise honour SXBET_API_BASE_URL exactly as the venues and
     // live packages do, so one env var moves a rehearsal to testnet everywhere at once.
     // Without this, a runbook that only sets the env var would place REAL mainnet orders.
-    this.baseUrl = (
+    this.#baseUrl = (
       opts.baseUrl ??
       process.env.SXBET_API_BASE_URL ??
       DEFAULT_SXBET_BASE_URL
     ).replace(/\/+$/, '');
     this.clock = opts.clock ?? Date.now;
-    this.chainId = configuredChainId(this.baseUrl);
+    this.chainId = configuredChainId(this.#baseUrl);
     this.config = sxbetSdkConfig(opts.apiVersion);
   }
 
@@ -1009,7 +1012,7 @@ export class SxbetAccountClient {
     // the client's own host restores the cross-host intent on this path too.
     if (permitChainId !== this.chainId) {
       throw validation(
-        `SX Bet permit is for chainId ${permitChainId} but this client is configured for ${this.chainId} (${this.baseUrl})`,
+        `SX Bet permit is for chainId ${permitChainId} but this client is configured for ${this.chainId} (${this.#baseUrl})`,
       );
     }
     // Re-assert the token pin: the token is what the signature's verifyingContract commits to.
@@ -1249,7 +1252,7 @@ export class SxbetAccountClient {
       isMakerBettingOutcomeOne: market.isBettingOutcomeOne,
     };
     const signed = await signSxbetV3Order(this.requirePrivateKey(), order, metadata.domain);
-    const data = await this.request<unknown>(this.config.paths.createOrder, {
+    const write = this.request<unknown>(this.config.paths.createOrder, {
       method: 'POST',
       headers: this.tradingHeaders(),
       body: JSON.stringify({
@@ -1259,6 +1262,7 @@ export class SxbetAccountClient {
         waitForOutcome: true,
       }),
     });
+    const data = await orderWrite(write, RECONCILE_ORDERS);
     const rows = record(data)?.orders;
     const row = record(Array.isArray(rows) ? rows[0] : undefined);
     // Check the venue's own rejection FIRST: a FAILED submission may omit or malform the
@@ -1296,7 +1300,7 @@ export class SxbetAccountClient {
       // finality; the bet is only irreversible once it reaches LOCKED on the account channel.
       status: v3OrderStatus(state, timeInForce),
       filled,
-      remaining: Math.max(params.amount - filled, 0),
+      remaining: Math.max(subtractDecimal(params.amount, filled), 0),
       timestamp: this.clock(),
       txHash: null,
       chain: 'sx-network',
@@ -1336,12 +1340,13 @@ export class SxbetAccountClient {
       isMakerBettingOutcomeOne: market.isBettingOutcomeOne,
     };
     const signed = await signSxbetOrder(this.requirePrivateKey(), order);
-    const data = await this.request<SxbetNewOrdersResponse>('/orders/new', {
+    const write = this.request<SxbetNewOrdersResponse>('/orders/new', {
       method: 'POST',
       headers: this.tradingHeaders(),
       // The public order shape is singular, enforcing one metadata-selected token per post.
       body: JSON.stringify({ orders: [{ ...order, signature: signed.signature }] }),
     });
+    const data = await orderWrite(write, RECONCILE_ORDERS);
     const rawOrders = Array.isArray(data?.orders) ? data.orders : null;
     const responseHash = checkedHash(rawOrders?.[0], 'orderHash');
     if (responseHash.toLowerCase() !== signed.orderHash.toLowerCase()) {
@@ -1398,7 +1403,7 @@ export class SxbetAccountClient {
       eip712FillHasher: metadata.eip712FillHasher,
       domainVersion: metadata.domainVersion,
     });
-    const data = await this.request<SxbetFillResponse>('/orders/fill/v2', {
+    const write = this.request<SxbetFillResponse>('/orders/fill/v2', {
       method: 'POST',
       headers: this.tradingHeaders(),
       body: JSON.stringify({
@@ -1414,6 +1419,7 @@ export class SxbetAccountClient {
         takerSig: signed.signature,
       }),
     });
+    const data = await orderWrite(write, RECONCILE_ORDERS);
     const fillHash = checkedHash(data?.fillHash, 'fillHash');
     if (
       typeof data?.isPartialFill !== 'boolean' ||
@@ -1711,7 +1717,7 @@ export class SxbetAccountClient {
     // The served domain must match the host this client is pointed at.
     if (domainChainId !== this.chainId) {
       throw validation(
-        `SX Bet metadata does not match configured chainId ${this.chainId} for ${this.baseUrl}`,
+        `SX Bet metadata does not match configured chainId ${this.chainId} for ${this.#baseUrl}`,
       );
     }
     // Pin the rest of the domain too. We sign whatever domain the venue serves, so an
@@ -1794,7 +1800,7 @@ export class SxbetAccountClient {
     // Metadata has no top-level chainId; the matching addresses key is the assertion.
     if (typeof baseToken !== 'string' || !EVM_ADDRESS_RE.test(baseToken)) {
       throw validation(
-        `SX Bet metadata does not match configured chainId ${this.chainId} for ${this.baseUrl}`,
+        `SX Bet metadata does not match configured chainId ${this.chainId} for ${this.#baseUrl}`,
       );
     }
     const executorAddress = data?.executorAddress;
@@ -1860,7 +1866,7 @@ export class SxbetAccountClient {
     try {
       body = await fetchVenueJson<SxbetResponse<T>>(
         errorAwareFetch,
-        `${this.baseUrl}${path}`,
+        `${this.#baseUrl}${path}`,
         // Never forward SX Bet API keys or signed bodies across an origin redirect.
         { ...init, redirect: 'error' },
       );
@@ -1903,7 +1909,7 @@ export class SxbetAccountClient {
   }
 
   private requireApiKey(): string {
-    if (!this.credentials?.apiKey) {
+    if (!this.#credentials?.apiKey) {
       throw new PredictefyError({
         status: 0,
         code: 'VENUE_CREDENTIALS_REQUIRED',
@@ -1915,17 +1921,17 @@ export class SxbetAccountClient {
         exchange: 'SX Bet',
       });
     }
-    return this.credentials.apiKey;
+    return this.#credentials.apiKey;
   }
 
   private requirePrivateKey(): string {
     this.requireWallet();
-    return this.credentials!.privateKey;
+    return this.#credentials!.privateKey;
   }
 
   private requireWallet(): Wallet {
-    if (this.wallet) return this.wallet;
-    if (!this.credentials?.privateKey) {
+    if (this.#wallet) return this.#wallet;
+    if (!this.#credentials?.privateKey) {
       throw new PredictefyError({
         status: 0,
         code: 'VENUE_CREDENTIALS_REQUIRED',
@@ -1935,8 +1941,8 @@ export class SxbetAccountClient {
       });
     }
     try {
-      this.wallet = new Wallet(this.credentials.privateKey);
-      return this.wallet;
+      this.#wallet = new Wallet(this.#credentials.privateKey);
+      return this.#wallet;
     } catch {
       throw validation('SX Bet privateKey is invalid');
     }
@@ -1954,7 +1960,7 @@ export class SxbetAccountClient {
 // --- Wave 3 Direct zero-hop adapter ---
 
 const SXBET_V3_DOMAIN_NAME = 'OBv3 Escrow';
-const SXBET_V3_MAINNET_ESCROW = '0xF946f2AE410bCeF6cFe53FB27D4F178A79B7863D';
+const SXBET_V3_MAINNET_ESCROW = '0x890482680C3a0116aBB003B17e7D694D13a6c1eB';
 const SXBET_V3_ORDERS_PATH = '/orders-v3';
 const SXBET_V3_API_KEY_HEADER = 'x-sx-api-key';
 const SXBET_API_KEY_RE = /^[!-~]{1,256}$/;
@@ -1963,13 +1969,13 @@ const SXBET_SIGNATURE_65_RE = /^0x[0-9a-fA-F]{130}$/;
 const SXBET_DECIMAL_RE = /^\d+(?:\.\d+)?$/;
 const SXBET_SECP256K1_N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
 const SXBET_SECP256K1_HALF_N = 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0n;
-const SXBET_V3_OUTCOME_STATES = new Set([
+// TIMEOUT leaves the order in flight. DirectSession must retain the reservation until reconciliation.
+const SXBET_V3_CONFIRMED_OUTCOME_STATES = new Set([
   'FULLY_FILLED',
   'RESTED',
   'PARTIAL_FILL_RESTED',
   'PARTIAL_FILL_DONE',
   'CANCELLED',
-  'TIMEOUT',
 ]);
 // SX Bet documents SUBMITTED only: https://docs.sx.bet/api-reference/post-orders-v3
 const SXBET_V3_ACCEPTED_ROW_STATUSES = new Set(['SUBMITTED', 'OK', 'SUCCESS', 'ACCEPTED']);
@@ -2464,7 +2470,7 @@ function parseSxbetDirectOrderReceipt(
   directCheck(directRecord(outcome));
   assertSxbetNestedOrderIdentity(outcome, acceptedIdentity);
   const state = outcome.state;
-  directCheck(typeof state === 'string' && SXBET_V3_OUTCOME_STATES.has(state));
+  directCheck(typeof state === 'string' && SXBET_V3_CONFIRMED_OUTCOME_STATES.has(state));
   if (timeInForce !== 'GTC' && (state === 'RESTED' || state === 'PARTIAL_FILL_RESTED')) {
     throw Error('Invalid venue response');
   }

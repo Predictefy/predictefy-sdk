@@ -293,8 +293,171 @@ describe('read-only skill', () => {
     const writes = ['webhooks create', 'webhooks delete', 'webhooks rotate', 'trade buy'];
     writes.push('trade sell', 'trade submit', 'trade cancel', 'trade modify', 'billing checkout');
     writes.push('billing subscribe', 'billing portal', 'bridge session create');
+    writes.push('agents fork', 'agents halt', 'agents kill');
+    writes.push('agents kill-switch engage', 'agents kill-switch reset');
     for (const verb of [...writes, 'bridge session payment']) {
       expect(note).toContain(`\`${verb}\``);
     }
+  });
+});
+
+describe('credential handling at the CLI boundary', () => {
+  it.each(['--api-key', '--private-key', '--api-secret'])(
+    'does not echo rejected %s values',
+    async (flag) => {
+      const { deps, stderr } = harness(mockSdk().client);
+      expect(await runCli(['whoami', flag + '=hidden-value'], deps)).toBe(2);
+      expect(stderr.join('')).toContain('unknown option');
+      expect(stderr.join('')).not.toContain('hidden-value');
+    },
+  );
+
+  it.each([{ flags: [] }, { flags: ['--json'] }])(
+    'cleans upstream error messages with $flags',
+    async ({ flags }) => {
+      const { client, top } = mockSdk();
+      top.fetchVenueMetrics.mockRejectedValueOnce(
+        new Error('failed https://user:hidden@example.org/?token=hidden Bearer hidden'),
+      );
+      const { deps, stdout, stderr } = harness(client);
+      expect(await runCli(['venues', 'metrics', ...flags], deps)).toBe(1);
+      const text = flags.length ? JSON.parse(stdout.join('')).error.message : stderr.join('');
+      expect(text).toContain('failed');
+      expect(text).not.toContain('hidden');
+    },
+  );
+
+  it('redacts a non-2xx JSON error while keeping safe details', async () => {
+    const body = JSON.stringify({
+      success: false,
+      error: {
+        code: 'DENIED',
+        message: 'Bearer hidden',
+        details: {
+          authorization: { headers: ['hidden', { value: 'hidden' }] },
+          tokenId: 'public',
+          nested: [{ api_passphrase: 'hidden', privateKeyPem: 'hidden' }],
+        },
+      },
+    });
+    const { deps, stdout } = harness(mockSdk().client, {
+      fetch: async () => new Response(body, { status: 403 }),
+    });
+    expect(await runCli(['status', '--json'], deps)).toBe(1);
+    expect(JSON.parse(stdout.join('')).error).toEqual({
+      code: 'DENIED',
+      message: '[redacted]',
+      details: {
+        authorization: '[redacted]',
+        tokenId: 'public',
+        nested: [{ api_passphrase: '[redacted]', privateKeyPem: '[redacted]' }],
+      },
+    });
+  });
+
+  it('redacts a short configured venue passphrase in a diagnostic', async () => {
+    const { client, top } = mockSdk();
+    top.fetchVenueMetrics.mockRejectedValueOnce(new Error('rejected q7#r'));
+    const { deps, stderr } = harness(client, {
+      env: { PREDICTEFY_VENUE_CRED_XO_API_PASSPHRASE: 'q7#r' },
+    });
+    expect(await runCli(['venues', 'metrics'], deps)).toBe(1);
+    expect(stderr.join('')).toBe('error: rejected [redacted]\n');
+  });
+
+  it('redacts a configured venue secret before clipping human table cells', async () => {
+    const secret = 'opaque-' + 'x'.repeat(50);
+    const { client, top } = mockSdk();
+    top.fetchVenueMetrics.mockResolvedValueOnce([{ message: 'rejected ' + secret }]);
+    const { deps, stdout } = harness(client, {
+      env: { PREDICTEFY_VENUE_CRED_XO_API_SECRET: secret },
+    });
+    expect(await runCli(['venues', 'metrics'], deps)).toBe(0);
+    expect(stdout.join('')).toContain('rejected [redacted]');
+    expect(stdout.join('')).not.toContain('opaque-');
+  });
+
+  it('protects escaped secrets without corrupting unrelated JSON numbers', async () => {
+    const body =
+      '{"success":true,"data":{"id":12345678,"echo":"opaque\\u002dsecret","api_key":"hidden"}}';
+    const { deps, stdout } = harness(mockSdk().client, {
+      env: { PREDICTEFY_API_KEY: 'opaque-secret', PREDICTEFY_VENUE_CRED_XO_API_KEY: '12345678' },
+      takeEnvelope: () => body,
+    });
+    expect(await runCli(['venues', 'metrics', '--json'], deps)).toBe(0);
+    expect(JSON.parse(stdout.join('')).data).toEqual({
+      id: 12345678,
+      echo: '[redacted]',
+      api_key: '[redacted]',
+    });
+  });
+});
+
+it('masks credentials in a rejected flag even when the value contains spaces', async () => {
+  const { deps, stderr } = harness(mockSdk().client);
+  expect(await runCli(['whoami', "--api-secret=one hidden'suffix"], deps)).toBe(2);
+  expect(stderr.join('')).not.toMatch(/hidden|suffix/);
+});
+
+it('keeps large IDs byte-exact beside redacted credentials', async () => {
+  const body =
+    '{ "success": true, "data": { "id": 9007199254740993, "positionId": "98765432109876543210", "apiKey": "hidden", "authToken": "jwt-hidden", "bearerToken": "bearer-hidden" } }';
+  const { deps, stdout } = harness(mockSdk().client, { takeEnvelope: () => body });
+  expect(await runCli(['venues', 'metrics', '--json'], deps)).toBe(0);
+  expect(stdout.join('')).toBe(
+    body
+      .replace('"hidden"', '"[redacted]"')
+      .replace('"jwt-hidden"', '"[redacted]"')
+      .replace('"bearer-hidden"', '"[redacted]"'),
+  );
+});
+
+it('redacts Predict.fun authToken in human output while keeping positionId visible', () => {
+  const rendered = formatHuman({
+    protocol: 'PREDICT',
+    positionId: '98765432109876543210',
+    authToken: 'eyJhbGciOiJIUzI1NiJ9.payload.sig',
+    bearerToken: 'secret-bearer',
+  });
+  expect(rendered).toContain('protocol: PREDICT');
+  expect(rendered).toContain('positionId: 98765432109876543210');
+  expect(rendered).toContain('authToken: [redacted]');
+  expect(rendered).toContain('bearerToken: [redacted]');
+  expect(rendered).not.toContain('eyJhbGciOiJIUzI1NiJ9');
+  expect(rendered).not.toContain('secret-bearer');
+});
+
+describe('direct JSON output', () => {
+  it('keeps numeric sizes intact in raw watch frames', async () => {
+    const controller = new AbortController();
+    const { client, watch } = mockSdk();
+    watch.watchOrderBook.mockImplementation((_params, callback) => {
+      (callback as (frame: unknown) => void)({ size: 12345678, apiKey: 'hidden' });
+      controller.abort();
+      return () => {};
+    });
+    const { deps, stdout } = harness(client, {
+      signal: controller.signal,
+      env: { PREDICTEFY_VENUE_CRED_XO_API_KEY: '12345678' },
+    });
+    expect(await runCli(['watch', 'orderbook', 'm1', '--venue', 'xo', '--raw'], deps)).toBe(0);
+    expect(JSON.parse(stdout.join(''))).toEqual({ size: 12345678, apiKey: '[redacted]' });
+  });
+
+  it('keeps booleans intact in the trade doctor report', async () => {
+    const { client, exec } = mockSdk();
+    exec.execListVenues.mockResolvedValueOnce([
+      {
+        venue: 'xo',
+        submit: true,
+        gating: { armed: true, geoRestricted: false, artifactBounds: true },
+        readiness: { buildable: true },
+      },
+    ]);
+    const { deps, stdout } = harness(client, {
+      env: { ...EXEC_ENV, PREDICTEFY_VENUE_CRED_XO_API_PASSPHRASE: 'true' },
+    });
+    expect(await runCli(['trade', 'doctor', '--json'], deps)).toBe(0);
+    expect(JSON.parse(stdout.join('')).venues[0].armed).toBe(true);
   });
 });

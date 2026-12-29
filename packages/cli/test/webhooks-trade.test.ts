@@ -231,7 +231,8 @@ describe('webhooks listen', () => {
         redirect: 'error',
       }),
     );
-    expect(forward.mock.calls[0]?.[1]?.signal).toBe(controller.signal);
+    // The forward signal also carries a deadline, so it follows the listener's signal.
+    expect(forward.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
     expect(webhooks.create).not.toHaveBeenCalled();
     expect(webhooks.delete).not.toHaveBeenCalled();
   });
@@ -430,7 +431,11 @@ describe('preview-confirm trade commands', () => {
   it('signs and submits only after the persisted artifact digest is confirmed', async () => {
     const root = await tradingHome();
     const { client, exec } = mockSdk();
-    const execution = (await exec.fetchOrder()) as ExecutionDTO;
+    const stored = (await exec.fetchOrder()) as ExecutionDTO;
+    const action = { type: 'order', orders: [{ a: 1100000701, b: false }], grouping: 'na' };
+    const execution = { ...stored, unsigned: { ...(stored.unsigned as object), action } };
+    exec.buildOrder.mockImplementation(async () => execution);
+    exec.fetchOrder.mockImplementation(async () => execution);
     exec.fetchOrder.mockClear();
     const { signer, factory } = signerFactory();
     const raw = '{"success":true,"data":{"executionId":"exec-1","status":"submitted"}}';

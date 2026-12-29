@@ -43,12 +43,19 @@ Guides:
 
 ## Install
 
-> **Release status:** the package is published on PyPI as a beta. Pin an exact version while
-> the beta line moves; repository users can also install the local package.
+> **Beta version:** This guide covers `predictefy==1.0.0b24`. Pin an exact version from PyPI
+> or install the local package from the repository.
 
 ```bash
 pip install --pre predictefy  # --pre: the SDK is a 1.0.0-beta pre-release; needs Python 3.10+
+uv pip install --pre predictefy  # the same install with uv
 ```
+
+If pip reports `No matching distribution found`, check that your Python is 3.10 or newer.
+
+The client uses two hosts. `https://data.predictefy.com` serves reads and paper trading
+(`/v1/paper/*`). `https://exec.predictefy.com` serves live orders (`/v1/exec/*`), through
+`client.exec`.
 
 ## Quickstart
 
@@ -160,8 +167,8 @@ asyncio.run(main())
   fail fast with zero retries. `4008` (auth rate limit) waits at least 60s. Other drops
   (`4003`, `1001`, network) reconnect with jittered exponential backoff and resubscribe.
 - **Credit-burn guard:** the retry budget resets only after a connection stays healthy for
-  60s, and reconnect attempts are capped at 6 per minute, so a flapping link cannot burn
-  prepaid connection-minutes.
+  60s. Waiting for an arbitrage silence timeout does not count as healthy. Reconnect attempts
+  are also capped at 6 per minute, so a flapping link cannot burn prepaid connection-minutes.
 - **Shared subscriptions:** iterators on the same market share one server subscription; the
   server `unsubscribe` is sent when the last one exits. The connection allows at most 50
   subscriptions across all channels, and resubscribes are paced to 50 per 10s.
@@ -174,7 +181,7 @@ WHOLE current surface. A subscription acknowledgment can arrive before the first
 snapshot. Rows are relayed unchanged: `label` is `"arbitrage"` only when every
 live gate passed, otherwise `"indicative price discrepancy"` with its reason codes. After a
 sequence gap, deltas are ignored until a fresh snapshot arrives. If no arbitrage frame arrives
-for 60s, the client reconnects. If `publishedAt` stays frozen for 90s, `on_arbitrage_status`
+for 60s, the client reconnects, with backoff and up to `max_retries` in a row. If `publishedAt` stays frozen for 90s, `on_arbitrage_status`
 receives a `stale` status, then `recovered` when it advances (`include_status=True` also
 yields these on the iterator).
 
@@ -352,6 +359,10 @@ On `429 Too Many Requests`, a GET is retried **once**, honoring the `Retry-After
 (bounded to 30s); if it is still rate-limited, a `RateLimitError` is raised. A 429 whose envelope
 says `retryable: false` is raised immediately — the server's flag is authoritative and the SDK
 never retries against it. POSTs (batch books, execution price, checkout) are never auto-retried.
+
+A GET whose connection drops before a response is retried up to twice, after 250 ms and 750 ms. A
+timeout is not retried, and neither is a `502`, `503`, or `504` response without a JSON error body, which
+raises with `retryable=True`.
 
 ## Execution — pre-signed artifacts only
 
@@ -605,6 +616,68 @@ have short names under `client.paper`: `account`, `reset`, `place`, `orders`, `o
 [Paper trading](https://docs.predictefy.com/guides/paper-trading/) for the fill model, what it
 deliberately does not simulate, and the full error table.
 
+## Trading Agent Studio
+
+`client.agents` manages strategies, backtests, simulated runs and the kill switch. Runs send alerts or
+place paper orders, never real ones. While these endpoints are not enabled, calls raise
+`NotFoundError` with the code `NOT_ENABLED`.
+
+```python
+client.agents.kill_run(
+    run_id,
+    idempotency_key="stop-run-2026-12-26-1",  # reuse this exact key on a retry
+    confirm=True,
+)
+```
+
+### AI Strategy Builder
+
+Use `AgentsAssistantClient` with a signed-in `httpx.Client` whose base URL is the portal origin.
+For async callers, use `AsyncAgentsAssistantClient` with an `httpx.AsyncClient`. Pass
+`new_agent={}` to let the server choose a template, or provide `new_agent={"templateSlug": slug}`.
+
+```python
+from predictefy import AgentsAssistantClient
+
+assistant = AgentsAssistantClient(portal_session)
+result = assistant.send_assistant_message(
+    new_agent={},
+    message="Buy Up at 90 cents in the last 30 seconds of each five-minute market.",
+    idempotency_key=draft_key,
+)
+proposal = result["proposal"]
+```
+
+The server can ask for clarification and return `None` for the proposal. Review the proposed
+definition and risk impact before saving. A directional strategy can target a series with
+`intervalSeconds` of 300 and `outcomeRole` of `"up"`. After approval, call
+`assistant.apply_proposal(proposal["id"], expected_parent_revision=proposal["baseRevision"], idempotency_key=apply_key)`.
+For a new strategy, the base revision is `None`. Use a separate key for each action.
+
+### Idempotency keys
+
+Every `client.agents` method that takes `idempotency_key` requires it, and the SDK never creates one. The
+API keeps each key for 24 hours from the first request:
+
+- **Same key, same request:** if the first request succeeded, the API returns its stored response and does
+  not repeat the action.
+- **Same key, different request body on the same endpoint:** the call fails with HTTP `422` and the code
+  `IDEMPOTENCY_KEY_REUSED`.
+- **Same key after 24 hours:** the key counts as new, so the action runs again.
+
+A key belongs to one endpoint and one resource. For example, using the key of one run's stop on another
+run stops that run too. Use a new key for each new action, because an old key can return an earlier result
+and do nothing. Reuse a key only to retry the same request.
+
+A key must have 1 to 200 visible printable ASCII characters with no whitespace or commas. For example,
+`stop-1` is valid, but `stop 1` and `stop,1` are not. The SDK does not trim or change the key. It
+rejects a key that is exactly `null`, `undefined`, or `none`, in any letter case, because that text
+usually means a missing value. A longer key that contains one of these words, such as `null-order-1`,
+is valid. For an invalid key, the SDK raises `ValidationError` with the code
+`INVALID_IDEMPOTENCY_KEY` and sends no request.
+
+The TypeScript SDK accepts `none`. If you share keys between the two SDKs, do not use `none`.
+
 ## Funding & bridges
 
 `client.funding` reads the non-custodial funding registry and returns **unsigned** material for
@@ -700,6 +773,9 @@ gaps = client.fetch_discrepancies(live=True)          # indicative price discrep
 gap between matched markets. These are _indicative_, not executable trades: they do not
 account for live executable depth, fees, or resolution edge cases. Use them for signal, not
 as a guaranteed profit.
+
+If `(gaps.meta or {}).get("matchQualityDegraded")` is `True`, some match verdicts could not be loaded,
+so the page can be missing rows. Request it again later. Older servers omit the key.
 
 `fetch_discrepancy_history` reads the persisted trail behind that live list — what a cluster's gap
 looked like and when:
@@ -935,6 +1011,11 @@ placed while handling event N can fill no earlier than event N+1) and **no inven
 (matching is Fill Model v1, the same pessimistic rules the paper engine runs, pinned to the same
 golden vectors).
 
+By default, an order can take 25% of the displayed size at each price on each side.
+If an order takes 25 shares from a 100-share ask, repeating that ask supplies it nothing.
+If the ask grows to 140 shares, the order can take 10 more. Other orders have their own
+allowances and share the remaining depth. Withdrawing the price clears its history.
+
 ```python
 from predictefy import Predictefy
 from predictefy.backtest import Backtest, ReplayFeed, Strategy
@@ -983,7 +1064,10 @@ for the row shapes, the cursor line, and everything the engine assumes.
 ## Errors
 
 Every failure raises a subclass of `PredictefyError`; the server's `code` and `message` are
-preserved on the exception.
+preserved on the exception. `err.request_id` identifies the failed request; quote it to support.
+`err.details` holds the server's structured `details` object, or `None` when the server sent no
+`details` object. The SDK redacts your API key and replaces objects and arrays beyond the first
+32 levels with `"[truncated]"`.
 
 | Class                      | HTTP    | Meaning                                              |
 | -------------------------- | ------- | ---------------------------------------------------- |
@@ -991,6 +1075,7 @@ preserved on the exception.
 | `AuthenticationError`      | 401     | Missing / unknown / revoked key                      |
 | `InsufficientCreditsError` | 402     | Balance can't cover the request (`.top_up_hint`)     |
 | `ScopeError`               | 403     | Key lacks scope for this route                       |
+| `PlanRequiredError`        | 402/403 | Plan does not include this feature (`PLAN_REQUIRED`) |
 | `NotFoundError`            | 404     | Unknown exchange/market/event/outcome/cluster        |
 | `NotSupportedError`        | 400/501 | Venue/param honestly can't do that (`NOT_SUPPORTED`) |
 | `RateLimitError`           | 429     | Rate-limited (raised after the retry is exhausted)   |
@@ -1005,6 +1090,22 @@ try:
     client.polymarket.fetch_markets()
 except InsufficientCreditsError as err:
     print(err.code, err.top_up_hint)
+```
+
+If someone saved a newer strategy revision, check the latest revision number before retrying.
+
+```python
+from predictefy import PredictefyError
+
+try:
+    client.agents.create_revision(
+        strategy_id, parent_revision=6, definition=definition, idempotency_key=key
+    )
+except PredictefyError as err:
+    if err.code == "REVISION_CONFLICT" and err.details and "headRevision" in err.details:
+        print("Latest revision", err.details["headRevision"])
+    else:
+        raise
 ```
 
 ## CLI

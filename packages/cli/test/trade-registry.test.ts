@@ -1,28 +1,20 @@
 // The multi-venue trade path. Venue support comes from the SERVER venue registry
 // (GET /v1/exec/venues), and the local signing path is chosen by the venue the USER asked
 // for — never by the shape of the artifact the server returned.
-import { afterEach, describe, expect, it, jest } from '@jest/globals';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
-import { tmpdir } from 'node:os';
-import { executionArtifactDigest, makeHyperliquidSigner, type ExecutionDTO } from '@predictefy/sdk';
+import { describe, expect, it, jest } from '@jest/globals';
+import {
+  executionArtifactDigest,
+  makeHyperliquidSigner,
+  Predictefy,
+  type ClobTypedDataSigner,
+  type ExecutionDTO,
+} from '@predictefy/sdk';
 import { runCli } from '../src/index.js';
-import { execVenue, harness, mockSdk } from './helpers.js';
+import { execVenue, harness, mockSdk, tradingHomes } from './helpers.js';
 
 const PRIVATE_KEY = '0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d';
 const SMART_ACCOUNT = '0x1111111111111111111111111111111111111111';
-const homes: string[] = [];
-
-afterEach(async () => {
-  await Promise.all(homes.splice(0).map((home) => rm(home, { recursive: true, force: true })));
-});
-
-async function tradingHome(enabled = true): Promise<string> {
-  const root = await mkdtemp(join(tmpdir(), 'predictefy-cli-registry-'));
-  homes.push(root);
-  await writeFile(join(root, 'config.toml'), `[trading]\nenabled = ${enabled}\n`);
-  return root;
-}
+const tradingHome = tradingHomes();
 
 /** A local EVM signer: callable for Hyperliquid L1, signTypedData for EIP-712 CLOB. */
 function signerFactory() {
@@ -31,15 +23,17 @@ function signerFactory() {
     {
       owner: SMART_ACCOUNT,
       // XO requires a recoverable signature from the smart account's signing key.
-      signTypedData: jest.fn(makeHyperliquidSigner({ privateKey: PRIVATE_KEY }).signTypedData),
+      signTypedData: jest.fn<ClobTypedDataSigner['signTypedData']>((data) =>
+        makeHyperliquidSigner({ privateKey: PRIVATE_KEY }).signTypedData(data),
+      ),
     },
   );
   return { signer, factory: jest.fn(() => signer) };
 }
 
-async function tradingEnv() {
+function tradingEnv() {
   return {
-    PREDICTEFY_HOME: await tradingHome(),
+    PREDICTEFY_HOME: tradingHome(),
     PREDICTEFY_API_KEY: 'pk_test',
     PREDICTEFY_EXEC_BASE_URL: 'https://exec.example.com',
     PREDICTEFY_EVM_PRIVATE_KEY: PRIVATE_KEY,
@@ -133,7 +127,7 @@ describe('registry-driven venue acceptance', () => {
     exec.buildOrder.mockImplementation(async () => built(XO_ARTIFACT));
     const { factory } = signerFactory();
     const { deps, stdout } = harness(client, {
-      env: await tradingEnv(),
+      env: tradingEnv(),
       makeHyperliquidSigner: factory,
     });
 
@@ -153,7 +147,7 @@ describe('registry-driven venue acceptance', () => {
   it('refuses a venue the registry does not arm and names the ones it does', async () => {
     const { client, exec } = mockSdk();
     exec.execListVenues.mockImplementation(async () => [execVenue('hyperliquid'), execVenue('xo')]);
-    const { deps, stderr } = harness(client, { env: await tradingEnv() });
+    const { deps, stderr } = harness(client, { env: tradingEnv() });
 
     expect(
       await runCli(
@@ -172,7 +166,7 @@ describe('registry-driven venue acceptance', () => {
     exec.execListVenues.mockImplementation(async () => [
       execVenue('hyperliquid', { cancel: false }),
     ]);
-    const { deps, stderr } = harness(client, { env: await tradingEnv() });
+    const { deps, stderr } = harness(client, { env: tradingEnv() });
 
     expect(await runCli(['trade', 'cancel', 'exec-1', '--venue', 'hyperliquid'], deps)).toBe(1);
     expect(stderr.join('')).toContain('does not arm cancel for hyperliquid');
@@ -185,7 +179,7 @@ describe('registry-driven venue acceptance', () => {
     const execution = built(XO_ARTIFACT);
     exec.buildOrder.mockImplementation(async () => execution);
     exec.fetchOrder.mockImplementation(async () => execution);
-    const { deps, stderr } = harness(client, { env: await tradingEnv() });
+    const { deps, stderr } = harness(client, { env: tradingEnv() });
 
     expect(
       await runCli(['trade', 'buy', 'tok-1', 'yes', '1', '--venue', 'xo', '--price', '0.5'], deps),
@@ -197,13 +191,247 @@ describe('registry-driven venue acceptance', () => {
   });
 });
 
+// Each venue's builder allowlists its own body keys and rejects the whole order on an extra one.
+describe('venue order body', () => {
+  /** Credential kinds as GET /v1/exec/venues publishes them (execution venue-requirements.ts). */
+  const requirements = (...kinds: string[]) => ({ credentials: kinds.map((kind) => ({ kind })) });
+  const WALLET = requirements('wallet_signer', 'venue_api_key');
+
+  async function buildFor(
+    venue: string,
+    id: string,
+    side: string,
+    needs: unknown = WALLET,
+    ...extra: string[]
+  ) {
+    const { client, exec } = mockSdk();
+    exec.execListVenues.mockImplementation(async () => [execVenue(venue, { requirements: needs })]);
+    exec.buildOrder.mockImplementation(async () => built({ tokenId: '1', side: 0 }, venue));
+    const { deps, stderr } = harness(client, {
+      env: tradingEnv(),
+      makeHyperliquidSigner: signerFactory().factory,
+    });
+    const code = await runCli(
+      ['trade', 'buy', id, side, '10', '--venue', venue, '--price', '0.4', ...extra],
+      deps,
+    );
+    return { code, exec, stderr: stderr.join('') };
+  }
+
+  const common = { isBuy: true, price: 0.4, size: 10 };
+
+  it.each([
+    ['kalshi', requirements('venue_api_key', 'venue_api_secret')],
+    ['kalshi', requirements()], // caller-signed deployments advertise no body credential
+    ['gemini', requirements('venue_api_key', 'venue_api_secret')],
+  ])('omits owner for %s, whose builder rejects it (%j)', async (venue, needs) => {
+    const { code, exec } = await buildFor(venue, 'mkt-1', 'no', needs);
+    expect(code).toBe(0);
+    // toStrictEqual also fails on a key sent as undefined.
+    expect(exec.buildOrder.mock.calls[0]?.[0]).toStrictEqual({
+      venue,
+      outcome: 'mkt-1',
+      outcomeSide: 'NO',
+      ...common,
+    });
+  });
+
+  // The dry run that checks a reused key must carry the same venue body as the stored build.
+  it.each([
+    ['kalshi', 'mkt-1', requirements('venue_api_key'), { outcomeSide: 'YES' }],
+    ['myriad', 'myriad:ob:56:2382:0', WALLET, { owner: SMART_ACCOUNT }],
+  ])('keeps the %s body with --idempotency-key', async (venue, id, needs, extra) => {
+    const { code, exec } = await buildFor(venue, id, 'yes', needs, '--idempotency-key', 'bet-1');
+    expect(code).toBe(0);
+    const body = { venue, outcome: id, ...common, ...extra };
+    expect(exec.buildOrder.mock.calls.map(([params]) => params)).toEqual([
+      { ...body, dryRun: true },
+      { ...body, idempotencyKey: 'bet-1' },
+    ]);
+  });
+
+  it.each([
+    ['myriad:ob:56:2382:0', 'yes'],
+    ['myriad:ob:56:2382:1', 'no'],
+  ])('omits outcomeSide for myriad, whose id %s already means %s', async (id, side) => {
+    const { code, exec } = await buildFor('myriad', id, side);
+    expect(code).toBe(0);
+    expect(exec.buildOrder.mock.calls[0]?.[0]).toStrictEqual({
+      venue: 'myriad',
+      outcome: id,
+      owner: SMART_ACCOUNT,
+      ...common,
+    });
+  });
+
+  // Without outcomeSide on the wire the server cannot see the contradiction, so it would build
+  // the opposite side from the one the user typed.
+  it.each([
+    ['myriad:ob:56:2382:0', 'no'],
+    ['myriad:ob:56:2382:1', 'yes'],
+    ['myriad:ob:56:2382', 'yes'],
+    ['myriad:ob:56:0', 'yes'],
+    ['myriad:ob:56:2382:2', 'no'],
+  ])('refuses myriad id %s with side %s before any network call', async (id, side) => {
+    const { code, exec, stderr } = await buildFor('myriad', id, side);
+    expect(code).toBe(2);
+    expect(stderr).toContain('0 is YES and 1 is NO');
+    expect(exec.execListVenues).not.toHaveBeenCalled();
+    expect(exec.buildOrder).not.toHaveBeenCalled();
+  });
+
+  // The registry is an external response: a malformed row proves nothing, so `owner` stays.
+  it.each([
+    [{}],
+    ['bad'],
+    [{ credentials: null }],
+    [{ credentials: 'venue_api_key' }],
+    [{ credentials: {} }],
+    [{ credentials: [null] }],
+    [{ credentials: ['venue_api_key'] }],
+    [{ credentials: [{}] }],
+    [{ credentials: [{ kind: 1 }] }],
+    [requirements('')],
+    [requirements('   ')],
+    [requirements('bogus')],
+    [requirements('WALLET_SIGNER')],
+    [requirements('venue_api_key', 'bogus')],
+    [{ credentials: new Array(1) }],
+    [{ credentials: [null, { kind: 'venue_api_key' }] }],
+    [{ credentials: [null, { kind: 'wallet_signer' }] }],
+  ])('keeps owner and does not throw on malformed requirements %j', async (needs) => {
+    const { code, exec, stderr } = await buildFor('xo', 'mkt-1', 'yes', needs);
+    expect({ code, stderr }).toMatchObject({ code: 0 });
+    expect(exec.buildOrder.mock.calls[0]?.[0]).toMatchObject({ owner: SMART_ACCOUNT });
+  });
+
+  it('keeps owner when the registry records no requirements', async () => {
+    const { exec } = await buildFor('xo', 'mkt-1', 'yes', null);
+    expect(exec.buildOrder.mock.calls[0]?.[0]).toMatchObject({ owner: SMART_ACCOUNT });
+  });
+
+  it.each([
+    'polymarket',
+    'limitless',
+    'hyperliquid',
+    'xo',
+    'opinion',
+    'predictfun',
+    'predictstreet',
+    'pred',
+  ])('keeps owner and outcomeSide for %s', async (venue) => {
+    const { code, exec } = await buildFor(venue, '42', 'yes');
+    expect(code).toBe(0);
+    expect(exec.buildOrder.mock.calls[0]?.[0]).toStrictEqual({
+      venue,
+      outcome: 42,
+      outcomeSide: 'YES',
+      owner: SMART_ACCOUNT,
+      ...common,
+    });
+  });
+});
+
+describe('build warnings', () => {
+  const shortfall = 'Spot USDC leaves a 4.2 USDC shortfall against this order.';
+  const previewArgs = ['trade', 'buy', 'tok-1', 'yes', '10', '--venue', 'xo', '--price', '0.42'];
+
+  async function run(args: string[], warnings: unknown) {
+    const { client, exec } = mockSdk();
+    exec.execListVenues.mockImplementation(async () => [execVenue('xo')]);
+    const execution = built(XO_ARTIFACT, 'xo', { warnings });
+    exec.buildOrder.mockImplementation(async () => execution);
+    exec.fetchOrder.mockImplementation(async () => execution);
+    const raw = JSON.stringify({ success: true, data: built(XO_ARTIFACT), warnings });
+    const { deps, stdout, stderr } = harness(client, {
+      env: tradingEnv(),
+      makeHyperliquidSigner: signerFactory().factory,
+      takeEnvelope: () => raw,
+    });
+    expect(await runCli(args, deps)).toBe(0);
+    return { out: stdout.join(''), err: stderr.join(''), raw };
+  }
+
+  it('lists every warning before the --yes confirmation line', async () => {
+    const { out } = await run(previewArgs, [
+      shortfall,
+      { code: 'GEO', message: 'Hosted relay blocked' },
+      { detail: 'unrecognized shape' },
+      null,
+    ]);
+    expect(out).toContain(
+      `Warnings:\n  - ${shortfall}\n  - GEO: Hosted relay blocked\n` +
+        '  - {"detail":"unrecognized shape"}\n  - null\n',
+    );
+    expect(out.indexOf('Warnings:')).toBeLessThan(out.indexOf('Confirm this exact artifact with:'));
+  });
+
+  it('lists warnings before signing when the reloaded execution carries them', async () => {
+    const { out } = await run(submitArgs(built(XO_ARTIFACT)), [shortfall]);
+    expect(out).toContain(`Warnings:\n  - ${shortfall}\n`);
+    expect(out.indexOf('Warnings:')).toBeLessThan(out.indexOf('Signing and submitting'));
+  });
+
+  it('shows warnings on stderr under --json and leaves stdout as the raw envelope', async () => {
+    const { out, err, raw } = await run([...previewArgs, '--json'], [shortfall]);
+    expect(out.trimEnd()).toBe(raw);
+    expect(err).toContain(`Warnings:\n  - ${shortfall}\n`);
+  });
+
+  it('strips terminal control characters so a warning cannot rewrite the confirmation', async () => {
+    const { out } = await run(previewArgs, ['low\u001b[2K\r\nfunds\u202e']);
+    expect(out).toContain('  - low [2K funds\n');
+  });
+
+  it.each([
+    [{ message: '', detail: 'Insufficient funds' }, '{"message":"","detail":"Insufficient funds"}'],
+    [{ code: 'GEO', message: ' \u202e\n' }, '{"code":"GEO","message":"  \\n"}'],
+    [{ message: '', detail: 'a\u009b2Kb' }, '{"message":"","detail":"a 2Kb"}'],
+    [{ code: ' ', message: 'Low funds' }, 'Low funds'],
+  ])('prints readable text for the malformed warning %j', async (warning, line) => {
+    const { out } = await run(previewArgs, [warning]);
+    expect(out).toContain(`Warnings:\n  - ${line}\n`);
+  });
+
+  it('skips entries with no content without leaving an empty bullet', async () => {
+    const { out } = await run(previewArgs, ['', ' \u200b', {}, [], shortfall]);
+    expect(out).toContain(`Warnings:\n  - ${shortfall}\nNothing was signed`);
+  });
+
+  it('prints the envelope warnings the real SDK client returns from a build', async () => {
+    const fetch: typeof globalThis.fetch = async (input) =>
+      new Response(
+        JSON.stringify(
+          new URL(String(input)).pathname === '/v1/exec/venues'
+            ? { success: true, data: [execVenue('xo')] }
+            : { success: true, data: built(XO_ARTIFACT), warnings: [shortfall] },
+        ),
+        { headers: { 'content-type': 'application/json' } },
+      );
+    const sdk = new Predictefy({ fetch, execBaseUrl: 'https://exec.example.com' });
+    const { deps, stdout } = harness(sdk, {
+      env: tradingEnv(),
+      makeHyperliquidSigner: signerFactory().factory,
+    });
+    expect(await runCli(previewArgs, deps)).toBe(0);
+    expect(stdout.join('')).toContain(`Warnings:\n  - ${shortfall}\n`);
+  });
+
+  it.each([[undefined], [[]], [['', {}]]])(
+    'prints no Warnings section for %p',
+    async (warnings) => {
+      expect((await run(previewArgs, warnings)).out).not.toContain('Warnings:');
+    },
+  );
+});
+
 describe('build -> sign -> submit', () => {
   it('signs a Hyperliquid L1 artifact with the native signer and submits it', async () => {
     const { client, exec } = mockSdk();
     const execution = (await exec.fetchOrder()) as ExecutionDTO;
     const { signer, factory } = signerFactory();
     const { deps } = harness(client, {
-      env: await tradingEnv(),
+      env: tradingEnv(),
       makeHyperliquidSigner: factory,
     });
 
@@ -229,7 +457,7 @@ describe('build -> sign -> submit', () => {
     exec.fetchOrder.mockImplementation(async () => execution);
     const { signer, factory } = signerFactory();
     const { deps } = harness(client, {
-      env: await tradingEnv(),
+      env: tradingEnv(),
       makeHyperliquidSigner: factory,
     });
 
@@ -268,7 +496,7 @@ describe('build -> sign -> submit', () => {
     exec.fetchOrder.mockImplementation(async () => execution);
     const { signer, factory } = signerFactory();
     const { deps, stderr } = harness(client, {
-      env: await tradingEnv(),
+      env: tradingEnv(),
       makeHyperliquidSigner: factory,
     });
 
@@ -288,7 +516,7 @@ describe('gates and modify', () => {
     const { client, exec } = mockSdk();
     const disabled = harness(client, {
       env: {
-        PREDICTEFY_HOME: await tradingHome(false),
+        PREDICTEFY_HOME: tradingHome(false),
         PREDICTEFY_EXEC_BASE_URL: 'https://exec.example.com',
         PREDICTEFY_EVM_PRIVATE_KEY: PRIVATE_KEY,
       },
@@ -305,7 +533,7 @@ describe('gates and modify', () => {
 
     const noKey = harness(client, {
       env: {
-        PREDICTEFY_HOME: await tradingHome(true),
+        PREDICTEFY_HOME: tradingHome(true),
         PREDICTEFY_EXEC_BASE_URL: 'https://exec.example.com',
       },
     });
@@ -324,7 +552,7 @@ describe('gates and modify', () => {
     exec.execListVenues.mockImplementation(async () => {
       throw new Error(`registry unreachable for key ${PRIVATE_KEY}`);
     });
-    const { deps, stderr, stdout } = harness(client, { env: await tradingEnv() });
+    const { deps, stderr, stdout } = harness(client, { env: tradingEnv() });
 
     expect(
       await runCli(
@@ -338,7 +566,7 @@ describe('gates and modify', () => {
   it('modifies a resting execution and requires a requested change', async () => {
     const { client, exec } = mockSdk();
     const { signer, factory } = signerFactory();
-    const env = await tradingEnv();
+    const env = tradingEnv();
     const ok = harness(client, { env, makeHyperliquidSigner: factory });
     expect(
       await runCli(

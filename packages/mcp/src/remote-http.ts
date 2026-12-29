@@ -12,9 +12,11 @@
 import { randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { redactSecret } from './guardrails.js';
 import type { RemoteConfig } from './remote-env.js';
 import { isJsonContentType, parseBearerToken, rpcLogFields } from './remote-request.js';
 import { createRemoteMcpServer } from './remote-tools.js';
+import { safeDiagnostic } from './screening-semantics.js';
 
 export const MCP_PATH = '/mcp';
 /** /health/ready is the spec name and the probe path for Cloud Run; /healthz is kept beside it
@@ -241,8 +243,11 @@ export function createRemoteRequestHandler(
       });
     });
     route(req, res, fields).catch((err: unknown) => {
-      // The message never holds the key: createRemoteMcpServer and the SDK do not echo it.
-      log({ level: 'error', msg: 'mcp_http_failure', reqId, error: String(err) });
+      // Nothing here is expected to echo the caller's key; redact it anyway before it is logged.
+      const error = safeDiagnostic(
+        redactSecret(String(err), parseBearerToken(req.headers.authorization)),
+      );
+      log({ level: 'error', msg: 'mcp_http_failure', reqId, error });
       if (res.headersSent) res.destroy();
       else sendJson(res, 500, rpcError(-32603, 'Internal error'));
     });

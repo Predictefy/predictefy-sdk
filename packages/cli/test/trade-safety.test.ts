@@ -241,6 +241,105 @@ describe('--field cannot override a derived field', () => {
     expect(exec.buildOrder).toHaveBeenCalledWith(expect.objectContaining({ signatureType: 0 }));
   });
 
+  it('passes Predict.fun PREDICT additive fields and refuses venue credentials in --field', async () => {
+    const { client, exec } = mockSdk();
+    exec.execListVenues.mockImplementation(armed('predictfun'));
+    const env = await tradingEnv();
+
+    const okRun = harness(client, { env });
+    expect(
+      await runCli(
+        [
+          'trade',
+          'buy',
+          '12345',
+          'yes',
+          '10',
+          '--venue',
+          'predictfun',
+          '--price',
+          '0.4',
+          '--field',
+          'isPostOnly=true',
+          '--field',
+          'selfTradePrevention=CANCEL_TAKER',
+        ],
+        okRun.deps,
+      ),
+    ).toBe(0);
+    expect(exec.buildOrder).toHaveBeenCalledWith(
+      expect.objectContaining({
+        venue: 'predictfun',
+        isPostOnly: true,
+        selfTradePrevention: 'CANCEL_TAKER',
+      }),
+    );
+
+    exec.buildOrder.mockClear();
+    const secret = 'secret-predictfun-jwt-999';
+    for (const pair of [
+      `authToken=${secret}`,
+      `api_key=${secret}`,
+      `headers={"Authorization":"Bearer ${secret}"}`,
+      `headers=[{"name":"Authorization","value":"Bearer ${secret}"}]`,
+      `headers=[{"key":"x-api-key","value":"${secret}"}]`,
+      `headers={"header_name":"X-API-Key","header_value":"${secret}"}`,
+      `headers=["Authorization","Bearer ${secret}"]`,
+      `headers=[["x-api-key","${secret}"]]`,
+      `headers=["Accept","application/json","Authorization","Bearer ${secret}"]`,
+      `meta={"request":{"headers":[{"name":"authToken","value":"${secret}"}]}}`,
+      `note=Authorization: Bearer ${secret}`,
+      `pem=-----BEGIN ${'PRIVATE KEY'}-----\\n${secret}\\n-----END ${'PRIVATE KEY'}-----`,
+    ]) {
+      const badRun = harness(client, { env });
+      expect(
+        await runCli(
+          [
+            'trade',
+            'buy',
+            '12345',
+            'yes',
+            '10',
+            '--venue',
+            'predictfun',
+            '--price',
+            '0.4',
+            '--field',
+            pair,
+          ],
+          badRun.deps,
+        ),
+      ).toBe(2);
+      const errText = badRun.stderr.join('');
+      expect(errText).toContain('PREDICTEFY_VENUE_CRED_<VENUE>_<FIELD>');
+      expect(errText).not.toContain(secret);
+      expect(exec.buildOrder).not.toHaveBeenCalled();
+    }
+
+    const safeHeaderRun = harness(client, { env });
+    expect(
+      await runCli(
+        [
+          'trade',
+          'buy',
+          '12345',
+          'yes',
+          '10',
+          '--venue',
+          'predictfun',
+          '--price',
+          '0.4',
+          '--field',
+          'headers=[{"name":"X-Custom-Tag","value":"ok"}]',
+          '--field',
+          'extraHeaders=[["X-Trace-Id","trace-1"]]',
+        ],
+        safeHeaderRun.deps,
+      ),
+    ).toBe(0);
+    expect(exec.buildOrder).toHaveBeenCalledTimes(1);
+  });
+
   it('applies the same rule to funding steps', async () => {
     const { client, funding } = mockSdk();
     const { deps, stderr } = harness(client, { env: { PREDICTEFY_API_KEY: 'pk_test' } });
@@ -392,5 +491,46 @@ describe('honest refusals on the mutation path', () => {
       await runCli(['trade', 'buy', 'mkt-1', 'yes', '10', '--venue', 'xo', '--price', '0.4'], deps),
     ).toBe(0);
     expect(exec.buildOrder).toHaveBeenCalled();
+  });
+});
+
+describe('trade request boundaries', () => {
+  it.each([
+    ['modify', 'exec-1', '--price', '0.5', '--field', 'executionId=exec-2'],
+    ['modify', 'exec-1', '--size', '9007199254740993'],
+    ['buy', '1', 'yes', '9007199254740993', '--price', '0.5'],
+    ['buy', '1', 'yes', '1', '--price', '0.5', '--idem', '--preview'],
+    ['buy', ' ', 'yes', '1', '--price', '0.5'],
+    ['cancel', ' '],
+  ])('rejects invalid %s input before contacting execution (%#)', async (...args) => {
+    const { client, exec } = mockSdk();
+    const { deps, stdout } = harness(client, { env: await tradingEnv() });
+    expect(await runCli(['trade', ...args, '--venue', 'hyperliquid'], deps)).toBe(2);
+    expect(stdout).toEqual([]);
+    expect(exec.execListVenues).not.toHaveBeenCalled();
+    expect(exec.modifyOrder).not.toHaveBeenCalled();
+    expect(exec.cancelOrder).not.toHaveBeenCalled();
+    expect(exec.buildOrder).not.toHaveBeenCalled();
+  });
+
+  const { gating } = execVenue('hyperliquid');
+  it.each([
+    { cancel: 'false' },
+    { gating: null },
+    { gating: { ...gating, armed: false } },
+    { gating: { ...gating, artifactBounds: 'false' } },
+    { gating: { ...gating, geoRestricted: null } },
+  ])('requires explicit registry clearance before signing (%j)', async (row) => {
+    const { client, exec } = mockSdk();
+    exec.execListVenues.mockImplementation(armed('hyperliquid', row));
+    const { factory } = signerFactory();
+    const { deps, stderr } = harness(client, {
+      env: await tradingEnv(),
+      makeHyperliquidSigner: factory,
+    });
+    expect(await runCli(['trade', 'cancel', 'exec-1', '--venue', 'hyperliquid'], deps)).toBe(1);
+    expect(stderr.join('')).toContain('NOT_SUPPORTED');
+    expect(factory).not.toHaveBeenCalled();
+    expect(exec.cancelOrder).not.toHaveBeenCalled();
   });
 });

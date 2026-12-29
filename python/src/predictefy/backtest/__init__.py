@@ -64,6 +64,7 @@ from .fill_model import (
     SkipReason,
     Tif,
     apply_fill_model,
+    book_time_skip,
 )
 from .engine import Backtest, Fill, Order, OrderStatus
 from .portfolio import ClosedTrade, EquitySample, Portfolio
@@ -92,6 +93,7 @@ __all__ = [
     "KIND_ORDER",
     # Fill Model v1 (a port of packages/fill-model, pinned by the shared vectors)
     "apply_fill_model",
+    "book_time_skip",
     "Book",
     "BookLevel",
     "SimOrder",

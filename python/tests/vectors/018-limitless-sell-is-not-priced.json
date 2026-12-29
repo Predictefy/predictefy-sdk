@@ -6,7 +6,7 @@
   "input": {
     "venue": "limitless",
     "nowMs": 1757000001000,
-    "config": { "participationCap": 1 },
+    "config": { "participationCap": 1, "allowUnmodeledFees": true },
     "order": { "side": "sell", "price": 0.4, "remaining": 20, "tif": "GTC", "resting": false },
     "book": {
       "tsRecv": 1757000000000,

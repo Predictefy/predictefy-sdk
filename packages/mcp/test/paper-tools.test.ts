@@ -241,7 +241,7 @@ describe('paper_place_order', () => {
       price: 0.9,
       size: 5,
       tif: 'IOC',
-      expiresAt: '2026-12-31T00:00:00.000Z',
+      expiresAt: '2099-12-31T00:00:00.000Z',
       clientOrderId: 'mine-1',
       idempotencyKey: '  key-2  ',
     });
@@ -254,7 +254,7 @@ describe('paper_place_order', () => {
       price: 0.9,
       size: 5,
       tif: 'IOC',
-      expiresAt: '2026-12-31T00:00:00.000Z',
+      expiresAt: '2099-12-31T00:00:00.000Z',
       clientOrderId: 'mine-1',
     });
     expect(call.headers['idempotency-key']).toBe('key-2'); // trimmed, never re-minted

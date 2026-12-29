@@ -333,7 +333,8 @@ describe('hostile execution service at the fetch boundary', () => {
     );
 
     expect(code).not.toBe(0);
-    expect(err).toContain('not a signable order lifecycle action');
+    // The CLI's own side check refuses first; signers.test.ts covers the signer's action check.
+    expect(err).toContain('is not a readable buy');
     expect(calls.some((call) => call.url.endsWith('/orders/submit'))).toBe(false);
     for (const text of [...calls.map((call) => call.body), out, err]) {
       expect(text).not.toMatch(SIGNATURE_BYTES);

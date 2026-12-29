@@ -62,6 +62,25 @@ describe('venue registry', () => {
     expect(VENUES.predictstreet).toMatchObject({ book: 'real-clob', publicTrades: true });
     // Armed 2026-08-12; live-verified build+submit true on /v1/exec/venues 2026-08-16.
     expect(VENUES.predictstreet.notes).toContain('hosted execution enabled');
+    // Predict.fun Jan 4, 2027 dual-protocol (LEGACY + PREDICT) contract, auth, approval, and fee truth.
+    expect(VENUES.predictfun).toMatchObject({ book: 'real-clob', publicTrades: true });
+    expect(VENUES.predictfun.notes).toContain('LEGACY');
+    expect(VENUES.predictfun.notes).toContain('PREDICT');
+    expect(VENUES.predictfun.notes).toContain('0x00000000009b45227835cf7dFfe6385d4EE937CC');
+    expect(VENUES.predictfun.notes).toContain('0x55d398326f99059fF775485246999027B3197955');
+    expect(VENUES.predictfun.notes).toContain('0x0000000000De75f7289c96C33009A79015e24fe1');
+    expect(VENUES.predictfun.notes).toContain('setApprovalForAll');
+    expect(VENUES.predictfun.notes).toContain('x-api-key');
+    expect(VENUES.predictfun.notes).toContain('/v1/auth/message');
+    expect(VENUES.predictfun.notes).toContain('/v1/auth');
+    expect(VENUES.predictfun.notes).toContain('PREDICTEFY_VENUE_CRED_PREDICTFUN_AUTH_TOKEN');
+    expect(VENUES.predictfun.notes).toContain('positionId');
+    expect(VENUES.predictfun.notes).toContain('feeRateBps');
+    expect(VENUES.predictfun.notes).toContain('makerFeeBps');
+    expect(VENUES.predictfun.notes).toContain('feeExponent');
+    expect(VENUES.predictfun.notes).toContain('sell fees are deducted from USDT proceeds');
+    expect(VENUES.predictfun.notes).toContain('no USDT allowance or position approval');
+    expect(VENUES.predictfun.notes).not.toContain('sells need none');
   });
 
   it('excludes the dark venue from the served list while keeping its honest row', () => {

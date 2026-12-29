@@ -1009,7 +1009,7 @@ function unwrapOpinionEnvelope<T>(raw: unknown, label: string): T {
 export class OpinionAccountClient {
   private readonly fetchImpl: typeof fetch;
   private readonly volume: VenueVolumeSink;
-  private readonly credentials?: OpinionVenueCredentials;
+  readonly #credentials?: OpinionVenueCredentials;
   private readonly clock: () => number;
   private readonly buildOrder?: OpinionBuildOrder;
   private readonly reserveOrder?: (params: ExecReserveOrderParams) => Promise<ExecReservationDTO>;
@@ -1042,7 +1042,7 @@ export class OpinionAccountClient {
     this.maxMarketTokenMappings = maxMappings;
     this.fetchImpl = resolveFetch(opts.fetchImpl);
     this.volume = new VenueVolumeSink('opinion', opts);
-    this.credentials = opts.credentials;
+    this.#credentials = opts.credentials;
     this.clock = opts.clock ?? Date.now;
     this.buildOrder = opts.buildOrder;
     this.reserveOrder = opts.reserveOrder;
@@ -1051,7 +1051,7 @@ export class OpinionAccountClient {
 
   /** Whether this SDK instance has a user API key for direct owner requests. */
   isConfigured(): boolean {
-    return Boolean(this.credentials?.apiKey);
+    return Boolean(this.#credentials?.apiKey);
   }
 
   /** Build at Predictefy, verify and sign locally, then submit directly under the user's API key. */
@@ -1264,7 +1264,7 @@ export class OpinionAccountClient {
           page,
           limit: OPINION_ORDER_PAGE_SIZE,
           marketId,
-          chainId: this.credentials?.chainId ?? OPINION_CHAIN_ID,
+          chainId: this.#credentials?.chainId ?? OPINION_CHAIN_ID,
           status,
         },
         apiKey,
@@ -1333,7 +1333,7 @@ export class OpinionAccountClient {
   }
 
   private configuredApiKey(verb: string): string {
-    if (this.credentials?.apiKey) return this.credentials.apiKey;
+    if (this.#credentials?.apiKey) return this.#credentials.apiKey;
     throw new PredictefyError({
       status: 0,
       code: 'VENUE_CREDENTIALS_REQUIRED',

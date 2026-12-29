@@ -347,8 +347,11 @@ export interface BuildApprovalTxParams {
   /** Human decimal token amount. Numbers are accepted only when safely representable. */
   amount: string | number;
   /**
-   * Required for per-market and market-derived spender registries. Predict.fun also accepts it to
-   * select one of its verified exchanges; omit it there for the standard CTF exchange.
+   * Required for per-market and market-derived spender registries. Venues with multiple verified
+   * spenders (such as Predict.fun and other multi-exchange or fee-module venues) also accept it
+   * to select one of their verified spenders; omit it there for the default CTF exchange.
+   * Predict.fun markets on the PREDICT protocol always need it: pass the PREDICT Exchange
+   * 0x00000000009b45227835cf7dFfe6385d4EE937CC, because the default covers LEGACY markets only.
    * Fixed-spender venues such as Polymarket accept only their own spender; omit it there.
    */
   marketSpender?: string;
@@ -459,9 +462,8 @@ export interface BuildPermitRequestParams {
   nonce: string | number;
   /**
    * Pin the SX Bet API generation this permit is for. Pass `'v3'` when you construct venue
-   * clients directly with `apiVersion` — otherwise a directly-constructed V3 client sitting
-   * beside an env-unset funding client would still be handed a V2 permit for a spender and
-   * route that V3 removed.
+   * clients directly with `apiVersion`, so a V3 client beside a funding client pinned to a V2
+   * sandbox is never handed a V2 permit for a spender and route that V3 removed.
    *
    * **Tighten-only.** This can turn the V3 refusal ON, never off: `SXBET_API_VERSION=v3` is
    * the operator's cutover declaration and application code must not be able to outrank it.

@@ -27,11 +27,13 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { PredictefyError, type PaperPage, type Predictefy } from '@predictefy/sdk';
 import {
+  HEADER_UNSAFE_HELP,
   MAX_LIST_LIMIT,
   MAX_RESPONSE_BYTES,
   capPayload,
   clampLimit,
   fetchPageWithinBudget,
+  isHeaderSafe,
   type PageResult,
 } from './guardrails.js';
 import { assertVenue } from './venues.js';
@@ -53,6 +55,13 @@ export interface PaperToolDeps {
   /** The hosted-API SDK client — the ONLY transport these tools use. */
   api: Predictefy;
 }
+
+// Match the order route without trimming or rounding values into a different order.
+const paperId = z
+  .string()
+  .regex(/\S/)
+  .refine((id) => id.length <= 256, 'At most 256 characters');
+const MAX_PAPER_ORDER_SIZE = 999_999_999;
 
 /** The order statuses the route filters on, kept in the order the lifecycle walks them. */
 const ORDER_STATUSES = [
@@ -151,7 +160,8 @@ function paperPagePayload<T>(
 function requireOrderId(orderId: string, tool: string): string {
   const trimmed = orderId.trim();
   if (!trimmed) throw new Error(`${tool} needs the orderId of one of YOUR paper orders.`);
-  return trimmed;
+  if (trimmed !== orderId) throw new Error('orderId must not be whitespace-padded.');
+  return orderId;
 }
 
 /** Register the nine paper-trading tools. Always on — see the guard note at the top. */
@@ -242,10 +252,10 @@ export function registerPaperTools(server: McpServer, deps: PaperToolDeps): void
         `live book is captured for the outcome. ${PAPER_KEY_RULE}`,
       inputSchema: {
         venue: venueRequired,
-        marketId: z.string().describe('Unified market id (from search_markets / get_market).'),
-        outcomeId: z
-          .string()
-          .describe('Unified outcome id to trade (from market.outcomes[].outcomeId).'),
+        marketId: paperId.describe('Unified market id (from search_markets / get_market).'),
+        outcomeId: paperId.describe(
+          'Unified outcome id to trade (from market.outcomes[].outcomeId).',
+        ),
         side: z
           .enum(['buy', 'sell'])
           .describe('buy opens or adds; sell may never exceed the size held (no shorting in v1).'),
@@ -257,16 +267,21 @@ export function registerPaperTools(server: McpServer, deps: PaperToolDeps): void
           ),
         size: z
           .number()
+          .max(MAX_PAPER_ORDER_SIZE)
+          .refine(
+            (size) => /^-?\d+(?:\.\d{1,6})?$/.test(String(size)),
+            'size must be on the 0.000001 share grid',
+          )
           .describe(
             'Contracts/shares to order, on the 0.000001 share grid. Rejected, never rounded.',
           ),
         tif: z.enum(['GTC', 'IOC', 'FOK']).optional().describe('Time in force (default GTC).'),
-        expiresAt: z
-          .string()
+        expiresAt: z.iso
+          .datetime({ offset: true })
+          .refine((value) => Date.parse(value) > Date.now(), 'expiresAt must be in the future')
           .optional()
           .describe('ISO-8601 timestamp in the FUTURE at which the order expires.'),
-        clientOrderId: z
-          .string()
+        clientOrderId: paperId
           .optional()
           .describe('Your own label for the order; echoed back on every read of it.'),
         idempotencyKey: z
@@ -282,7 +297,7 @@ export function registerPaperTools(server: McpServer, deps: PaperToolDeps): void
       run(async () => {
         assertVenue(args.venue); // unknown venue → rejected BEFORE any upstream call
         // Cheap sanity on the two values that carry the order's whole meaning. The route owns
-        // the grid checks (tick + share step) because only it knows the market's tickSize.
+        // the price grid check because only it knows the market's tickSize.
         if (!(args.price > 0 && args.price <= 1)) {
           throw new Error('price must be a probability in (0, 1].');
         }
@@ -294,6 +309,8 @@ export function registerPaperTools(server: McpServer, deps: PaperToolDeps): void
             'idempotencyKey is required (a stable client-chosen key) — reuse it when you retry.',
           );
         }
+        // The key travels as a header; one fetch cannot send would read as a retryable outage.
+        if (!isHeaderSafe(idempotencyKey)) throw new Error(`idempotencyKey ${HEADER_UNSAFE_HELP}.`);
         const order = await deps.api.placePaperOrder({
           venue: args.venue,
           marketId: args.marketId,

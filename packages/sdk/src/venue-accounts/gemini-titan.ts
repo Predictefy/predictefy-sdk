@@ -19,7 +19,7 @@ import {
   PredictefyError,
 } from '../errors.js';
 import { fetchVenueJson, orderWrite, resolveFetch } from './shared.js';
-import { plainDecimal as geminiPlainDecimal } from './lossless-decimal.js';
+import { plainDecimal as geminiPlainDecimal, subtractDecimal } from './lossless-decimal.js';
 import { VenueVolumeSink, type VenueVolumeOptions } from './volume-sink.js';
 import { sdkVolumeAmount } from '../volume-observations.js';
 import type { GeminiNonceMode, GeminiTitanVenueCredentials } from './types.js';
@@ -290,7 +290,7 @@ function normalizeOrder(raw: GeminiRawOrder): GeminiTitanOrder {
     amount,
     status: normalizeStatus(raw.status),
     filled,
-    remaining: amount - filled,
+    remaining: subtractDecimal(amount, filled),
     timestamp: new Date(raw.createdAt).getTime(),
   };
 }
@@ -548,7 +548,7 @@ function isGeminiNonceMode(value: unknown): value is GeminiNonceMode {
  */
 export class GeminiTitanAccountClient {
   private readonly volume: VenueVolumeSink;
-  private readonly credentials?: GeminiTitanVenueCredentials;
+  readonly #credentials?: GeminiTitanVenueCredentials;
   private readonly fetchImpl: typeof fetch;
   private readonly clock: () => number;
   private lastNonce = 0;
@@ -563,14 +563,14 @@ export class GeminiTitanAccountClient {
     } = {},
   ) {
     this.volume = new VenueVolumeSink('gemini-titan', opts);
-    this.credentials = opts.credentials;
+    this.#credentials = opts.credentials;
     this.fetchImpl = resolveFetch(opts.fetchImpl);
     this.clock = opts.clock ?? Date.now;
   }
 
   /** Whether this SDK instance has credentials for venue-direct owner operations. */
   isConfigured(): boolean {
-    return Boolean(this.credentials?.apiKey && this.credentials.apiSecret);
+    return Boolean(this.#credentials?.apiKey && this.#credentials.apiSecret);
   }
 
   /** Build, sign, and submit a normalized order directly to Gemini Titan. */
@@ -829,15 +829,15 @@ export class GeminiTitanAccountClient {
 
   private nextNonce(): number {
     const now = Math.trunc(this.clock());
-    if (this.credentials?.nonceMode === 'timestamp') return Math.floor(now / 1000);
+    if (this.#credentials?.nonceMode === 'timestamp') return Math.floor(now / 1000);
     this.lastNonce = Math.max(now, this.lastNonce + 1);
     return this.lastNonce;
   }
 
   private requireCredentials(): GeminiTitanVenueCredentials {
-    const configured = this.credentials?.apiKey && this.credentials.apiSecret;
-    const { nonceMode = 'incremental' } = this.credentials ?? {};
-    if (configured && isGeminiNonceMode(nonceMode)) return this.credentials!;
+    const configured = this.#credentials?.apiKey && this.#credentials.apiSecret;
+    const { nonceMode = 'incremental' } = this.#credentials ?? {};
+    if (configured && isGeminiNonceMode(nonceMode)) return this.#credentials!;
     throw new PredictefyError({
       status: 0,
       code: 'VENUE_CREDENTIALS_REQUIRED',

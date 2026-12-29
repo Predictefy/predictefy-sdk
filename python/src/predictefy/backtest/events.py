@@ -15,6 +15,7 @@ engine orders the whole event stream by it.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any, Literal, Mapping, Union
 
 #: Bar length in milliseconds, keyed by the ``resolution`` the replay route echoes.
@@ -128,17 +129,31 @@ def _require(row: Mapping[str, Any], key: str) -> Any:
     return row[key]
 
 
+def _is_finite_number(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
 def _int(row: Mapping[str, Any], key: str) -> int:
     value = _require(row, key)
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"replay row field {key!r} must be a number, got {value!r}")
-    return int(value)
+    if not _is_finite_number(value):
+        raise ValueError(f"replay row field {key!r} must be a finite number, got {value!r}")
+    if isinstance(value, float) and not value.is_integer():
+        raise ValueError(f"replay row field {key!r} must be an integer, got {value!r}")
+    parsed = int(value)
+    if parsed < 0:
+        raise ValueError(f"replay row field {key!r} must be >= 0, got {value!r}")
+    return parsed
 
 
 def _float(row: Mapping[str, Any], key: str) -> float:
     value = _require(row, key)
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"replay row field {key!r} must be a number, got {value!r}")
+    if not _is_finite_number(value):
+        raise ValueError(f"replay row field {key!r} must be a finite number, got {value!r}")
     return float(value)
 
 
@@ -147,9 +162,32 @@ def _opt_float(row: Mapping[str, Any], key: str) -> Union[float, None]:
     value = row.get(key)
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"replay row field {key!r} must be a number or null, got {value!r}")
+    if not _is_finite_number(value):
+        raise ValueError(
+            f"replay row field {key!r} must be a finite number or null, got {value!r}"
+        )
     return float(value)
+
+
+def _price(row: Mapping[str, Any], key: str) -> float:
+    parsed = _float(row, key)
+    if not 0.0 <= parsed <= 1.0:
+        raise ValueError(f"replay row field {key!r} must be in [0, 1], got {parsed!r}")
+    return parsed
+
+
+def _opt_price(row: Mapping[str, Any], key: str) -> Union[float, None]:
+    parsed = _opt_float(row, key)
+    if parsed is not None and not 0.0 <= parsed <= 1.0:
+        raise ValueError(f"replay row field {key!r} must be in [0, 1] or null, got {parsed!r}")
+    return parsed
+
+
+def _opt_non_negative_float(row: Mapping[str, Any], key: str) -> Union[float, None]:
+    parsed = _opt_float(row, key)
+    if parsed is not None and parsed < 0.0:
+        raise ValueError(f"replay row field {key!r} must be >= 0 or null, got {parsed!r}")
+    return parsed
 
 
 def _str(row: Mapping[str, Any], key: str) -> str:
@@ -171,27 +209,29 @@ def _opt_str(row: Mapping[str, Any], key: str) -> Union[str, None]:
 def parse_event(row: Mapping[str, Any]) -> Event:
     """Parse one replay row into its event type. STRICT: a bad row raises ``ValueError``.
 
-    Strictness is the point — a silently dropped or coerced row is a backtest that
+    Strictness is the point: a silently dropped or coerced row is a backtest that
     reports numbers for data it never had.
     """
+    if not isinstance(row, Mapping):
+        raise ValueError(f"replay row must be a mapping, got {type(row).__name__}")
     kind = row.get("k")
     if kind == "tob":
         return TobEvent(
             ts=_int(row, "ts"),
-            bid=_opt_float(row, "bid"),
-            ask=_opt_float(row, "ask"),
-            bid_size=_opt_float(row, "bidSize"),
-            ask_size=_opt_float(row, "askSize"),
-            mid=_opt_float(row, "mid"),
-            last=_opt_float(row, "last"),
+            bid=_opt_price(row, "bid"),
+            ask=_opt_price(row, "ask"),
+            bid_size=_opt_non_negative_float(row, "bidSize"),
+            ask_size=_opt_non_negative_float(row, "askSize"),
+            mid=_opt_price(row, "mid"),
+            last=_opt_price(row, "last"),
             mechanism=_opt_str(row, "mechanism"),
         )
     if kind == "trade":
         return TradeEvent(
             ts=_int(row, "ts"),
             trade_id=_str(row, "tradeId"),
-            price=_float(row, "price"),
-            size=_opt_float(row, "size"),
+            price=_price(row, "price"),
+            size=_opt_non_negative_float(row, "size"),
             side=_opt_str(row, "side"),
             source=_str(row, "source"),
             quality=_str(row, "quality"),
@@ -204,14 +244,23 @@ def parse_event(row: Mapping[str, Any]) -> Event:
             raise ValueError(
                 f"replay row field 'isTrueCandle' must be a bool, got {is_true_candle!r}"
             )
+        open_p = _price(row, "open")
+        high_p = _price(row, "high")
+        low_p = _price(row, "low")
+        close_p = _price(row, "close")
+        if high_p < low_p or low_p > open_p or low_p > close_p or high_p < open_p or high_p < close_p:
+            raise ValueError(
+                f"replay candle has inconsistent OHLC range: "
+                f"open={open_p}, high={high_p}, low={low_p}, close={close_p}"
+            )
         return CandleEvent(
             ts=_int(row, "ts"),
             resolution=resolution,
-            open=_float(row, "open"),
-            high=_float(row, "high"),
-            low=_float(row, "low"),
-            close=_float(row, "close"),
-            volume=_opt_float(row, "volume"),
+            open=open_p,
+            high=high_p,
+            low=low_p,
+            close=close_p,
+            volume=_opt_non_negative_float(row, "volume"),
             source=_str(row, "source"),
             source_type=_str(row, "sourceType"),
             quality=_str(row, "quality"),

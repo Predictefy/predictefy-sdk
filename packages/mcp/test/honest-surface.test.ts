@@ -12,8 +12,12 @@ afterEach(async () => {
 describe('server title', () => {
   it.each([
     [{ readOnly: true, enableTrade: false }, 'Predictefy prediction-market data (read-only)', 0],
-    [{ readOnly: false, enableTrade: false }, 'Predictefy prediction-market data (trading off)', 5],
-    [{ readOnly: false, enableTrade: true }, 'Predictefy prediction-market data and trading', 11],
+    [
+      { readOnly: false, enableTrade: false },
+      'Predictefy prediction-market data (trading off)',
+      10,
+    ],
+    [{ readOnly: false, enableTrade: true }, 'Predictefy prediction-market data and trading', 16],
   ])('matches the tools of %j', async (options, title, writeTools) => {
     rig = await connect([], options);
     expect(rig.client.getServerVersion()?.title).toBe(title);

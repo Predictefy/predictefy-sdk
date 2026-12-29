@@ -5,6 +5,68 @@ Changes and Deprecations first, with a sunset date when one is set, or says None
 
 ## Unreleased
 
+## 1.0.0-beta.24 (2026-12-29)
+
+Requires `@predictefy/sdk` 1.0.0-beta.24.
+
+### Breaking Changes
+
+- `--field clientOrderId=...` is now a usage error. Use `--idempotency-key` to give an order your own id.
+
+### Deprecations
+
+None.
+
+### Added
+
+- `predictefy trade buy` and `trade sell` accept `--idempotency-key <key>`. Repeating a preview with the
+  same key returns the same stored order instead of using your daily spend limit again. `trade submit`
+  accepts it too. The CLI refuses a reused key whose order has a different side, market, outcome or
+  `endUserRef`. On Hyperliquid it also refuses a different `reduceOnly`, `tif` or `trigger`.
+  Except on Hyperliquid, it checks the order with a dry run first and stores nothing if that check fails.
+  All three commands also accept `--idem <key>` as a short form of `--idempotency-key <key>`.
+- `PREDICTEFY_API_URL` and `--base-url <url>` select another API deployment. The address must be
+  `https://`, or `http://` on localhost. `watch` refuses a custom address, because it streams only
+  from the hosted service.
+- `predictefy agents` works with Trading Agent Studio: `templates`, `template`, `schema`, `strategies`,
+  `strategy`, `revisions`, `fork`, `backtests`, `backtest`, `runs`, `run`, `run-events`, `halt`, `kill`,
+  and `kill-switch status`, `engage` and `reset`. It covers backtests and runs in `alerts` or `paper`
+  mode only, and no command places a real order. Use a personal API key, because organization keys are
+  refused. The stop and reset commands need a key with `trade` permission. `fork` and every stop or
+  reset need `--idempotency-key`. `halt`, `kill`, `kill-switch engage`
+  and `kill-switch reset` also need `--confirm`. While Studio is not open on the service you call, these
+  commands exit 1 with the code `NOT_ENABLED`.
+- The `agents` lists take the filters of the API: `templates --sort`, `backtests --revision`,
+  `runs --status` and `--mode`, and `run-events --kind`. `fork` takes `--org-id`. An id that is not a
+  UUID, or a text that is too long, exits 2 and sends nothing.
+- `skill install` lists the `agents` commands. With `--read-only`, the skill also forbids `agents fork`,
+  `agents halt`, `agents kill`, `agents kill-switch engage` and `agents kill-switch reset`.
+- With `--json`, an error the CLI prints itself now includes `error.details` when the error has it,
+  such as `headRevision` or `issues`. Credentials inside it are redacted.
+
+- `trades` and `candles` accept `--start`, `--end` and `--market-id`. `trades` also accepts `--cursor`,
+  so you can read older trades and page through them.
+
+### Changed
+
+- `doctor` suggests a plan upgrade, not credits, when the API answers `PLAN_REQUIRED`.
+- `sports --avg-weights` accepts whole numbers from 0 to 10, which is the API's own limit, and `--line`
+  accepts decimal numbers only. A value such as `0x10` exits 2 instead of filtering on another line.
+- `trade submit` on Hyperliquid refuses an order whose side does not match `--side`.
+
+### Fixed
+
+- `funding steps --venue polymarket --field amount=25` sends the amount as text. The CLI sent a JSON
+  number, which the API always refused.
+- Hosted Predict.fun orders now use a positive 32-bit integer `salt` to prevent venue rejections.
+- A reused `--idempotency-key` on a Predict.fun `LEGACY` market is refused when the stored order has a
+  different strategy, `isPostOnly` or `isFillOrKill`. The CLI printed that order as if it matched.
+- `bridge quote`, `bridge status` and `funding transfer-plan` refuse a blank optional flag, such as
+  `--slippage ""` from an unset variable, and exit 2. The API ignored a blank `--slippage` or
+  `--to-address`, so the quote had no price limit or paid the source address.
+- `skill install` refuses to write through a `SKILL.md` that is a symbolic link. It replaced the
+  contents of the file behind the link.
+
 ## 1.0.0-beta.23 (2026-12-25)
 
 Requires `@predictefy/sdk` 1.0.0-beta.23.

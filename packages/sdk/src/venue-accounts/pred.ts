@@ -130,6 +130,10 @@ function normalizeSafeTransaction(
   if (transaction.operation !== 0) {
     throw invalid('PRED Safe approval operation must be CALL (0), never DELEGATECALL');
   }
+  // A nonzero gasPrice makes the Safe pay refundReceiver from its own balance when this executes.
+  // The hash check cannot catch that, because the venue chooses both the fields and the hash.
+  const gasPrice = uint(transaction.gasPrice, 'gasPrice');
+  if (gasPrice !== 0n) throw invalid('PRED Safe approval gasPrice must be zero (no gas refund)');
   const data = bytes(transaction.data, 'data');
   const expectedSpender = address(transaction.spenderAddress, 'spenderAddress');
   const expectedAmount = uint(transaction.approvalAmount, 'approvalAmount');
@@ -153,7 +157,7 @@ function normalizeSafeTransaction(
       operation: transaction.operation,
       safeTxGas: uint(transaction.safeTxGas, 'safeTxGas'),
       baseGas: uint(transaction.baseGas, 'baseGas'),
-      gasPrice: uint(transaction.gasPrice, 'gasPrice'),
+      gasPrice,
       gasToken: address(transaction.gasToken, 'gasToken'),
       refundReceiver: address(transaction.refundReceiver, 'refundReceiver'),
       nonce: uint(transaction.nonce, 'nonce'),

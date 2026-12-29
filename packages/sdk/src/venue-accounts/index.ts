@@ -213,7 +213,9 @@ export {
   type PolymarketUsDirectAdapterOptions,
 } from './polymarket-us.js';
 export {
+  LIMITLESS_APPROVAL_CONTRACTS,
   LIMITLESS_BASE_CHAIN_ID,
+  LIMITLESS_KNOWN_SPENDERS,
   LIMITLESS_V3_SIMPLE_EXCHANGE,
   LimitlessAccountClient,
   LimitlessDirectAdapter,

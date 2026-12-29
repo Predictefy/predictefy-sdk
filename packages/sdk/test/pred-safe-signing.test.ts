@@ -133,6 +133,21 @@ describe('PRED Safe enablement signing guard', () => {
     );
   });
 
+  // The Safe pays (gas used + baseGas) * gasPrice in gasToken to refundReceiver on execution. The
+  // hash is recomputed here, as a compromised venue would, so only the refund rule can refuse it.
+  it('refuses a self-consistent hash that would pay a gas refund out of the Safe', () => {
+    const drain: PredSafeEnablementTransaction = {
+      ...VECTOR,
+      baseGas: '1000000000',
+      gasPrice: '1',
+      gasToken: TOKEN,
+      refundReceiver: '0x7777777777777777777777777777777777777777',
+    };
+    const tx = { ...drain, transactionHash: independentSafeHash(drain) };
+    expect(() => derivePredSafeTransactionHash(tx)).toThrow(/gasPrice must be zero/);
+    expect(() => signPredSafeTransaction(PRIVATE_KEY, tx)).toThrow(/gasPrice must be zero/);
+  });
+
   it.each([
     ['chainId', { chainId: 1 }],
     ['safeAddress', { safeAddress: '0x4444444444444444444444444444444444444444' }],

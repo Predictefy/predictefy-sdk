@@ -449,7 +449,7 @@ def test_the_two_vector_copies_are_identical() -> None:
 def test_the_vector_set_is_contiguous_from_001() -> None:
     """A gap means a vector was deleted rather than superseded."""
     assert [v["id"] for _, v in VECTORS] == [f"{n:03d}" for n in range(1, len(VECTORS) + 1)]
-    assert len(VECTORS) == 31
+    assert len(VECTORS) == 38
 
 
 def test_each_file_is_named_after_the_id_it_carries() -> None:
@@ -478,6 +478,10 @@ def test_matching_is_priced_on_a_free_venue_and_fees_on_charging_ones() -> None:
         "opinion",
         "opinion",
         "limitless",
+        "gemini",
+        "opinion",
+        "kalshi",
+        "xo",
     ]
 
 
@@ -498,6 +502,7 @@ def test_vector(name: str, vector: dict[str, Any]) -> None:
         config = FillModelConfig(
             participation_cap=data["config"].get("participationCap", 0.25),
             staleness_ms=data["config"].get("stalenessMs", 30_000),
+            allow_unmodeled_fees=data["config"].get("allowUnmodeledFees", False),
         )
     # An absent `consumed` means an EMPTY map, not "ignore rule 3" (README rule 2).
     consumed = ledger_from(data["consumed"]) if "consumed" in data else None
@@ -934,7 +939,7 @@ def test_integer_share_conservation_across_randomized_supported_walks() -> None:
                 asks=levels if side == "buy" else [],
             ),
             "limitless", 2_000, consumed=consumed,
-            config=FillModelConfig(participation_cap=cap),
+            config=FillModelConfig(participation_cap=cap, allow_unmodeled_fees=True),
         )
         # Two independent reads of the same quantity: `scaled` is the integer the
         # planner worked in, `grid` is the six-decimal text a caller or a vector would
@@ -964,7 +969,9 @@ def test_integer_share_conservation_across_randomized_supported_walks() -> None:
             assert scaled(fill.size) == grid(fill.size)
             # A published result travels as JSON; the share floats must survive it.
             assert json.loads(json.dumps(fill.size)) == fill.size
-            assert fill.fee == fee_for_fill("limitless", fill.price, fill.size, side).fee
+            assert fill.fee == fee_for_fill(
+                "limitless", fill.price, fill.size, side, fill.liquidity
+            ).fee
         assert json.loads(json.dumps([result.filled_size, result.remaining])) == [
             result.filled_size,
             result.remaining,
@@ -1071,6 +1078,34 @@ def test_order_evidence_includes_prior_fills(evidence, price, expected) -> None:
     assert result.order_fee.evidence == expected
 
 
+@pytest.mark.parametrize("had_taker_fill,due,total", [
+    (True, True, 0.25), (None, True, 0.25), (False, False, 0.0),
+])
+def test_zero_prior_fees_do_not_prove_a_maker_only_order(had_taker_fill, due, total) -> None:
+    result = apply_fill_model(
+        SimOrder(side="buy", price=0.5, remaining=100, resting=True),
+        Book(ts_recv=1_000, asks=[BookLevel(price=0.4, size=1_000)]),
+        "opinion",
+        1_000,
+        config=FillModelConfig(participation_cap=1),
+        prior_fills=PriorFills(
+            size=10, fees=0.0, evidence="verified", had_taker_fill=had_taker_fill
+        ),
+    )
+    assert result.disposition == "filled"
+    assert (result.order_fee.order_level_due, result.order_fee.total) == (due, total)
+
+
+@pytest.mark.parametrize("side,price,shares,fee", [
+    # Proceeds 0.503 less a $0.0044 trade fee credit $0.49; a buy debits $0.51 instead.
+    ("sell", 0.503, 1, 0.013), ("buy", 0.503, 1, 0.007),
+    ("sell", 0.5, 100, 0.44), ("sell", 0.55, 1, 0.01), ("sell", 1, 1, 0.0),
+    ("sell", 5e-324, 1, 0.01),
+])
+def test_kalshi_maker_rounds_the_balance_change_by_side(side, price, shares, fee) -> None:
+    assert fee_for_fill("kalshi", price, shares, side, "maker").fee == pytest.approx(fee, abs=1e-11)
+
+
 def test_unverified_current_order_evidence_dominates_prior() -> None:
     prior = PriorFills(size=10, fees=0, evidence="verified")
     result = apply_fill_model(
@@ -1078,7 +1113,7 @@ def test_unverified_current_order_evidence_dominates_prior() -> None:
         Book(ts_recv=1_000, bids=[BookLevel(price=0.5, size=100)]),
         "limitless",
         1_000,
-        config=FillModelConfig(participation_cap=1),
+        config=FillModelConfig(participation_cap=1, allow_unmodeled_fees=True),
         prior_fills=prior,
     )
     assert result.order_fee.evidence == "unverified"

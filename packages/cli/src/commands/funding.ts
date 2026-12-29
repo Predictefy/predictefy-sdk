@@ -1,7 +1,7 @@
 // `predictefy funding *` and `predictefy bridge *` — the eight funding/bridge reads and
 // builds. Every artifact returned here is UNSIGNED: the CLI prints it, the caller signs and
 // broadcasts it themselves. Nothing in this file signs or sends a transaction.
-import { Option } from 'commander';
+import { InvalidArgumentError, Option } from 'commander';
 import { additiveFields, keyValue, UsageError } from '../args.js';
 import { defined, requiredVenue, type CommandContext } from './context.js';
 
@@ -15,6 +15,24 @@ interface QuoteOptions {
   toVenue?: string;
   toAddress?: string;
   slippage?: string;
+}
+
+/** `--field` for funding steps. The Polymarket route takes `amount` as decimal text and refuses a
+ *  JSON number, so a bare number keeps the exact text the user typed. */
+function stepField(value: string, previous?: Record<string, unknown>): Record<string, unknown> {
+  const fields = keyValue(value, previous);
+  const separator = value.indexOf('=');
+  if (value.slice(0, separator).trim() === 'amount' && typeof fields.amount === 'number') {
+    fields.amount = value.slice(separator + 1).trim();
+  }
+  return fields;
+}
+
+/** An optional route flag. The API reads a blank value as "not supplied", so an unset shell variable
+ *  would silently drop the caller's price limit or recipient. Other text is sent as typed. */
+function suppliedText(value: string): string {
+  if (!value.trim()) throw new InvalidArgumentError('expected a value; omit the flag to skip it');
+  return value;
 }
 
 export function registerFunding(context: CommandContext): void {
@@ -44,7 +62,7 @@ export function registerFunding(context: CommandContext): void {
     .description('build the ordered, caller-signable funding steps for a venue');
   steps.option('--owner <address>', 'the account being funded');
   steps.option('--target-amount <amount>', 'desired resulting balance');
-  steps.option('--field <key=value>', 'additive venue-shaped step field (repeatable)', keyValue);
+  steps.option('--field <key=value>', 'additive venue-shaped step field (repeatable)', stepField);
   steps.action(() => {
     const local = steps.opts<{
       owner?: string;
@@ -82,8 +100,12 @@ export function registerFunding(context: CommandContext): void {
       'your own address: destination, payer, approver',
     ).makeOptionMandatory(),
   );
-  transferPlan.option('--exchange <name>', 'destination exchange for the final approval');
-  transferPlan.option('--slippage <value>', 'bridge slippage tolerance');
+  transferPlan.option(
+    '--exchange <name>',
+    'destination exchange for the final approval',
+    suppliedText,
+  );
+  transferPlan.option('--slippage <value>', 'bridge slippage tolerance', suppliedText);
   transferPlan.action(() => {
     const local = transferPlan.opts<{
       fromVenue: string;
@@ -112,10 +134,10 @@ export function registerFunding(context: CommandContext): void {
 
   const quote = bridge.command('quote').description('quote a cross-chain funding route');
   addQuoteOptions(quote);
-  quote.option('--to-chain <chain>', 'destination chain id or slug');
-  quote.option('--to-token <token>', 'destination token');
-  quote.option('--to-address <address>', 'destination-chain recipient');
-  quote.option('--slippage <value>', 'slippage tolerance');
+  quote.option('--to-chain <chain>', 'destination chain id or slug', suppliedText);
+  quote.option('--to-token <token>', 'destination token', suppliedText);
+  quote.option('--to-address <address>', 'destination-chain recipient', suppliedText);
+  quote.option('--slippage <value>', 'slippage tolerance', suppliedText);
   quote.action(() => {
     const local = quote.opts<QuoteOptions>();
     return remote(quote, () =>
@@ -141,9 +163,9 @@ export function registerFunding(context: CommandContext): void {
   status.addOption(
     new Option('--tx-hash <hash>', 'the payment transaction hash').makeOptionMandatory(),
   );
-  status.option('--from-chain <chain>', 'source chain id or slug');
-  status.option('--to-chain <chain>', 'destination chain id or slug');
-  status.option('--bridge <name>', 'bridge provider');
+  status.option('--from-chain <chain>', 'source chain id or slug', suppliedText);
+  status.option('--to-chain <chain>', 'destination chain id or slug', suppliedText);
+  status.option('--bridge <name>', 'bridge provider', suppliedText);
   status.action(() => {
     const local = status.opts<{
       txHash: string;
@@ -228,5 +250,5 @@ function addQuoteOptions(command: ReturnType<CommandContext['program']['command'
     new Option('--from-amount <amount>', 'base-unit source amount').makeOptionMandatory(),
   );
   command.addOption(new Option('--from-address <address>', 'payer address').makeOptionMandatory());
-  command.option('--to-venue <slug>', 'destination venue');
+  command.option('--to-venue <slug>', 'destination venue', suppliedText);
 }

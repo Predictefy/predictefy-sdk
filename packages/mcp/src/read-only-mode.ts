@@ -2,7 +2,7 @@
 //
 // Read-only mode registers only read tools: the market-data reads plus the read-only account and
 // usage reads get_account and get_usage. It drops the trade tools, the nine simulated paper_*
-// tools, and the account webhook and billing tools. It is opt-in through
+// tools, the 16 agents_* tools, and the account webhook and billing tools. It is opt-in through
 // MCP_READ_ONLY=true|1, the --read-only CLI flag, or the readOnly server option. Off by default,
 // so the default tool surface is unchanged.
 //

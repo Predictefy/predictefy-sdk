@@ -94,7 +94,20 @@ export const VENUES: Record<Exchange, VenueInfo> = {
     book: 'real-clob',
     publicTrades: true,
     notes:
-      'Real CTF/CLOB on BSC (venue key held server-side); binary complement book; public trades tape (order-match events).',
+      'Dual-protocol CLOB on BNB Chain (BSC): LEGACY CTF Exchange contracts and PREDICT Exchange ' +
+      '(0x00000000009b45227835cf7dFfe6385d4EE937CC) from 2027-01-04; read APIs use the server-side ' +
+      'x-api-key, while trading requires x-api-key plus a venue-issued JWT (/v1/auth/message -> /v1/auth, ' +
+      'passed via PREDICTEFY_VENUE_CRED_PREDICTFUN_AUTH_TOKEN for hosted submit, cancel, and refresh); ' +
+      'binary complement book; public trades tape (order-match events); ' +
+      'PREDICT markets route by category protocol, use positionId instead of tokenId, /v2 order and ' +
+      'activity endpoints, and market-set unsigned fees (feeRateBps, makerFeeBps, feeExponent; ' +
+      'buy fees are held in USDT on top of spend, and sell fees are deducted from USDT proceeds); ' +
+      'LEGACY markets approve their per-market-type CTF Exchange, PREDICT buys need one shared ' +
+      'USDT (0x55d398326f99059fF775485246999027B3197955) allowance for Exchange ' +
+      '0x00000000009b45227835cf7dFfe6385d4EE937CC covering all open buys plus fees while PREDICT ' +
+      'sells require no USDT allowance or position approval (hold the shares you sell), and ' +
+      'optional migration of LEGACY positions uses setApprovalForAll for LegacyCtfMigrator ' +
+      '(0x0000000000De75f7289c96C33009A79015e24fe1).',
   },
   sxbet: {
     book: 'real-clob',
@@ -166,6 +179,41 @@ export function assertVenue(venue: string): asserts venue is Exchange {
   }
 }
 
+/** Build and modify accept venue-specific bodies. Check common fields without
+ *  rewriting decimal strings or inspecting the venue's opaque build artifact. */
+export function assertOrderAmounts(venue: Exchange, order: Record<string, unknown>): void {
+  for (const field of ['price', 'size'] as const) {
+    if (!Object.hasOwn(order, field)) continue;
+    const value = order[field];
+    if (value === undefined) continue;
+    // Rain quotes probabilities in 10^18 units, in ticks of 10^16.
+    if (field === 'price' && venue === 'rain') {
+      if (typeof value !== 'string' || !/^0*[1-9]\d?0{16}$/.test(value)) {
+        throw new Error('price must be a scaled integer string on the 0.01 probability grid.');
+      }
+      continue;
+    }
+    const amount =
+      typeof value === 'string' && /^(?:\d+(?:\.\d*)?|\.\d+)$/.test(value) ? Number(value) : value;
+    if (typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0) {
+      throw new Error(`${field} must be a positive finite decimal.`);
+    }
+    // Compare strings exactly: Number('1.000000000000000001') rounds down to 1.
+    if (
+      field === 'price' &&
+      (typeof value === 'string' ? !/^0*(?:1(?:\.0*)?|\.\d+)$/.test(value) : amount > 1)
+    ) {
+      throw new Error('price must not exceed 1.');
+    }
+  }
+}
+
 /** Local L1 EVM signer venue slug and SDK signer constructor (centralized here for venue-spread hygiene). */
 export const L1_EVM_SIGNER_VENUE: Exchange = 'hyperliquid';
 export const createL1EvmSigner = makeHyperliquidSigner;
+
+/** The only supported venue for each live agent binding lane. */
+export const LIVE_BINDING_VENUES = {
+  core_execution: 'kalshi',
+  delegated_wallet_relay: 'polymarket',
+} satisfies Record<string, Exchange>;

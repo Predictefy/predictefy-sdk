@@ -51,6 +51,40 @@ ranking was captured. Each event can still show more recent market counts and vo
 
 ## Change history
 
+### 2026-12-29: TypeScript SDK, CLI, MCP and Python SDK beta release
+
+#### Breaking Changes
+
+- Only Polymarket supports pending trades. Both SDKs now reject pending trade subscriptions
+  for other venues.
+- The CLI rejects `--field clientOrderId=...`. Use `--idempotency-key` instead.
+- MCP trading tools no longer accept `credentials`. Configure venue secrets in the server
+  environment and rotate secrets previously sent in tool calls.
+- Python now raises `PlanRequiredError` for `PLAN_REQUIRED` responses with HTTP 402 or 403.
+- In Python, `apply_fill_model` now rejects orders with `unmodeled_fee` by default when it
+  cannot verify the fee. `Backtest` still allows these orders by default.
+- In Python, `DirectSession.record_fill` and `reconcile_order` now check `venue_order_id`.
+  You must pass it if your journal reused the same `order_id` for multiple orders.
+- Do not downgrade the Python SDK if your Direct journal includes `venue_order_id` in fill
+  records. Earlier versions cannot read these journals.
+
+#### Deprecations
+
+None.
+
+#### Other changes
+
+- Hosted Predict.fun orders now use a positive 32-bit integer `salt` (1 to 2,147,483,647)
+  because the venue could reject larger values.
+- The TypeScript SDK reads Rain V2 order IDs from six-argument `PlaceBuyOrder` and
+  `PlaceSellOrder` receipt events. It adds headroom to Arbitrum gas estimates and accepts
+  market and outcome IDs starting with `v2:` or `v1:` without a `rain:` prefix.
+- For HTTP 503 trading halts, TypeScript's `PlatformUnavailableError` sets `code` to
+  `TRADING_HALTED` and preserves `details.reason` and `details.since` when supplied.
+- TypeScript and OpenAPI agree on the optional `UnifiedMarket.priceChange24h` field.
+  It gives the representative outcome's 24-hour probability change, or `null` when the market
+  is closed or data is missing.
+
 ### 2026-12-25: TypeScript SDK, CLI, MCP and Python SDK beta release
 
 #### Breaking Changes

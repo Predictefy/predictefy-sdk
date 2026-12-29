@@ -124,23 +124,30 @@ def hyperliquid_l1_digest(is_mainnet: bool, connection_id: bytes) -> bytes:
 
 
 def wire_decimal(value: Any, *, max_one: bool) -> tuple[str, Fraction]:
+    limit = 1 if max_one else MAX_SAFE_INTEGER
     if type(value) is int:
-        check(0 <= value <= (1 if max_one else MAX_SAFE_INTEGER))
+        check(0 < value <= limit)
         text = str(value)
     elif type(value) is float:
-        check(math.isfinite(value) and value >= 0.0)
+        check(math.isfinite(value) and 0.0 < value <= limit)
         text = format(Decimal(repr(value)), "f")
     elif type(value) is Decimal:
-        check(value.is_finite() and value >= 0)
+        check(
+            value.is_finite()
+            and 0 < value <= limit
+            and value.adjusted() >= -8
+            and len(value.as_tuple().digits) <= 512
+        )
         text = format(value, "f")
     elif type(value) is str:
+        check(len(value) <= 512)
         text = value
     else:
         raise ValueError("Invalid venue data")
     text = (text.rstrip("0").rstrip(".") or "0") if "." in text else text
     check(bool(_WIRE_DEC_RE.fullmatch(text)))
     frac = Fraction(text)
-    check(0 < frac <= (1 if max_one else MAX_SAFE_INTEGER))
+    check(0 < frac <= limit)
     return text, frac
 
 

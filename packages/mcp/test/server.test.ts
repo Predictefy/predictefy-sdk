@@ -20,6 +20,22 @@ const connect = (
 // The complete UNGATED tool surface. Exact-set equality is the gate: nothing outside this list
 // — above all nothing that can trade — can ever register unnoticed alongside it.
 const EXPECTED_TOOLS = [
+  'agents_engage_kill_switch',
+  'agents_fork_template',
+  'agents_get_backtest',
+  'agents_get_kill_switch',
+  'agents_get_run',
+  'agents_get_strategy',
+  'agents_get_template',
+  'agents_halt_run',
+  'agents_kill_run',
+  'agents_list_backtests',
+  'agents_list_run_events',
+  'agents_list_runs',
+  'agents_list_strategies',
+  'agents_list_templates',
+  'agents_reset_kill_switch',
+  'agents_validate_strategy',
   'compare_fixture_prices',
   'compare_market_prices',
   'create_billing_session',
@@ -93,15 +109,25 @@ const EXPECTED_WRITE_TOOLS = new Set([
   'paper_place_order',
   'paper_reset_account',
   'paper_cancel_order',
+  'agents_fork_template',
+  'agents_halt_run',
+  'agents_kill_run',
+  'agents_engage_kill_switch',
+  'agents_reset_kill_switch',
 ]);
 
 // The ungated writes that REMOVE caller-owned state: the delete-capable webhook tool, the paper
-// reset (working orders canceled, positions flattened) and a paper cancel. Placing a paper order
-// or opening a billing session only creates, so neither may claim destructiveness.
+// reset (working orders canceled, positions flattened), a paper cancel, and the agents stop and
+// kill-switch tools. Placing a paper order or opening a billing session only creates, so neither
+// may claim destructiveness.
 const EXPECTED_DESTRUCTIVE_TOOLS = new Set([
   'manage_webhook',
   'paper_reset_account',
   'paper_cancel_order',
+  'agents_halt_run',
+  'agents_kill_run',
+  'agents_engage_kill_switch',
+  'agents_reset_kill_switch',
 ]);
 
 let rig: Rig | undefined;

@@ -82,7 +82,8 @@ describe('exec client: blank path segments and idempotency keys never reach the 
     await expectRefused(client.submit(call), /idempotencyKey/);
     await expectRefused(client.cancel(order), /idempotencyKey/);
     await expectRefused(client.modify(order), /idempotencyKey/);
-    await expectRefused(client.refresh(order), /idempotencyKey/);
+    // A refresh is a read: only an omitted key is allowed, never a blank one.
+    if (key !== undefined) await expectRefused(client.refresh(order), /idempotencyKey/);
     expect(calls).toHaveLength(0);
   });
 

@@ -46,8 +46,8 @@ from predictefy import PredictefyError
                 "closeBefore": datetime(2026, 10, 6, tzinfo=timezone.utc),
             },
             {
-                "closeAfter": "2026-10-05T01:00:00+01:00",
-                "closeBefore": "2026-10-06T00:00:00+00:00",
+                "closeAfter": "2026-10-05T00:00:00.000Z",
+                "closeBefore": "2026-10-06T00:00:00.000Z",
             },
             "2026-10-05T12:00:00.000Z",
             id="aware-datetimes",
@@ -63,8 +63,8 @@ def test_iterate_markets_preserves_close_filters(bounds, expected, served) -> No
         "2026-10-06T00:00:00Z": "2026-10-06T00:00:00.000Z",
         "1600000000000": "2020-09-13T12:26:40.000Z",
         "1700000000123": "2023-11-14T22:13:20.123Z",
-        "2026-10-05T01:00:00+01:00": "2026-10-05T00:00:00.000Z",
-        "2026-10-06T00:00:00+00:00": "2026-10-06T00:00:00.000Z",
+        "2026-10-05T00:00:00.000Z": "2026-10-05T00:00:00.000Z",
+        "2026-10-06T00:00:00.000Z": "2026-10-06T00:00:00.000Z",
     }
     extra = {"meta": {name: canonical[value] for name, value in expected.items()}} if expected else {}
 

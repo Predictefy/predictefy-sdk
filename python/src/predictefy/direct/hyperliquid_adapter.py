@@ -255,6 +255,26 @@ class HyperliquidDirectAdapter(CachedSigner):
     def _check_cancel_capacity(self) -> None:
         check(sum(map(len, self._pending_cancels.values())) < self._max_active)
 
+    def _release_unsent_order(self, order: DirectOrder, salt: int) -> bool:
+        if type(order) is not DirectOrder or not _valid_id(order.id, 512) or not _is_uint(salt):
+            return False
+        with self._lock:
+            if self._closed or not self._address:
+                return False
+            cloid_key = derive_hyperliquid_cloid(self._address, order.id).lower()
+            tracked = self._orders_by_cloid.get(cloid_key)
+            if (
+                tracked is None
+                or tracked.order_id != order.id
+                or not tracked.in_flight_submit
+                or tracked.accepted
+                or tracked.oid is not None
+                or tracked.filled_size != 0
+            ):
+                return False
+            self._remove_order(tracked)
+            return True
+
     def sign_order(self, order: DirectOrder, spec: MarketExecutionSpecPayload, salt: int) -> VenueRequest:
         self._ready()
         check(type(order) is DirectOrder and type(spec) is MarketExecutionSpecPayload and _is_uint(salt))

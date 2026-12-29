@@ -6,6 +6,7 @@ import { verifiedSpec, type MarketSpecProvider, type MarketExecutionSpec } from 
 import type { WarmVenuePool, VenueRequest, VenueResponse } from './warm-pool.js';
 import type { DirectWal, DropCopy, Fill, Reservation } from './direct-wal.js';
 import { validFill, validId } from './wal-state.js';
+import { WalletApprovalRequiredError } from '../errors.js';
 
 export type DirectOrder = Omit<Reservation, 'type' | 'leaseId' | 'salt' | 'venue'>;
 export interface OrderResult {
@@ -23,9 +24,15 @@ export interface VenueDirectAdapter {
     spec: MarketExecutionSpec,
     salt: number,
   ): WireRequest | Promise<WireRequest>;
-  parseOrder(response: VenueResponse, order?: Readonly<DirectOrder>): OrderResult;
+  parseOrder(
+    response: VenueResponse,
+    order?: Readonly<DirectOrder>,
+    spec?: MarketExecutionSpec,
+  ): OrderResult;
   signCancel(venueOrderId: string): WireRequest | Promise<WireRequest>;
   parseCancel(response: VenueResponse, venueOrderId?: string): boolean;
+  /** Optional cleanup hook invoked when a signed order is aborted before dispatch. */
+  releaseUnsentOrder?(order: Readonly<DirectOrder>, salt: number): void;
 }
 export interface DropCopySink {
   /** Resolve after durable handoff. Deduplicate replays by WAL sequence. */
@@ -164,7 +171,10 @@ export class DirectSession {
     });
     // DirectEngine reserves the entire slice. Subdivide it synchronously, including replayed holds.
     if (compareScaled(gross, engine.getReservedNotional()) > 0) throw Error('Lease cap exceeded');
+    // The engine holds the live per-order cap; this.lease is a copy from construction.
+    engine.assertBatchWithinLease(orders);
     const reserved: string[] = [];
+    const signedOrders: Array<{ order: DirectOrder; salt: number }> = [];
     let signed: WireRequest[];
     try {
       const salts = plans.map(({ order }) => {
@@ -175,7 +185,11 @@ export class DirectSession {
       });
       try {
         signed = await Promise.all(
-          plans.map(({ order, spec }, i) => adapter.signOrder(order, spec, salts[i]!)),
+          plans.map(async ({ order, spec }, i) => {
+            const wire = await adapter.signOrder(order, spec, salts[i]!);
+            signedOrders.push({ order, salt: salts[i]! });
+            return wire;
+          }),
         );
       } catch {
         throw Error('Venue signing failed');
@@ -187,14 +201,27 @@ export class DirectSession {
           throw Error('Invalid or expired market spec');
         if (now >= expires) throw Error('Market spec expired');
       }
+      // A renewal can lower the per-order cap while signing is in flight.
+      engine.assertBatchWithinLease(orders);
     } catch (error) {
+      for (const { order, salt } of signedOrders) {
+        try {
+          adapter.releaseUnsentOrder?.(order, salt);
+        } catch {
+          // Best-effort adapter cleanup on a pre-send abort.
+        }
+      }
       if (!this.closed) for (const id of reserved) wal.append({ type: 'release', leaseId, id });
       throw error;
     }
-    return Promise.all(plans.map(({ order }, i) => this.dispatch(order, signed[i]!)));
+    return Promise.all(plans.map(({ order, spec }, i) => this.dispatch(order, spec, signed[i]!)));
   }
 
-  private async dispatch(order: DirectOrder, wire: WireRequest): Promise<OrderResult> {
+  private async dispatch(
+    order: DirectOrder,
+    spec: MarketExecutionSpec,
+    wire: WireRequest,
+  ): Promise<OrderResult> {
     const { pool, adapter, wal } = this.opts;
     const { leaseId } = this.lease;
     const ref = { leaseId, id: order.id };
@@ -203,8 +230,16 @@ export class DirectSession {
     let result: OrderResult;
     try {
       const response = await pool.request({ ...wire, origin: adapter.origin });
-      result = resultOf(adapter.parseOrder(response, order));
-    } catch {
+      result = resultOf(adapter.parseOrder(response, order, spec));
+    } catch (error) {
+      if (error instanceof WalletApprovalRequiredError) {
+        if (this.closed) throw Error('Session closed');
+        // Definitive refusal: release reservation and surface the adapter's verified approval error.
+        wal.append({ type: 'venue_ack', ...ref, accepted: false });
+        wal.append({ type: 'release', ...ref });
+        this.schedule();
+        throw error;
+      }
       // Transport and decoding failures are ambiguous. Only a definitive rejection releases spend.
       throw Error('Venue outcome unknown');
     }

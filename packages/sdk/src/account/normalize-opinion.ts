@@ -1,4 +1,5 @@
 import { isEpochMs } from '../timestamp.js';
+import { subtractDecimal } from '../venue-accounts/lossless-decimal.js';
 import type { OpinionOrderData } from '../venue-accounts/opinion.js';
 import type { AccountOpenOrderRow } from './types.js';
 import {
@@ -56,7 +57,7 @@ export function normalizeOpinionOrder(
     filledSize,
     remainingSize:
       originalSize !== null && filledSize !== null
-        ? finiteNumberOrNull(originalSize - filledSize)
+        ? finiteNumberOrNull(subtractDecimal(originalSize, filledSize))
         : null,
     status: status(raw),
     createdAt: isEpochMs(raw.createdAt) ? new Date(raw.createdAt).toISOString() : null,

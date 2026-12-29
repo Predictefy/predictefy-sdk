@@ -25,20 +25,30 @@ import {
   type WebhookDelivery,
 } from '@predictefy/sdk';
 import {
+  apiBaseUrl,
   configPath,
   execBaseUrl,
   initConfig,
   loadApiKey,
   loadTradingEnabled,
+  portalSessionEnv,
   showConfig,
 } from './config.js';
-import { formatHuman, formatTable } from './output.js';
+import {
+  cellRedactor,
+  errorDetails,
+  formatHuman,
+  formatTable,
+  redactErrorText,
+  redactJson,
+} from './output.js';
 import { EnvelopeCapture, type CapturedResponse } from './runtime.js';
 import { installSkill, type SkillInstallOptions } from './skill.js';
 import {
   addCursorOptions,
   addPageOptions,
   commaSeparated,
+  guardOptionValues,
   jsonArgument,
   positiveInteger,
   pollSeconds,
@@ -48,6 +58,17 @@ import {
   unitInterval,
   UsageError,
 } from './args.js';
+import { registerAgents } from './agents.js';
+import { registerAgentsLive } from './agents-live.js';
+import { registerAgentsPortal } from './agents-portal.js';
+import {
+  findRefusedSessionFlag,
+  parsePortalCookie,
+  parsePortalToken,
+  refusedSessionFlagMessage,
+} from './agents-portal-session.js';
+import { registerAgentsV2 } from './agents-v2.js';
+import { registerAgentsLiveCommands } from './commands/agents-live.js';
 import type { CommandContext } from './commands/context.js';
 import { registerAccounts } from './commands/accounts.js';
 import { registerBilling } from './commands/billing.js';
@@ -115,6 +136,12 @@ interface EventOptions {
 interface PageOptions {
   limit?: number;
   offset?: number;
+}
+
+interface WindowOptions {
+  marketId?: string;
+  start?: string;
+  end?: string;
 }
 
 interface DiscrepancyOptions extends PageOptions {
@@ -201,26 +228,39 @@ export async function runCli(argv: string[], dependencies: CliDependencies = {})
   };
   addSecret(env.PREDICTEFY_EVM_PRIVATE_KEY);
   addSecret(env.PREDICTEFY_API_KEY);
+  // Portal sessions authorize the assistant and proposal commands, so they are masked like keys.
+  const portalEnv = portalSessionEnv(env);
+  addSecret(portalEnv.token);
+  addSecret(portalEnv.cookie);
+  if (portalEnv.token) {
+    const parsedToken = parsePortalToken(portalEnv.token, 'PREDICTEFY_PORTAL_TOKEN');
+    if (parsedToken.ok) addSecret(parsedToken.value);
+  }
+  if (portalEnv.cookie) {
+    const parsedCookie = parsePortalCookie(portalEnv.cookie, 'PREDICTEFY_PORTAL_COOKIE');
+    if (parsedCookie.ok) {
+      addSecret(parsedCookie.value.accessToken);
+      addSecret(parsedCookie.value.identityToken);
+    }
+  }
   for (const name of Object.keys(env)) {
     if (name.startsWith('PREDICTEFY_VENUE_CRED_')) addSecret(env[name]);
   }
-  // Control codes go first: one placed inside a secret would hide it from the patterns.
-  const write = (sink: (text: string) => void, clean: (text: string) => string) => (text: string) =>
-    sink(redact(clean(text), patterns));
-  // --json bytes stay as the API sent them; JSON already escapes ESC and the other C0 codes.
-  const stdout = write(
-    dependencies.stdout ?? ((text: string) => process.stdout.write(text)),
-    (text) => (activeJson ? text : stripControls(text)),
-  );
-  const stderr = write(
-    dependencies.stderr ?? ((text: string) => process.stderr.write(text)),
-    stripControls,
-  );
+  const mask = (text: string) => redact(text, patterns);
+  const out = dependencies.stdout ?? ((text: string) => process.stdout.write(text));
+  const err = dependencies.stderr ?? ((text: string) => process.stderr.write(text));
+  const stdout = (text: string) => {
+    out(jsonOutput ? redactJson(text, mask, false) : mask(stripControls(text)));
+  };
+  const stderr = (text: string) => {
+    err(redactErrorText(mask(stripControls(text))));
+  };
   const fetchImpl = dependencies.fetch ?? ((input, init) => globalThis.fetch(input, init));
   const capture = new EnvelopeCapture(fetchImpl);
   const makeClient = dependencies.createClient ?? ((options) => new Predictefy(options));
   const signerFromKey = dependencies.makeHyperliquidSigner ?? makeHyperliquidSigner;
   const sleep = dependencies.sleep ?? abortableSleep;
+  let jsonOutput = false;
   let activeJson = false;
   let actionExitCode = 0;
 
@@ -237,8 +277,12 @@ export async function runCli(argv: string[], dependencies: CliDependencies = {})
   };
   // Every request to Predictefy names the CLI, so the API can count adoption by client.
   const userAgent = `predictefy-cli/${cliVersion}`;
+  // Read on first use, after parsing, so a bad value cannot break local commands such as config.
+  const baseUrl = () => apiBaseUrl(env, program.opts<{ baseUrl?: string }>().baseUrl);
   const client = lazy(async () =>
     makeClient({
+      // Validated before the key is read: this origin receives it on every request.
+      baseUrl: baseUrl(),
       apiKey: (await key()) ?? '',
       // Validated before the SDK exists: this origin receives the API key and signed orders.
       // null, not undefined: without PREDICTEFY_EXEC_BASE_URL the SDK must not pick a default.
@@ -260,6 +304,10 @@ export async function runCli(argv: string[], dependencies: CliDependencies = {})
   ): Promise<void> => {
     activeJson = options(command).json ?? false;
     const value = await call();
+    // The SDK returns void only for webhook deletion. Other calls must supply data.
+    if (value === undefined && command !== webhookDelete) {
+      throw new Error('API response was missing data');
+    }
     if (activeJson) {
       const raw = rawResponse();
       if (raw === undefined) throw new Error('API response envelope was unavailable');
@@ -270,11 +318,21 @@ export async function runCli(argv: string[], dependencies: CliDependencies = {})
   };
 
   const requestStatus = async (): Promise<unknown> => {
-    const response = await capture.fetch(`${DEFAULT_BASE_URL}/status`, {
-      headers: { accept: 'application/json', 'user-agent': userAgent },
-      redirect: 'error',
-      ...(dependencies.signal ? { signal: dependencies.signal } : {}),
-    });
+    // This public request bypasses the SDK's request deadline.
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error('status request timed out')), 30_000);
+    let response: Response;
+    try {
+      response = await capture.fetch(`${baseUrl()}/status`, {
+        headers: { accept: 'application/json', 'user-agent': userAgent },
+        redirect: 'error',
+        signal: dependencies.signal
+          ? AbortSignal.any([dependencies.signal, controller.signal])
+          : controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
     const text = await response.text();
     let body: unknown;
     try {
@@ -283,6 +341,10 @@ export async function runCli(argv: string[], dependencies: CliDependencies = {})
       throw new Error(`status returned invalid JSON (HTTP ${response.status})`);
     }
     if (!response.ok) throw new Error(statusError(body, response.status));
+    if (typeof body !== 'object' || !body || !('ok' in body) || typeof body.ok !== 'boolean') {
+      throw new Error('status returned an invalid response');
+    }
+    if (!body.ok) actionExitCode = 1;
     return body;
   };
 
@@ -292,9 +354,23 @@ export async function runCli(argv: string[], dependencies: CliDependencies = {})
     .version(cliVersion)
     .option('--json', 'write the API response bytes unchanged')
     .option('--venue <slug>', 'venue slug', 'router')
+    .option('--base-url <url>', 'API address (default: PREDICTEFY_API_URL, then the hosted API)')
     .showHelpAfterError()
     .exitOverride()
-    .configureOutput({ writeOut: stdout, writeErr: stderr });
+    .configureOutput({
+      writeOut: stdout,
+      writeErr: stderr,
+      // Commander quotes the entire unknown option, including pasted credentials.
+      outputError: (text, write) =>
+        write(text.replace(/(unknown option '--[^=\s']+=)[\s\S]*/, "$1[redacted]'\n")),
+    });
+
+  // Direct reports and watch frames also need JSON-aware redaction, even though
+  // only remote calls and webhook delivery streams can replay API error envelopes.
+  program.hook('preAction', (_program, command) => {
+    const flags = command.optsWithGlobals<{ json?: boolean; raw?: boolean }>();
+    jsonOutput = Boolean(flags.json || flags.raw);
+  });
 
   // Built once and shared by every family module so auth, transport, envelope passthrough,
   // and the --venue/--json rules have exactly one implementation.
@@ -330,7 +406,7 @@ export async function runCli(argv: string[], dependencies: CliDependencies = {})
         }
         return (await client()).auth.scopes();
       },
-      formatWhoami,
+      (value) => formatWhoami(value, baseUrl()),
     ),
   );
 
@@ -397,15 +473,15 @@ export async function runCli(argv: string[], dependencies: CliDependencies = {})
     .addOption(new Option('--search-in <field>').choices(['title', 'description', 'both']))
     .addOption(new Option('--mode <mode>').choices(['lexical', 'semantic', 'hybrid']))
     .option('--category <slug>', 'filter by category')
-    .option('--categories <slugs>', 'comma-separated categories')
-    .option('--tags <slugs>', 'comma-separated tags')
+    .option('--categories <slugs>', 'comma-separated categories', commaSeparated)
+    .option('--tags <slugs>', 'comma-separated tags', commaSeparated)
     .option('--cursor <cursor>', 'page cursor');
   marketScreen.action((query?: string) => {
     const local = marketScreen.opts<
       SearchOptions & {
         category?: string;
-        categories?: string;
-        tags?: string;
+        categories?: string[];
+        tags?: string[];
         cursor?: string;
       }
     >();
@@ -421,8 +497,8 @@ export async function runCli(argv: string[], dependencies: CliDependencies = {})
       status: local.status,
       sort: local.sort,
       category: local.category,
-      categories: local.categories ? local.categories.split(',') : undefined,
-      tags: local.tags ? local.tags.split(',') : undefined,
+      categories: local.categories,
+      tags: local.tags,
       limit: local.limit,
       offset: local.offset,
       cursor: local.cursor,
@@ -439,15 +515,15 @@ export async function runCli(argv: string[], dependencies: CliDependencies = {})
     .addOption(new Option('--search-in <field>').choices(['title', 'description', 'both']))
     .addOption(new Option('--mode <mode>').choices(['lexical', 'semantic', 'hybrid']))
     .option('--category <slug>', 'filter by category')
-    .option('--categories <slugs>', 'comma-separated categories')
-    .option('--tags <slugs>', 'comma-separated tags')
+    .option('--categories <slugs>', 'comma-separated categories', commaSeparated)
+    .option('--tags <slugs>', 'comma-separated tags', commaSeparated)
     .option('--cursor <cursor>', 'page cursor');
   screen.action((query?: string) => {
     const local = screen.opts<
       SearchOptions & {
         category?: string;
-        categories?: string;
-        tags?: string;
+        categories?: string[];
+        tags?: string[];
         cursor?: string;
       }
     >();
@@ -463,8 +539,8 @@ export async function runCli(argv: string[], dependencies: CliDependencies = {})
       status: local.status,
       sort: local.sort,
       category: local.category,
-      categories: local.categories ? local.categories.split(',') : undefined,
-      tags: local.tags ? local.tags.split(',') : undefined,
+      categories: local.categories,
+      tags: local.tags,
       limit: local.limit,
       offset: local.offset,
       cursor: local.cursor,
@@ -669,11 +745,13 @@ export async function runCli(argv: string[], dependencies: CliDependencies = {})
 
   const trades = program.command('trades <marketId>').description('fetch recent outcome trades');
   trades.option('--limit <n>', 'maximum trades', positiveInteger);
+  addWindowOptions(trades);
+  trades.option('--cursor <cursor>', 'opaque archive cursor (meta.nextCursor) from --json output');
   trades.action((marketId: string) => {
-    const local = trades.opts<{ limit?: number }>();
+    const local = trades.opts<WindowOptions & { limit?: number; cursor?: string }>();
     return remote(trades, () =>
       client().then((sdk) =>
-        sdk.exchange(venue(trades)).fetchTrades({ outcomeId: marketId, limit: local.limit }),
+        sdk.exchange(venue(trades)).fetchTrades({ outcomeId: marketId, ...local }),
       ),
     );
   });
@@ -685,14 +763,17 @@ export async function runCli(argv: string[], dependencies: CliDependencies = {})
       .makeOptionMandatory(),
   );
   candles.option('--limit <n>', 'maximum candles', positiveInteger);
+  addWindowOptions(candles);
   candles.action((marketId: string) => {
-    const local = candles.opts<{ timeframe: Resolution; limit?: number }>();
+    const { timeframe, ...local } = candles.opts<
+      WindowOptions & { timeframe: Resolution; limit?: number }
+    >();
     return remote(candles, () =>
       client().then((sdk) =>
         sdk.exchange(venue(candles)).fetchOHLCV({
           outcomeId: marketId,
-          resolution: local.timeframe,
-          limit: local.limit,
+          resolution: timeframe,
+          ...local,
         }),
       ),
     );
@@ -974,8 +1055,10 @@ export async function runCli(argv: string[], dependencies: CliDependencies = {})
     if (local.forward) assertLocalForwardUrl(local.forward);
     const controller = dependencies.signal ? undefined : new AbortController();
     const signal = dependencies.signal ?? controller!.signal;
-    const onSigint = () => controller?.abort();
-    if (controller) process.once('SIGINT', onSigint);
+    const onStop = () => controller?.abort();
+    // SIGTERM and a closed terminal (SIGHUP) must also delete the endpoint this command created.
+    const stopSignals = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
+    if (controller) stopSignals.forEach((name) => process.once(name, onStop));
     let temporaryId: string | undefined;
     try {
       const sdk = await client();
@@ -993,20 +1076,23 @@ export async function runCli(argv: string[], dependencies: CliDependencies = {})
         const page = await sdk.webhooks.deliveries(endpointId, { after, limit: 200 });
         for (const delivery of page.deliveries) {
           printDelivery(delivery, activeJson, stdout);
-          if (local.forward)
+          if (local.forward) {
             await forwardDelivery(local.forward, delivery, fetchImpl, stderr, signal);
+            // Every later forward would fail at once on the aborted signal.
+            if (signal.aborted) break;
+          }
         }
         after = page.nextCursor ?? after;
         if (!signal.aborted) await sleep(local.interval * 1_000, signal);
       }
     } finally {
-      if (controller) process.removeListener('SIGINT', onSigint);
+      if (controller) stopSignals.forEach((name) => process.removeListener(name, onStop));
       if (temporaryId) {
         try {
           await (await client()).webhooks.delete(temporaryId);
         } catch (error) {
           stderr(
-            `warning: temporary webhook ${temporaryId} could not be deleted; delete it manually (${message(error)})\n`,
+            `warning: temporary webhook ${temporaryId} could not be deleted; delete it manually (${message(error, mask)})\n`,
           );
         }
       }
@@ -1030,20 +1116,53 @@ export async function runCli(argv: string[], dependencies: CliDependencies = {})
   registerSports(context);
   registerPmScanner(context);
   registerData(context);
-  registerWatch(context, { ...(dependencies.signal ? { signal: dependencies.signal } : {}) });
+  const knownSecrets = (): readonly string[] => [...secrets];
+  const agentContext = {
+    ...context,
+    baseUrl,
+    key,
+    fetch: capture.fetch,
+    userAgent,
+    addSecret,
+    knownSecrets,
+  };
+  const agents = registerAgents(context, (root) => registerAgentsPortal(root, agentContext));
+  registerAgentsLiveCommands(agents, agentContext);
+  registerAgentsLive(agentContext, {
+    core_execution: 'kalshi',
+    delegated_wallet_relay: 'polymarket',
+  });
+  registerAgentsV2(agentContext);
+  // The SDK streams only from the hosted service, so with a custom API address `watch` would send
+  // that deployment's key to production. Refuse instead.
+  const streamClient = async () => {
+    if (baseUrl() !== DEFAULT_BASE_URL) {
+      throw new UsageError(
+        'watch streams only from the hosted API; unset PREDICTEFY_API_URL and omit --base-url',
+      );
+    }
+    return client();
+  };
+  registerWatch(
+    { ...context, client: streamClient },
+    { ...(dependencies.signal ? { signal: dependencies.signal } : {}) },
+  );
 
   const doctor = program
     .command('doctor')
     .description('check status, authentication, and catalog access');
   doctor.action(async () => {
     noJson(doctor, 'doctor');
+    baseUrl(); // A bad address is a usage error, not a failed connectivity check.
     let statusPassed = false;
     try {
       await requestStatus();
-      stdout('PASS status reachable\n');
+      stdout(
+        actionExitCode === 1 ? 'FAIL status reports an unhealthy API\n' : 'PASS status reachable\n',
+      );
       statusPassed = true;
     } catch (error) {
-      stdout(`FAIL status reachable — ${message(error)}\n`);
+      stdout(`FAIL status reachable: ${message(error, mask)}\n`);
       stdout('  Hint: check network access and the Predictefy status endpoint.\n');
     }
 
@@ -1069,7 +1188,7 @@ export async function runCli(argv: string[], dependencies: CliDependencies = {})
       await (await client()).exchange('polymarket').has();
       stdout('PASS API key valid\n');
     } catch (error) {
-      stdout(`FAIL API key valid — ${message(error)}\n`);
+      stdout(`FAIL API key valid: ${message(error, mask)}\n`);
       stdout('  Hint: replace revoked or invalid credentials in the environment or config.\n');
       stdout('FAIL venue catalog probe — skipped because authentication failed\n');
       stdout('  Hint: fix the API key, then rerun doctor.\n');
@@ -1081,8 +1200,13 @@ export async function runCli(argv: string[], dependencies: CliDependencies = {})
       await (await client()).router.fetchMarkets({ limit: 1 });
       stdout('PASS venue catalog probe\n');
     } catch (error) {
-      stdout(`FAIL venue catalog probe — ${message(error)}\n`);
-      stdout('  Hint: check key credits/scopes and catalog service availability.\n');
+      stdout(`FAIL venue catalog probe: ${message(error, mask)}\n`);
+      // Credits cannot fix a plan refusal, whatever HTTP status it arrives with.
+      stdout(
+        error instanceof PredictefyError && error.code === 'PLAN_REQUIRED'
+          ? '  Hint: upgrade your plan with predictefy billing subscribe --plan <id>.\n'
+          : '  Hint: check key credits/scopes and catalog service availability.\n',
+      );
       actionExitCode = 1;
     }
   });
@@ -1124,8 +1248,18 @@ export async function runCli(argv: string[], dependencies: CliDependencies = {})
     return 2;
   }
 
+  // Portal sessions never travel on argv, just as API keys never do. Refuse before parsing, so
+  // commander never echoes the value, and name only the flag in the error.
+  const refusedFlag = findRefusedSessionFlag(argv);
+  if (refusedFlag !== undefined) {
+    stderr(`error: ${refusedSessionFlagMessage(refusedFlag)}\n`);
+    return 2;
+  }
+
   try {
-    await program.parseAsync(argv, { from: 'user' });
+    guardOptionValues(program);
+    const parseArgv = rewriteAgentsLiveRelayBaseUrl(argv);
+    await cellRedactor.run(mask, () => program.parseAsync(parseArgv, { from: 'user' }));
     return actionExitCode;
   } catch (error) {
     if (error instanceof CommanderError) {
@@ -1142,12 +1276,19 @@ export async function runCli(argv: string[], dependencies: CliDependencies = {})
       // The HTTP status decides, not the body shape: a non-2xx JSON body is the server's own
       // error (an API envelope or the execution kill switch's 503) and passes through; every
       // other failure prints the typed error.
-      stdout(serverErrorBody(rawResponse()) ?? jsonError(error));
+      out(serverErrorBody(rawResponse(), mask) ?? redactJson(jsonError(error, mask), mask, true));
       return 1;
     }
-    stderr(`error: ${message(error)}\n`);
+    stderr(`error: ${message(error, mask)}\n`);
     return 1;
   }
+}
+
+/** The history window and market selector shared by `trades` and `candles`. */
+function addWindowOptions(command: Command): void {
+  command.option('--market-id <id>', 'market that lists the outcome, when its id is ambiguous');
+  command.option('--start <time>', 'window start: ISO timestamp or epoch milliseconds');
+  command.option('--end <time>', 'window end: ISO timestamp or epoch milliseconds');
 }
 
 // 2026-10-05: List, search, and screen commands share the server's close-window filters.
@@ -1340,13 +1481,21 @@ function printDelivery(
   );
 }
 
+/** The hosted delivery worker's default timeout, so a handler too slow here is too slow there. */
+const FORWARD_TIMEOUT_MS = 10_000;
+
 async function forwardDelivery(
   url: string,
   delivery: WebhookDelivery,
   fetchImpl: typeof fetch,
   stderr: (text: string) => void,
-  signal?: AbortSignal,
+  signal: AbortSignal,
 ): Promise<void> {
+  const deadline = new AbortController();
+  const timer = setTimeout(
+    () => deadline.abort(new Error(`no response within ${FORWARD_TIMEOUT_MS / 1_000} seconds`)),
+    FORWARD_TIMEOUT_MS,
+  );
   let response: Response | undefined;
   try {
     response = await fetchImpl(url, {
@@ -1357,12 +1506,13 @@ async function forwardDelivery(
       },
       body: JSON.stringify(delivery.payload),
       redirect: 'error',
-      ...(signal ? { signal } : {}),
+      signal: AbortSignal.any([signal, deadline.signal]),
     });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
   } catch (error) {
     stderr(`warning: forward failed for delivery ${delivery.id}: ${message(error)}\n`);
   } finally {
+    clearTimeout(timer);
     await cancelResponseBody(response);
   }
 }
@@ -1404,6 +1554,10 @@ function assertLocalForwardUrl(value: string): void {
     (host !== 'localhost' && host !== '127.0.0.1' && host !== '::1')
   ) {
     throw new UsageError('--forward must target localhost, 127.0.0.1, or ::1');
+  }
+  // fetch refuses such a URL, so every delivery would fail after the listener started.
+  if (url.username || url.password) {
+    throw new UsageError('--forward must not contain a username or password');
   }
 }
 
@@ -1457,12 +1611,12 @@ function formatVenueCapabilities(rows: readonly VenueCapabilityRow[]): string {
 }
 
 /** The key's scopes, plus where to read what `whoami` does not fetch. */
-function formatWhoami(value: unknown): string {
+function formatWhoami(value: unknown, apiUrl: string): string {
   const scopes = (value as { scopes?: unknown } | null)?.scopes;
   const listed = Array.isArray(scopes) ? scopes.join(', ') || 'none' : 'unknown';
   return (
     `API key: valid\nScopes: ${listed}\n` +
-    `Credits and usage: GET ${DEFAULT_BASE_URL}/v1/usage\n` +
+    `Credits and usage: GET ${apiUrl}/v1/usage\n` +
     'Identity and plan: not exposed by the API\n'
   );
 }
@@ -1479,18 +1633,22 @@ function statusError(body: unknown, status: number): string {
 type RawResponse = { body: string; status?: number };
 
 /** 2026-10-05: The captured body when it is JSON of any shape from a non-2xx response. */
-function serverErrorBody(raw: RawResponse | undefined): string | undefined {
+function serverErrorBody(
+  raw: RawResponse | undefined,
+  mask: (text: string) => string,
+): string | undefined {
   if (raw === undefined) return undefined;
   if (raw.status !== undefined && raw.status >= 200 && raw.status < 300) return undefined;
   try {
     JSON.parse(raw.body);
-    return raw.body;
+    return redactJson(raw.body, mask, true);
   } catch {
     return undefined;
   }
 }
 
-function jsonError(error: unknown): string {
+function jsonError(error: unknown, mask: (text: string) => string): string {
+  const details = errorDetails(error);
   if (error instanceof PredictefyError) {
     return JSON.stringify({
       success: false,
@@ -1499,17 +1657,25 @@ function jsonError(error: unknown): string {
         message: error.message,
         retryable: error.retryable,
         ...(error.exchange === null ? {} : { exchange: error.exchange }),
+        ...(details === undefined ? {} : { details }),
       },
     });
   }
   return JSON.stringify({
     success: false,
-    error: { code: 'CLI_ERROR', message: message(error), retryable: false },
+    error: {
+      code: 'CLI_ERROR',
+      message: message(error, mask),
+      retryable: false,
+      ...(details === undefined ? {} : { details }),
+    },
   });
 }
 
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+/** Masks the configured secrets before the pattern rules, so a key such as `pfy_abcdefgh.tail`
+ *  is replaced whole instead of leaving `.tail` behind. */
+function message(error: unknown, mask: (text: string) => string = (text) => text): string {
+  return redactErrorText(mask(error instanceof Error ? error.message : String(error)));
 }
 
 /** Venue titles and trader names are third-party text. Drop terminal control codes (all but tab and
@@ -1525,13 +1691,17 @@ function redact(value: string, patterns: readonly RegExp[]): string {
 /** The forms one secret can legitimately appear in. Matching is case-insensitive and
  *  0x-agnostic because hex normalization is routine: ethers/viem lower-case addresses and
  *  keys, and plenty of libraries strip the 0x before echoing a value back in an error string.
- *  Short values are skipped: they would match unrelated substrings and turn output into noise. */
+ *  Match short credentials as whole tokens so they do not corrupt unrelated words. */
 function secretPatterns(secret: string): RegExp[] {
   const bare = secret.replace(/^0x/i, '');
-  if (bare.length < 8) return [];
+
   // JSON output escapes the newlines of a multi-line PEM key, so match that spelling too.
-  const forms = new Set([secret, bare, JSON.stringify(secret).slice(1, -1)]);
-  return [...forms].map((form) => new RegExp(escapeRegExp(form), 'gi'));
+  const forms = new Set([secret, JSON.stringify(secret).slice(1, -1)]);
+  if (bare.length >= 8) forms.add(bare);
+  return [...forms].map((form) => {
+    const literal = escapeRegExp(form);
+    return new RegExp(form.length < 8 ? `(?<![a-z0-9_])${literal}(?![a-z0-9_])` : literal, 'gi');
+  });
 }
 
 function escapeRegExp(value: string): string {
@@ -1541,4 +1711,51 @@ function escapeRegExp(value: string): string {
 function lazy<T>(factory: () => Promise<T>): () => Promise<T> {
   let value: Promise<T> | undefined;
   return () => (value ??= factory());
+}
+
+/** Keep `agents live relays register --base-url` from being captured by the global API `--base-url`. */
+function rewriteAgentsLiveRelayBaseUrl(argv: readonly string[]): string[] {
+  let idx = 0;
+  while (idx < argv.length) {
+    const token = argv[idx];
+    if (!token || token === '--') return [...argv];
+    if (token === '--venue' || token === '--base-url') {
+      idx += 2;
+      continue;
+    }
+    if (
+      token === '--json' ||
+      token === '-h' ||
+      token === '--help' ||
+      token === '-V' ||
+      token === '--version' ||
+      token.startsWith('--venue=') ||
+      token.startsWith('--base-url=')
+    ) {
+      idx += 1;
+      continue;
+    }
+    break;
+  }
+  if (
+    argv[idx] !== 'agents' ||
+    argv[idx + 1] !== 'live' ||
+    argv[idx + 2] !== 'relays' ||
+    argv[idx + 3] !== 'register'
+  ) {
+    return [...argv];
+  }
+  const out = argv.slice(0, idx + 4);
+  for (let i = idx + 4; i < argv.length; i += 1) {
+    const token = argv[i] ?? '';
+    if (token === '--') {
+      out.push(...argv.slice(i));
+      break;
+    }
+    if (token === '--base-url') out.push('--relay-base-url');
+    else if (token.startsWith('--base-url='))
+      out.push('--relay-base-url=' + token.slice('--base-url='.length));
+    else out.push(token);
+  }
+  return out;
 }

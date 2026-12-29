@@ -2,7 +2,12 @@
 // data directly, with page/meta/nextCursor accessible on list results.
 import { describe, it, expect } from '@jest/globals';
 import { NetworkError, Predictefy } from '../src/index.js';
-import type { DiscrepancyLegMarket, UnifiedMarket } from '../src/types.js';
+import type {
+  DiscrepancyLegMarket,
+  HistoryMeta,
+  ResponseMeta,
+  UnifiedMarket,
+} from '../src/types.js';
 import { fakeFetch, jsonResponse, ok } from './helpers.js';
 
 function client(fn: typeof fetch): Predictefy {
@@ -132,6 +137,27 @@ describe('envelope unwrapping', () => {
     expect(candles.meta).toEqual({ provenance: 'venue-native' });
   });
 
+  // Card 2925: both fields are optional, and a failed source sends `complete` without a start.
+  const incompleteMetas: HistoryMeta[] = [
+    {
+      provenance: 'predictefy-store',
+      complete: false,
+      coveredFrom: '2026-12-10T13:00:00.000Z',
+    },
+    { provenance: 'venue-native', complete: false },
+  ];
+  it.each(incompleteMetas)(
+    'fetchOHLCV exposes the typed completeness fields of %j',
+    async (meta) => {
+      const { fn } = fakeFetch(ok([], { meta }));
+      const candles = await client(fn).kalshi.fetchOHLCV({ outcomeId: 'o', resolution: '1h' });
+      const complete: boolean | undefined = candles.meta?.complete;
+      const coveredFrom: string | undefined = candles.meta?.coveredFrom;
+      expect(complete).toBe(false);
+      expect(coveredFrom).toBe(meta.coveredFrom);
+    },
+  );
+
   it('fetchTrades attaches meta (list without page)', async () => {
     const trade = { id: 't1', timestamp: 1, price: 0.5, amount: 2, side: 'buy' };
     const { fn } = fakeFetch(
@@ -248,6 +274,17 @@ describe('envelope unwrapping', () => {
     expect(discrepancies.meta?.timings?.recomputeMs).toBe(4);
     expect(discrepancies.meta?.timings?.totalMs).toBe(16);
   });
+
+  it.each([{ matchQualityDegraded: true as const }, {}])(
+    'fetchDiscrepancies surfaces matchQualityDegraded from meta %j',
+    async (meta: Pick<ResponseMeta, 'matchQualityDegraded'>) => {
+      const { fn } = fakeFetch(ok([], { meta }));
+      const discrepancies = await client(fn).fetchDiscrepancies();
+      const degraded: true | undefined = discrepancies.meta?.matchQualityDegraded;
+      expect(degraded).toBe(meta.matchQualityDegraded);
+      expect(discrepancies.meta).toEqual(meta);
+    },
+  );
 
   it('fetchDiscrepancies surfaces expanded leg markets', async () => {
     const lowMarket: DiscrepancyLegMarket = {

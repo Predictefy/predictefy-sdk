@@ -39,6 +39,29 @@ describe('skill install', () => {
     expect(stdout.join('')).toMatch(/best-odds.*line-movements.*not discrepancy claims/);
   });
 
+  it('lists the agents commands, and forbids the ones that change something in read-only mode', async () => {
+    const root = await home();
+    const { client } = mockSdk();
+    const { deps, stdout } = harness(client, { homedir: () => root });
+    expect(await runCli(['skill', 'install', '--agents', '--read-only', '--dry-run'], deps)).toBe(
+      0,
+    );
+    const [commands = '', readOnly = ''] = stdout.join('').split('## Read-only mode');
+    for (const entry of [
+      '`agents templates|template <slug>|schema|strategies|strategy <id>|revisions <strategy-id>',
+      '|backtests <strategy-id>|backtest <id>|runs|run <id>|run-events <id>`',
+      '`agents fork <id>`',
+      '`agents halt <run-id>`',
+      '`agents kill <run-id>`',
+      '`agents kill-switch status|engage|reset`',
+    ]) {
+      expect(commands).toContain(entry);
+    }
+    for (const name of ['fork', 'halt', 'kill', 'kill-switch engage', 'kill-switch reset']) {
+      expect(readOnly).toContain(`\`agents ${name}\``);
+    }
+  });
+
   it('prints targets and the complete manifest on dry-run without writing', async () => {
     const root = await home();
     const { client } = mockSdk();

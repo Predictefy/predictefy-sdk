@@ -12,6 +12,58 @@ import { apiError, fakeFetch, jsonResponse, ok, withRedirectServers } from './he
 
 const BASE = 'http://exec.internal:8080';
 
+describe('execution refusals keep their meaning', () => {
+  const input = { venue: 'xo', idempotencyKey: 'key-1', body: { executionId: 'ex-1' } };
+  const halted = { error: 'TRADING_HALTED', reason: 'maintenance pk_test_halt', since: null };
+
+  it('reports a trading halt by name on build and submit', async () => {
+    const { fn } = fakeFetch(
+      jsonResponse(halted, { status: 503 }),
+      jsonResponse(halted, { status: 503 }),
+    );
+    const client = createHttpExecClient({ baseUrl: BASE, apiKey: 'pk_test_halt', fetch: fn });
+    const refusal = { code: 'TRADING_HALTED', status: 503, reason: 'maintenance [redacted]' };
+    await expect(client.build(input)).rejects.toMatchObject({ ...refusal, retryable: true });
+    // The halt is checked before the relay, so the submit is not "unconfirmed".
+    await expect(client.submit(input)).rejects.toMatchObject({
+      ...refusal,
+      retryable: false,
+      message: 'TRADING_HALTED: trading is halted',
+    });
+  });
+
+  it('keeps the spend-cap reason and hint and the attributed exchange', async () => {
+    const error = {
+      code: 'SPEND_CAP_EXCEEDED',
+      message: 'order exceeds the per-order notional cap',
+      retryable: false,
+      exchange: 'xo',
+      reason: 'per_order_cap',
+      hint: 'sell not recognised as risk-reducing: no position on record',
+    };
+    const { fn } = fakeFetch(jsonResponse({ success: false, error }, { status: 402 }));
+    const client = createHttpExecClient({ baseUrl: BASE, fetch: fn });
+    await expect(client.build(input)).rejects.toMatchObject({
+      code: error.code,
+      exchange: 'xo',
+      reason: 'per_order_cap',
+      message: `SPEND_CAP_EXCEEDED: ${error.message} (${error.hint})`,
+    });
+  });
+
+  it.each([{ error: 'OTHER' }, { error: null }, { error: ['TRADING_HALTED'] }])(
+    'keeps an unknown refusal %j unconfirmed on submit',
+    async (body) => {
+      const { fn } = fakeFetch(jsonResponse(body, { status: 503 }));
+      const client = createHttpExecClient({ baseUrl: BASE, fetch: fn });
+      await expect(client.submit(input)).rejects.toMatchObject({
+        code: 'EXEC_INVALID_RESPONSE',
+        message: expect.stringContaining('check order status before retrying'),
+      });
+    },
+  );
+});
+
 describe('execution response bounds', () => {
   const input = { venue: 'xo', idempotencyKey: 'key-1', body: { executionId: 'ex-1' } };
   const receipt = { executionId: 'ex-1', venue: 'xo', status: 'acked' };

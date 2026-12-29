@@ -5,6 +5,100 @@ and Deprecations first, with a sunset date when one is set, or says None.
 
 ## Unreleased
 
+## 1.0.0b24 (2026-12-29)
+
+Matches `@predictefy/sdk` 1.0.0-beta.24.
+
+### Breaking Changes
+
+- `KillFence` (`AgentKillFence` in TypeScript) no longer includes `"redis_and_postgres"`.
+  The `fence` field returned by `kill_run` and `engage_kill_switch` can only be `"postgres_only"`.
+  No published release included this value, so most users need no change. If you used an earlier
+  unreleased version, remove checks for `"redis_and_postgres"`.
+- `DirectSession.record_fill` and `reconcile_order` accept `venue_order_id` and refuse a report for a
+  different venue order. It is required for an order ID that an existing journal sent more than once.
+  For an order ID reused within the same lease, `record_fill` still accepts an identical repeat of a
+  fill already recorded for the earlier order, and changes nothing. A fill from an earlier order in a
+  different lease raises `WalError`.
+- Do not downgrade the SDK on a Direct journal that this version wrote. Fill records can now include
+  `venue_order_id`, and earlier versions reject such a journal as corrupt.
+- `403 PLAN_REQUIRED` now raises the new `PlanRequiredError` instead of `ScopeError`. Code that
+  catches `ScopeError` for plan refusals must catch `PlanRequiredError`.
+- `402 PLAN_REQUIRED` now raises `PlanRequiredError` instead of `InsufficientCreditsError`, because
+  more credits cannot fix it. Every other `402` still raises `InsufficientCreditsError`.
+- `watch_trades(..., status="pending")` now raises `PredictefyStreamError` (`NOT_SUPPORTED`) for every
+  venue except Polymarket. Before, the filter was dropped and confirmed trades were served instead.
+- `apply_fill_model` now rejects an order with `unmodeled_fee` when its fee has no proven model,
+  instead of filling at a zero `unverified` fee. Set `FillModelConfig(allow_unmodeled_fees=True)` to
+  fill at a fee of zero labelled `unverified`. `Backtest` sets it when you leave it out, so
+  backtests on those venues still run. Pass `config=FillModelConfig(allow_unmodeled_fees=False)` to
+  make a backtest reject those orders instead.
+
+### Deprecations
+
+None.
+
+### Added
+
+- `PredictfunDirectAdapter` now checks which protocol each Predict.fun market uses when you
+  pass `market_transport` and the `lease` and `wal` from your `DirectSession`. It routes orders
+  to `LEGACY` or `PREDICT` accordingly.
+- `client.agents` covers Trading Agent Studio: templates, strategies, revisions, backtests, readiness
+  checks, simulated runs and the kill switch. `AsyncPredictefyClient` offers the same methods for
+  `asyncio`; it serves `agents` only. A call to an endpoint that is not enabled returns HTTP 404 and
+  raises `NotFoundError` with code `NOT_ENABLED`.
+- `ActiveLease` accepts an optional `max_per_order_usd`. `DirectSession.place_order` refuses an order
+  that can lock more collateral than this before it signs or sends anything. Cancels are not affected.
+- `MatchQualityMeta` types the optional `matchQualityDegraded` and `matchQualityTruncated` keys of a
+  list's `.meta`. `matchQualityDegraded` is `True` when match verdicts could not be loaded for some
+  pairs, so a discrepancies page can be missing rows. Older servers omit it.
+- `fetch_discrepancies` returns a `DiscrepancyPageList`, a `PageList` whose `.meta` is typed as
+  `DiscrepancyMeta`: the match-quality keys plus the other documented keys, such as `live` and `asOf`.
+- API and unparseable-body errors now fall back to the `x-request-id` response header for `request_id`
+  when the response body omits or lacks a valid `requestId`.
+- `PredictefyError.details` keeps the structured `details` object from an API error. It is `None`
+  when the server sent no `details` object. The SDK redacts your API key and replaces objects
+  and arrays beyond the first 32 levels with `"[truncated]"`.
+- PM Scanner middle and low-hold rows (`PmScannerCurveRow`, `PmScannerMiddleRow`, and
+  `PmScannerLowHoldRow`) type the optional `reasons` list, which says why a row is not a guarantee
+  (for example, `guarantee_prohibited_cancellation_unmodeled`). Older servers omit it.
+- `PriorFills` accepts `had_taker_fill`. Pass `False` when every earlier fill was a maker fill, so
+  the order owes no taker minimum. When omitted, earlier fills count as taker fills.
+
+### Changed
+
+- `SxbetDirectAdapter` now signs orders with the active [SX Bet OBv3 escrow](https://api.sx.bet/metadata/obv3)
+  on SX Network (chain 4162) by default. Remove any `verifying_contract` override that pins the retired escrow.
+- A silent arbitrage stream no longer reconnects forever. Waiting without arbitrage data does not
+  count as a healthy connection, whether the silence timeout fires or the server closes first, so
+  backoff grows and `max_retries` applies.
+- `watch_trades` delivers only trades that match the requested `status`. With `"pending"`, you still
+  receive the later confirmed or dropped update for each trade.
+- `watch_trades` ignores a trade whose `status` is not one the SDK knows. Before, it was delivered
+  without a status, so it looked like a confirmed trade.
+- Backtests charge a resting fill the venue's published maker fee instead of the taker fee, sort an
+  out-of-order book best price first, and skip a book stamped more than 5 seconds in the future.
+  Kalshi maker fees are an upper bound: every resting Kalshi fill pays the published maker rate, even
+  on a series that currently waives it, because fill data does not identify the series.
+
+### Fixed
+
+- A GET whose connection drops before a response is retried up to twice, after 250 ms and 750 ms, as in
+  the TypeScript SDK. A timeout, a drop while reading the body and every POST are still not retried.
+- An ID that contains a percent sign, such as `a%2Fb`, now reaches the server unchanged on every
+  supported `httpx` version. Before, `httpx` 0.27 could change it, so the server looked up another ID.
+- Hosted Predict.fun orders now use a positive 32-bit integer `salt` to prevent venue rejections.
+  The server generates the value before you sign.
+- A whole-number float in a query is sent without `.0`, as in the TypeScript SDK, so a `closeAfter` of
+  `1791158400000.0` works. Before, the server refused it.
+- `fetch_market` raises `DETAIL_PROFILE_IGNORED` or `NATIVE_IDENTITY_LOOKUP_IGNORED` when the server does
+  not acknowledge `detailProfile` or the native lookup. Before, it could return a different market.
+- `fetch_ohlcv` and `fetch_order_book` raise `NetworkError` (`INVALID_RESPONSE`) when `data` or `meta` has
+  the wrong shape. So does a list reply whose `nextCursor` is not a string, and any reply that contains
+  `NaN` or `Infinity`. Before, the malformed value was returned.
+- `FetchMarketsParams` types `volume24hMax`, `liquidityMax` and `searchMatch`, which the server already
+  accepts.
+
 ## 1.0.0b23 (2026-12-25)
 
 Released in lockstep with `@predictefy/sdk` 1.0.0-beta.23.

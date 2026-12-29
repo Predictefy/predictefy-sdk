@@ -25,7 +25,7 @@ installed version; do not upgrade it merely to match this skill's release table.
   isolated `.mjs` example in a CommonJS project rather than changing its module type.
 - **Python project:** install `predictefy` into the existing environment with its dependency
   manager; use a local virtual environment for a new project. It is a beta release, so allow
-  pre-releases (`pip install --pre predictefy`) or pin it (`pip install predictefy==1.0.0b23`).
+  pre-releases (`pip install --pre predictefy`) or pin it (`pip install predictefy==1.0.0b24`).
 - **Chat-client setup:** configure `@predictefy/mcp` for the user's client using
   [https://docs.predictefy.com/guides/agents.md](https://docs.predictefy.com/guides/agents.md) and
   [https://docs.predictefy.com/guides/mcp.md](https://docs.predictefy.com/guides/mcp.md). Merge only the Predictefy server entry and preserve
@@ -117,10 +117,10 @@ serve. Check venue coverage first.
 
 | Package           | Registry | Version           |
 | ----------------- | -------- | ----------------- |
-| `@predictefy/sdk` | npm      | `1.0.0-beta.23` |
-| `@predictefy/mcp` | npm      | `1.0.0-beta.23` |
-| `@predictefy/cli` | npm      | `1.0.0-beta.23` |
-| `predictefy`      | PyPI     | `1.0.0b23`  |
+| `@predictefy/sdk` | npm      | `1.0.0-beta.24` |
+| `@predictefy/mcp` | npm      | `1.0.0-beta.24` |
+| `@predictefy/cli` | npm      | `1.0.0-beta.24` |
+| `predictefy`      | PyPI     | `1.0.0b24`  |
 
 Because these are beta lines the versions move; pin an exact one rather than tracking `latest`.
 This block is time-sensitive — verify before relying on it:
@@ -357,7 +357,7 @@ submits none of them, and no balance moves through the API.
 
 ### MCP server
 
-`@predictefy/mcp` runs over stdio and registers **61 tools** by default.
+`@predictefy/mcp` runs over stdio and registers **77 tools** by default.
 These include paper trading and two account management tools (`manage_webhook` and
 `create_billing_session`). Ten execution and collateral tools are off by default.
 Set `MCP_ENABLE_TRADE=true` or `1` to enable them. Unset or `false` leaves them off.
@@ -375,7 +375,7 @@ For an onboarding connection, pin the package and disable the trade tools:
   "mcpServers": {
     "predictefy": {
       "command": "npx",
-      "args": ["-y", "@predictefy/mcp@1.0.0-beta.23"],
+      "args": ["-y", "@predictefy/mcp@1.0.0-beta.24"],
       "env": {
         "PREDICTEFY_API_KEY": "pk_live_your_key_here",
         "MCP_ENABLE_TRADE": "false",
@@ -387,7 +387,9 @@ For an onboarding connection, pin the package and disable the trade tools:
 
 The execution and collateral set is `exec_venues`, `exec_quote`, `exec_prepare`, `exec_submit`,
 `exec_cancel`, `exec_modify`, `exec_refresh`, `exec_orders`, `prepare_funding`, and
-`get_funding_artifacts`. `MCP_EXEC_BASE_URL` defaults to the canonical isolated execution origin.
+`get_funding_artifacts`. `MCP_EXEC_BASE_URL` defaults to the hosted execution origin. With a custom
+`PREDICTEFY_API_URL`, every `exec_*` tool except `exec_quote` requires it, because `exec_quote` uses
+the reads API.
 `exec_submit` is dry-run unless passed `confirm: true`.
 
 Guardrails: 100-row list cap, 5000-candle cap, ~50KB response budget (sets `"truncated": true`),

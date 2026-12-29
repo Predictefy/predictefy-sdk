@@ -202,6 +202,10 @@ export interface ResponseMeta {
    *  compareMarketPrices, fetchHedges, fetchMatchedMarketClusters (rawMatches across the page),
    *  and /v1/discrepancies (stored or live). Pairs beyond the cap have unavailable labels. */
   matchQualityTruncated?: true;
+  /** 2026-12-24: True when resolution verdicts could not be loaded for some pairs, on the same
+   *  routes. Those pairs have unavailable labels, or are withheld from /v1/discrepancies when it
+   *  requires a verdict, so a later request can return more. Absent otherwise and on older servers. */
+  matchQualityDegraded?: true;
   /** Rows the SERVER sent for this page, before any client-side narrowing (conditional
    *  lists set it): `rawCount > length` means the page was narrowed, and its cursor still
    *  belongs to the unnarrowed page. */
@@ -296,6 +300,8 @@ export interface ErrorDetail {
   /** Opaque server request id for support, logs, and incident quotes. */
   requestId?: string;
   exchange?: string | null;
+  /** Structured context for this `code`, for example `{ headRevision }` or `{ issues }`. */
+  details?: Record<string, unknown>;
 }
 
 /** A list result: the data array itself, with page/meta attached. The nextCursor convenience property omits wire nulls. */
@@ -312,6 +318,10 @@ export type TradePageMeta = Omit<ResponseMeta, 'coverage'> & {
   coverage?: { from: string; to: string } | null;
   /** Archive trade-page coverage outcome; present when `provenance.source` is `archive`. */
   coverageStatus?: 'complete' | 'none' | 'unavailable';
+  /** Archive pagination cursor emitted inside meta on paginated archive responses. */
+  nextCursor?: string | null;
+  /** Present on empty archived responses when the server classified why no trades were returned. */
+  emptyReason?: string;
 };
 
 /** fetchTrades list result: Trade[] with its page and trade-page meta attached. */
@@ -716,7 +726,10 @@ export interface ClobOrderSignature {
  *  is; `buildOrder`, `precheckOrder` and `createOrder` accept it with its venue fields. */
 export interface ExecOrderInput {
   venue: string;
-  /** Optional override; otherwise the SDK generates one UUID for this POST call. */
+  /** Your own stable id for this order. Store it before the call and reuse it to retry: the same
+   *  key resumes the same execution, while a call without one can place a second order. When it is
+   *  omitted, a string `clientOrderId` is used instead, and otherwise the SDK generates a UUID and
+   *  marks a lost response as not retryable. */
   idempotencyKey?: string;
   /** Build and validate an artifact without persisting an execution. */
   dryRun?: boolean;
@@ -859,7 +872,8 @@ export interface ExecClobSubmitFields {
 export interface ExecSubmitOrderParams {
   venue: string;
   executionId: string;
-  /** Optional override; otherwise the SDK generates one UUID for this POST call. */
+  /** Your own stable id for this submit. Without it the SDK generates a UUID and marks a lost
+   *  response as not retryable. */
   idempotencyKey?: string;
   [key: string]: unknown;
 }
@@ -972,7 +986,8 @@ export interface ExecNovigCallerSignedBatchCancelParams {
 export interface ExecReserveOrderParams {
   venue: string;
   executionId: string;
-  /** Exact build artifact to bind to the reservation; required for Predict.fun MARKET orders. */
+  /** Exact build artifact to bind to the reservation; required for every Predict.fun order on the
+   *  PREDICT protocol and for Predict.fun MARKET orders on either protocol. */
   unsigned?: unknown;
   /** Stable across retries; defaults to `reserve:<executionId>`. */
   idempotencyKey?: string;
@@ -1035,7 +1050,8 @@ export interface ExecCancelOpenOrdersParams {
   /** Only cancel executions whose build recorded this catalog market id. */
   marketId?: string;
   /** Base idempotency key; each batch derives `<base>:<index>:<digest>`, where the digest covers
-   *  the venue, the market scope and the complete ordered execution id list of that batch. */
+   *  the venue, the market scope and the complete ordered execution id list of that batch. It does
+   *  not make a repeated sweep safe: a repeat reads your open orders again. */
   idempotencyKey?: string;
   /** Open-order page size (1..100, default 100). The walk follows every next cursor. */
   limit?: number;
@@ -1655,8 +1671,8 @@ export interface FetchEventsParams extends CursorPaginationParams {
   tags?: string[];
   excludeTags?: string[];
   query?: string;
-  /** 2026-10-29: documented alias for query; query takes precedence when
-   *  both are sent. Forwarded unchanged so the REST spelling reaches the route. */
+  /** Forwarded unchanged as an alias for query. Ordinary searches prefer query.
+   *  The keyword profile requires nonblank aliases that agree after normalization. */
   q?: string;
   series?: string;
   // 2026-10-31: event-aggregate controls, enabled per deployment.
@@ -1735,6 +1751,9 @@ interface FetchOrderBookBaseParams {
 type OrderBookArchiveTime = string | number | Date;
 type ArchivedOrderBookSide = 'bids' | 'asks';
 
+/** The market that lists the outcome. Required when `outcomeId` is only an index inside one market. */
+type ArchivedOrderBookMarketId = string;
+
 /** A live book, or one archived snapshot selected by `at` or `since`. */
 export type FetchOrderBookSingleParams =
   | (FetchOrderBookBaseParams & {
@@ -1742,6 +1761,7 @@ export type FetchOrderBookSingleParams =
       since?: never;
       until?: never;
       side?: never;
+      marketId?: never;
     })
   | (FetchOrderBookBaseParams & {
       /** Latest persisted snapshot whose timestamp is at or before this time. */
@@ -1749,6 +1769,7 @@ export type FetchOrderBookSingleParams =
       since?: never;
       until?: never;
       side?: ArchivedOrderBookSide;
+      marketId?: ArchivedOrderBookMarketId;
     })
   | (FetchOrderBookBaseParams & {
       at?: never;
@@ -1756,6 +1777,7 @@ export type FetchOrderBookSingleParams =
       since: OrderBookArchiveTime;
       until?: never;
       side?: ArchivedOrderBookSide;
+      marketId?: ArchivedOrderBookMarketId;
     });
 
 /** An inclusive persisted-snapshot range, returned oldest first. */
@@ -1764,6 +1786,7 @@ export type FetchOrderBookRangeParams = FetchOrderBookBaseParams & {
   since: OrderBookArchiveTime;
   until: OrderBookArchiveTime;
   side?: ArchivedOrderBookSide;
+  marketId?: ArchivedOrderBookMarketId;
 };
 
 export type FetchOrderBookParams = FetchOrderBookSingleParams | FetchOrderBookRangeParams;
@@ -1771,11 +1794,15 @@ export type FetchOrderBookParams = FetchOrderBookSingleParams | FetchOrderBookRa
 // Trades share outcomeId/limit only; book archive selectors must never leak onto this route.
 export interface FetchTradesParams {
   outcomeId: string;
+  /** Optional market selector when an outcome id is ambiguous across markets. */
+  marketId?: string;
   limit?: number;
   /** ISO timestamp, epoch ms, or Date. Narrows the reachable recent venue tape. */
   start?: string | number | Date;
   /** ISO timestamp, epoch ms, or Date. Narrows the reachable recent venue tape. */
   end?: string | number | Date;
+  /** Archive pagination cursor returned on a previous trade page. */
+  cursor?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -2074,6 +2101,8 @@ export interface FetchArbitrageParams extends CursorPaginationParams {
   executableOnly?: boolean;
   /** Keep rows whose YES or NO leg touches this venue. */
   venue?: string;
+  /** Same filter as `venue` for several venues; a list is serialized comma-separated. */
+  venues?: string | string[];
 }
 
 /** Query for fetchEventMatches (cross-venue EVENT matching). Omit `eventId` for browse mode. */
@@ -2432,6 +2461,8 @@ export interface UnifiedMarket {
   volume24hAsOf?: string | null;
   /** 2026-10-05: Track oldest cached enrichment (ISO date-time); null without enrichment or in SQL. */
   priceChangeAsOf?: string | null;
+  /** Representative outcome's 24h probability delta in [-1, 1]; null when unavailable or closed. */
+  priceChange24h?: number | null;
   /** 2026-11-20 (AW270 b, AW273): 24 hour dollar volume; null exactly when the basis is unknown. Behind READS_DOLLAR_VOLUME. */
   dollarVolume24h?: number | null;
   /** 2026-11-20 (AW273 Q7): how dollarVolume24h was obtained. */
@@ -2722,6 +2753,14 @@ export interface OrderLevel {
 }
 
 export interface OrderBook {
+  /** Archived point reads attach the snapshot metadata to the book. */
+  meta?: {
+    snapshotTs: string;
+    source: 'tape' | 'poll';
+    gapsInWindow?: number;
+    provenance: { source: 'archive' };
+    reconstruction: 'snapshot-series';
+  };
   bids: OrderLevel[];
   asks: OrderLevel[];
   /** Epoch ms. */
@@ -2781,9 +2820,11 @@ export interface BookEvent {
 export interface BookEventsParams {
   /** Served venue slug; history is venue-scoped, so `router` is rejected. */
   venue: string;
-  /** The VENUE-NATIVE outcome id — the tape is keyed by what the capture subscribed to. */
+  /** The VENUE-NATIVE outcome id: the tape is keyed by what the capture subscribed to. */
   outcomeId: string;
-  /** Window start (ISO timestamp, epoch ms, or Date). REQUIRED — the route has no default. */
+  /** Optional market selector required when `outcomeId` is a per-market index. */
+  marketId?: string;
+  /** Window start (ISO timestamp, epoch ms, or Date). REQUIRED because the route has no default. */
   since: string | number | Date;
   /** Window end, and never before `since`. REQUIRED for the same reason. */
   until: string | number | Date;
@@ -2849,7 +2890,17 @@ export type HistoryProvenance = 'venue-native' | 'predictefy-store' | 'merged';
 
 /** The complete optional meta object emitted by prediction-market fetchOHLCV. */
 export interface HistoryMeta {
+  asOf?: string;
   provenance: HistoryProvenance;
+  /** Sent only as `false`: a read was cut, failed or timed out, so candles may be missing. */
+  complete?: boolean;
+  /**
+   * ISO start of the earliest returned candle, when only older candles may be missing. If
+   * `complete` is `false` without it, candles may be missing anywhere, including the newest.
+   */
+  coveredFrom?: string;
+  /** Present on empty responses when the server classified why no candles were returned. */
+  emptyReason?: string;
 }
 
 /** Candle data with history-only envelope metadata attached to the returned array. */
@@ -3630,7 +3681,9 @@ export interface WatchArbitrageOptions extends WatchStreamOptions, WatchArbitrag
   /** Client-owned reconnect policy. Retry n uses full jitter from zero through
    *  min(maxBackoffMs, initialBackoffMs * 2 ** (n - 1)); maxRetries counts NEW
    *  sockets after the initial one. Exhaustion reports STREAM_RECONNECT_EXHAUSTED
-   *  through onError. Defaults: 5 retries, 500ms initial, 30s cap, 60s heartbeat. */
+   *  through onError. Close codes 4001, 4002 and 4004 are never retried and report
+   *  STREAM_CLOSED; 4008 waits at least 60s. Defaults: 5 retries, 500ms initial, 30s cap,
+   *  60s heartbeat. */
   reconnect?: {
     maxRetries?: number;
     initialBackoffMs?: number;

@@ -96,10 +96,12 @@ export interface RemoteConfig {
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 
-/** PREDICTEFY_API_URL must be https (plain http only on loopback, for local runs) and must not
- *  embed credentials. Errors never echo the value. */
-function parseBaseUrl(raw: string | undefined): string {
-  if (raw === undefined) return DEFAULT_BASE_URL;
+/** PREDICTEFY_API_URL receives the caller's API key, so it must be https (plain http only on
+ *  loopback, for local runs) with no credentials, query or fragment. The stdio server applies the
+ *  same rule (server.ts). Errors never echo the value. */
+export function parseBaseUrl(value: string | undefined): string {
+  if (value === undefined) return DEFAULT_BASE_URL;
+  const raw = value.trim();
   let url: URL;
   try {
     url = new URL(raw);
@@ -112,6 +114,13 @@ function parseBaseUrl(raw: string | undefined): string {
   }
   if (url.username !== '' || url.password !== '') {
     throw new Error('PREDICTEFY_API_URL must not embed credentials');
+  }
+  // URL() drops tabs, newlines and a bare trailing `?` or `#`, so the raw text is checked. A query
+  // or fragment would swallow every path that is appended to this address.
+  if (/[\s\p{Cc}?#\\]/u.test(raw)) {
+    throw new Error(
+      'PREDICTEFY_API_URL must have no whitespace, control character, query or fragment',
+    );
   }
   return raw.replace(/\/+$/, '');
 }

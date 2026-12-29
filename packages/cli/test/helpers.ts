@@ -1,4 +1,7 @@
-import { jest } from '@jest/globals';
+import { afterEach, jest } from '@jest/globals';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { FixturePriceHistoryResult, Predictefy } from '@predictefy/sdk';
 import type { CliDependencies } from '../src/index.js';
 
@@ -146,8 +149,23 @@ export function execVenue(venue: string, overrides: Record<string, unknown> = {}
   return { ...ARMED_HYPERLIQUID, venue, ...overrides };
 }
 
+// Keep a distinct real config for every invocation without queuing worker-pool
+// jobs for each tiny setup and cleanup operation.
+export function tradingHomes() {
+  const homes: string[] = [];
+  afterEach(() => {
+    for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true });
+  });
+  return (enabled = true) => {
+    const root = mkdtempSync(join(tmpdir(), 'predictefy-cli-trading-'));
+    homes.push(root);
+    writeFileSync(join(root, 'config.toml'), `[trading]\nenabled = ${enabled}\n`);
+    return root;
+  };
+}
+
 export function mockSdk(): MockSdk {
-  const exchange = {
+  const exchange = lazyMocks({
     has: asyncMock({ fetchMarkets: true, fetchOrderBook: true }),
     fetchMarkets: asyncMock([]),
     fetchMarketsPaginated: asyncMock([]),
@@ -182,8 +200,8 @@ export function mockSdk(): MockSdk {
     fetchRelatedMarkets: asyncMock([]),
     filterMarkets: asyncMock([]),
     filterEvents: asyncMock([]),
-  };
-  const top = {
+  });
+  const top = lazyMocks({
     fetchVenueMetrics: asyncMock({ venues: {} }),
     fetchClusters: asyncMock([]),
     fetchCluster: asyncMock({ clusterId: 'c1', members: [] }),
@@ -263,8 +281,8 @@ export function mockSdk(): MockSdk {
         degradedReason: null,
       },
     } satisfies FixturePriceHistoryResult),
-  };
-  const webhooks = {
+  });
+  const webhooks = lazyMocks({
     create: asyncMock({
       id: 'wh-1',
       url: 'https://hooks.example.com/predictefy',
@@ -276,20 +294,25 @@ export function mockSdk(): MockSdk {
     list: asyncMock([]),
     delete: asyncMock(undefined),
     deliveries: asyncMock({ deliveries: [], nextCursor: null }),
-  };
+  });
   const execution = {
     executionId: 'exec-1',
     venue: 'hyperliquid',
     intent: 'order',
     status: 'built',
-    unsigned: { venue: 'hyperliquid', nonce: 1, typedData: { domain: {}, types: {}, message: {} } },
+    unsigned: {
+      venue: 'hyperliquid',
+      nonce: 1,
+      action: { type: 'order', orders: [{ a: 100000010, b: true }], grouping: 'na' },
+      typedData: { domain: {}, types: {}, message: {} },
+    },
     submittedArtifact: null,
     venueRef: null,
     notionalUsd: 4.2,
     feeEstimate: { amount: 0.01 },
     error: null,
   };
-  const exec = {
+  const exec = lazyMocks({
     execListVenues: asyncMock([ARMED_HYPERLIQUID]),
     buildOrder: asyncMock(execution),
     submitOrder: asyncMock({ ...execution, status: 'submitted' }),
@@ -303,16 +326,16 @@ export function mockSdk(): MockSdk {
     fetchMyTrades: asyncMock([]),
     fetchPositions: asyncMock([]),
     fetchBalance: asyncMock({ currency: 'USDC', balance: '0' }),
-  };
-  const account = {
+  });
+  const account = lazyMocks({
     fetchCapabilities: asyncMock({ venue: 'kalshi', balances: true }),
     fetchSnapshot: asyncMock({ venue: 'kalshi', accountId: 'owner' }),
     fetchBalances: asyncMock({ rows: [], nextCursor: null, meta: undefined }),
     fetchPositions: asyncMock({ rows: [], nextCursor: null, meta: undefined }),
     fetchOpenOrders: asyncMock({ rows: [], nextCursor: null, meta: undefined }),
     fetchFills: asyncMock({ rows: [], nextCursor: null, meta: undefined }),
-  };
-  const funding = {
+  });
+  const funding = lazyMocks({
     getRequirements: asyncMock({ venue: 'polymarket', fundingClass: 'self_custodied' }),
     buildFundingSteps: asyncMock({ steps: [] }),
     getTransferPlan: asyncMock({ fromVenue: 'hyperliquid', toVenue: 'polymarket' }),
@@ -321,13 +344,13 @@ export function mockSdk(): MockSdk {
     createBridgeSession: asyncMock({ sessionId: 'bs-1' }),
     getBridgeSession: asyncMock({ sessionId: 'bs-1', status: 'PENDING' }),
     updateBridgeSessionPayment: asyncMock({ success: true }),
-  };
-  const billing = {
+  });
+  const billing = lazyMocks({
     checkout: asyncMock({ url: 'https://checkout.stripe.com/pay/cs_test' }),
     subscribe: asyncMock({ url: 'https://checkout.stripe.com/pay/sub_test' }),
     createBillingPortalSession: asyncMock({ url: 'https://billing.stripe.com/p/session' }),
-  };
-  const feeds = {
+  });
+  const feeds = lazyMocks({
     list: asyncMock([{ feed: 'binance' }]),
     loadMarkets: asyncMock({}),
     fetchTicker: asyncMock({ symbol: 'BTC/USDT', last: 1 }),
@@ -337,8 +360,8 @@ export function mockSdk(): MockSdk {
     fetchOracleRound: asyncMock({ roundId: '1' }),
     fetchOracleHistory: asyncMock([]),
     fetchHistoricalPrices: asyncMock([]),
-  };
-  const auth = { scopes: asyncMock({ scopes: ['read'] }) };
+  });
+  const auth = lazyMocks({ scopes: asyncMock({ scopes: ['read'] }) });
   const watch = {
     watchOrderBook: syncMock(),
     watchTrades: syncMock(),
@@ -346,24 +369,41 @@ export function mockSdk(): MockSdk {
     watchFeedTicker: syncMock(),
     watchArbitrage: syncMock(),
   };
-  const client = {
-    ...top,
-    ...watch,
-    router: exchange,
-    exchange: jest.fn(() => exchange),
-    webhooks,
-    exec,
-    account,
-    funding,
-    auth,
-    billing,
-    feeds,
-  } as unknown as Predictefy;
+  // Copy the getters so client and top share one call history without eagerly creating spies.
+  const client = Object.defineProperties(
+    {
+      ...watch,
+      router: exchange,
+      exchange: jest.fn(() => exchange),
+      webhooks,
+      exec,
+      account,
+      funding,
+      auth,
+      billing,
+      feeds,
+    },
+    Object.getOwnPropertyDescriptors(top),
+  ) as unknown as Predictefy;
   return { client, exchange, top, webhooks, exec, account, funding, auth, billing, feeds, watch };
 }
 
-function asyncMock(value: unknown): AsyncMock {
-  return jest.fn<(...args: unknown[]) => Promise<unknown>>(async () => value);
+// A command usually touches only one or two of the SDK's methods. Keep every
+// method enumerable for the no-calls assertions, with fresh spies per mockSdk().
+function lazyMocks<T extends Record<string, () => AsyncMock>>(methods: T) {
+  const mocks = {} as { [K in keyof T]: AsyncMock };
+  for (const [name, create] of Object.entries(methods)) {
+    let mock: AsyncMock | undefined;
+    Object.defineProperty(mocks, name, {
+      enumerable: true,
+      get: () => (mock ??= create()),
+    });
+  }
+  return mocks;
+}
+
+function asyncMock(value: unknown): () => AsyncMock {
+  return () => jest.fn<(...args: unknown[]) => Promise<unknown>>(async () => value);
 }
 
 /** watch* verbs are synchronous and return their close() handle. */

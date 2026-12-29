@@ -11,6 +11,7 @@ import {
   type TypedDataField,
 } from 'ethers';
 import { ValidationError } from '../errors.js';
+import { EVM_ADDRESS_RE } from './shared.js';
 
 export const SXBET_MAINNET_CHAIN_ID = 4162;
 export const SXBET_TESTNET_CHAIN_ID = 79479957;
@@ -43,13 +44,46 @@ function validation(message: string): ValidationError {
   });
 }
 
+/** A signed amount must fit uint256. The digit cap keeps a huge string away from BigInt. */
+export function isSxbetUint256(value: unknown): value is string {
+  return typeof value === 'string' && /^\d{1,78}$/.test(value) && BigInt(value) < 2n ** 256n;
+}
+
+/** Unix seconds only reach this value in the year 5138, so anything above is milliseconds. */
+export const SXBET_MAX_UNIX_SECONDS = 100_000_000_000;
+
+/**
+ * ethers silently drops an absent domain field from the digest, so an unset chainId would yield
+ * a signature that is not bound to any chain. Refuse it before signing.
+ */
+export function assertSxbetChainId(chainId: unknown): void {
+  if (!Number.isSafeInteger(chainId) || (chainId as number) <= 0) {
+    throw validation('SX Bet signing requires a positive integer chainId');
+  }
+}
+
+/** Require every domain field an SX Bet order signature must be bound to. */
+export function assertSxbetOrderDomain(domain: {
+  name: unknown;
+  version: unknown;
+  chainId: unknown;
+  verifyingContract: unknown;
+}): void {
+  assertSxbetChainId(domain.chainId);
+  const { name, version, verifyingContract } = domain;
+  if (typeof name !== 'string' || !name || typeof version !== 'string' || !version) {
+    throw validation('SX Bet signing requires a domain name and version');
+  }
+  if (typeof verifyingContract !== 'string' || !EVM_ADDRESS_RE.test(verifyingContract)) {
+    throw validation('SX Bet signing requires a verifyingContract address');
+  }
+}
+
 export function assertSxbetBet(amount: string, odds: string, outcomeOne: boolean): void {
   if (
-    typeof amount !== 'string' ||
-    !/^\d+$/.test(amount) ||
+    !isSxbetUint256(amount) ||
     BigInt(amount) <= 0n ||
-    typeof odds !== 'string' ||
-    !/^\d+$/.test(odds) ||
+    !isSxbetUint256(odds) ||
     BigInt(odds) <= 0n ||
     BigInt(odds) >= SXBET_ODDS_SCALE ||
     typeof outcomeOne !== 'boolean'
@@ -231,6 +265,7 @@ export async function signSxbetFill(
     chainId: args.chainId,
     verifyingContract: args.eip712FillHasher,
   };
+  assertSxbetOrderDomain(domain);
   const message = buildSxbetFillMessage(args);
   const signature = await wallet.signTypedData(domain, FILL_TYPES, message);
   if (
@@ -271,8 +306,15 @@ async function signCancel(
   kind: keyof typeof CANCEL_TYPES,
   chainId: number,
   salt: string,
-  message: Record<string, unknown>,
+  message: Record<string, unknown> & { timestamp: number },
 ) {
+  assertSxbetChainId(chainId);
+  if (typeof salt !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(salt)) {
+    throw validation('SX Bet cancel salt must be a 32-byte hex string');
+  }
+  if (!Number.isSafeInteger(message.timestamp) || message.timestamp <= 0) {
+    throw validation('SX Bet cancel timestamp must be a positive integer');
+  }
   let wallet: Wallet;
   try {
     wallet = new Wallet(privateKey);

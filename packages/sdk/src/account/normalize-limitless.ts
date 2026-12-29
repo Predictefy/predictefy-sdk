@@ -9,12 +9,39 @@ import {
   stringField,
 } from './normalize-shared.js';
 
-const TOKEN_SCALE = 1_000_000;
+const USDC_DECIMALS = 6;
 
-function scaledValue(value: unknown): number | null {
-  const record = { value };
-  const parsed = decimalField(record, 'value');
-  return parsed === null ? null : parsed / TOKEN_SCALE;
+function scaledValue(value: unknown, scale: number | null = 10 ** USDC_DECIMALS): number | null {
+  const parsed = decimalField({ value }, 'value');
+  return parsed === null || scale === null ? null : parsed / scale;
+}
+
+/** CLOB amounts use the market's token decimals. Malformed decimals leave the unit unknown. */
+function collateralScale(raw: Record<string, unknown>): number | null {
+  const decimals = asRecord(asRecord(raw.market)?.collateralToken)?.decimals ?? USDC_DECIMALS;
+  return typeof decimals === 'number' &&
+    Number.isInteger(decimals) &&
+    decimals >= 0 &&
+    decimals <= 36
+    ? 10 ** decimals
+    : null;
+}
+
+/** A share pays at most 1, so a price outside [0, 1] is unusable. */
+function sharePrice(price: number | null): number | null {
+  return price !== null && price >= 0 && price <= 1 ? price : null;
+}
+
+/**
+ * `fillPrice` is an integer in token decimals. A value written with a decimal point or a fraction
+ * is already a price, so "1.0" is 1 and "1.5" is out of range; neither is scaled down.
+ */
+function fillPrice(details: Record<string, unknown>, scale: number | null): number | null {
+  const value = details.fillPrice;
+  const raw = decimalField(details, 'fillPrice');
+  const isPrice =
+    raw !== null && (!Number.isInteger(raw) || (typeof value === 'string' && value.includes('.')));
+  return sharePrice(isPrice ? raw : scaledValue(raw, scale));
 }
 
 function marketId(raw: Record<string, unknown>): string | null {
@@ -127,10 +154,13 @@ function normalizeClobPosition(
   const positions = asRecord(raw.positions);
   const balances = asRecord(raw.tokensBalance);
   if (!id || !positions || !balances) return [];
+  const scale = collateralScale(raw);
   return (['yes', 'no'] as const).flatMap((side, index) => {
     const details = asRecord(positions[side]);
-    const size = scaledValue(balances[side]);
-    if (!details || size === null || size === 0) return [];
+    // Zero is zero in any unit, so check it before scaling: an unknown scale makes the size null.
+    if (!details || balances[side] == null || decimalField(balances, side) === 0) return [];
+    // A balance that is present but unreadable is still a holding, so its size is unknown.
+    const size = scaledValue(balances[side], scale);
     const tokenId = positionTokenId(raw, index);
     return [
       {
@@ -142,10 +172,10 @@ function normalizeClobPosition(
         outcomeId: tokenId ?? side,
         side,
         size,
-        avgEntryPrice: scaledValue(details.fillPrice),
+        avgEntryPrice: fillPrice(details, scale),
         markPrice: null,
-        unrealizedPnl: scaledValue(details.unrealizedPnl),
-        realizedPnl: scaledValue(details.realisedPnl ?? details.realizedPnl),
+        unrealizedPnl: scaledValue(details.unrealizedPnl, scale),
+        realizedPnl: scaledValue(details.realisedPnl ?? details.realizedPnl, scale),
         status: positionStatus(raw),
         asOf: null,
         raw: { ...raw, selectedOutcome: side },
@@ -154,6 +184,11 @@ function normalizeClobPosition(
   });
 }
 
+/**
+ * AMM rows are already in shares and USDC ("331.403109"), although the venue docs describe token
+ * base units: the live cost divided by `outcomeTokenAmount` equals `averageFillPrice`. This matches
+ * the hosted reader in packages/venues/src/limitless/accounts.ts.
+ */
 function normalizeDirectPosition(
   raw: Record<string, unknown>,
   accountId: string,
@@ -162,6 +197,8 @@ function normalizeDirectPosition(
   const selected = outcome(raw);
   if (!id || !selected) return [];
   const tokenId = positionTokenId(raw, selected.index);
+  const amount = decimalField(raw, 'outcomeTokenAmount');
+  const size = amount !== null && amount >= 0 ? amount : null;
   return [
     {
       venue: 'limitless',
@@ -171,11 +208,12 @@ function normalizeDirectPosition(
       canonicalMarketId: `limitless:${id}`,
       outcomeId: tokenId ?? selected.side,
       side: selected.side,
-      size: scaledValue(raw.outcomeTokenAmount),
-      avgEntryPrice: null,
+      size,
+      // A price without its size cannot be tied to a holding.
+      avgEntryPrice: size === null ? null : sharePrice(decimalField(raw, 'averageFillPrice')),
       markPrice: null,
-      unrealizedPnl: null,
-      realizedPnl: null,
+      unrealizedPnl: decimalField(raw, 'unrealizedPnl'),
+      realizedPnl: decimalField(raw, 'realisedPnl') ?? decimalField(raw, 'realizedPnl'),
       status: positionStatus(raw),
       asOf: null,
       raw,

@@ -570,7 +570,7 @@ def read_predictfun_order(reply: dict[str, Any], refused: bool) -> dict[str, Any
 
 def read_predictfun_cancel(reply: dict[str, Any], refused: bool, venue_order_id: str) -> bool | None:
     if _predictfun_refused(reply, refused): return False
-    if "removed" not in reply: return None
+    if not any(k in reply for k in ("removed", "noop", "rejected")): return None
     lists = [reply.get(k, []) for k in ("removed", "noop", "rejected")]
-    check(reply.get("success") is True and all(type(ids) is list for ids in lists))
-    found = [venue_order_id in ids for ids in lists]; check(found.count(True) == 1); return found[0]
+    check(reply.get("success") is True and all(type(ids) is list and all(type(item) is str and _valid_id(item, 512) for item in ids) for ids in lists))
+    counts = [ids.count(venue_order_id) for ids in lists]; check(sum(counts) == 1); return counts[0] == 1

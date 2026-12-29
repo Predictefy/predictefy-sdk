@@ -7,7 +7,7 @@
 // 2026-12-15 (P1-2): `--read-only` (or MCP_READ_ONLY=true/1) boots read-only mode.
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { describeMode } from './read-only-mode.js';
-import { cliOptions, createMcpServer, VERSION } from './server.js';
+import { cliOptions, createMcpServer, formatStartupError, VERSION } from './server.js';
 
 async function main(): Promise<void> {
   // Env vars plus --read-only; a conflict with MCP_ENABLE_TRADE throws in createMcpServer.
@@ -18,6 +18,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((err: unknown) => {
-  console.error('predictefy-mcp failed to start:', err instanceof Error ? err.message : err);
+  console.error('predictefy-mcp failed to start:', formatStartupError(err, process.env));
   process.exit(1);
 });

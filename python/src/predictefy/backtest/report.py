@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional, Sequence, Union
 
+from .fees import is_finite_number
 from .portfolio import EquitySample, Portfolio
 
 if TYPE_CHECKING:  # import-cycle-free: engine imports this module at runtime
@@ -84,6 +85,8 @@ class BacktestResult:
     replayed_rows: int = 0
     #: Rows arriving earlier than the engine's maximum availability timestamp.
     discarded_rows: int = 0
+    #: Accepted quotes whose best bid was above their best ask. Nothing filled on them.
+    crossed_books: int = 0
 
     # -- headline numbers --------------------------------------------------------
 
@@ -93,96 +96,161 @@ class BacktestResult:
 
     @property
     def total_return(self) -> Optional[float]:
-        if self.initial_cash <= 0:
+        final = self.final_equity
+        if (
+            not is_finite_number(self.initial_cash)
+            or self.initial_cash <= 0
+            or not is_finite_number(final)
+        ):
             return None
-        return self.final_equity / self.initial_cash - 1
+        value = final / self.initial_cash - 1
+        return value if math.isfinite(value) else None
 
     @property
     def duration_ms(self) -> int:
         if self.start_ts is None or self.end_ts is None:
             return 0
-        return self.end_ts - self.start_ts
+        if not is_finite_number(self.start_ts) or not is_finite_number(self.end_ts):
+            return 0
+        return max(0, self.end_ts - self.start_ts)
 
     def cagr(self) -> Optional[float]:
         """Compound annual growth. None when the window cannot support annualizing.
 
         Three ways that happens, all answered with None rather than a number: a window
-        shorter than :data:`MIN_CAGR_MS`, a non-positive start or end equity, and a
-        growth rate whose annualized form overflows — which is what extrapolating a
+        shorter than :data:`MIN_CAGR_MS`, a non-positive or non-finite start or end equity,
+        and a growth rate whose annualized form overflows, which is what extrapolating a
         short window to a year actually produces.
         """
-        if self.duration_ms < MIN_CAGR_MS or self.initial_cash <= 0 or self.final_equity <= 0:
+        final = self.final_equity
+        if (
+            self.duration_ms < MIN_CAGR_MS
+            or not is_finite_number(self.initial_cash)
+            or self.initial_cash <= 0
+            or not is_finite_number(final)
+            or final <= 0
+        ):
             return None
         years = self.duration_ms / MS_PER_YEAR
         try:
-            return math.exp(math.log(self.final_equity / self.initial_cash) / years) - 1
-        except OverflowError:
+            log_growth = math.log(final) - math.log(self.initial_cash)
+            value = math.exp(log_growth / years) - 1
+        except (OverflowError, ValueError):
             return None
+        return value if math.isfinite(value) else None
 
-    def max_drawdown(self) -> float:
+    def max_drawdown(self) -> Optional[float]:
         """Deepest peak-to-trough fall of the equity curve, as a positive fraction.
 
         The peak starts at the STARTING CAPITAL, not at the first sample: an order that
         fills on the first event is already down when the curve begins, and seeding the
         peak from that sample would report no drawdown for a loss that really happened.
+        Returns None when non-finite inputs prevent an honest computation.
         """
-        peak = self.initial_cash
+        if not is_finite_number(self.initial_cash):
+            return None
+        peak = float(self.initial_cash)
         worst = 0.0
         for point in self.equity_curve:
-            peak = max(peak, point.equity)
+            if not is_finite_number(point.equity):
+                return None
+            if point.equity > peak:
+                peak = float(point.equity)
             if peak > 0:
-                worst = max(worst, (peak - point.equity) / peak)
+                dd = (peak - point.equity) / peak
+                if not math.isfinite(dd):
+                    return None
+                if dd > worst:
+                    worst = dd
         return worst
 
     def returns(self) -> list[float]:
         """Per-event simple returns of the equity curve."""
         out: list[float] = []
         for previous, current in zip(self.equity_curve, self.equity_curve[1:]):
-            if previous.equity != 0:
-                out.append(current.equity / previous.equity - 1)
+            # Simple percentage return is undefined when the starting equity is <= 0;
+            # dividing by a negative base would invert the sign of further losses.
+            if (
+                is_finite_number(previous.equity)
+                and is_finite_number(current.equity)
+                and previous.equity > 0
+            ):
+                ret = current.equity / previous.equity - 1
+                if math.isfinite(ret):
+                    out.append(ret)
         return out
 
     def sharpe(self) -> Optional[float]:
         """Mean over standard deviation of per-event returns. See :data:`SHARPE_CAVEAT`."""
+        if any(not is_finite_number(point.equity) for point in self.equity_curve):
+            return None
         series = self.returns()
         if len(series) < 2:
             return None
-        spread = statistics.stdev(series)
-        if spread == 0:
+        valid_transitions = sum(
+            1
+            for previous, _ in zip(self.equity_curve, self.equity_curve[1:])
+            if previous.equity > 0
+        )
+        if len(series) != valid_transitions:
             return None
-        return statistics.fmean(series) / spread
+        try:
+            spread = statistics.stdev(series)
+            mean = statistics.fmean(series)
+        except OverflowError:
+            return None
+        if not math.isfinite(spread) or spread <= 0 or not math.isfinite(mean):
+            return None
+        ratio = mean / spread
+        return ratio if math.isfinite(ratio) else None
 
     # -- trade statistics --------------------------------------------------------
 
     def hit_rate(self) -> Optional[float]:
         trades = self.portfolio.closed_trades
-        if not trades:
+        if not trades or any(not is_finite_number(t.pnl) for t in trades):
             return None
         return sum(1 for t in trades if t.pnl > 0) / len(trades)
 
     def profit_factor(self) -> Optional[float]:
         """Gross wins over gross losses. None when nothing lost (a ratio over zero)."""
-        wins = sum(t.pnl for t in self.portfolio.closed_trades if t.pnl > 0)
-        losses = -sum(t.pnl for t in self.portfolio.closed_trades if t.pnl < 0)
-        if losses == 0:
+        trades = self.portfolio.closed_trades
+        if any(not is_finite_number(t.pnl) for t in trades):
             return None
-        return wins / losses
+        wins = sum(t.pnl for t in trades if t.pnl > 0)
+        losses = -sum(t.pnl for t in trades if t.pnl < 0)
+        if not math.isfinite(wins) or not math.isfinite(losses) or losses <= 0:
+            return None
+        ratio = wins / losses
+        return ratio if math.isfinite(ratio) else None
 
     def expectancy(self) -> Optional[float]:
         trades = self.portfolio.closed_trades
-        if not trades:
+        if not trades or any(not is_finite_number(t.pnl) for t in trades):
             return None
-        return statistics.fmean(t.pnl for t in trades)
+        try:
+            mean = statistics.fmean(t.pnl for t in trades)
+        except OverflowError:
+            return None
+        return mean if math.isfinite(mean) else None
 
     def turnover(self) -> Optional[float]:
         """Traded notional as a multiple of starting capital."""
-        if self.initial_cash <= 0:
+        if (
+            not is_finite_number(self.initial_cash)
+            or self.initial_cash <= 0
+            or not is_finite_number(self.portfolio.traded_notional)
+            or self.portfolio.traded_notional < 0
+        ):
             return None
-        return self.portfolio.traded_notional / self.initial_cash
+        value = self.portfolio.traded_notional / self.initial_cash
+        return value if math.isfinite(value) else None
 
     def exposure(self) -> Optional[float]:
         """Share of sampled events holding a non-zero position."""
-        if not self.equity_curve:
+        if not self.equity_curve or any(
+            not is_finite_number(point.position) for point in self.equity_curve
+        ):
             return None
         held = sum(1 for point in self.equity_curve if point.position != 0)
         return held / len(self.equity_curve)
@@ -219,6 +287,7 @@ class BacktestResult:
             "rejected_orders": sum(1 for o in self.orders if o.status == "rejected"),
             "degraded_bars": self.degraded_bars,
             "stale_skips": self.stale_skips,
+            "crossed_books": self.crossed_books,
             "no_book_events": self.no_book_events,
             "no_liquidity_bars": self.no_liquidity_bars,
             "replayed_rows": self.replayed_rows,
@@ -233,8 +302,9 @@ class BacktestResult:
         notes = [
             "Fill Model v1: no queue position, no hidden liquidity, no price improvement, "
             "no market impact, no latency — every uncertainty declines to fill.",
-            f"Participation cap {self.participation_cap:g} of displayed size per book update; "
-            f"a book older than {self.staleness_ms} ms never fills.",
+            f"Participation cap {self.participation_cap:g} of displayed size per order and lot. "
+            "Repeating a quote does not renew the allowance. "
+            f"A book older than {self.staleness_ms} ms never fills.",
             "Fees are the venue's verified taker model per fill; a fill on a venue with no "
             "proven model is charged zero and LABELLED unverified, never claimed as free.",
             "A venue's ORDER-level fee (a per-order minimum or a fixed per-transaction "
@@ -269,6 +339,12 @@ class BacktestResult:
                 "A bar's own volume is the only liquidity it evidences, split across the "
                 "marks visited; a bar recording NO volume evidences no liquidity and fills "
                 "nothing."
+            )
+        if self.crossed_books:
+            notes.append(
+                f"{self.crossed_books} crossed book(s) showed a best bid above the best ask. That is "
+                "a feed fault, so nothing filled on them, they marked no position, and working "
+                "orders waited for the next honest book."
             )
         if self.no_book_events:
             notes.append(

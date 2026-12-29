@@ -1,11 +1,14 @@
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import {
+  DirectEngine,
   DirectLeaseClient,
   MAX_LEASE_TAG,
   MAX_LEASE_TTL_SEC,
   parseStrictTimestamp,
+  type ReconcileLeaseParams,
 } from '../src/direct/index.js';
 import { NetworkError, PredictefyError, ValidationError } from '../src/errors.js';
+import { HttpClient } from '../src/http.js';
 
 type RecordedCall = { url: string; method: string; headers: Record<string, string>; body: string };
 
@@ -467,5 +470,244 @@ describe('DirectLeaseClient', () => {
       NetworkError,
     );
     expect(client.estimateServerNowMs()).toBe(T0 + 45_000);
+  });
+
+  describe('execution server contract parity', () => {
+    // A stub transport can carry NaN and undefined, which a JSON body cannot.
+    const clientFor = (data: unknown) => {
+      const http = new HttpClient({ baseUrl: BASE_URL });
+      jest.spyOn(http, 'request').mockResolvedValue({ success: true, data });
+      return new DirectLeaseClient({ http, monotonicNow: () => 0 });
+    };
+    const GRANT = {
+      leaseId: 'lease-cap',
+      leaseTag: 9,
+      epoch: 1,
+      expiresAt: ISO(T0 + 60_000),
+      serverNowMs: T0,
+    };
+    const acquire = (data: unknown) =>
+      clientFor(data).acquire({
+        venue: 'venue-a',
+        exposureSlice: 5,
+        filledSlice: 10,
+        ttlSec: 60,
+        idempotencyKey: 'cap-1',
+      });
+
+    // Exact reply of POST /v1/exec/leases/:id/reconcile (packages/execution/src/leases/routes.ts).
+    const LEASE_ID = '7b0c5c1e-3f0a-4c56-9a53-0d9f3a1f2b44';
+    const LIVE = {
+      leaseId: LEASE_ID,
+      leaseTag: 9,
+      epoch: 1,
+      expiresAt: ISO(T0 + 60_000),
+      serverNowMs: T0 + 5_000,
+      status: 'closed',
+    };
+    const request = {
+      leaseId: LEASE_ID,
+      restingOrders: 0,
+      realizedNotional: 12.5,
+      evidence: { orderIds: ['o-1'] },
+      idempotencyKey: 'rec-live',
+    };
+    const reconcile = (
+      data: unknown,
+      over: Partial<ReconcileLeaseParams> & { apiSecret?: string } = {},
+    ) => clientFor(data).reconcile({ ...request, ...over });
+
+    it('preserves maxPerOrderUsd on acquire and renew', async () => {
+      const data = { ...GRANT, maxPerOrderUsd: 250.5 };
+      expect((await acquire(data)).maxPerOrderUsd).toBe(250.5);
+      const renewed = await clientFor(data).renew({
+        leaseId: GRANT.leaseId,
+        epoch: 1,
+        idempotencyKey: 'cap-renew',
+      });
+      expect(renewed.maxPerOrderUsd).toBe(250.5);
+    });
+
+    it.each([
+      ['absent', GRANT],
+      ['undefined', { ...GRANT, maxPerOrderUsd: undefined }],
+    ])('omits the maxPerOrderUsd key when the server value is %s', async (_label, data) => {
+      expect(await acquire(data)).not.toHaveProperty('maxPerOrderUsd');
+    });
+
+    it.each([null, 0, -1, NaN, Infinity, 1e308, '250', true, {}, [250]])(
+      'rejects malformed maxPerOrderUsd %p',
+      async (maxPerOrderUsd) => {
+        await expect(acquire({ ...GRANT, maxPerOrderUsd })).rejects.toMatchObject({
+          code: 'INVALID_RESPONSE',
+        });
+      },
+    );
+
+    it.each(['closed', 'released'])('accepts the live %s reconcile reply', async (status) => {
+      expect(await reconcile({ ...LIVE, status })).toEqual({
+        leaseId: LEASE_ID,
+        status,
+        restingOrders: 0,
+        realizedNotional: 12.5,
+        reconciledAt: ISO(T0 + 5_000),
+        reconciledAtMs: T0 + 5_000,
+        serverNowMs: T0 + 5_000,
+      });
+    });
+
+    it.each(['reconciledAt', 'releasedAt', 'closedAt'])(
+      'prefers an explicit %s over serverNowMs',
+      async (field) => {
+        const res = await reconcile({ ...LIVE, [field]: ISO(T0 + 4_000) });
+        expect(res.reconciledAtMs).toBe(T0 + 4_000);
+        expect(res.reconciledAt).toBe(ISO(T0 + 4_000));
+      },
+    );
+
+    it.each<[string, Record<string, unknown>]>([
+      ['negative restingOrders', { restingOrders: -1 }],
+      ['null restingOrders', { restingOrders: null }],
+      ['terminal restingOrders above 0', { restingOrders: 1 }],
+      ['NaN realizedNotional', { realizedNotional: NaN }],
+      ['null realizedNotional', { realizedNotional: null }],
+      ['string realizedNotional', { realizedNotional: '12.5' }],
+      ['unknown status', { status: 'done' }],
+      ['another leaseId', { leaseId: 'lease-other' }],
+      ['malformed reconciledAt', { reconciledAt: 'soon' }],
+      ['null reconciledAt', { reconciledAt: null }],
+      ['malformed releasedAt', { releasedAt: '2026-02-31T00:00:00Z' }],
+      ['malformed closedAt behind a valid reconciledAt', { reconciledAt: ISO(T0), closedAt: -1 }],
+      ['malformed serverNowMs', { serverNowMs: 'now' }],
+      ['no reconcile time at all', { serverNowMs: undefined }],
+      ['non-terminal status with omitted counts', { status: 'quarantined' }],
+    ])('rejects a reconcile reply with %s', async (_label, patch) => {
+      await expect(reconcile({ ...LIVE, ...patch })).rejects.toMatchObject({
+        code: 'INVALID_RESPONSE',
+      });
+    });
+
+    const BAD_METADATA: [string, Record<string, unknown>][] = [
+      ['epoch 0', { epoch: 0 }],
+      ['fractional epoch', { epoch: 1.5 }],
+      ['null epoch', { epoch: null }],
+      ['negative leaseTag', { leaseTag: -1 }],
+      ['leaseTag above the maximum', { leaseTag: MAX_LEASE_TAG + 1 }],
+      ['null leaseTag', { leaseTag: null }],
+      ['malformed expiresAt', { expiresAt: 'bad' }],
+      ['null expiresAt', { expiresAt: null }],
+    ];
+    const LEGACY = {
+      leaseId: LEASE_ID,
+      status: 'closed',
+      restingOrders: 0,
+      realizedNotional: 7,
+      reconciledAt: ISO(T0 + 4_000),
+    };
+
+    it.each<[string, Record<string, unknown>]>([
+      ...BAD_METADATA,
+      ['no epoch', { epoch: undefined }],
+      ['no leaseTag', { leaseTag: undefined }],
+    ])('rejects a compact reconcile reply with %s', async (_label, patch) => {
+      const client = clientFor({ ...LIVE, ...patch });
+      await expect(client.reconcile(request)).rejects.toMatchObject({ code: 'INVALID_RESPONSE' });
+      // A rejected reply must not set the server clock.
+      expect(client.estimateServerNowMs()).toBeUndefined();
+    });
+
+    it.each(BAD_METADATA)('rejects a full reconcile reply with %s', async (_label, patch) => {
+      await expect(reconcile({ ...LEGACY, ...patch })).rejects.toMatchObject({
+        code: 'INVALID_RESPONSE',
+      });
+    });
+
+    const OTHER_LEASE: [string, Record<string, unknown>][] = [
+      ['another epoch', { epoch: 2 }],
+      ['another leaseTag', { leaseTag: 10 }],
+    ];
+    const replies = OTHER_LEASE.flatMap(([label, patch]) => [
+      { label: `a compact reply with ${label}`, reply: { ...LIVE, ...patch } },
+      { label: `a full reply with ${label}`, reply: { ...LEGACY, ...patch } },
+    ]);
+
+    it.each(replies)('rejects $label when the caller names the held lease', async ({ reply }) => {
+      const client = clientFor({ ...reply, serverNowMs: T0 + 5_000 });
+      await expect(client.reconcile({ ...request, epoch: 1, leaseTag: 9 })).rejects.toMatchObject({
+        code: 'INVALID_RESPONSE',
+      });
+      expect(client.estimateServerNowMs()).toBeUndefined();
+    });
+
+    it.each(replies)('keeps the engine reservation on $label', async ({ reply }) => {
+      const answers: unknown[] = [{ ...GRANT, leaseId: LEASE_ID }, reply, LIVE];
+      const { fetchFn, calls } = makeFakeFetch((_call, index) =>
+        jsonResponse(200, { success: true, data: answers[index] }),
+      );
+      const leaseClient = new DirectLeaseClient({
+        baseUrl: BASE_URL,
+        fetchFn,
+        monotonicNow: () => 0,
+      });
+      const engine = new DirectEngine({ leaseClient, accountId: 'acct-1' });
+      await engine.acquire({
+        venue: 'venue-a',
+        exposureSlice: 5,
+        filledSlice: 10,
+        ttlSec: 60,
+        idempotencyKey: 'held-1',
+      });
+      const { leaseId: _leaseId, ...params } = request;
+      await expect(engine.reconcile(params)).rejects.toMatchObject({ code: 'INVALID_RESPONSE' });
+      expect(engine.getSnapshot()).toMatchObject({
+        status: 'quarantined',
+        lease: { leaseId: LEASE_ID, epoch: 1, leaseTag: 9 },
+        reservedNotional: 5,
+      });
+      // The matching reply still releases it. The server accepts no lease identity in the body.
+      await engine.reconcile(params);
+      expect(engine.getSnapshot()).toMatchObject({ status: 'reconciled', reservedNotional: 0 });
+      expect(Object.keys(JSON.parse(calls[2]!.body)).sort()).toEqual([
+        'evidence',
+        'realizedNotional',
+        'restingOrders',
+      ]);
+      engine.dispose();
+    });
+
+    it.each([
+      ['epoch 0', { epoch: 0 }],
+      ['NaN epoch', { epoch: NaN }],
+      ['negative leaseTag', { leaseTag: -1 }],
+      ['leaseTag above the maximum', { leaseTag: MAX_LEASE_TAG + 1 }],
+    ])('rejects a reconcile request with %s', async (_label, over) => {
+      await expect(reconcile(LIVE, over)).rejects.toBeInstanceOf(ValidationError);
+    });
+
+    it('accepts a compact reply without expiresAt', async () => {
+      const res = await reconcile({ ...LIVE, expiresAt: undefined });
+      expect(res.reconciledAtMs).toBe(T0 + 5_000);
+    });
+
+    it('accepts legacy replies that carry no lease metadata', async () => {
+      expect(await reconcile(LEGACY)).toEqual({ ...LEGACY, reconciledAtMs: T0 + 4_000 });
+      const open = { ...LEGACY, status: 'quarantined', restingOrders: 2, reconciledAt: undefined };
+      expect(await reconcile(open)).toMatchObject({ status: 'quarantined', reconciledAt: null });
+    });
+
+    it('rejects a terminal reply that omits restingOrders when the caller reported some', async () => {
+      await expect(reconcile(LIVE, { restingOrders: 2 })).rejects.toMatchObject({
+        code: 'INVALID_RESPONSE',
+      });
+    });
+
+    it('rejects secret keys in the request and never surfaces one from the reply', async () => {
+      await expect(reconcile(LIVE, { apiSecret: 'x' })).rejects.toBeInstanceOf(ValidationError);
+      await expect(reconcile(LIVE, { evidence: { privateKey: 'x' } })).rejects.toBeInstanceOf(
+        ValidationError,
+      );
+      const res = await reconcile({ ...LIVE, apiSecret: 'leaked-value' });
+      expect(JSON.stringify(res)).not.toContain('leaked-value');
+    });
   });
 });

@@ -95,7 +95,11 @@ def _adapter(examples: dict[str, Any], **extra: Any) -> Any:
             native_signer=_PolymarketUsSigner(), **clock,
         )
     if venue == "sxbet":
-        return SxbetDirectAdapter(private_key_hex=key, api_key="example-key", native_signer=False, **clock)
+        # Replay the 2026-12-25 TypeScript signatures with the escrow that produced them.
+        return SxbetDirectAdapter(
+            private_key_hex=key, api_key="example-key", native_signer=False,
+            verifying_contract="0xF946f2AE410bCeF6cFe53FB27D4F178A79B7863D", **clock,
+        )
     common = {
         "private_key_hex": examples["throwawayPrivateKey"], "api_key": "example-key",
         "native_signer": False, "now_ms": lambda: examples["nowMs"], **extra,

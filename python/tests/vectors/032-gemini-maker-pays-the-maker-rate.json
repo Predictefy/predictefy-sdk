@@ -1,0 +1,60 @@
+{
+  "id": "032",
+  "rule": 4,
+  "name": "a resting fill pays the published maker rate, not the taker rate",
+  "note": "Gemini publishes 0.0175 for makers and 0.07 for takers, both rounded up to the cent. 100 at 0.50 is 0.4375, so $0.44. The taker schedule would charge $1.75.",
+  "input": {
+    "venue": "gemini",
+    "nowMs": 1757000001000,
+    "config": {
+      "participationCap": 1
+    },
+    "order": {
+      "side": "buy",
+      "price": 0.5,
+      "remaining": 100,
+      "tif": "GTC",
+      "resting": true
+    },
+    "book": {
+      "tsRecv": 1757000000000,
+      "bids": [],
+      "asks": [
+        {
+          "price": 0.48,
+          "size": 100
+        }
+      ]
+    }
+  },
+  "expected": {
+    "fills": [
+      {
+        "price": 0.5,
+        "size": 100,
+        "fee": 0.44,
+        "feeModel": "verified",
+        "liquidity": "maker",
+        "rule": "resting_cross",
+        "bookTs": 1757000000000
+      }
+    ],
+    "filledSize": 100,
+    "remaining": 0,
+    "disposition": "filled",
+    "consumed": {
+      "ask": [[0.48, 100]]
+    },
+    "duplicateLevelsDropped": 0,
+    "orderFee": {
+      "perFillFee": 0.44,
+      "orderMinimum": 0,
+      "fixedFee": 0,
+      "orderLevelDue": true,
+      "total": 0.44,
+      "feeModel": "verified",
+      "denomination": "cash",
+      "evidence": "verified"
+    }
+  }
+}

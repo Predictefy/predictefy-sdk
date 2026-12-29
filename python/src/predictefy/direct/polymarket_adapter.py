@@ -23,6 +23,7 @@ from ._adapter import (
     _invalid_number,
     _unique,
     check,
+    check_min_order_size,
     price_units,
     protected,
     quantity,
@@ -321,7 +322,6 @@ class PolymarketDirectAdapter(CachedSigner):
     __slots__ = ("_address", "_maker", "_chain_id", "_signature_type", "_public",
                  "_key", "_secret", "_api_key", "_passphrase")
 
-    @protected("Invalid Polymarket credentials")
     def __init__(
         self, *, address: str, private_key_hex: str, api_key: str, api_secret: str,
         api_passphrase: str, signature_type: Literal[0, 1, 2] = 0, funder: str | None = None,
@@ -330,6 +330,18 @@ class PolymarketDirectAdapter(CachedSigner):
     ) -> None:
         super().__init__(origin, now_ms)
         self._key, self._secret = bytearray(), bytearray()
+        self._api_key = self._passphrase = ""
+        self._initialize(
+            address, private_key_hex, api_key, api_secret, api_passphrase,
+            signature_type, funder, chain_id, native_signer,
+        )
+
+    @protected("Invalid Polymarket credentials")
+    def _initialize(
+        self, address: str, private_key_hex: str, api_key: str, api_secret: str,
+        api_passphrase: str, signature_type: Literal[0, 1, 2], funder: str | None,
+        chain_id: int, native_signer: Any,
+    ) -> None:
         try:
             check(type(private_key_hex) is str and re.fullmatch(r"(?:0x)?[0-9a-fA-F]{64}", private_key_hex))
             self._key = bytearray.fromhex(private_key_hex[-64:])
@@ -341,9 +353,12 @@ class PolymarketDirectAdapter(CachedSigner):
             check(_is_uint(chain_id) and chain_id > 0)
             self._chain_id, self._signature_type = chain_id, signature_type
             check(all(_valid_id(v, 512) for v in (api_key, api_passphrase, api_secret)))
+            check(all(0x21 <= ord(c) <= 0x7E for c in api_key))
+            check(all(0x20 <= ord(c) <= 0x7E for c in api_passphrase))
             check(re.fullmatch(r"[A-Za-z0-9_+/-]+={0,2}", api_secret))
-            self._secret = bytearray(base64.b64decode(api_secret + "=" * (-len(api_secret) % 4),
-                                                       altchars=b"-_", validate=True))
+            normalized = api_secret.rstrip("=").replace("-", "+").replace("_", "/")
+            padded = normalized + "=" * (-len(normalized) % 4)
+            self._secret = bytearray(base64.b64decode(padded, validate=True))
             check(self._secret)
             self._api_key, self._passphrase = api_key, api_passphrase
             if chain_id == 137:
@@ -374,6 +389,7 @@ class PolymarketDirectAdapter(CachedSigner):
         hundredths = Fraction(str(order.size)) * 100
         if hundredths.denominator != 1:
             raise ValueError("Polymarket order size must be a multiple of 0.01")
+        check_min_order_size(order, spec)
         # Both gross legs have six decimals. Fees are assessed separately.
         shares, cash = str(int(hundredths) * 10000), str(int(hundredths) * price)
         buy = order.side == "buy"

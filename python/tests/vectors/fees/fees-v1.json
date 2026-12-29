@@ -2694,70 +2694,70 @@
       "venue": "opinion",
       "price": 0.01,
       "shares": 1,
-      "fee": 0.0001,
+      "fee": 0.25,
       "feeModel": "verified"
     },
     {
       "venue": "opinion",
       "price": 0.01,
       "shares": 10,
-      "fee": 0.001,
+      "fee": 0.25,
       "feeModel": "verified"
     },
     {
       "venue": "opinion",
       "price": 0.01,
       "shares": 100,
-      "fee": 0.01,
+      "fee": 0.25,
       "feeModel": "verified"
     },
     {
       "venue": "opinion",
       "price": 0.01,
       "shares": 1000,
-      "fee": 0.1,
+      "fee": 0.25,
       "feeModel": "verified"
     },
     {
       "venue": "opinion",
       "price": 0.05,
       "shares": 1,
-      "fee": 0.0005,
+      "fee": 0.25,
       "feeModel": "verified"
     },
     {
       "venue": "opinion",
       "price": 0.05,
       "shares": 10,
-      "fee": 0.005000000000000001,
+      "fee": 0.25,
       "feeModel": "verified"
     },
     {
       "venue": "opinion",
       "price": 0.05,
       "shares": 100,
-      "fee": 0.05,
+      "fee": 0.25,
       "feeModel": "verified"
     },
     {
       "venue": "opinion",
       "price": 0.05,
       "shares": 1000,
-      "fee": 0.5,
+      "fee": 0.25,
       "feeModel": "verified"
     },
     {
       "venue": "opinion",
       "price": 0.25,
       "shares": 1,
-      "fee": 0.0025,
+      "fee": 0.25,
       "feeModel": "verified"
     },
     {
       "venue": "opinion",
       "price": 0.25,
       "shares": 10,
-      "fee": 0.025,
+      "fee": 0.25,
       "feeModel": "verified"
     },
     {
@@ -2771,49 +2771,49 @@
       "venue": "opinion",
       "price": 0.25,
       "shares": 1000,
-      "fee": 2.5,
+      "fee": 1.875,
       "feeModel": "verified"
     },
     {
       "venue": "opinion",
       "price": 0.45,
       "shares": 1,
-      "fee": 0.0045000000000000005,
+      "fee": 0.25,
       "feeModel": "verified"
     },
     {
       "venue": "opinion",
       "price": 0.45,
       "shares": 10,
-      "fee": 0.045000000000000005,
+      "fee": 0.25,
       "feeModel": "verified"
     },
     {
       "venue": "opinion",
       "price": 0.45,
       "shares": 100,
-      "fee": 0.45,
+      "fee": 0.44550000000000006,
       "feeModel": "verified"
     },
     {
       "venue": "opinion",
       "price": 0.45,
       "shares": 1000,
-      "fee": 4.5,
+      "fee": 4.455,
       "feeModel": "verified"
     },
     {
       "venue": "opinion",
       "price": 0.5,
       "shares": 1,
-      "fee": 0.005,
+      "fee": 0.25,
       "feeModel": "verified"
     },
     {
       "venue": "opinion",
       "price": 0.5,
       "shares": 10,
-      "fee": 0.05,
+      "fee": 0.25,
       "feeModel": "verified"
     },
     {
@@ -2834,84 +2834,84 @@
       "venue": "opinion",
       "price": 0.75,
       "shares": 1,
-      "fee": 0.0075,
+      "fee": 0.25,
       "feeModel": "verified"
     },
     {
       "venue": "opinion",
       "price": 0.75,
       "shares": 10,
-      "fee": 0.07500000000000001,
+      "fee": 0.25,
       "feeModel": "verified"
     },
     {
       "venue": "opinion",
       "price": 0.75,
       "shares": 100,
-      "fee": 0.75,
+      "fee": 0.5625,
       "feeModel": "verified"
     },
     {
       "venue": "opinion",
       "price": 0.75,
       "shares": 1000,
-      "fee": 7.5,
+      "fee": 5.625,
       "feeModel": "verified"
     },
     {
       "venue": "opinion",
       "price": 0.95,
       "shares": 1,
-      "fee": 0.0095,
+      "fee": 0.25,
       "feeModel": "verified"
     },
     {
       "venue": "opinion",
       "price": 0.95,
       "shares": 10,
-      "fee": 0.095,
+      "fee": 0.25,
       "feeModel": "verified"
     },
     {
       "venue": "opinion",
       "price": 0.95,
       "shares": 100,
-      "fee": 0.95,
+      "fee": 0.25,
       "feeModel": "verified"
     },
     {
       "venue": "opinion",
       "price": 0.95,
       "shares": 1000,
-      "fee": 9.5,
+      "fee": 1.8050000000000017,
       "feeModel": "verified"
     },
     {
       "venue": "opinion",
       "price": 0.99,
       "shares": 1,
-      "fee": 0.0099,
+      "fee": 0.25,
       "feeModel": "verified"
     },
     {
       "venue": "opinion",
       "price": 0.99,
       "shares": 10,
-      "fee": 0.099,
+      "fee": 0.25,
       "feeModel": "verified"
     },
     {
       "venue": "opinion",
       "price": 0.99,
       "shares": 100,
-      "fee": 0.99,
+      "fee": 0.25,
       "feeModel": "verified"
     },
     {
       "venue": "opinion",
       "price": 0.99,
       "shares": 1000,
-      "fee": 9.9,
+      "fee": 0.39204000000000033,
       "feeModel": "verified"
     },
     {

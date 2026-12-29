@@ -93,7 +93,11 @@ def test_reply_matches_the_typescript_reader(reply: dict[str, Any]) -> None:
         extra = {"market_slug": order.market_id} if adapter.venue == "polymarket_us" else (
             {"asset": int(order.outcome_id)} if adapter.venue == "hyperliquid" else {})
         adapter.sign_cancel(reply["venueOrderId"], **extra)
-    assert _read(adapter, order, reply) == reply["expected"]
+    expected = reply["expected"]
+    # DIRT-05 (sdks/python/tests/test_direct_sxbet_adapter.py): SX Bet TIMEOUT is outcome-unknown.
+    if reply["order"] == "sx-buy" and reply["name"] == "no outcome before the deadline":
+        expected = {"outcome": "unknown"}
+    assert _read(adapter, order, reply) == expected
     adapter.close()
 
 

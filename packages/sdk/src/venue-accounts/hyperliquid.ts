@@ -6,6 +6,7 @@ import {
   Wallet,
   computeAddress,
   concat,
+  getAddress,
   getBytes,
   keccak256,
   Signature,
@@ -29,6 +30,7 @@ import {
 import { NetworkError, PredictefyError, ValidationError } from '../errors.js';
 import type { ClobTypedDataSigner } from '../types.js';
 import type { AccountBalance, AccountOpenOrder, AccountPosition } from './types.js';
+import { subtractDecimal } from './lossless-decimal.js';
 import { fetchVenueJson, finiteNumber, requireAddress, resolveFetch } from './shared.js';
 
 const DEFAULT_HYPERLIQUID_BASE_URL = 'https://api.hyperliquid.xyz';
@@ -502,6 +504,18 @@ export async function submitApproveAgent(
   );
 }
 
+/** The account that receives a transfer. Lowercasing would hide a mistyped address, and funds sent
+ *  to it cannot be recovered, so mixed case must match its EIP-55 checksum first. */
+function transferDestination(address: string): string {
+  const destination = requireAddress(address, 'hyperliquid destination');
+  if (destination === ZERO_ADDRESS) throw validation('destination must not be the zero address');
+  try {
+    return getAddress(destination).toLowerCase();
+  } catch {
+    throw validation('destination has an invalid EIP-55 checksum; copy the address again');
+  }
+}
+
 /** Build Hyperliquid's principal-signed transfer between account/DEX balance buckets. */
 export function buildSendAsset(params: BuildSendAssetParams): HyperliquidSendAssetRequest {
   if (params.hyperliquidChain !== 'Mainnet' && params.hyperliquidChain !== 'Testnet') {
@@ -517,7 +531,7 @@ export function buildSendAsset(params: BuildSendAssetParams): HyperliquidSendAss
     throw validation('amount must be a positive unsigned decimal string');
   }
   const signatureChainId = parseSignatureChainId(params.signatureChainId);
-  const destination = requireAddress(params.destination, 'hyperliquid destination').toLowerCase();
+  const destination = transferDestination(params.destination);
   const fromSubAccount = params.fromSubAccount
     ? requireAddress(params.fromSubAccount, 'hyperliquid source sub-account').toLowerCase()
     : '';
@@ -775,14 +789,14 @@ function side(raw: string | undefined): 'buy' | 'sell' | 'unknown' {
  */
 export class HyperliquidAccountClient {
   private readonly fetchImpl: typeof fetch;
-  private readonly baseUrl: string;
-  private readonly infoUrl: string;
+  readonly #baseUrl: string;
+  readonly #infoUrl: string;
   private readonly configuredAddress?: string;
 
   constructor(opts: { address?: string; fetchImpl?: typeof fetch; baseUrl?: string } = {}) {
     this.fetchImpl = resolveFetch(opts.fetchImpl);
-    this.baseUrl = (opts.baseUrl ?? DEFAULT_HYPERLIQUID_BASE_URL).replace(/\/+$/, '');
-    this.infoUrl = `${this.baseUrl}/info`;
+    this.#baseUrl = (opts.baseUrl ?? DEFAULT_HYPERLIQUID_BASE_URL).replace(/\/+$/, '');
+    this.#infoUrl = `${this.#baseUrl}/info`;
     this.configuredAddress = opts.address;
   }
 
@@ -795,7 +809,7 @@ export class HyperliquidAccountClient {
   }
 
   submitApproveAgent(params: SubmitApproveAgentParams): Promise<HyperliquidApproveAgentResponse> {
-    return submitApproveAgent(params, { fetchImpl: this.fetchImpl, baseUrl: this.baseUrl });
+    return submitApproveAgent(params, { fetchImpl: this.fetchImpl, baseUrl: this.#baseUrl });
   }
 
   buildSendAsset(params: BuildSendAssetParams): HyperliquidSendAssetRequest {
@@ -803,7 +817,7 @@ export class HyperliquidAccountClient {
   }
 
   submitSendAsset(params: SubmitSendAssetParams): Promise<HyperliquidSendAssetResponse> {
-    return submitSendAsset(params, { fetchImpl: this.fetchImpl, baseUrl: this.baseUrl });
+    return submitSendAsset(params, { fetchImpl: this.fetchImpl, baseUrl: this.#baseUrl });
   }
 
   /** Refuse SDK funding actions until trusted named-DEX deployment metadata is allowlisted. */
@@ -812,7 +826,7 @@ export class HyperliquidAccountClient {
   ): Promise<HyperliquidExchangeResponse> {
     return submitHyperliquidTransfer(params, {
       fetchImpl: this.fetchImpl,
-      baseUrl: this.baseUrl,
+      baseUrl: this.#baseUrl,
     });
   }
 
@@ -831,7 +845,7 @@ export class HyperliquidAccountClient {
   ): Promise<HyperliquidExchangeResponse> {
     const built = buildUserSetAbstraction(params);
     const signature = await signUserSetAbstraction(built, signer);
-    return exchangeJson<HyperliquidExchangeResponse>(this.fetchImpl, this.baseUrl, {
+    return exchangeJson<HyperliquidExchangeResponse>(this.fetchImpl, this.#baseUrl, {
       action: built.action,
       nonce: built.nonce,
       signature,
@@ -839,7 +853,7 @@ export class HyperliquidAccountClient {
   }
 
   private async postInfo<T>(body: Record<string, unknown>): Promise<T> {
-    return fetchVenueJson<T>(this.fetchImpl, this.infoUrl, {
+    return fetchVenueJson<T>(this.fetchImpl, this.#infoUrl, {
       method: 'POST',
       headers: { accept: 'application/json', 'content-type': 'application/json' },
       body: JSON.stringify(body),
@@ -948,7 +962,7 @@ export class HyperliquidAccountClient {
           venue: 'hyperliquid',
           currency: raw.coin ?? 'UNKNOWN',
           total,
-          available: total - locked,
+          available: subtractDecimal(total, locked),
           locked,
           kind: 'cash',
           raw,
@@ -967,7 +981,7 @@ export class HyperliquidAccountClient {
         venue: 'hyperliquid',
         currency: 'USDC_PERP',
         total,
-        available: total - locked,
+        available: subtractDecimal(total, locked),
         locked,
         kind: 'perp_margin',
         raw: summary,
@@ -1004,7 +1018,7 @@ export class HyperliquidAccountClient {
       side: side(raw.side),
       price,
       amount,
-      filled: amount - remaining,
+      filled: subtractDecimal(amount, remaining),
       remaining,
       status: remaining < amount ? 'open' : 'pending',
       timestamp: raw.timestamp,

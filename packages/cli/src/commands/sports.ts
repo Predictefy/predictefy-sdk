@@ -26,7 +26,7 @@ import {
   type SportsSelectionRow,
   type SportsTeamsParams,
 } from '@predictefy/sdk';
-import { addCursorOptions, commaSeparated, UsageError } from '../args.js';
+import { addCursorOptions, commaSeparated, DECIMAL_RE, UsageError } from '../args.js';
 import { formatHuman, formatTable } from '../output.js';
 import { defined, type CommandContext } from './context.js';
 
@@ -47,7 +47,7 @@ const EDGE_NOTE =
 
 function finiteLine(value: string): number {
   const parsed = Number(value);
-  if (!value.trim() || !Number.isFinite(parsed)) {
+  if (!DECIMAL_RE.test(value.trim()) || !Number.isFinite(parsed)) {
     throw new InvalidArgumentError('line must be a finite number');
   }
   return parsed;
@@ -68,8 +68,13 @@ function averageWeights(value: string): Record<string, number> {
       if (!/^[a-z0-9_]{1,32}:\d+$/.test(item)) {
         throw new InvalidArgumentError('avg-weights must use the form polymarket:2,kalshi:1');
       }
-      const [venue, weight] = item.split(':');
-      return [venue, Number(weight)];
+      const [venue, digits] = item.split(':');
+      const weight = Number(digits);
+      // The API's own bound. Without it a long number becomes Infinity in the request.
+      if (weight > 10) {
+        throw new InvalidArgumentError('avg-weights must be whole numbers from 0 to 10');
+      }
+      return [venue, weight];
     }),
   );
 }

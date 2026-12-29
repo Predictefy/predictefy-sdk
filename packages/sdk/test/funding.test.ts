@@ -1,5 +1,13 @@
 import { describe, expect, it } from '@jest/globals';
-import { FundingClient, NotSupportedError, Predictefy, ValidationError } from '../src/index.js';
+import {
+  FUNDING_REGISTRY,
+  FundingClient,
+  LIMITLESS_APPROVAL_CONTRACTS,
+  LIMITLESS_KNOWN_SPENDERS,
+  NotSupportedError,
+  Predictefy,
+  ValidationError,
+} from '../src/index.js';
 import type { BridgeSession, GlidePaymentOption } from '../src/funding/types.js';
 import { fakeFetch, ok, parseUrl } from './helpers.js';
 
@@ -304,42 +312,102 @@ describe('finite ERC-20 approval builder', () => {
     ).toThrow(ValidationError);
   });
 
-  describe.each([
-    ['polymarket', '0xE111180000d2663C0091e4f400237545B87B996B'],
-    ['limitless', '0x05c748E2f4DcDe0ec9Fa8DDc40DE6b867f923fa5'],
-  ])('fixed spender venue %s', (venue, fixed) => {
-    const build = (marketSpender?: string, amount = '1') =>
-      client().funding.buildApprovalTx({ venue, amount, marketSpender });
+  describe('Limitless selectable spenders (APPR-03 and APPR-04)', () => {
+    const LIMITLESS_STANDARD_EXCHANGE = '0x05c748E2f4DcDe0ec9Fa8DDc40DE6b867f923fa5';
+    const LIMITLESS_NEGRISK_EXCHANGE = '0xe3E00BA3a9888d1DE4834269f62ac008b4BB5C47';
+    const LIMITLESS_STANDARD_FEE_MODULE = '0x7B6ffe5bA8B5ec7afB0AaBaE629D12dA5bC62565';
+    const LIMITLESS_NEGRISK_FEE_MODULE = '0x01b7dF643247B377D5c39FcC40b9c28B4A827524';
 
-    it('approves the fixed spender when marketSpender is omitted or matches in any case', () => {
-      const expected = client().funding.buildApprovalTx({ venue, amount: '1' });
-      expect(expected.data.slice(10, 74)).toBe(fixed.slice(2).toLowerCase().padStart(64, '0'));
-      for (const spender of [
-        undefined,
-        fixed,
-        fixed.toLowerCase(),
-        `0x${fixed.slice(2).toUpperCase()}`,
-      ]) {
-        expect(build(spender)).toEqual(expected);
-      }
+    const build = (marketSpender?: unknown, amount = '1') =>
+      client().funding.buildApprovalTx({
+        venue: 'limitless',
+        amount,
+        marketSpender: marketSpender as string | undefined,
+      });
+
+    it.each<[string, string | undefined, string]>([
+      ['default standard exchange (omitted)', undefined, LIMITLESS_STANDARD_EXCHANGE],
+      ...(
+        [
+          ['standard exchange', LIMITLESS_STANDARD_EXCHANGE],
+          ['NegRisk exchange', LIMITLESS_NEGRISK_EXCHANGE],
+          ['standard collateral fee module', LIMITLESS_STANDARD_FEE_MODULE],
+          ['NegRisk collateral fee module', LIMITLESS_NEGRISK_FEE_MODULE],
+        ] as const
+      ).flatMap(([label, spender]): [string, string, string][] => [
+        [`${label} (checksummed)`, spender, spender],
+        [`${label} (lowercase)`, spender.toLowerCase(), spender],
+        [`${label} (uppercase)`, `0x${spender.slice(2).toUpperCase()}`, spender],
+      ]),
+    ])('approves the verified Limitless %s', (_label, marketSpender, expected) => {
+      const tx = build(marketSpender, '1');
+      expect(tx).toEqual({
+        to: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913',
+        data: `0x095ea7b3${expected.slice(2).toLowerCase().padStart(64, '0')}${1_000_000n.toString(16).padStart(64, '0')}`,
+        value: '0x0',
+        chainId: 8453,
+      });
+      expect('warning' in tx).toBe(false);
     });
 
-    it.each(['1', 'max'])('refuses a different marketSpender for amount %s', (amount) => {
-      expect(() => build('0x1111111111111111111111111111111111111111', amount)).toThrow(
-        expect.objectContaining({
-          constructor: ValidationError,
-          message: `marketSpender must match the fixed ${venue} spender ${fixed}, or be omitted`,
-        }),
-      );
+    it('exports the verified Base Limitless approval contracts and spender allowlist', () => {
+      expect(LIMITLESS_APPROVAL_CONTRACTS).toEqual({
+        chainId: 8453,
+        usdc: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913',
+        exchange: LIMITLESS_STANDARD_EXCHANGE,
+        negRiskExchange: LIMITLESS_NEGRISK_EXCHANGE,
+        feeModule: LIMITLESS_STANDARD_FEE_MODULE,
+        negRiskFeeModule: LIMITLESS_NEGRISK_FEE_MODULE,
+      });
+      expect(LIMITLESS_KNOWN_SPENDERS).toEqual([
+        LIMITLESS_STANDARD_EXCHANGE,
+        LIMITLESS_NEGRISK_EXCHANGE,
+        LIMITLESS_STANDARD_FEE_MODULE,
+        LIMITLESS_NEGRISK_FEE_MODULE,
+      ]);
+      expect(FUNDING_REGISTRY.limitless?.approval?.note).toContain(LIMITLESS_NEGRISK_EXCHANGE);
+      expect(FUNDING_REGISTRY.limitless?.approval?.note).toContain(LIMITLESS_STANDARD_FEE_MODULE);
+      expect(FUNDING_REGISTRY.limitless?.approval?.note).toContain(LIMITLESS_NEGRISK_FEE_MODULE);
     });
 
-    it.each([
+    it.each<[string, string]>([
+      ['unknown address', '0x1111111111111111111111111111111111111111'],
+      ['zero address', '0x0000000000000000000000000000000000000000'],
+      ['standard exchange one-nibble lookalike', '0x05c748E2f4DcDe0ec9Fa8DDc40DE6b867f923fa4'],
+      ['NegRisk exchange one-nibble lookalike', '0xe3E00BA3a9888d1DE4834269f62ac008b4BB5C46'],
+      ['standard fee module one-nibble lookalike', '0x7B6ffe5bA8B5ec7afB0AaBaE629D12dA5bC62564'],
+      ['NegRisk fee module one-nibble lookalike', '0x01b7dF643247B377D5c39FcC40b9c28B4A827523'],
+      ['Polymarket spender on Limitless', '0xE111180000d2663C0091e4f400237545B87B996B'],
+    ])(
+      'refuses an unverified Limitless marketSpender (%s) without suggesting the fixed standard exchange',
+      (_label, marketSpender) => {
+        for (const amount of ['1', 'max']) {
+          let caught: unknown;
+          try {
+            build(marketSpender, amount);
+          } catch (error) {
+            caught = error;
+          }
+          expect(caught).toBeInstanceOf(ValidationError);
+          expect((caught as ValidationError).message).toBe(
+            'marketSpender is not a verified spender for limitless',
+          );
+          expect((caught as ValidationError).message).not.toContain(LIMITLESS_STANDARD_EXCHANGE);
+        }
+      },
+    );
+
+    it.each<[string, unknown]>([
       ['short address', '0xbad'],
-      ['padded address', ` ${fixed}`],
+      ['leading space', ` ${LIMITLESS_NEGRISK_EXCHANGE}`],
+      ['trailing space', `${LIMITLESS_STANDARD_FEE_MODULE} `],
       ['empty string', ''],
       ['null', null],
-    ])('refuses a malformed marketSpender (%s)', (_name, marketSpender) => {
-      expect(() => build(marketSpender as string)).toThrow(
+      ['number', 123],
+      ['sparse array', Array(1)],
+      ['toString-spoofed object', { toString: () => LIMITLESS_NEGRISK_EXCHANGE }],
+    ])('refuses a malformed Limitless marketSpender (%s)', (_label, marketSpender) => {
+      expect(() => build(marketSpender)).toThrow(
         expect.objectContaining({
           constructor: ValidationError,
           message: 'marketSpender must be a 0x-prefixed address',
@@ -347,6 +415,50 @@ describe('finite ERC-20 approval builder', () => {
       );
     });
   });
+
+  describe.each([['polymarket', '0xE111180000d2663C0091e4f400237545B87B996B']])(
+    'fixed spender venue %s',
+    (venue, fixed) => {
+      const build = (marketSpender?: string, amount = '1') =>
+        client().funding.buildApprovalTx({ venue, amount, marketSpender });
+
+      it('approves the fixed spender when marketSpender is omitted or matches in any case', () => {
+        const expected = client().funding.buildApprovalTx({ venue, amount: '1' });
+        expect(expected.data.slice(10, 74)).toBe(fixed.slice(2).toLowerCase().padStart(64, '0'));
+        for (const spender of [
+          undefined,
+          fixed,
+          fixed.toLowerCase(),
+          `0x${fixed.slice(2).toUpperCase()}`,
+        ]) {
+          expect(build(spender)).toEqual(expected);
+        }
+      });
+
+      it.each(['1', 'max'])('refuses a different marketSpender for amount %s', (amount) => {
+        expect(() => build('0x1111111111111111111111111111111111111111', amount)).toThrow(
+          expect.objectContaining({
+            constructor: ValidationError,
+            message: `marketSpender must match the fixed ${venue} spender ${fixed}, or be omitted`,
+          }),
+        );
+      });
+
+      it.each([
+        ['short address', '0xbad'],
+        ['padded address', ` ${fixed}`],
+        ['empty string', ''],
+        ['null', null],
+      ])('refuses a malformed marketSpender (%s)', (_name, marketSpender) => {
+        expect(() => build(marketSpender as string)).toThrow(
+          expect.objectContaining({
+            constructor: ValidationError,
+            message: 'marketSpender must be a 0x-prefixed address',
+          }),
+        );
+      });
+    },
+  );
 
   it.each(['kalshi', 'gemini', 'smarkets', 'polymarket_us', 'myriad'])(
     'rejects the excluded venue %s with its registry note',
@@ -361,7 +473,7 @@ describe('finite ERC-20 approval builder', () => {
     expect(() => client().funding.buildApprovalTx({ venue: 'sxbet', amount: '10' })).toThrow(
       expect.objectContaining({
         constructor: NotSupportedError,
-        message: 'use buildPermitRequest for the EIP-2612 permit flow',
+        message: expect.stringContaining('SxbetAccountClient.depositToProxy'),
       }),
     );
   });

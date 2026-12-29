@@ -18,11 +18,39 @@ Two rules worth stating because they are choices, not arithmetic:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Literal, Optional
 
 #: Below the last decimal place of numeric(20,6) — float residue, not a position.
 EPSILON = 1e-9
+
+
+def _is_finite_num(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
+def _require_non_negative(value: object, name: str) -> float:
+    if not _is_finite_num(value) or float(value) < 0.0:  # type: ignore[arg-type]
+        raise ValueError(f"{name} must be a finite number >= 0")
+    return float(value)  # type: ignore[arg-type]
+
+
+def _require_positive(value: object, name: str) -> float:
+    if not _is_finite_num(value) or float(value) <= 0.0:  # type: ignore[arg-type]
+        raise ValueError(f"{name} must be a finite number > 0")
+    return float(value)  # type: ignore[arg-type]
+
+
+def _require_side(side: object) -> Literal["buy", "sell"]:
+    if side not in ("buy", "sell"):
+        raise ValueError("side must be 'buy' or 'sell'")
+    return side  # type: ignore[return-value]
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +105,18 @@ class Portfolio:
     _mark: Optional[float] = None
 
     def __post_init__(self) -> None:
+        self.initial_cash = _require_non_negative(self.initial_cash, "initial_cash")
+        self.cash = _require_non_negative(self.cash, "cash")
+        self.position = _require_non_negative(self.position, "position")
+        self.avg_cost = _require_non_negative(self.avg_cost, "avg_cost")
+        if not _is_finite_num(self.realized_pnl):
+            raise ValueError("realized_pnl must be a finite number")
+        self.fees_paid = _require_non_negative(self.fees_paid, "fees_paid")
+        self.reserved_cash = _require_non_negative(self.reserved_cash, "reserved_cash")
+        self.reserved_shares = _require_non_negative(self.reserved_shares, "reserved_shares")
+        self.traded_notional = _require_non_negative(self.traded_notional, "traded_notional")
+        if self._mark is not None:
+            self._mark = _require_non_negative(self._mark, "mark")
         if self.cash == 0.0:
             self.cash = self.initial_cash
 
@@ -100,6 +140,17 @@ class Portfolio:
         proceeds covered it. An order that cannot pay what the venue charges was never
         affordable, and filling it would take cash below zero.
         """
+        if side not in ("buy", "sell"):
+            return False
+        if (
+            not _is_finite_num(price)
+            or not _is_finite_num(size)
+            or not _is_finite_num(fee)
+            or price < 0.0
+            or size <= 0.0
+            or fee < 0.0
+        ):
+            return False
         if side == "buy":
             return price * size + fee <= self.available_cash + EPSILON
         return size <= self.available_shares + EPSILON and fee <= self.available_cash + EPSILON
@@ -107,6 +158,10 @@ class Portfolio:
     def reserve(
         self, side: Literal["buy", "sell"], price: float, size: float, fee: float = 0.0
     ) -> None:
+        side = _require_side(side)
+        price = _require_non_negative(price, "price")
+        size = _require_positive(size, "size")
+        fee = _require_non_negative(fee, "fee")
         if side == "buy":
             self.reserved_cash += price * size + fee
         else:
@@ -121,6 +176,10 @@ class Portfolio:
         `fee` is the order's still-unspent fee reservation, released once when it closes
         — fees leave cash at fill time, the reservation only holds them until then.
         """
+        side = _require_side(side)
+        price = _require_non_negative(price, "price")
+        size = _require_non_negative(size, "size")
+        fee = _require_non_negative(fee, "fee")
         if side == "buy":
             self.reserved_cash = max(0.0, self.reserved_cash - (price * size + fee))
         else:
@@ -133,6 +192,12 @@ class Portfolio:
         self, ts: int, side: Literal["buy", "sell"], price: float, size: float, fee: float
     ) -> None:
         """Move cash and position for one fill, recording a closed trade when it reduces."""
+        if not _is_finite_num(ts):
+            raise ValueError("ts must be a finite number")
+        side = _require_side(side)
+        price = _require_non_negative(price, "price")
+        size = _require_positive(size, "size")
+        fee = _require_non_negative(fee, "fee")
         self.fees_paid += fee
         self.traded_notional += price * size
         if side == "buy":
@@ -174,6 +239,7 @@ class Portfolio:
         strategy outcome — and that deserves a loud failure rather than a balance below
         zero, reported as though someone could have had it.
         """
+        fee = _require_non_negative(fee, "fee")
         if fee > self.cash + EPSILON:
             raise RuntimeError(
                 f"order-level fee of {fee} would take cash below zero (cash {self.cash}); "
@@ -188,7 +254,7 @@ class Portfolio:
     def mark_price(self, price: Optional[float]) -> None:
         """Remember the latest observed price. A None (unknown quote) never overwrites."""
         if price is not None:
-            self._mark = price
+            self._mark = _require_non_negative(price, "price")
 
     @property
     def mark(self) -> Optional[float]:

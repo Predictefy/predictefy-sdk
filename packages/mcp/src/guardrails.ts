@@ -536,6 +536,14 @@ export function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> 
   });
 }
 
+/** True when fetch can send `text` as a header value: tab, printable ASCII or Latin-1. */
+export function isHeaderSafe(text: string): boolean {
+  return /^[\t\x20-\x7e\x80-\xff]*$/.test(text);
+}
+/** Completes "idempotencyKey ..." in a refusal. The key itself is never echoed. */
+export const HEADER_UNSAFE_HELP =
+  'must hold only characters an HTTP header can carry (use plain ASCII text)';
+
 /** Strip every occurrence of the API key from outbound text (belt and braces —
  *  the SDK already redacts server messages; this covers OUR error paths too). */
 export function redactSecret(text: string, secret: string | undefined): string {

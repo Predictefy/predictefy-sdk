@@ -266,16 +266,31 @@ describe('opt-in local signing', () => {
 
   it('signs the persisted build, merges env credentials, and redacts secrets on success', async () => {
     const { client, bodies } = fakeExec(dto(), undefined, (i) => ({ echo: i.body, k: KEY.toUpperCase() })); // prettier-ignore
-    const { submit } = await arm(client);
-    const res = await submit({ credentials: { signature: '0xbad', apiSecret: 's' } });
+    const { submit } = await arm(client, KEY, 'xo', {
+      PREDICTEFY_VENUE_CRED_XO_SIGNATURE: '0xbad',
+    });
+    const res = await submit({ safeAddress: SMART });
     expect(res.isError).toBe(false);
-    expect(bodies[0]).toMatchObject({ apiKey: CRED, apiSecret: 's', executionId: 'exec-1', owner: OWNER }); // prettier-ignore
+    expect(bodies[0]).toMatchObject({ apiKey: CRED, safeAddress: SMART, executionId: 'exec-1', owner: OWNER }); // prettier-ignore
     // XO wraps the 65-byte ECDSA signature in a Kernel validator envelope.
     expect(bodies[0]!.signature).toMatch(/^0x[0-9a-fA-F]{130,}$/);
     expect(res.json).toMatchObject({ submitted: true, signedLocally: true });
     expect(res.text).not.toContain(CRED);
     expect(res.text.toLowerCase()).not.toContain(KEY.slice(2));
   });
+
+  // MCP-07: the local signer re-fetches the build, so external artifact fields have no use here.
+  it.each([{ action: {} }, { nonce: 1 }, { signedTransaction: '0x02' }, { credentials: {} }])(
+    'refuses %j instead of dropping it when signing locally',
+    async (extra) => {
+      const { client, bodies } = fakeExec(dto());
+      const { submit } = await arm(client);
+      const res = await submit(extra);
+      expect(res.isError).toBe(true);
+      expect(res.text).toContain(Object.keys(extra)[0]);
+      expect(bodies).toHaveLength(0);
+    },
+  );
 
   it('does not claim a signed receipt was submitted after local signing', async () => {
     const data = { status: 'signed', executionId: 'exec-1', venueRef: '0xabc', error: null };

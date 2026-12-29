@@ -82,6 +82,26 @@ const PAPER_TOOLS = [
   'paper_reset_account',
 ];
 
+/** Trading Agent Studio. Read-only mode drops all 16, reads included, like the paper family. */
+const AGENTS_TOOLS = [
+  'agents_engage_kill_switch',
+  'agents_fork_template',
+  'agents_get_backtest',
+  'agents_get_kill_switch',
+  'agents_get_run',
+  'agents_get_strategy',
+  'agents_get_template',
+  'agents_halt_run',
+  'agents_kill_run',
+  'agents_list_backtests',
+  'agents_list_run_events',
+  'agents_list_runs',
+  'agents_list_strategies',
+  'agents_list_templates',
+  'agents_reset_kill_switch',
+  'agents_validate_strategy',
+];
+
 const TRADE_TOOLS = [
   'exec_cancel',
   'exec_modify',
@@ -95,8 +115,13 @@ const TRADE_TOOLS = [
   'prepare_funding',
 ];
 
-/** The default (trade off) surface: the read-only set plus the paper and account tools. */
-const DEFAULT_TOOLS = [...READ_ONLY_TOOLS, ...PAPER_TOOLS, ...READ_ONLY_EXCLUDED_ACCOUNT_TOOLS]
+/** The default (trade off) surface: the read-only set plus the paper, agent and account tools. */
+const DEFAULT_TOOLS = [
+  ...READ_ONLY_TOOLS,
+  ...PAPER_TOOLS,
+  ...AGENTS_TOOLS,
+  ...READ_ONLY_EXCLUDED_ACCOUNT_TOOLS,
+]
   .slice()
   .sort();
 
@@ -134,12 +159,18 @@ describe('read-only mode tool surface', () => {
     );
   });
 
-  it('drops all 10 trade tools, all 9 paper tools, and the 3 webhook and billing tools', async () => {
+  it('drops all 10 trade tools, all 9 paper tools, all 16 agent tools, and the 3 webhook and billing tools', async () => {
     rig = await connect([], { readOnly: true });
     const names = new Set(await toolNames(rig));
     expect(TRADE_TOOLS).toHaveLength(10);
     expect(PAPER_TOOLS).toHaveLength(9);
-    for (const name of [...TRADE_TOOLS, ...PAPER_TOOLS, ...READ_ONLY_EXCLUDED_ACCOUNT_TOOLS]) {
+    expect(AGENTS_TOOLS).toHaveLength(16);
+    for (const name of [
+      ...TRADE_TOOLS,
+      ...PAPER_TOOLS,
+      ...AGENTS_TOOLS,
+      ...READ_ONLY_EXCLUDED_ACCOUNT_TOOLS,
+    ]) {
       expect(names.has(name)).toBe(false);
     }
     expect([...names].filter((name) => name.startsWith('paper_'))).toEqual([]);

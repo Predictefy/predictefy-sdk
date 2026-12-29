@@ -21,7 +21,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult, ToolAnnotations } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import type { ExchangeClient, Predictefy } from '@predictefy/sdk';
-import { PRODUCT_VENUES, assertVenue } from './venues.js';
+import { PRODUCT_VENUES, assertOrderAmounts, assertVenue } from './venues.js';
 import {
   MAX_LIST_LIMIT,
   MAX_RESPONSE_BYTES,
@@ -30,8 +30,30 @@ import {
   fetchPageWithinBudget,
   type PageResult,
 } from './guardrails.js';
-import { ExecHttpError, type ExecClient, type ExecListEnvelope } from './exec-client.js';
-import { MUTATING, READ_ONLY, TOP_CURSOR_SENTENCE, rejectUnsupported } from './tool-shared.js';
+import {
+  ExecHttpError,
+  requireExecutionId,
+  type ExecClient,
+  type ExecListEnvelope,
+} from './exec-client.js';
+import {
+  MUTATING,
+  READ_ONLY,
+  TOP_CURSOR_SENTENCE,
+  rejectUnsupported,
+  requireNonBlank,
+  requireNonNegativeDecimalString,
+  requirePathSegment,
+  requirePositiveBaseUnitString,
+  requirePositiveDecimalString,
+} from './tool-shared.js';
+import {
+  assertNoCredentialFields,
+  isCredentialField,
+  secretRedactor,
+  venueCredentialPrefix,
+  venueCredentials,
+} from './venue-credentials.js';
 import { prepareExtras, submitExtras, submitLocally, type LocalSigning } from './local-signer.js';
 import {
   extractBookEvidence,
@@ -100,8 +122,9 @@ export interface TradeToolDeps {
   run(work: () => Promise<string>): Promise<CallToolResult>;
   /** Resolve + VALIDATE a required venue arg into a reads ExchangeClient (for exec_quote). */
   venueClient(venue: string): ExchangeClient;
-  /** The isolated execution-service client. undefined when MCP_EXEC_BASE_URL is unset —
-   *  prepare/submit then fail closed with a clear "not configured" error. */
+  /** The isolated execution-service client. undefined when MCP_EXEC_BASE_URL is blank, or unset
+   *  beside a custom reads origin. Every tool that needs it then fails closed with a clear
+   *  "not configured" error. */
   exec: ExecClient | undefined;
   /** The hosted-API SDK client. Funding/bridge BUILDS live on the reads origin, not the exec
    *  origin, but they are trade-adjacent (they move collateral toward a venue) so they arm and
@@ -109,16 +132,79 @@ export interface TradeToolDeps {
   api: Predictefy;
   /** Board #94 opt-in local signer: set only with MCP_ENABLE_TRADE + PREDICTEFY_EVM_PRIVATE_KEY. */
   localSigning?: LocalSigning;
+  /** PREDICTEFY_VENUE_CRED_<VENUE>_<FIELD> entries, the only source of venue credentials here. */
+  venueCredentialEnv?: Record<string, string>;
 }
 
 /** prepare/submit need the exec service; fail closed (never silently no-op) when unwired. */
 function requireExec(exec: ExecClient | undefined): ExecClient {
   if (!exec) {
     throw new Error(
-      'execution service is not configured — set MCP_EXEC_BASE_URL to enable exec_prepare/exec_submit.',
+      'execution service is not configured: set MCP_EXEC_BASE_URL. It has no default when ' +
+        'PREDICTEFY_API_URL is custom, so your API key is not sent to hosted execution.',
     );
   }
   return exec;
+}
+
+/** A credentialed account read fails here, before any request, when nothing is configured. */
+function requireVenueCredentials(deps: TradeToolDeps, venue: string): Record<string, string> {
+  const credentials = venueCredentials(deps.venueCredentialEnv ?? {}, venue);
+  if (!Object.keys(credentials).some(isCredentialField)) {
+    const name = `${venueCredentialPrefix(venue)}<FIELD>`;
+    throw new Error(`owner needs venue credentials: set ${name} in the MCP server env.`);
+  }
+  return credentials;
+}
+
+/** True when the stored execution is a cancel. Some venues authorize a cancel with the caller's venue
+ *  credential alone, so its artifact has nothing to sign. The execution service still refuses a
+ *  cancel whose venue does need a signature. */
+async function isStoredCancel(
+  exec: ExecClient,
+  input: { venue: string; executionId: string },
+): Promise<boolean> {
+  const stored = (await exec.getOrder(input)) as Record<string, unknown> | null | undefined;
+  return (
+    stored?.intent === 'cancel' &&
+    stored.executionId === input.executionId &&
+    stored.venue === input.venue
+  );
+}
+
+/** Validate a client-chosen idempotency key before placing it in an HTTP header. */
+function requireIdempotencyKey(value: string): string {
+  const key = value.trim();
+  if (!key) {
+    throw new Error('idempotencyKey is required (a stable client-chosen key).');
+  }
+  if (/[\x00-\x1f\x7f]/.test(value)) {
+    throw new Error('idempotencyKey must not contain control characters.');
+  }
+  return key;
+}
+
+/** Signed material belongs to one request only. Sanitize the whole error, including metadata,
+ *  without touching successful receipts or signing artifacts. */
+async function runWithSigned(
+  deps: TradeToolDeps,
+  signed: ReadonlyArray<string | undefined>,
+  work: () => Promise<string>,
+): Promise<CallToolResult> {
+  const result = await deps.run(work);
+  if (!result.isError) return result;
+  const redact = secretRedactor(
+    signed.filter((s): s is string => typeof s === 'string' && s.trim().length > 0),
+  );
+  const content = result.content.map((part) =>
+    part.type === 'text' ? { ...part, text: redact(part.text) } : part,
+  );
+  return { ...result, content };
+}
+
+/** Drop the omitted optional arguments, so none is sent as an explicit undefined. */
+function supplied(fields: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined));
 }
 
 /** Register the ten trade tools onto the server (default-on since; MCP_ENABLE_TRADE=false opts out). */
@@ -138,6 +224,7 @@ export function registerTradeTools(server: McpServer, deps: TradeToolDeps): void
         venue: venueRequired,
         outcomeId: z
           .string()
+          .regex(/\S/, 'outcomeId must not be blank')
           .describe('Unified outcome id to price (from market.outcomes[].outcomeId).'),
         side: z.enum(['buy', 'sell']).describe('Order side.'),
         size: z.number().describe('Contracts/shares to fill.'),
@@ -207,7 +294,7 @@ export function registerTradeTools(server: McpServer, deps: TradeToolDeps): void
           .record(z.string(), z.unknown())
           .describe(
             'Venue-shaped build input (e.g. the venue SDK build result). Forwarded verbatim to ' +
-              'the execution BUILD endpoint.',
+              'the execution BUILD endpoint. Never put a credential here; it is refused.',
           ),
       },
       annotations: PREPARE_ANNOTATIONS,
@@ -215,10 +302,9 @@ export function registerTradeTools(server: McpServer, deps: TradeToolDeps): void
     async (args) =>
       deps.run(async () => {
         assertVenue(args.venue);
-        const idempotencyKey = args.idempotencyKey.trim();
-        if (!idempotencyKey) {
-          throw new Error('idempotencyKey is required (a stable client-chosen key).');
-        }
+        assertNoCredentialFields('order', args.order);
+        assertOrderAmounts(args.venue, args.order);
+        const idempotencyKey = requireIdempotencyKey(args.idempotencyKey);
         const exec = requireExec(deps.exec);
         const data = await exec.build({ venue: args.venue, idempotencyKey, body: args.order });
         // Digest + local-signer facts ride OUTSIDE `data`, so the built artifact stays unsigned.
@@ -250,7 +336,8 @@ export function registerTradeTools(server: McpServer, deps: TradeToolDeps): void
         'exec_prepare (no bait-and-switch). The signature is produced by YOUR wallet over the ' +
         'exec_prepare `unsigned` artifact. The execution service never signs it. If the status ' +
         'is `signed`, this tool returns recorded:true and submitted:false. The client must ' +
-        'broadcast the transaction.',
+        'broadcast the transaction. Venue API credentials are read from the MCP server env ' +
+        '(PREDICTEFY_VENUE_CRED_<VENUE>_<FIELD>) and are never accepted as arguments.',
       inputSchema: {
         venue: venueRequired,
         idempotencyKey: z
@@ -262,7 +349,8 @@ export function registerTradeTools(server: McpServer, deps: TradeToolDeps): void
           .optional()
           .describe(
             'YOUR wallet signature over the exec_prepare `unsigned` artifact. Omit it only when ' +
-              'PREDICTEFY_EVM_PRIVATE_KEY is set in the MCP server env (local signing).',
+              'PREDICTEFY_EVM_PRIVATE_KEY is set in the MCP server env (local signing), when you ' +
+              'pass `signedTransaction`, or for a cancel whose artifact has nothing to sign.',
           ),
         artifactDigest: z
           .string()
@@ -277,13 +365,25 @@ export function registerTradeTools(server: McpServer, deps: TradeToolDeps): void
             'The signing EOA / owner address (venue-dependent). Local signing: the smart ' +
               'account or Safe owner; defaults to the env key EOA.',
           ),
-        credentials: z
+        // Named one by one, so no free-form object can carry a venue secret (MCP-07).
+        action: z
           .record(z.string(), z.unknown())
           .optional()
-          .describe(
-            'Venue-specific submit fields (e.g. Polymarket CLOB apiKey/apiSecret/apiPassphrase). ' +
-              'Forwarded to the venue relay, never persisted by the server.',
-          ),
+          .describe('External signing, L1 action venues: the exact `unsigned.action` you signed.'),
+        nonce: z
+          .number()
+          .int()
+          .positive()
+          .optional()
+          .describe('External signing, L1 action venues: the `unsigned.nonce` you signed.'),
+        signedTransaction: z
+          .string()
+          .optional()
+          .describe('External signing, on-chain venues: the signed raw transaction (0x hex).'),
+        safeAddress: z
+          .string()
+          .optional()
+          .describe('The Safe that makes the order, for venues that need it beside `owner`.'),
         confirm: z
           .boolean()
           .optional()
@@ -294,27 +394,36 @@ export function registerTradeTools(server: McpServer, deps: TradeToolDeps): void
       annotations: SUBMIT_ANNOTATIONS,
     },
     async (args) =>
-      deps.run(async () => {
+      runWithSigned(deps, [args.signedTransaction, args.signature], async () => {
         assertVenue(args.venue);
-        // Submit ALWAYS requires the CLIENT-signed artifact — a prepare-only intent has no
-        // signature, so a submit without one is meaningless (checked even for a dry run so the
-        // preview reflects a real, signed submission).
-        const executionId = args.executionId.trim();
+        assertNoCredentialFields('action', args.action);
+        // An ORDER submit always requires the CLIENT-signed artifact (checked even for a dry run so
+        // the preview reflects a real, signed submission). A signed raw transaction carries its own
+        // signature, and a stored cancel can have nothing to sign.
+        const executionId = requireExecutionId(args.executionId);
         const signature = args.signature?.trim();
-        if (!executionId) throw new Error('executionId is required (from exec_prepare).');
         // Board #94: an omitted signature selects opt-in local signing when it is configured.
-        const local = signature === undefined ? deps.localSigning : undefined;
-        if (!local && !signature) {
+        const unsignedRelay =
+          signature === undefined &&
+          args.artifactDigest === undefined &&
+          (args.signedTransaction !== undefined
+            ? args.signedTransaction.trim() !== ''
+            : deps.exec !== undefined &&
+              (await isStoredCancel(deps.exec, { venue: args.venue, executionId })));
+        const local = signature === undefined && !unsignedRelay ? deps.localSigning : undefined;
+        if (!local && !signature && !unsignedRelay) {
           throw new Error(
             'signature is required: sign the exec_prepare `unsigned` artifact with your own ' +
               'wallet, or set PREDICTEFY_EVM_PRIVATE_KEY in the MCP server env to sign locally.',
           );
         }
-        const idempotencyKey = args.idempotencyKey.trim();
-        if (!idempotencyKey) {
-          throw new Error('idempotencyKey is required (a stable client-chosen key).');
-        }
+        const idempotencyKey = requireIdempotencyKey(args.idempotencyKey);
+        const { action, nonce, signedTransaction } = args;
         if (local) {
+          const external = Object.keys(supplied({ action, nonce, signedTransaction }));
+          if (external.length > 0) {
+            throw new Error(`${external.join(', ')} need an external \`signature\`.`);
+          }
           const artifactDigest = args.artifactDigest?.trim() ?? '';
           const input = { ...args, executionId, idempotencyKey, artifactDigest };
           return submitLocally(local, () => requireExec(deps.exec), input);
@@ -329,26 +438,31 @@ export function registerTradeTools(server: McpServer, deps: TradeToolDeps): void
               willSubmit: false,
               venue: args.venue,
               executionId,
-              signaturePresent: true, // never echo the signature itself in a preview
+              // never echo the signature itself in a preview
+              signaturePresent: Boolean(signature ?? signedTransaction),
               idempotencyKey,
             },
             {
               note:
                 'DRY RUN — nothing was submitted. Re-call exec_submit with confirm:true to relay ' +
-                'this client-signed order to the venue.',
+                (unsignedRelay && !signedTransaction
+                  ? 'this cancel to the venue.'
+                  : 'this client-signed order to the venue.'),
             },
           );
         }
 
-        // The signed artifact relayed to the exec service: venue creds FIRST so the
-        // VALIDATED executionId/signature/owner always win — a caller can never shadow them
-        // by smuggling those keys inside `credentials`.
+        // The signed artifact relayed to the exec service: the configured venue credentials go
+        // FIRST, so the VALIDATED executionId/signature/owner always win.
         const body: Record<string, unknown> = {
-          ...(args.credentials ?? {}),
+          ...venueCredentials(deps.venueCredentialEnv ?? {}, args.venue),
+          ...supplied({ action, nonce, signedTransaction }),
+          ...supplied({ safeAddress: args.safeAddress, owner: args.owner }),
           executionId,
-          signature,
         };
-        if (args.owner !== undefined) body.owner = args.owner;
+        // The environment must never supply the signature of an unsigned relay.
+        delete body.signature;
+        if (signature) body.signature = signature;
 
         const exec = requireExec(deps.exec);
         const data = await exec.submit({ venue: args.venue, idempotencyKey, body });
@@ -388,7 +502,9 @@ export function registerTradeTools(server: McpServer, deps: TradeToolDeps): void
         'fills-derived fallback), `balance` (paths without balance access answer an honest 501 ' +
         'NOT_SUPPORTED). Pure reads — nothing is built, signed, or submitted. `limit` and ' +
         '`cursor` apply to `list` and `trades` ONLY: positions and balance are unpaginated server-side, so passing them there is REFUSED rather than silently dropped. ' +
-        'For positions or balance, optional `credentials` select a transient POST read without an idempotency key; omitting them keeps GET.' +
+        'For positions or balance, `owner` selects a credentialed venue read that uses the venue ' +
+        'credentials in the MCP server env; omit it for the plain read. Credentials are never ' +
+        'accepted as arguments.' +
         // 2026-10-29: the execution route returns only a top-level
         // nextCursor, so name that key.
         TOP_CURSOR_SENTENCE,
@@ -404,18 +520,31 @@ export function registerTradeTools(server: McpServer, deps: TradeToolDeps): void
           .describe('kind=list: order status filter (default: open).'),
         limit: z
           .number()
+          .int()
+          .positive()
           .optional()
           .describe(`kind=list/trades only. Max rows (server-side cap: ${MAX_LIST_LIMIT}).`),
         cursor: z
           .string()
           .optional()
           .describe('kind=list/trades only. Opaque cursor from the prior page.'),
-        credentials: z
-          .record(z.string(), z.unknown())
+        owner: z
+          .string()
           .optional()
-          .describe(
-            'kind=positions/balance only: caller venue credentials, used once and never stored. PRED needs owner, signer, accessToken; balance also accepts marketId and parentMarketId.',
-          ),
+          .describe('kind=positions/balance: wallet to read with the configured credentials.'),
+        signer: z
+          .string()
+          .optional()
+          .describe('kind=positions/balance, with owner: the EOA that signs for a Safe owner.'),
+        marketId: z.string().optional().describe('kind=balance, with owner: venue market id.'),
+        parentMarketId: z
+          .string()
+          .optional()
+          .describe('kind=balance, with owner: venue parent market id.'),
+        filter: z
+          .string()
+          .optional()
+          .describe('kind=positions, with owner: venue position filter, e.g. open or all.'),
       },
       annotations: READ_ONLY,
     },
@@ -431,18 +560,34 @@ export function registerTradeTools(server: McpServer, deps: TradeToolDeps): void
             cursor: args.cursor,
           });
         }
+        const { owner, signer, marketId, parentMarketId, filter } = args;
         if (args.kind !== 'positions' && args.kind !== 'balance') {
-          rejectUnsupported('exec_orders', args.kind, 'kind=positions or kind=balance', {
-            credentials: args.credentials,
-          });
+          const wallet = { owner, signer };
+          rejectUnsupported('exec_orders', args.kind, 'kind=positions or kind=balance', wallet);
+        }
+        if (args.kind !== 'balance') {
+          const market = { marketId, parentMarketId };
+          rejectUnsupported('exec_orders', args.kind, 'kind=balance', market);
+        }
+        if (args.kind !== 'positions') {
+          rejectUnsupported('exec_orders', args.kind, 'kind=positions', { filter });
+        }
+        if (owner !== undefined && owner.trim() === '') {
+          throw new Error('owner must not be blank; omit it for an uncredentialed read.');
+        }
+        const wallet = supplied({ owner, signer, marketId, parentMarketId, filter });
+        if (owner === undefined && Object.keys(wallet).length > 0) {
+          throw new Error(`${Object.keys(wallet).join(', ')} need an owner.`);
         }
         const accountRead = {
           venue: args.venue,
-          ...(args.credentials === undefined ? {} : { credentials: args.credentials }),
+          ...(owner === undefined
+            ? {}
+            : { credentials: { ...requireVenueCredentials(deps, args.venue), ...wallet } }),
         };
         if (args.kind === 'order') {
-          const executionId = args.executionId?.trim();
-          if (!executionId) throw new Error('kind=order needs an executionId.');
+          if (args.executionId === undefined) throw new Error('kind=order needs an executionId.');
+          const executionId = requireExecutionId(args.executionId);
           return capPayload(await exec.getOrder({ venue: args.venue, executionId }));
         }
         if (args.kind === 'balance') {
@@ -474,15 +619,16 @@ export function registerTradeTools(server: McpServer, deps: TradeToolDeps): void
       }),
   );
 
-  // ── exec_refresh ── re-read venue status with the caller's TRANSIENT credential. ─────
+  // ── exec_refresh ── re-read venue status with the credentials configured on this server. ─
   server.registerTool(
     'exec_refresh',
     {
       title: 'Refresh an execution from the venue',
       description:
         "Re-read one execution's status DIRECTLY from the venue and update the stored record. " +
-        'The execution service stores no venue credential, so venues that need one take it here ' +
-        'as a transient `credentials` object that is used for this call and never persisted. ' +
+        'The execution service stores no venue credential, so for venues that need one this tool ' +
+        'sends the one in the MCP server env (PREDICTEFY_VENUE_CRED_<VENUE>_<FIELD>) for this ' +
+        'call only. Credentials are never accepted as arguments. ' +
         'This changes no order — it only refreshes what we know about it. Use it when a submitted ' +
         'order looks stale.',
       inputSchema: {
@@ -490,33 +636,39 @@ export function registerTradeTools(server: McpServer, deps: TradeToolDeps): void
         executionId: z.string().describe('The executionId to refresh.'),
         idempotencyKey: z
           .string()
-          .describe('Stable client-chosen idempotency key (never auto-generated).'),
-        credentials: z
-          .record(z.string(), z.unknown())
           .optional()
-          .describe(
-            'Venue-specific read credentials (e.g. Polymarket CLOB apiKey/apiSecret/' +
-              'apiPassphrase). Forwarded for this call only, never stored.',
-          ),
+          .describe('Optional: a refresh is a read and needs no key. Forwarded when supplied.'),
+        owner: z.string().optional().describe('Order owner address, for venues that need it.'),
+        signer: z
+          .string()
+          .optional()
+          .describe('Order signer address, for venues that need it beside owner.'),
       },
       annotations: PREPARE_ANNOTATIONS,
     },
     async (args) =>
       deps.run(async () => {
         assertVenue(args.venue);
-        const executionId = args.executionId.trim();
-        const idempotencyKey = args.idempotencyKey.trim();
-        if (!executionId) throw new Error('executionId is required.');
-        if (!idempotencyKey) {
-          throw new Error('idempotencyKey is required (a stable client-chosen key).');
-        }
+        const executionId = requireExecutionId(args.executionId);
+        const idempotencyKey =
+          args.idempotencyKey === undefined
+            ? undefined
+            : (() => {
+                if (args.idempotencyKey.trim() === '') {
+                  throw new Error('idempotencyKey must not be blank; omit it instead.');
+                }
+                return requireIdempotencyKey(args.idempotencyKey);
+              })();
         const exec = requireExec(deps.exec);
         return capPayload(
           await exec.refresh({
             venue: args.venue,
             executionId,
             idempotencyKey,
-            body: args.credentials ?? {},
+            body: {
+              ...venueCredentials(deps.venueCredentialEnv ?? {}, args.venue),
+              ...supplied({ owner: args.owner, signer: args.signer }),
+            },
           }),
         );
       }),
@@ -543,19 +695,19 @@ export function registerTradeTools(server: McpServer, deps: TradeToolDeps): void
         order: z
           .record(z.string(), z.unknown())
           .optional()
-          .describe('Optional venue-shaped cancel-build input, forwarded verbatim.'),
+          .describe(
+            'Optional venue-shaped cancel-build input, forwarded verbatim. Never put a credential ' +
+              'here; it is refused.',
+          ),
       },
       annotations: PREPARE_ANNOTATIONS,
     },
     async (args) =>
       deps.run(async () => {
         assertVenue(args.venue);
-        const executionId = args.executionId.trim();
-        const idempotencyKey = args.idempotencyKey.trim();
-        if (!executionId) throw new Error('executionId is required.');
-        if (!idempotencyKey) {
-          throw new Error('idempotencyKey is required (a stable client-chosen key).');
-        }
+        assertNoCredentialFields('order', args.order);
+        const executionId = requireExecutionId(args.executionId);
+        const idempotencyKey = requireIdempotencyKey(args.idempotencyKey);
         const exec = requireExec(deps.exec);
         const data = await exec.cancel({
           venue: args.venue,
@@ -566,7 +718,10 @@ export function registerTradeTools(server: McpServer, deps: TradeToolDeps): void
         return capPayload(data, {
           instruction:
             'UNSIGNED cancel built — NOTHING has been cancelled yet. Sign the `unsigned` artifact ' +
-            'with YOUR OWN wallet, then call exec_submit with { executionId, signature, … }.',
+            'with YOUR OWN wallet, then call exec_submit with { executionId, signature, … }. If the ' +
+            'artifact has nothing to sign (only an order id or hash and an owner), call exec_submit ' +
+            'with { executionId, owner } and omit `signature`: the venue credential in the MCP ' +
+            'server env authorizes it.',
         });
       }),
   );
@@ -589,19 +744,20 @@ export function registerTradeTools(server: McpServer, deps: TradeToolDeps): void
           .describe('Stable client-chosen idempotency key (never auto-generated).'),
         order: z
           .record(z.string(), z.unknown())
-          .describe('Venue-shaped modify input (new price/size/order type), forwarded verbatim.'),
+          .describe(
+            'Venue-shaped modify input (new price/size/order type), forwarded verbatim. Never put ' +
+              'a credential here; it is refused.',
+          ),
       },
       annotations: PREPARE_ANNOTATIONS,
     },
     async (args) =>
       deps.run(async () => {
         assertVenue(args.venue);
-        const executionId = args.executionId.trim();
-        const idempotencyKey = args.idempotencyKey.trim();
-        if (!executionId) throw new Error('executionId is required.');
-        if (!idempotencyKey) {
-          throw new Error('idempotencyKey is required (a stable client-chosen key).');
-        }
+        assertNoCredentialFields('order', args.order);
+        assertOrderAmounts(args.venue, args.order);
+        const executionId = requireExecutionId(args.executionId);
+        const idempotencyKey = requireIdempotencyKey(args.idempotencyKey);
         const exec = requireExec(deps.exec);
         const data = await exec.modify({
           venue: args.venue,
@@ -671,19 +827,27 @@ export function registerTradeTools(server: McpServer, deps: TradeToolDeps): void
     async (args) =>
       deps.run(async () => {
         const funding = deps.api.funding;
-        const need = (value: string | undefined, field: string): string => {
-          if (value === undefined) throw new Error(`kind=${args.kind} needs ${field}.`);
-          return value;
-        };
+        const need = (value: string | undefined, field: string): string =>
+          requireNonBlank(value, field, `kind=${args.kind} needs ${field}.`);
+        if (args.toVenue !== undefined) assertVenue(args.toVenue);
         if (args.kind === 'transfer-plan') {
+          if (args.fromVenue !== undefined) assertVenue(args.fromVenue);
+          const slippage =
+            args.slippage === undefined
+              ? undefined
+              : requireNonNegativeDecimalString(args.slippage, 'slippage');
           return capPayload(
             await funding.getTransferPlan({
               fromVenue: need(args.fromVenue, 'fromVenue'),
               toVenue: need(args.toVenue, 'toVenue'),
-              amount: need(args.amount, 'an amount'),
+              amount: requirePositiveDecimalString(
+                args.amount,
+                'amount',
+                'kind=transfer-plan needs an amount.',
+              ),
               owner: need(args.owner, 'an owner address'),
               exchange: args.exchange,
-              slippage: args.slippage,
+              slippage,
             }),
             {
               instruction:
@@ -693,22 +857,33 @@ export function registerTradeTools(server: McpServer, deps: TradeToolDeps): void
           );
         }
         if (args.kind === 'bridge-quote') {
+          const slippage =
+            args.slippage === undefined
+              ? undefined
+              : requireNonNegativeDecimalString(args.slippage, 'slippage');
           return capPayload(
             await funding.getBridgeQuote({
               fromChain: need(args.fromChain, 'fromChain'),
               fromToken: need(args.fromToken, 'fromToken'),
-              fromAmount: need(args.fromAmount, 'fromAmount'),
+              fromAmount: requirePositiveBaseUnitString(
+                args.fromAmount,
+                'fromAmount',
+                'kind=bridge-quote needs fromAmount.',
+              ),
               fromAddress: need(args.fromAddress, 'fromAddress'),
               toChain: args.toChain,
               toToken: args.toToken,
               toVenue: args.toVenue,
               toAddress: args.toAddress,
-              slippage: args.slippage,
+              slippage,
             }),
             { instruction: 'Quote only. Any transaction fields returned are UNSIGNED.' },
           );
         }
-        return capPayload(await funding.getBridgeSession(need(args.sessionId, 'a sessionId')));
+        const sessionId = requirePathSegment(args.sessionId, 'sessionId', {
+          missingMessage: 'kind=bridge-session needs a sessionId.',
+        });
+        return capPayload(await funding.getBridgeSession(sessionId));
       }),
   );
 
@@ -777,13 +952,14 @@ export function registerTradeTools(server: McpServer, deps: TradeToolDeps): void
     async (args) =>
       deps.run(async () => {
         const funding = deps.api.funding;
-        const need = (value: string | undefined, field: string): string => {
-          if (value === undefined) throw new Error(`kind=${args.kind} needs ${field}.`);
-          return value;
-        };
+        const need = (value: string | undefined, field: string): string =>
+          requireNonBlank(value, field, `kind=${args.kind} needs ${field}.`);
         if (args.kind === 'bridge-payment') {
+          const sessionId = requirePathSegment(args.sessionId, 'sessionId', {
+            missingMessage: 'kind=bridge-payment needs a sessionId.',
+          });
           return capPayload(
-            await funding.updateBridgeSessionPayment(need(args.sessionId, 'a sessionId'), {
+            await funding.updateBridgeSessionPayment(sessionId, {
               paymentTransactionHash: need(args.paymentTransactionHash, 'a paymentTransactionHash'),
             }),
           );
@@ -795,7 +971,11 @@ export function registerTradeTools(server: McpServer, deps: TradeToolDeps): void
             await funding.createBridgeSession({
               fromChain: need(args.fromChain, 'fromChain'),
               fromToken: need(args.fromToken, 'fromToken'),
-              fromAmount: need(args.fromAmount, 'fromAmount'),
+              fromAmount: requirePositiveBaseUnitString(
+                args.fromAmount,
+                'fromAmount',
+                'kind=bridge-session needs fromAmount.',
+              ),
               fromAddress: need(args.fromAddress, 'fromAddress'),
               toVenue,
               paymentCurrency: need(args.paymentCurrency, 'paymentCurrency'),
@@ -809,16 +989,24 @@ export function registerTradeTools(server: McpServer, deps: TradeToolDeps): void
         }
         const venue = need(args.venue, 'a venue');
         assertVenue(venue);
+        const amount =
+          args.amount === undefined
+            ? undefined
+            : requirePositiveDecimalString(args.amount, 'amount');
+        const targetAmount =
+          args.targetAmount === undefined
+            ? undefined
+            : requirePositiveDecimalString(args.targetAmount, 'targetAmount');
         // The SDK types the steps body as a per-venue union; the server validates the real
         // shape and answers honestly, so forward what the caller supplied.
         const steps = await funding.buildFundingSteps({
           venue,
-          amount: args.amount,
+          amount,
           exchange: args.exchange,
           sourceAsset: args.sourceAsset,
           recipient: args.recipient,
           owner: args.owner,
-          targetAmount: args.targetAmount,
+          targetAmount,
         } as Parameters<typeof funding.buildFundingSteps>[0]);
         return capPayload(steps, {
           instruction:

@@ -286,23 +286,22 @@ def test_a_fill_never_takes_cash_below_zero() -> None:
     """The last resort behind the reservation: cash is real money (Codex #1379 F2).
 
     The reservation is priced at the order's own limit in ONE piece, but kalshi ceils
-    every fill to the cent, so four 25-share fills at $0.50 cost $1.76 in fees against
-    the $1.75 reserved for a single 100-share fill. The account is funded to exactly the
+    every fill to the cent, so four 1-share maker fills at $0.10 cost $0.04 in fees against
+    the $0.03 reserved for a single 4-share fill. The account is funded to exactly the
     reservation, so the fourth fill is a cent short and is refused rather than overdrawn.
     """
     feed = [
-        tob(1_000, ask=0.60, size=100),  # not marketable: the buy arrives and rests
-        tob(2_000, ask=0.60, size=100),
-        # Each crossing book fills a quarter of the displayed lot at the order's OWN
-        # limit (rule 2), so every fill costs exactly what was reserved for it — plus
-        # a fee the single-fill estimate did not round up for.
-        *[tob(ts, ask=0.49, size=100) for ts in (3_000, 4_000, 5_000, 6_000)],
+        tob(1_000, ask=0.60, size=4),  # not marketable: the buy arrives and rests
+        tob(2_000, ask=0.60, size=4),
+        # Each four new shares allow one more maker fill at the order's own limit.
+        # The single-fill estimate did not round up for each of those fees.
+        *[tob(2_000 + i * 1_000, bid=0.05, ask=0.09, size=4 * i) for i in range(1, 5)],
     ]
-    result = run(feed, {0: lambda ctx: ctx.buy(100, 0.50)}, venue="kalshi", initial_cash=51.75)
+    result = run(feed, {0: lambda ctx: ctx.buy(4, 0.10)}, venue="kalshi", initial_cash=0.43)
 
-    assert sum(f.size for f in result.fills) == 75.0  # three of the four 25-share fills
+    assert sum(f.size for f in result.fills) == 3.0  # three of the four 1-share fills
     assert result.portfolio.cash >= 0.0
-    assert result.portfolio.cash == pytest.approx(12.93)
+    assert result.portfolio.cash == pytest.approx(0.10)
     assert result.orders[0].status == "rejected"
     assert result.orders[0].reject_reason == "insufficient_cash"
     # Nothing stays reserved. The fee reservation is released fill by fill, so what is
@@ -318,27 +317,81 @@ def test_a_refused_fill_leaves_the_displayed_lot_untouched() -> None:
     found it empty.
     """
     feed = [
-        tob(1_000, ask=0.60, size=25),  # not marketable: the buy arrives and rests
-        tob(2_000, ask=0.60, size=25),
-        *[tob(ts, ask=0.49, size=25) for ts in (3_000, 4_000, 5_000, 6_000)],
+        tob(1_000, ask=0.60, size=1),  # not marketable: the buy arrives and rests
+        tob(2_000, ask=0.60, size=1),
+        *[tob(2_000 + i * 1_000, bid=0.05, ask=0.09, size=i) for i in range(1, 5)],
         trade(6_100),  # the small buy is placed here, on a print
         trade(6_200),  # ... and meets the book of 6,000 with its lot intact
     ]
     result = run(
         feed,
-        {0: lambda ctx: ctx.buy(100, 0.50), 6: lambda ctx: ctx.buy(1, 0.50)},
+        {0: lambda ctx: ctx.buy(4, 0.10), 6: lambda ctx: ctx.buy(1, 0.09)},
         venue="kalshi",
-        initial_cash=51.75,
+        initial_cash=0.43,
         config=WHOLE_LOT,
     )
 
     big, small = result.orders
     # Three fills paid for, the fourth a cent short and refused (see the cash floor).
     assert big.status == "rejected"
-    assert big.filled == 75.0
-    # The refused fill took nothing, so the 25-share lot at 6,000 is still whole.
+    assert big.filled == 3.0
+    # The refused fill took nothing, so the fourth share at 6,000 is still available.
     assert [(f.order_id, f.ts, f.size) for f in result.fills][-1] == ("o2", 6_200, 1.0)
     assert small.status == "filled"
+
+
+def test_a_maker_order_owes_no_taker_order_charge() -> None:
+    """Opinion's $0.25 minimum floors a taker fee, so a resting fill never owes it."""
+    feed = [tob(1_000, ask=0.60), tob(2_000, ask=0.60), tob(3_000, ask=0.49)]
+    result = run(feed, {0: lambda ctx: ctx.buy(10, 0.50)}, venue="opinion", initial_cash=100.0)
+
+    assert [(f.liquidity, f.fee) for f in result.fills] == [("maker", 0.0)]
+    assert result.portfolio.cash == pytest.approx(95.0)
+
+
+def test_a_taker_fill_at_zero_still_pays_the_minimum_once() -> None:
+    """A taker fill at a $0 ask pays Opinion's minimum, and the maker fill after it adds none."""
+    feed = [tob(1_000, ask=0.60), tob(2_000, bid=0.0, ask=0.0, size=20), tob(3_000, ask=0.49)]
+    result = run(feed, {0: lambda ctx: ctx.buy(10, 0.50)}, venue="opinion", initial_cash=100.0)
+
+    assert [(f.liquidity, f.size, f.fee) for f in result.fills] == [
+        ("taker", 5.0, 0.25),
+        ("maker", 5.0, 0.0),
+    ]
+    assert result.orders[0].status == "filled"
+    # 5 shares free, 5 at the $0.50 limit, plus the $0.25 minimum.
+    assert result.portfolio.cash == pytest.approx(97.25)
+
+
+def test_a_backtest_still_fills_a_venue_without_a_fee_model_and_labels_it() -> None:
+    result = run([tob(1_000), tob(2_000)], {0: lambda ctx: ctx.buy(10, 0.50)}, venue="xo")
+
+    assert [(f.fee, f.fee_model) for f in result.fills] == [(0.0, "unverified")]
+
+
+@pytest.mark.parametrize(
+    "config", [FillModelConfig(staleness_ms=60_000), FillModelConfig(allow_unmodeled_fees=True)]
+)
+def test_a_config_that_does_not_ask_for_strict_fees_still_fills(config: FillModelConfig) -> None:
+    script = {0: lambda ctx: ctx.buy(10, 0.50)}
+    result = run([tob(1_000), tob(2_000)], script, venue="xo", config=config)
+
+    assert [(f.fee, f.fee_model) for f in result.fills] == [(0.0, "unverified")]
+
+
+def test_an_explicit_strict_fee_config_rejects_a_venue_without_a_fee_model() -> None:
+    """The backtest default must not override a caller who asked for strict rejection."""
+    result = run(
+        [tob(1_000), tob(2_000)],
+        {0: lambda ctx: ctx.buy(10, 0.50)},
+        venue="xo",
+        config=FillModelConfig(allow_unmodeled_fees=False),
+    )
+
+    assert result.fills == ()
+    assert result.orders[0].status == "rejected"
+    assert result.orders[0].reject_reason == "unmodeled_fee"
+    assert result.portfolio.cash == 10_000.0
 
 
 def test_a_paid_fee_stops_being_reserved() -> None:
@@ -368,22 +421,23 @@ def test_a_paid_fee_stops_being_reserved() -> None:
 def test_a_sell_fill_that_costs_more_cash_than_it_earns_is_refused() -> None:
     """The cash floor is not a buy-side rule: fees are charged on both sides.
 
-    Kalshi ceils every fill to the cent, so a FRACTIONAL sell pays three quarters of a
-    cent of fee on a quarter of a cent of proceeds. Four of those took $0.01 of cash to
-    −$0.01; the account now stops selling when a fill would cost more cash than it has.
+    Gemini rounds every fee up to the cent, so a FRACTIONAL sell pays a whole cent of fee on
+    a quarter of a cent of proceeds. The account stops selling when a fill would cost more
+    cash than it has. (A Kalshi maker sell cannot do this at $0.01: its net proceeds round
+    down to $0.00, never below.)
     """
     feed = [
         tob(1_000, bid=0.005, ask=0.02, size=100),
         tob(2_000, bid=0.005, ask=0.02, size=100),
         tob(3_000, bid=0.005, ask=0.02, size=100),  # the sell arrives and rests
         # Each crossing book sells a quarter share at the order's own $0.01 limit.
-        *[tob(ts, bid=0.02, ask=0.03, size=1) for ts in (4_000, 5_000, 6_000, 7_000)],
+        *[tob(3_000 + i * 1_000, bid=0.02, ask=0.03, size=i) for i in range(1, 5)],
     ]
     result = run(
         feed,
         {0: lambda ctx: ctx.buy(1, 0.02), 1: lambda ctx: ctx.sell(1, 0.01)},
-        venue="kalshi",
-        initial_cash=0.04,
+        venue="gemini",
+        initial_cash=0.045,
     )
 
     sell = result.orders[1]
@@ -397,27 +451,27 @@ def test_a_sell_fill_that_costs_more_cash_than_it_earns_is_refused() -> None:
 def test_a_fill_may_not_spend_another_orders_reservation() -> None:
     """Reserved cash belongs to the order that reserved it.
 
-    Two buys reserve $52.17 between them. The big one's per-fill rounding overshoots its
-    own $1.75 fee reservation by a cent, and the cash for that cent was the small
+    Two buys reserve $0.52 between them. The big one's per-fill rounding overshoots its
+    own $0.03 fee reservation by a cent, and the cash for that cent was the small
     order's. Checking the account's TOTAL cash let it spend that; a fill may spend only
     what its own order still reserves, plus cash no order has claimed.
     """
     feed = [
-        tob(1_000, ask=0.60, size=100),
-        tob(2_000, ask=0.60, size=100),
-        *[tob(ts, ask=0.49, size=100) for ts in (3_000, 4_000, 5_000, 6_000)],
-        tob(7_000, ask=0.39, size=100),  # where the small order's limit finally crosses
+        tob(1_000, ask=0.60, size=4),
+        tob(2_000, ask=0.60, size=4),
+        *[tob(2_000 + i * 1_000, bid=0.05, ask=0.09, size=4 * i) for i in range(1, 5)],
+        tob(7_000, bid=0.05, ask=0.07, size=4),  # where the small order's limit finally crosses
     ]
     result = run(
         feed,
-        {0: lambda ctx: (ctx.buy(100, 0.50), ctx.buy(1, 0.40))},
+        {0: lambda ctx: (ctx.buy(4, 0.10), ctx.buy(1, 0.08))},
         venue="kalshi",
-        initial_cash=52.17,
+        initial_cash=0.52,
     )
 
     big, small = result.orders
     # The big order stops a cent short of its fourth fill instead of taking it.
-    assert (big.status, big.filled) == ("rejected", 75.0)
+    assert (big.status, big.filled) == ("rejected", 3.0)
     # ... and the small order's reservation is still there when its price crosses.
     assert (small.status, small.filled) == ("filled", 1.0)
     assert result.portfolio.cash >= 0.0
@@ -449,6 +503,31 @@ def test_a_solvent_position_can_always_be_liquidated() -> None:
     assert result.portfolio.fees_paid == pytest.approx(1.75 + 1.68)
 
 
+def test_kalshi_taker_sell_with_sub_cent_price_credits_exact_net_cents() -> None:
+    # Buy 1 share at $0.50 (debit $0.52 = $0.50 + $0.02 fee), then sell 1 share at $0.502
+    # (credit $0.48 = $0.502 - $0.022 fee). Cash moves from $10.00 -> $9.48 -> $9.96.
+    feed = [
+        tob(1_000, bid=0.40, ask=0.50, size=10),
+        tob(2_000, bid=0.40, ask=0.50, size=10),
+        tob(3_000, bid=0.502, ask=0.55, size=10),
+    ]
+    strategy = Auditing(
+        {0: lambda ctx: ctx.buy(1, 0.50), 1: lambda ctx: ctx.sell(1, 0.501)}
+    )
+    engine = Backtest(feed, strategy, venue="kalshi", initial_cash=10.0, config=WHOLE_LOT)
+    strategy.engine = engine
+
+    result = engine.run()
+
+    assert [(f.side, f.price, f.size, f.fee) for f in result.fills] == [
+        ("buy", 0.50, 1.0, 0.02),
+        ("sell", 0.502, 1.0, 0.022),
+    ]
+    assert result.portfolio.cash == pytest.approx(9.96, abs=1e-12)
+    assert result.portfolio.fees_paid == pytest.approx(0.042, abs=1e-12)
+    assert_cash_is_conserved(engine)
+
+
 def test_the_order_level_charge_is_reserved_as_a_constant() -> None:
     """A fixed per-order fee costs the same whatever the fills print at, so it is held
     back whole rather than estimated at the order's limit.
@@ -464,7 +543,7 @@ def test_the_order_level_charge_is_reserved_as_a_constant() -> None:
         # Two crossing books: the first fill prints at the BID, sixty times the limit
         # the fee was estimated at, and it alone exhausts the estimate.
         tob(3_000, bid=0.60, ask=0.70, size=3),
-        tob(4_000, bid=0.60, ask=0.70, size=3),
+        tob(4_000, bid=0.60, ask=0.70, size=6),
     ]
     strategy = Auditing(
         {
@@ -527,7 +606,7 @@ CASH_SCENARIOS: dict[str, tuple[list[Event], dict[int, Callable[[object], None]]
             tob(1_000, bid=0.005, ask=0.02, size=100),
             tob(2_000, bid=0.005, ask=0.02, size=100),
             tob(3_000, bid=0.005, ask=0.02, size=100),
-            *[tob(ts, bid=0.02, ask=0.03, size=1) for ts in (4_000, 5_000, 6_000, 7_000)],
+            *[tob(3_000 + i * 1_000, bid=0.02, ask=0.03, size=i) for i in range(1, 5)],
         ],
         {0: lambda ctx: ctx.buy(1, 0.02), 1: lambda ctx: ctx.sell(1, 0.01)},
         {"venue": "kalshi", "initial_cash": 0.04},
@@ -536,7 +615,7 @@ CASH_SCENARIOS: dict[str, tuple[list[Event], dict[int, Callable[[object], None]]
         [
             tob(1_000, ask=0.60, size=100),
             tob(2_000, ask=0.60, size=100),
-            *[tob(ts, ask=0.49, size=100) for ts in (3_000, 4_000, 5_000, 6_000)],
+            *[tob(2_000 + i * 1_000, ask=0.49, size=100 * i) for i in range(1, 5)],
             tob(7_000, ask=0.39, size=100),
         ],
         {0: lambda ctx: (ctx.buy(100, 0.50), ctx.buy(1, 0.40))},
@@ -552,7 +631,7 @@ CASH_SCENARIOS: dict[str, tuple[list[Event], dict[int, Callable[[object], None]]
             tob(1_000, bid=0.40, ask=0.50, size=1_000),
             tob(2_000, bid=0.40, ask=0.50, size=1_000),
             tob(3_000, bid=0.60, ask=0.70, size=3),
-            tob(4_000, bid=0.60, ask=0.70, size=3),
+            tob(4_000, bid=0.60, ask=0.70, size=6),
         ],
         {
             0: lambda ctx: ctx.buy(2, 0.50),
@@ -666,7 +745,7 @@ def test_a_sub_micro_share_leftover_finishes_the_order_instead_of_killing_the_ru
         # Takes the whole displayed lot, leaving five micro-shares on the grid.
         tob(2_000, bid=0.0000005, ask=0.000001, size=67_108_864.0),
         # Takes five more, and the float residue lands below the grid's last place.
-        tob(3_000, bid=0.0000005, ask=0.000001, size=0.000005),
+        tob(3_000, bid=0.0000005, ask=0.000001, size=67_108_864.000005),
         # The book that used to raise.
         tob(4_000, bid=0.0000005, ask=0.000001, size=1_000.0),
     ]
@@ -745,10 +824,24 @@ def test_the_order_minimum_fee_turns_a_thin_round_trip_negative() -> None:
         ("buy", 0.50, 10.0),
         ("sell", 0.53, 10.0),
     ]
-    # $0.05 + $0.053 charged per fill, topped up to the $0.25 minimum on each order.
+    # Each order is one taker fill, and each fill pays the $0.25 minimum.
     assert result.portfolio.fees_paid == pytest.approx(0.50)
     assert result.portfolio.cash == pytest.approx(9_999.80)
     assert result.report()["total_return"] < 0
+
+
+def test_an_opinion_buy_reserves_its_minimum_once() -> None:
+    """The fill's own $0.25 covers the order floor, so exact cash is enough for one fill."""
+    result = run(
+        [tob(1_000), tob(2_000)],
+        {0: lambda ctx: ctx.buy(10, 0.50)},
+        venue="opinion",
+        initial_cash=5.25,
+    )
+
+    assert result.orders[0].status == "filled"
+    assert result.portfolio.fees_paid == pytest.approx(0.25)
+    assert result.portfolio.cash == pytest.approx(0.0)
 
 
 def test_a_sell_that_cannot_pay_its_order_fee_is_rejected_at_placement() -> None:
@@ -777,6 +870,57 @@ def test_a_sell_that_cannot_pay_its_order_fee_is_rejected_at_placement() -> None
     assert sell.reject_reason == "insufficient_cash"
     assert result.portfolio.cash >= 0.0
     assert result.portfolio.cash == pytest.approx(0.20)
+
+
+def test_an_opinion_sell_pays_its_fill_fee_from_its_own_reservation() -> None:
+    """The $0.25 a sell holds and the $0.25 its fill costs are the same money.
+
+    $5.50 buys 10 at $0.50 plus $0.25, leaving $0.25 that the sell then reserves. The fill
+    pays its fee from that reservation and its $0.10 of proceeds, so $0.10 remains.
+    """
+    feed = [tob(1_000), tob(2_000), tob(3_000, bid=0.10, ask=0.20)]
+    result = run(
+        feed,
+        {0: lambda ctx: ctx.buy(10, 0.50), 1: lambda ctx: ctx.sell(1, 0.10)},
+        venue="opinion",
+        initial_cash=5.50,
+    )
+
+    assert [order.status for order in result.orders] == ["filled", "filled"]
+    assert result.portfolio.fees_paid == pytest.approx(0.50)
+    assert result.portfolio.cash == pytest.approx(0.10)
+    assert result.portfolio.position == pytest.approx(9.0)
+    assert result.portfolio.reserved_cash == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize(
+    ("cash", "status", "reason", "filled", "left"),
+    [
+        # $0.25 + $0.19 of proceeds is short of the two $0.25 fees: nothing is taken.
+        (0.25, "rejected", "insufficient_cash", 0.0, 0.25),
+        # Six cents more covers both fees exactly.
+        (0.31, "filled", None, 2.0, 0.0),
+    ],
+)
+def test_an_opinion_sell_spends_its_reservation_only_once(
+    cash: float, status: str, reason: Optional[str], filled: float, left: float
+) -> None:
+    """Walking two levels owes $0.25 twice, and the one reservation pays only the first."""
+    engine = Backtest(
+        [], Scripted({}), venue="opinion", initial_cash=cash, config=WHOLE_LOT
+    )
+    engine.portfolio.position = 10.0
+    engine._place("sell", 2, 0.09, "GTC", 0, 1_000)
+    order = engine.open_orders[0]
+
+    book = Book(ts_recv=2_000, bids=[BookLevel(0.10, 1), BookLevel(0.09, 1)], asks=[])
+    engine._match(book, 2_000, 1, {})
+
+    assert (order.status, order.reject_reason, order.filled) == (status, reason, filled)
+    assert engine.portfolio.cash == pytest.approx(left)
+    assert engine.portfolio.position == pytest.approx(10.0 - filled)
+    assert engine.portfolio.reserved_cash == pytest.approx(0.0)
+    assert engine.portfolio.reserved_shares == pytest.approx(0.0)
 
 
 def test_charging_a_fee_cash_cannot_cover_is_an_engine_error() -> None:
@@ -830,7 +974,7 @@ def test_an_order_that_never_filled_pays_no_order_level_fee() -> None:
 
 
 def test_a_displayed_lot_is_not_refilled_while_the_book_stands() -> None:
-    """The consumption ledger belongs to the BOOK timestamp, not to the event."""
+    """Only a different ask can supply the second order after the first drains the lot."""
     feed = [
         # Both orders are placed here, so the lot they compete for belongs to a book
         # NEITHER of them caused (see the causal-ordering test above).
@@ -839,25 +983,97 @@ def test_a_displayed_lot_is_not_refilled_while_the_book_stands() -> None:
         trade(1_500),
         trade(1_600),
         tob(1_700, ask=0.50, size=30),
+        tob(1_800, ask=0.49, size=30),
     ]
     result = run(
         feed,
         {0: lambda ctx: (ctx.buy(30, 0.50), ctx.buy(30, 0.51))},
         config=WHOLE_LOT,
     )
-    # Order 1 took the whole 30-share lot at event 1. Order 2 is evaluated against that
-    # SAME book and finds nothing left; the prints that follow are not book updates, so
-    # only the fresh lot at event 4 fills it — and by then it is a RESTING quote, so it
-    # earns its own 0.51 limit rather than the crossing level's better 0.50 (rule 2: no
-    # price improvement).
+    # Order 2 rests through the prints and the republished ask. The new ask crosses
+    # its limit, so the maker fills at 0.51 even though the consumed level is 0.49.
     assert [(f.order_id, f.ts, f.size, f.price, f.rule) for f in result.fills] == [
         ("o1", 1_000, 30.0, 0.50, "marketable_walk"),
-        ("o2", 1_700, 30.0, 0.51, "resting_cross"),
+        ("o2", 1_800, 30.0, 0.51, "resting_cross"),
     ]
 
 
+def test_a_republished_ask_only_allows_each_order_its_share_of_growth() -> None:
+    """Paper matcher parity: subtract each order's own takes from its quarter."""
+    feed = [
+        tob(1_000, size=100),
+        tob(2_000, size=100),
+        tob(2_000, bid=0.41, size=100),  # Only the other side changed.
+        tob(3_000, size=140),
+        tob(4_000, size=140),
+    ]
+    result = run(feed, {0: lambda ctx: ctx.buy(200, 0.60)}, at_start=lambda ctx: ctx.buy(200, 0.60))
+
+    assert [(f.order_id, f.ts, f.size) for f in result.fills] == [
+        ("o1", 1_000, 25.0),
+        ("o2", 2_000, 25.0),
+        ("o1", 3_000, 10.0),
+        ("o2", 3_000, 10.0),
+    ]
+
+
+def test_a_later_order_can_take_only_the_shared_remainder() -> None:
+    result = run(
+        [tob(1_000, size=30), tob(2_000, size=30)],
+        {0: lambda ctx: ctx.buy(100, 0.60)},
+        at_start=lambda ctx: ctx.buy(100, 0.60),
+        config=FillModelConfig(participation_cap=0.8),
+    )
+
+    assert [(f.order_id, f.size) for f in result.fills] == [("o1", 24.0), ("o2", 6.0)]
+
+
+def test_a_shrinking_ask_clips_memory_and_withdrawal_clears_it() -> None:
+    feed = [
+        tob(1_000, size=100),
+        tob(2_000, size=10),  # Only ten of the original 25 taken shares remain.
+        tob(3_000, size=100),
+        replace(tob(4_000), ask_size=None),  # Unknown size proves no withdrawal.
+        tob(5_000, size=100),
+        replace(tob(6_000), ask=None, ask_size=None),
+        tob(7_000, size=100),
+    ]
+    result = run(feed, {}, at_start=lambda ctx: ctx.buy(200, 0.60))
+
+    assert [(f.ts, f.size) for f in result.fills] == [(1_000, 25), (3_000, 15), (7_000, 25)]
+
+
+def test_a_resting_sell_remembers_the_bid_even_when_it_fills_at_its_limit() -> None:
+    feed = [
+        tob(1_000, bid=0.50, ask=0.50, size=100),
+        tob(2_000, bid=0.50, ask=0.50, size=20),
+        tob(3_000, bid=0.51, ask=0.55, size=20),
+        tob(4_000, bid=0.51, ask=0.56, size=20),
+        tob(5_000, bid=0.50, ask=0.56, size=20),
+    ]
+    result = run(feed, {0: lambda ctx: ctx.sell(25, 0.45)}, at_start=lambda ctx: ctx.buy(25, 0.50))
+
+    assert [(f.ts, f.size, f.price) for f in result.fills] == [
+        (1_000, 25, 0.50),
+        (2_000, 5, 0.50),
+        (3_000, 5, 0.45),
+        (5_000, 5, 0.45),
+    ]
+
+
+def test_a_quote_on_the_same_price_grid_keeps_its_micro_share_allowance() -> None:
+    feed = [
+        tob(1_000, bid=0.20, ask=0.30, size=0.000996),
+        tob(2_000, bid=0.20, ask=0.1 + 0.2, size=0.000999),
+        tob(3_000, bid=0.20, ask=0.30, size=0.001),
+    ]
+    result = run(feed, {}, at_start=lambda ctx: ctx.buy(1, 0.40))
+
+    assert [(f.ts, f.size) for f in result.fills] == [(1_000, 0.000249), (3_000, 0.000001)]
+
+
 def test_a_trade_print_does_not_renew_an_orders_participation_allowance() -> None:
-    """The participation cap is per BOOK UPDATE, and a print is not one (Codex #1379 F5).
+    """A trade print supplies no new depth (Codex #1379 F5).
 
     A 100-share buy takes its quarter of a 100-share ask on the first evaluation. Three
     more trade events against that UNCHANGED book each handed it a fresh quarter, so the
@@ -888,12 +1104,15 @@ def test_a_replayed_book_row_does_not_restore_the_liquidity_it_already_supplied(
     engine = Backtest([], Scripted({}), venue="sxbet")
     row = tob(1_000, ask=0.50, size=100)
     engine._absorb(row)
-    engine._consumed = {0.50: 100.0}  # the lot this book has already supplied
+    engine._consumed = {"ask": {0.50: 100.0}}  # the lot this book has already supplied
 
     engine._absorb(row)  # the same page again: a duplicate download, not a fresh lot
-    assert engine._consumed == {0.50: 100.0}
+    assert engine._consumed == {"ask": {0.50: 100.0}}
 
-    engine._absorb(tob(1_100, ask=0.50, size=100))  # a genuinely new book
+    engine._absorb(tob(1_100, ask=0.50, size=100))
+    assert engine._consumed == {"ask": {0.50: 100.0}}
+
+    engine._absorb(tob(1_200, ask=0.51, size=100))
     assert engine._consumed == {}
 
 

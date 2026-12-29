@@ -14,6 +14,8 @@ export interface PmScannerPage<T> {
   offset: number;
   hasMore: boolean;
   items: T[];
+  /** true only while an expired snapshot is inside its refresh grace window; omitted when fresh. */
+  refreshing?: boolean;
 }
 
 /** Paging shared by every feed. limit is 1..200 (default 50); offset is 0..10000 on the Phase 2
@@ -188,6 +190,8 @@ export interface PmScannerCurveRow<C extends string> extends PmScannerLadderRef 
   doubleWinProfit: number | null;
   middleRange: { from: number | null; to: number | null } | null;
   legs: PmScannerLeg[];
+  /** Why the row is not a guarantee, for example 'guarantee_prohibited_cancellation_unmodeled'. */
+  reasons?: string[];
   asOf: string;
   expiresAtMs: number;
 }
@@ -305,7 +309,7 @@ const isMsOrNull = (v: unknown): boolean =>
   v === null || (typeof v === 'number' && Number.isInteger(v));
 
 /** Classifies a bare page body. A 200 must be a full `ok` page, a 503 only the exact empty
- *  `unavailable` page; anything else is `invalid`. `checkItem` lets a feed vet each row, and
+ *  `unavailable` page without `refreshing`; anything else is `invalid`. `checkItem` lets a feed vet each row, and
  *  `maxLimit` is the feed's page-size ceiling (200, or 500 on the Phase 3 feeds). */
 export function classifyPmScannerBody(
   body: unknown,
@@ -322,15 +326,22 @@ export function classifyPmScannerBody(
     isPageLimit(b.limit, maxLimit) &&
     isCount(b.offset) &&
     typeof b.hasMore === 'boolean' &&
-    Array.isArray(b.items);
+    Array.isArray(b.items) &&
+    // Optional, but a present non-boolean fails closed (Python SDK parity).
+    (!('refreshing' in b) || typeof b.refreshing === 'boolean');
   if (!shapeOk) return 'invalid';
   const items = b.items as unknown[];
   if (status === 200 && b.status === 'ok') {
+    // A refreshing page never has rows, so one that claims rows or more pages fails closed.
+    if (b.refreshing === true && (items.length > 0 || b.total !== 0 || b.hasMore !== false)) {
+      return 'invalid';
+    }
     return !checkItem || items.every((i) => checkItem(i)) ? 'ok' : 'invalid';
   }
   if (
     status === 503 &&
     b.status === 'unavailable' &&
+    !('refreshing' in b) &&
     items.length === 0 &&
     b.total === 0 &&
     b.hasMore === false &&

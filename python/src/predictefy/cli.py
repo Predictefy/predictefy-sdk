@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 from typing import Any, Optional, Sequence
@@ -50,6 +51,16 @@ def _print_table(rows: list[list[str]], headers: list[str]) -> None:
         print("  ".join(_truncate(str(c), w).ljust(w) for c, w in zip(row, widths)))
 
 
+def _is_finite_number(value: Any) -> bool:
+    """True for finite ints/floats, excluding bools, NaN, and Infinity."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
 def _yes_price(market: dict[str, Any]) -> str:
     """Best-effort YES probability for a market row (honest '-' when absent)."""
     yes = market.get("yes") or {}
@@ -59,7 +70,7 @@ def _yes_price(market: dict[str, Any]) -> str:
             if isinstance(outcome, dict) and str(outcome.get("label", "")).lower() == "yes":
                 price = outcome.get("price")
                 break
-    return f"{price:.3f}" if isinstance(price, (int, float)) else "-"
+    return f"{price:.3f}" if _is_finite_number(price) else "-"
 
 
 def _cmd_markets(client: Predictefy, args: argparse.Namespace) -> int:
@@ -91,7 +102,7 @@ def _cmd_market(client: Predictefy, args: argparse.Namespace) -> int:
     print(f"venue={args.venue}  volume24h={market.get('volume24h')}  liquidity={market.get('liquidity')}")
     for outcome in market.get("outcomes") or []:
         price = outcome.get("price")
-        shown = f"{price:.3f}" if isinstance(price, (int, float)) else "-"
+        shown = f"{price:.3f}" if _is_finite_number(price) else "-"
         print(f"  - {outcome.get('label', '')}: {shown}")
     return 0
 
@@ -104,7 +115,7 @@ def _cmd_discrepancies(client: Predictefy, args: argparse.Namespace) -> int:
     rows = [
         [
             str(d.get("clusterId", "")),
-            f"{d.get('spread'):.3f}" if isinstance(d.get("spread"), (int, float)) else "-",
+            f"{d.get('spread'):.3f}" if _is_finite_number(d.get("spread")) else "-",
             ",".join(d.get("venues") or []),
             str(d.get("question", "")),
         ]
@@ -129,7 +140,7 @@ def _cmd_clusters(client: Predictefy, args: argparse.Namespace) -> int:
         [
             str(c.get("clusterId", "")),
             str(c.get("venueCount", "")),
-            f"{c.get('maxSpread'):.3f}" if isinstance(c.get("maxSpread"), (int, float)) else "-",
+            f"{c.get('maxSpread'):.3f}" if _is_finite_number(c.get("maxSpread")) else "-",
             str(c.get("question", "")),
         ]
         for c in clusters
@@ -186,7 +197,7 @@ EDGE_NOTE = (
 
 def _number(value: Any) -> str:
     """A numeric field as compact text; an honest '-' when absent or null."""
-    return f"{value:g}" if isinstance(value, (int, float)) else "-"
+    return f"{value:g}" if _is_finite_number(value) else "-"
 
 
 def _price_text(price: Any) -> str:
@@ -194,7 +205,7 @@ def _price_text(price: Any) -> str:
     if not isinstance(price, dict):
         return "-"
     american, decimal = price.get("american"), price.get("decimal")
-    if not isinstance(american, (int, float)) or not isinstance(decimal, (int, float)):
+    if not _is_finite_number(american) or not _is_finite_number(decimal):
         return "-"
     return f"{american:+g} / {decimal:.3f}"
 
@@ -214,7 +225,7 @@ def _best_text(row: dict[str, Any]) -> str:
 def _edge_text(row: dict[str, Any]) -> str:
     """Edge as a signed percentage, with (gross) when it is computed on a gross price."""
     edge = row.get("edge")
-    if not isinstance(edge, (int, float)):
+    if not _is_finite_number(edge):
         return "-"
     return f"{edge * 100:+.2f}%" + (" (gross)" if row.get("edgeOnGross") else "")
 
@@ -230,7 +241,7 @@ def _selection_text(selection: Any) -> str:
 def _line_text(block: dict[str, Any]) -> str:
     """The line, with its team slot for spread and team_total blocks."""
     line = block.get("line")
-    if not isinstance(line, (int, float)):
+    if not _is_finite_number(line):
         return "-"
     line_team = block.get("lineTeam")
     if block.get("marketType") in ("spread", "team_total") and isinstance(line_team, dict):
@@ -599,12 +610,23 @@ def _status_list(value: str) -> list[str]:
     return statuses
 
 
+def _finite_float(value: str) -> float:
+    """Parse a finite floating-point flag value, rejecting NaN and Infinity."""
+    try:
+        parsed = float(value)
+    except ValueError as err:
+        raise argparse.ArgumentTypeError("expected a finite number") from err
+    if not math.isfinite(parsed):
+        raise argparse.ArgumentTypeError("expected a finite number")
+    return parsed
+
+
 def _avg_weights(value: str) -> dict[str, int]:
     """Parse polymarket:2,kalshi:1 into averaging weights."""
     weights: dict[str, int] = {}
     for item in _csv_list(value):
         venue, separator, weight = item.partition(":")
-        if not separator or not venue or not weight.isdigit() or int(weight) > 10:
+        if not separator or not venue or not (weight.isascii() and weight.isdigit()) or int(weight) > 10:
             raise argparse.ArgumentTypeError(
                 "avg-weights must use polymarket:2,kalshi:1 form with integer weights 0..10"
             )
@@ -774,7 +796,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_window_filters(p_screen)
     _add_price_filters(p_screen)
     p_screen.add_argument(
-        "--line", type=float, default=None, help="Line filter, including negative spreads."
+        "--line", type=_finite_float, default=None, help="Line filter, including negative spreads."
     )
     p_screen.add_argument("--sort", choices=("kickoff", "edge"), default=None)
     p_screen.add_argument("--limit", type=int, default=None)
@@ -796,7 +818,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_history.add_argument("--period", default=None, help="Market period, such as full.")
     p_history.add_argument("--line-team", choices=("team1", "team2"), default=None)
     p_history.add_argument(
-        "--line", type=float, default=None, help="Line filter, including negative spreads."
+        "--line", type=_finite_float, default=None, help="Line filter, including negative spreads."
     )
     p_history.add_argument(
         "--venues", type=_csv_list, default=None, help="Comma-separated venue ids."
@@ -829,9 +851,10 @@ def main(argv: Optional[Sequence[str]] = None, *, client: Optional[Predictefy] =
         parser.print_help()
         return 2
     own_client = client is None
-    if own_client:
-        client = _build_client(args)
     try:
+        if own_client:
+            client = _build_client(args)
+        assert client is not None
         return args.func(client, args)
     except PredictefyError as err:
         print(f"error: {err}", file=sys.stderr)

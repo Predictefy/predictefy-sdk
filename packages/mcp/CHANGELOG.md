@@ -5,6 +5,81 @@ Changes and Deprecations first, with a sunset date when one is set, or says None
 
 ## Unreleased
 
+## 1.0.0-beta.24 (2026-12-29)
+
+Requires `@predictefy/sdk` 1.0.0-beta.24.
+
+### Breaking Changes
+
+- `exec_submit`, `exec_refresh` and `exec_orders` no longer accept `credentials`, because a tool argument
+  is visible to the model, the host transcript and its telemetry. Set
+  `PREDICTEFY_VENUE_CRED_<VENUE>_<FIELD>` in the MCP server environment instead. **Rotate any venue
+  secret you have already sent in a tool call.**
+- `exec_prepare`, `exec_cancel` and `exec_modify` refuse an `order` that contains a credential, including
+  an authorization or API key header written as a name and value pair or as one string.
+- The non-secret fields that `credentials` also carried are now named arguments:
+  - `exec_submit`: `action`, `nonce`, `signedTransaction` and `safeAddress`.
+  - `exec_refresh`: `owner` and `signer`.
+  - `exec_orders`: `owner`, `signer`, `marketId`, `parentMarketId` and `filter`. `owner` selects the
+    credentialed read.
+- The server refuses to start when `PREDICTEFY_API_URL` (or the `baseUrl` option) is not `https://`, or
+  holds credentials, a query or a fragment. Plain `http://` works only on localhost. This address
+  receives your API key. The CLI and the hosted server already had this rule. A blank value means unset.
+
+### Deprecations
+
+None.
+
+### Security
+
+- `get_market_traders`, `get_market_holders` and `get_wallet_profile` refuse an id that is blank, padded,
+  `.` or `..`, or holds a control character. Such an id could reach a different API route.
+- An API key with a newline or space around it is trimmed, so error text that repeats the key is redacted.
+- `PREDICTEFY_VENUE_CRED_*` values now work without `PREDICTEFY_EVM_PRIVATE_KEY`, and are redacted from
+  tool output in that mode too, including multi-line keys. Secrets of one to three characters are
+  redacted wherever they stand alone. Redaction keeps a JSON result valid, so a short secret does not
+  replace a bare number in it.
+- Error text also hides values labelled with longer credential names, such as `clientSecret` or
+  `POLY_PASSPHRASE`. The hosted server's failure log redacts the caller's API key.
+
+### Added
+
+- Pair tools describe `meta.matchQualityDegraded`. It is `true` when match verdicts could not be loaded
+  for some pairs, so a `get_discrepancies` page can be missing rows. Older servers omit it.
+- 16 Trading Agent Studio tools, registered by default and left out in read-only mode. **The hosted API
+  does not serve Trading Agent Studio yet:** requests from these tools return `404` until it is enabled.
+  - Templates and strategies: `agents_list_templates`, `agents_get_template`, `agents_list_strategies`,
+    `agents_get_strategy`, `agents_validate_strategy`, `agents_fork_template`.
+  - Backtests and runs: `agents_list_backtests`, `agents_get_backtest`, `agents_list_runs`,
+    `agents_get_run`, `agents_list_run_events`.
+  - Stop controls: `agents_halt_run`, `agents_kill_run`, `agents_get_kill_switch`,
+    `agents_engage_kill_switch`, `agents_reset_kill_switch`.
+  - `agents_halt_run`, `agents_kill_run`, `agents_engage_kill_switch` and `agents_reset_kill_switch`
+    return a preview and send nothing unless you pass `confirm: true`.
+  - Those four and `agents_fork_template` require an `idempotencyKey` that you choose, with 1 to 200
+    printable ASCII characters and no whitespace or commas. The same four need an API key with
+    `trade` permission.
+  - Runs are alerts or paper simulations. None of these tools can place a real order.
+- `get_trades` accepts `cursor` and `marketId`, so an agent can page through older trades. The cursor of
+  the next page is now the top-level `nextCursor`, not `meta.nextCursor`.
+
+### Changed
+
+- `exec_refresh` no longer requires `idempotencyKey`, because a refresh is a read. A supplied key is
+  still forwarded.
+- `server.json` declares the optional `MCP_ENABLE_TRADE` and `MCP_EXEC_BASE_URL` variables.
+
+### Fixed
+
+- With a custom `PREDICTEFY_API_URL`, the trading tools no longer fall back to the hosted execution
+  service, which received that deployment's API key. Set `MCP_EXEC_BASE_URL` to use them.
+- `exec_submit` relays a cancel that has nothing to sign, such as a Predict.fun order book cancel, and a
+  `signedTransaction`, without asking for a `signature`. An order still needs one.
+- Hosted Predict.fun orders now use a positive 32-bit integer `salt` to prevent venue rejections.
+- When trading is halted, the trading tools report `TRADING_HALTED`. A halted submit was reported as
+  unconfirmed. Errors also keep the `reason`, `hint` and `exchange` that the execution service sent.
+- `get_trades` no longer returns a cursor that skips rows when a page is shortened to fit.
+
 ## 1.0.0-beta.23 (2026-12-25)
 
 Requires `@predictefy/sdk` 1.0.0-beta.23.

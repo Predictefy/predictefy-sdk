@@ -10,6 +10,7 @@ from decimal import Decimal
 from fractions import Fraction
 from functools import wraps
 from typing import Any, ParamSpec, TypeVar
+from urllib.parse import urlsplit
 
 from ..native_signer import ABI_VERSION, RECORD_LEN
 from .market_spec import MAX_SAFE_INTEGER, MarketExecutionSpecPayload, _is_uint
@@ -19,6 +20,35 @@ from .wal import DirectOrder, _valid_id
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
 _DECIMAL = re.compile(r"[0-9]+(?:\.[0-9]+)?")
+_LOOPBACK_HOSTS = frozenset(("localhost", "127.0.0.1", "::1"))
+
+
+def validate_direct_origin(origin: Any) -> str:
+    """Require an https:// origin, allowing plain http:// only on loopback hosts."""
+    ok = False
+    if type(origin) is str and origin.isascii() and not any(
+        ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in origin
+    ):
+        try:
+            parts = urlsplit(origin)
+            port = parts.port
+            scheme_ok = parts.scheme == "https" or (
+                parts.scheme == "http" and parts.hostname in _LOOPBACK_HOSTS
+            )
+            ok = (
+                scheme_ok
+                and origin == f"{parts.scheme}://{parts.netloc}"
+                and bool(parts.hostname)
+                and "@" not in parts.netloc
+                and port != 0
+            )
+        except ValueError:
+            ok = False
+    if not ok:
+        raise ValueError(
+            "origin must be an https:// origin (or loopback http://localhost, http://127.0.0.1, http://[::1])"
+        )
+    return origin
 
 
 def check(condition: object) -> None:
@@ -70,6 +100,12 @@ def price_units(order: DirectOrder, spec: MarketExecutionSpecPayload, venue: str
     return int(price)
 
 
+def check_min_order_size(order: DirectOrder, spec: MarketExecutionSpecPayload) -> None:
+    check(type(spec.min_order_size) is str and len(spec.min_order_size) <= 512 and _DECIMAL.fullmatch(spec.min_order_size))
+    min_size = Fraction(spec.min_order_size)
+    check(min_size > 0 and Fraction(str(order.size)) >= min_size)
+
+
 def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result = dict(pairs)
     check(len(result) == len(pairs))
@@ -95,6 +131,8 @@ def quantity(value: Any) -> Fraction:
     if type(value) is str:
         check(len(value) <= 512 and _DECIMAL.fullmatch(value))
         value = Decimal(value)
+    if type(value) is Decimal:
+        check(value.is_finite())
     check(type(value) in (int, Decimal) and 0 <= value <= MAX_SAFE_INTEGER)
     if value == 0:
         return Fraction(0)
@@ -109,7 +147,7 @@ class CachedSigner:
     __slots__ = ("_native", "_owned", "_closed", "_now", "origin")
 
     def __init__(self, origin: str, clock: Callable[[], int] | None) -> None:
-        self.origin = origin
+        self.origin = validate_direct_origin(origin)
         self._now = clock if clock is not None else now_ms
         self._native: Any = None
         self._owned = self._closed = False

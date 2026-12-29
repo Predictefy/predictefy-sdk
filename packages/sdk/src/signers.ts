@@ -244,6 +244,9 @@ export const CLOB_SIGNING_ENVELOPES: Readonly<Record<string, ClobSigningEnvelope
       verifyingContracts: [
         '0x90EA87493E208A14011EC700Ac9cbAf4d064acc0',
         '0x79ACbb874dd01044FA38a89c1478E60FaAB40D00',
+        // Gen-2 CTF and NegRisk exchanges from /api/platform/contracts.
+        '0x636467b389af2d0a8cce63d19204b215d9a2fae3',
+        '0x8f5a0317fd6371101221f47b8b1594859f8024a2',
       ],
       signerField: 'signer',
       side: CTF_SIDE,

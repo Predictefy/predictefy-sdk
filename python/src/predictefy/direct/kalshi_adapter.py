@@ -17,7 +17,7 @@ from ..native_signer import (
     _validate_kalshi_headers,
     _wipe,
 )
-from ._adapter import CachedSigner, check, price_units, protected, quantity, receipt, required_id, wire
+from ._adapter import CachedSigner, check, check_min_order_size, price_units, protected, quantity, receipt, required_id, wire
 from .market_spec import MAX_SAFE_INTEGER, MarketExecutionSpecPayload
 from .session import OrderResult, VenueRequest, VenueResponse
 from .wal import DirectOrder, Fill, _valid_id
@@ -70,6 +70,7 @@ class KalshiDirectAdapter(CachedSigner):
             check(type(private_key) in (str, bytes) and len(private_key) <= 16384)
             raw = private_key.encode() if isinstance(private_key, str) else private_key
             pem = bytearray(raw.replace(b"\\n", b"\n"))
+            check(b"\x00" not in pem)
             self._ed25519 = _is_ed25519_pem(pem)
             if self._ed25519 and signer is None:
                 signer = False  # The optional native module loads RSA keys only.
@@ -106,6 +107,7 @@ class KalshiDirectAdapter(CachedSigner):
     def sign_order(self, order: DirectOrder, spec: MarketExecutionSpecPayload, salt: int) -> VenueRequest:
         self._ready()
         price = price_units(order, spec, self.venue, salt)
+        check_min_order_size(order, spec)
         outcome = _outcome(order.outcome_id)
         ticker = spec.extra.get("ticker") if spec.extra else None
         ticker = order.market_id if ticker is None else ticker
@@ -129,6 +131,15 @@ class KalshiDirectAdapter(CachedSigner):
             if len(self._outcomes) > 4096:
                 del self._outcomes[next(iter(self._outcomes))]
         return request
+
+    def _release_unsent_order(self, order: DirectOrder, salt: int) -> bool:
+        if not self._events or type(order) is not DirectOrder or not _valid_id(order.id, 512):
+            return False
+        outcome = order.outcome_id.lower() if type(order.outcome_id) is str else ""
+        if self._outcomes.get(order.id) != outcome:
+            return False
+        del self._outcomes[order.id]
+        return True
 
     def sign_cancel(self, venue_order_id: str, market_ticker: str | None = None) -> VenueRequest:
         self._ready()

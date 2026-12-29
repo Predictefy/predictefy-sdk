@@ -39,15 +39,22 @@ export type LeaseGrant = {
   expiresAt: string;
   expiresAtMs: number;
   serverNowMs: number;
+  /** The account's per-order USD cap. Absent when the server does not report one. */
+  maxPerOrderUsd?: number;
 };
 export type RenewLeaseParams = LeaseCall & { leaseId: string; epoch: number };
 export type RenewLeaseResult = Omit<LeaseGrant, 'leaseTag'> & { leaseTag?: number };
 export type ReconcileLeaseParams = LeaseCall & {
   leaseId: string;
+  /** Epoch of the held lease. When set, a reply that reports another epoch is rejected. */
+  epoch?: number;
+  /** Tag of the held lease. When set, a reply that reports another tag is rejected. */
+  leaseTag?: number;
   restingOrders: number;
   realizedNotional: number;
   evidence: Record<string, unknown>;
 };
+type HeldLease = { leaseId: string; epoch?: number; leaseTag?: number };
 export type ReconcileLeaseResult = {
   leaseId: string;
   status: LeaseStatus;
@@ -98,6 +105,9 @@ const amt = (v: unknown, name: string, pos: boolean, resp = false): number => {
 };
 const intIn = (v: unknown, min: number, max: number, msg: string, resp = false): number =>
   typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max ? v : fail(msg, resp);
+
+const reportedTimes = (raw: Record<string, unknown>): unknown[] =>
+  [raw.reconciledAt, raw.releasedAt, raw.closedAt].filter((v) => v !== undefined);
 
 export function parseStrictTimestamp(value: unknown): { iso: string; ms: number } | undefined {
   if (typeof value === 'number') {
@@ -236,10 +246,20 @@ export class DirectLeaseClient {
   }
 
   async reconcile(params: ReconcileLeaseParams): Promise<ReconcileLeaseResult> {
-    const { leaseId, body, key, signal } = guard(params, (p) => {
+    const { held, body, key, signal } = guard(params, (p) => {
       if (!isObj(p.evidence)) fail('evidence must be a plain object');
+      const { epoch, leaseTag } = p;
       return {
-        leaseId: idOf(p.leaseId),
+        // Checked against the reply only. The server refuses unknown body fields.
+        held: {
+          leaseId: idOf(p.leaseId),
+          epoch:
+            epoch === undefined
+              ? undefined
+              : intIn(epoch, 1, Number.MAX_SAFE_INTEGER, 'invalid epoch'),
+          leaseTag:
+            leaseTag === undefined ? undefined : intIn(leaseTag, 0, MAX_LEASE_TAG, 'bad tag'),
+        },
         body: {
           restingOrders: intIn(p.restingOrders, 0, Number.MAX_SAFE_INTEGER, 'bad restingOrders'),
           realizedNotional: amt(p.realizedNotional, 'realizedNotional', false),
@@ -248,12 +268,12 @@ export class DirectLeaseClient {
       };
     });
     const { data, mono } = await this.post(
-      `/v1/exec/leases/${encodeURIComponent(leaseId)}/reconcile`,
+      `/v1/exec/leases/${encodeURIComponent(held.leaseId)}/reconcile`,
       body,
       key,
       signal,
     );
-    return this.parseReconcile(data, leaseId, mono);
+    return this.parseReconcile(data, held, mono, body);
   }
 
   private async post(path: string, body: unknown, key: string, signal?: AbortSignal) {
@@ -271,12 +291,6 @@ export class DirectLeaseClient {
       fail('bad serverNowMs', true);
     }
     return raw;
-  }
-
-  private anchorNow(raw: unknown, mono: number): number {
-    const serverNowMs = this.parseServerNowMs(raw);
-    this.recordServerNowMs(serverNowMs, mono);
-    return serverNowMs;
   }
 
   private recordServerNowMs(serverNowMs: number, mono: number): void {
@@ -307,6 +321,10 @@ export class DirectLeaseClient {
     if (exp.ms > serverNowMs + MAX_LEASE_TTL_SEC * 1_000) {
       fail('expiresAt exceeds max lease TTL', true);
     }
+    const maxPerOrderUsd =
+      raw.maxPerOrderUsd === undefined
+        ? undefined
+        : amt(raw.maxPerOrderUsd, 'maxPerOrderUsd', true, true);
     this.recordServerNowMs(serverNowMs, mono);
     return {
       leaseId,
@@ -315,38 +333,53 @@ export class DirectLeaseClient {
       expiresAt: exp.iso,
       expiresAtMs: exp.ms,
       serverNowMs,
+      ...(maxPerOrderUsd !== undefined ? { maxPerOrderUsd } : {}),
     };
   }
 
-  private parseReconcile(raw: unknown, id: string, mono: number): ReconcileLeaseResult {
+  /** The live server replies `{ leaseId, leaseTag, epoch, expiresAt, serverNowMs, status }`. It
+   *  closes a lease only after recording the submitted counts, so on a terminal status an omitted
+   *  count means the `sent` one. A count that is present, even null, is always validated. */
+  private parseReconcile(
+    raw: unknown,
+    held: HeldLease,
+    mono: number,
+    sent: { restingOrders: number; realizedNotional: number },
+  ): ReconcileLeaseResult {
     if (
       !isObj(raw) ||
-      idOf(raw.leaseId, true) !== id ||
+      idOf(raw.leaseId, true) !== held.leaseId ||
       typeof raw.status !== 'string' ||
       !STATUSES.has(raw.status)
     ) {
       fail('invalid reconcile payload', true);
     }
     const status = raw.status as LeaseStatus;
+    const terminal = status === 'closed' || status === 'released';
+    this.checkReconcileMetadata(raw, terminal, held);
+    const orSent = (v: unknown, fallback: number) => (v === undefined && terminal ? fallback : v);
     const restingOrders = intIn(
-      raw.restingOrders,
+      orSent(raw.restingOrders, sent.restingOrders),
       0,
       Number.MAX_SAFE_INTEGER,
       'bad restingOrders',
       true,
     );
-    const realizedNotional = amt(raw.realizedNotional, 'realizedNotional', false, true);
-    const hasRec = raw.reconciledAt !== undefined && raw.reconciledAt !== null;
-    const rec = hasRec
-      ? (parseStrictTimestamp(raw.reconciledAt) ?? fail('invalid reconciledAt', true))
-      : undefined;
-    if ((status === 'closed' || status === 'released') && (restingOrders !== 0 || !rec)) {
-      fail('terminal status requires restingOrders=0 and reconciledAt', true);
-    }
+    const realizedNotional = amt(
+      orSent(raw.realizedNotional, sent.realizedNotional),
+      'realizedNotional',
+      false,
+      true,
+    );
     const serverNowMs =
-      raw.serverNowMs === undefined ? undefined : this.anchorNow(raw.serverNowMs, mono);
+      raw.serverNowMs === undefined ? undefined : this.parseServerNowMs(raw.serverNowMs);
+    const rec = this.parseReconciledAt(raw, terminal ? serverNowMs : undefined);
+    if (terminal && (restingOrders !== 0 || !rec)) {
+      fail('terminal status requires restingOrders=0 and a reconcile time', true);
+    }
+    if (serverNowMs !== undefined) this.recordServerNowMs(serverNowMs, mono);
     return {
-      leaseId: id,
+      leaseId: held.leaseId,
       status,
       restingOrders,
       realizedNotional,
@@ -354,5 +387,43 @@ export class DirectLeaseClient {
       reconciledAtMs: rec?.ms ?? null,
       ...(serverNowMs !== undefined ? { serverNowMs } : {}),
     };
+  }
+
+  /** A compact terminal reply leaves out a count or the reconcile time, so it must prove which lease
+   *  it closed with `epoch` and `leaseTag`. Full legacy replies may omit them. Whatever lease
+   *  metadata is present, even null, must be valid and must match the held lease. */
+  private checkReconcileMetadata(
+    raw: Record<string, unknown>,
+    terminal: boolean,
+    held: HeldLease,
+  ): void {
+    const compact =
+      terminal &&
+      (raw.restingOrders === undefined ||
+        raw.realizedNotional === undefined ||
+        reportedTimes(raw).length === 0);
+    if (compact || raw.epoch !== undefined) {
+      const epoch = intIn(raw.epoch, 1, Number.MAX_SAFE_INTEGER, 'invalid epoch', true);
+      if (held.epoch !== undefined && epoch !== held.epoch) fail('reconcile epoch mismatch', true);
+    }
+    if (compact || raw.leaseTag !== undefined) {
+      const tag = intIn(raw.leaseTag, 0, MAX_LEASE_TAG, 'bad tag', true);
+      if (held.leaseTag !== undefined && tag !== held.leaseTag) {
+        fail('reconcile leaseTag mismatch', true);
+      }
+    }
+    if (raw.expiresAt !== undefined && !parseStrictTimestamp(raw.expiresAt)) {
+      fail('invalid expiresAt', true);
+    }
+  }
+
+  /** First reported reconcile time. With none reported, use `serverNowMs`: the server reads it from
+   *  the same SQL now() it stores as reconciled_at. `expiresAt` is a deadline, so it never counts. */
+  private parseReconciledAt(raw: Record<string, unknown>, serverNowMs: number | undefined) {
+    const reported = reportedTimes(raw);
+    if (reported.length === 0) return parseStrictTimestamp(serverNowMs);
+    return reported
+      .filter((v) => v !== null)
+      .map((v) => parseStrictTimestamp(v) ?? fail('invalid reconcile timestamp', true))[0];
   }
 }

@@ -1,8 +1,8 @@
 {
   "id": "022",
   "rule": 4,
-  "name": "a working order does not owe the minimum yet",
-  "note": "Opinion's $0.25 minimum is measured over what the ORDER fills, so it cannot be charged while the order is still filling. The default cap takes 25 of the 100 displayed and the order stays open, owing only the 1 percent on those 25 shares — $0.125. orderMinimum still reports $0.25 because that is a fact about the venue; orderLevelDue is what says it is not owed. A port that charges the minimum per evaluation bills $0.25 here and again on the next book.",
+  "name": "a working order owes its fills' fees, not the order-level part yet",
+  "note": "The default cap takes 25 of the 100 displayed and the order stays open. That taker fill's curve fee is $0.125, so it pays opinion's $0.25 per-fill minimum at once. orderMinimum still reports $0.25 because that is a fact about the venue; orderLevelDue says the order-level part is not owed yet. A port that adds the order minimum on top bills $0.50 here.",
   "input": {
     "venue": "opinion",
     "nowMs": 1757000001000,
@@ -18,7 +18,7 @@
       {
         "price": 0.5,
         "size": 25,
-        "fee": 0.125,
+        "fee": 0.25,
         "feeModel": "verified",
         "liquidity": "taker",
         "rule": "marketable_walk",
@@ -31,11 +31,11 @@
     "consumed": { "ask": [[0.5, 25]] },
     "duplicateLevelsDropped": 0,
     "orderFee": {
-      "perFillFee": 0.125,
+      "perFillFee": 0.25,
       "orderMinimum": 0.25,
       "fixedFee": 0,
       "orderLevelDue": false,
-      "total": 0.125,
+      "total": 0.25,
       "feeModel": "verified",
       "denomination": "cash",
       "evidence": "estimated"

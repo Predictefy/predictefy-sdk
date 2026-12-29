@@ -22,7 +22,13 @@ import type {
   PolymarketUsOrder,
   PolymarketUsVenueCredentials,
 } from './types.js';
-import { fetchVenueJson, finiteNumber, resolveFetch } from './shared.js';
+import {
+  accountBaseUrl,
+  fetchVenueJson,
+  finiteNumber,
+  orderWrite,
+  resolveFetch,
+} from './shared.js';
 import { VenueVolumeSink, type VenueVolumeOptions } from './volume-sink.js';
 import { sdkVolumeAmount } from '../volume-observations.js';
 
@@ -140,7 +146,8 @@ function limitAmount(
 function fromLongSidePrice(intent: PolymarketUsOrderIntent, longPrice: number): number {
   validatePriceBounds(longPrice);
   if (isLongIntent(intent)) return longPrice;
-  const userPrice = 1 - longPrice;
+  // Remove float drift from the complement so 1 - 0.9 reads as 0.1.
+  const userPrice = Number((1 - longPrice).toFixed(15));
   validatePriceBounds(userPrice);
   return userPrice;
 }
@@ -259,6 +266,9 @@ export function buildPolymarketUsAuthHeaders(
   path: string,
   timestamp: number,
 ): Record<string, string> {
+  if (!Number.isSafeInteger(timestamp) || timestamp < 0) {
+    throw validation('Polymarket US timestamp must be a non-negative integer in milliseconds');
+  }
   const ts = String(timestamp);
   const message = Buffer.from(`${ts}${method}${path}`, 'utf8');
   const signature = edSign(null, message, ed25519PrivateKey(secretKey)).toString('base64');
@@ -272,9 +282,9 @@ export function buildPolymarketUsAuthHeaders(
 /** Client-side Ed25519 signer and venue-direct REST trader for Polymarket US limit orders. */
 export class PolymarketUsAccountClient {
   private readonly volume: VenueVolumeSink;
-  private readonly credentials?: PolymarketUsVenueCredentials;
+  readonly #credentials?: PolymarketUsVenueCredentials;
   private readonly fetchImpl: typeof fetch;
-  private readonly baseUrl: string;
+  readonly #baseUrl: string;
   private readonly clock: () => number;
   private readonly maxCachedOrders: number;
   // orderId -> marketSlug. Cancel needs the slug, which cancelOrder(orderId) does not carry.
@@ -303,9 +313,10 @@ export class PolymarketUsAccountClient {
     }
     this.maxCachedOrders = max;
     this.volume = new VenueVolumeSink('polymarket-us', opts);
-    this.credentials = opts.credentials;
+    this.#credentials = opts.credentials;
     this.fetchImpl = resolveFetch(opts.fetchImpl);
-    this.baseUrl = (opts.baseUrl ?? DEFAULT_POLYMARKET_US_API_URL).replace(/\/+$/, '');
+    // Refuse plain HTTP and URL credentials before a signed header can be sent to that origin.
+    this.#baseUrl = accountBaseUrl(opts.baseUrl ?? DEFAULT_POLYMARKET_US_API_URL);
     this.clock = opts.clock ?? Date.now;
   }
 
@@ -327,8 +338,19 @@ export class PolymarketUsAccountClient {
 
     const body = limitBody(slug, intent, priceAmount, quantity);
 
-    const res = await this.authedJson<CreateOrderResponse>('POST', '/v1/orders', credentials, body);
-    const id = typeof res.id === 'string' ? res.id : '';
+    // The request carries no client order id, so a repeated call is always a second order.
+    const write = this.authedJson<CreateOrderResponse | undefined>(
+      'POST',
+      '/v1/orders',
+      credentials,
+      body,
+    );
+    // An order that filled at once is not in the open orders list, so that list alone proves nothing.
+    const res = await orderWrite(
+      write,
+      `check your open orders, fills and order history on market ${slug}`,
+    );
+    const id = typeof res?.id === 'string' ? res.id : '';
     if (!id) {
       throw new NetworkError({
         status: 0,
@@ -370,6 +392,8 @@ export class PolymarketUsAccountClient {
   /** Cancel an open order. Supplies the SDK-required marketSlug from cache or a venue lookup. */
   async cancelOrder(orderId: string): Promise<PolymarketUsOrder> {
     if (!orderId) throw validation('Polymarket US orderId is required');
+    // The URL parser resolves a dot segment, so the signed request would hit another endpoint.
+    if (orderId === '.' || orderId === '..') throw validation('Polymarket US orderId is invalid');
     const credentials = this.requireCredentials();
     const { slug, order } =
       this.getCachedOrder(orderId) ?? (await this.loadOrderForCancel(orderId, credentials));
@@ -443,7 +467,7 @@ export class PolymarketUsAccountClient {
     body?: unknown,
   ): Promise<T> {
     // Sign the exact pathname we fetch, matching the official client (query excluded).
-    const url = new URL(path, this.baseUrl);
+    const url = new URL(path, this.#baseUrl);
     const headers = {
       accept: 'application/json',
       'content-type': 'application/json',
@@ -465,7 +489,7 @@ export class PolymarketUsAccountClient {
   }
 
   private requireCredentials(): PolymarketUsVenueCredentials {
-    if (!this.credentials?.keyId || !this.credentials?.secretKey) {
+    if (!this.#credentials?.keyId || !this.#credentials?.secretKey) {
       throw new PredictefyError({
         status: 0,
         code: 'VENUE_CREDENTIALS_REQUIRED',
@@ -474,12 +498,15 @@ export class PolymarketUsAccountClient {
         exchange: 'PolymarketUS',
       });
     }
-    return this.credentials;
+    return this.#credentials;
   }
 
   private checkedQuantity(amount: number): number {
     if (!Number.isFinite(amount) || amount <= 0) {
       throw validation('Polymarket US order amount must be a positive number of contracts');
+    }
+    if (amount > Number.MAX_SAFE_INTEGER) {
+      throw validation('Polymarket US order amount must fit the safe number range');
     }
     return amount;
   }

@@ -11,7 +11,10 @@ source of truth — neither port may fork a formula, and this file only records 
 from __future__ import annotations
 
 import dataclasses
+import decimal
 import json
+import math
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +29,13 @@ from predictefy.backtest.fees import (
     fee_for_order,
     fill_fee_model,
     taker_fee,
+)
+from predictefy.backtest.fill_model import (
+    Book,
+    BookLevel,
+    FillModelConfig,
+    SimOrder,
+    apply_fill_model,
 )
 
 #: Compare `fee` within 1e-9; compare `feeModel` EXACTLY. The file really does carry
@@ -189,8 +199,32 @@ def test_the_opinion_minimum_is_a_floor_not_an_extra_fee() -> None:
     assert all(r["orderMinimum"] == 0.25 and r["fixedFee"] == 0 for r in rows)
     assert all(r["orderTotal"] == max(r["fee"], 0.25) for r in rows)
     assert any(r["orderTotal"] > 0.25 for r in rows)  # a floor, not a flat charge
-    assert any(r["fee"] < 0.25 and r["orderTotal"] == 0.25 for r in rows)
-    assert any(r["fee"] == 0.25 and r["orderTotal"] == 0.25 for r in rows)  # exact tie
+    assert min(r["fee"] for r in rows) == 0.25  # every taker fill already carries it
+    assert fee_for_order("opinion", 0.5, 50).total == 0.25  # exact tie
+
+
+def test_the_opinion_minimum_applies_to_each_taker_fill_before_summing() -> None:
+    # The 6814 example: 40 at $0.949 and 60 at $0.951 are two fills, so two minimums.
+    result = apply_fill_model(
+        SimOrder(side="buy", price=0.96, remaining=100),
+        Book(ts_recv=1_000, asks=[BookLevel(price=0.949, size=40), BookLevel(price=0.951, size=60)]),
+        "opinion",
+        1_000,
+        config=FillModelConfig(participation_cap=1),
+    )
+    assert [(f.price, f.size, f.fee) for f in result.fills] == [(0.949, 40, 0.25), (0.951, 60, 0.25)]
+    assert result.order_fee.total == 0.50
+
+
+def test_pascal_rounds_the_exact_decimal_fee() -> None:
+    # The TypeScript test pins the same fee. A float product charged $19.00001.
+    assert taker_fee("pascal", 0.95, 20_000, per_market_rate=0.02) == TakerFeeResult(
+        19.0, True, "venue_per_market_rate"
+    )
+    # Any real excess still rounds up, and the extremes stay finite.
+    for price, contracts, want in ((0.5, 0.001, 0.00001), (0.0, 100, 0.0), (1.0, 100, 0.0),
+                                   (5e-324, 1, 0.00001)):
+        assert taker_fee("pascal", price, contracts, per_market_rate=0.02).fee == want, price
 
 
 def test_the_myriad_app_fee_is_added_once_on_top() -> None:
@@ -345,3 +379,287 @@ def test_polymarket_us_rounds_the_exact_decimal_straight_to_the_cent() -> None:
     )
     for price, contracts, want in cases:
         assert taker_fee("polymarket_us", price, contracts).fee == want, (price, contracts)
+
+
+def test_polymarket_rounds_the_exact_decimal_fee() -> None:
+    # Exact 5dp boundaries that overshot by +0.00001 under float multiplication.
+    assert taker_fee("polymarket", 0.95, 20_000, category="sports") == TakerFeeResult(
+        47.5, True, "sports"
+    )
+    assert taker_fee("polymarket", 0.95, 20_000, category="crypto") == TakerFeeResult(
+        66.5, True, "crypto"
+    )
+    assert taker_fee("polymarket", 0.95, 20_000, per_market_rate=0.02) == TakerFeeResult(
+        19.0, True, "venue_per_market_rate"
+    )
+    # Exact 5dp value vs sub-epsilon positive remainder (matches TS fees.test.ts).
+    assert taker_fee("polymarket", 0.1, 1, category="sports").fee == 0.0045
+    assert taker_fee("polymarket", 0.1, 1.000000000001, category="sports").fee == 0.00451
+    assert taker_fee("polymarket", 0.5, 0.07 * 100, category="sports").fee == 0.08751
+    # Boundary extremes keep positive zero and finite ceilings.
+    for price, contracts, want in (
+        (0.0, 100, 0.0),
+        (-0.0, 100, 0.0),
+        (1.0, 100, 0.0),
+        (5e-324, 1, 0.00001),
+    ):
+        fee = taker_fee("polymarket", price, contracts, category="sports").fee
+        assert fee == want and math.copysign(1.0, fee) == 1.0, (price, contracts)
+
+
+def test_predictstreet_rounds_the_exact_decimal_fee() -> None:
+    # Exact 5dp boundary that overshot by +0.00001 under float math.
+    assert taker_fee("predictstreet", 0.95, 20_000, per_market_rate=0.02) == TakerFeeResult(
+        19.0, True, "venue_per_market_rate"
+    )
+    # Sub-epsilon positive remainders must ceil up instead of being swallowed by -1e-9.
+    assert taker_fee("predictstreet", 0.1, 1.000000000001, per_market_rate=0.05).fee == 0.00451
+    assert taker_fee("predictstreet", 0.5, 0.07 * 100, per_market_rate=0.05).fee == 0.08751
+    for price, contracts, want in (
+        (0.0, 100, 0.0),
+        (-0.0, 100, 0.0),
+        (1.0, 100, 0.0),
+        (5e-324, 1, 0.00001),
+    ):
+        fee = taker_fee("predictstreet", price, contracts, per_market_rate=0.02).fee
+        assert fee == want and math.copysign(1.0, fee) == 1.0, (price, contracts)
+    assert taker_fee("predictstreet", 0.5, 100, per_market_rate=0).fee == 0.0
+    assert taker_fee("predictstreet", 0.5, 100, per_market_rate=False) is None  # type: ignore[arg-type]
+
+
+def test_novig_rounds_the_exact_decimal_fee() -> None:
+    # Exact 5dp boundary that overshot to 57.00001 under float math.
+    assert taker_fee("novig", 0.95, 20_000) == TakerFeeResult(
+        57.0, True, "straight-in-game-worst-case"
+    )
+    # Sub-epsilon positive remainders must ceil up to the next 5dp step.
+    assert taker_fee("novig", 0.1, 1.000000000001).fee == 0.00541
+    assert taker_fee("novig", 0.5, 0.07 * 100).fee == 0.10501
+    assert taker_fee("novig", 0.45, 500).fee == 7.425
+    assert taker_fee("novig", 0.5, 0.01).fee == 0.00015
+    assert taker_fee("novig", 0.1, 0.01).fee == 0.00006
+    for price, contracts, want in (
+        (0.0, 100, 0.0),
+        (-0.0, 100, 0.0),
+        (1.0, 100, 0.0),
+        (5e-324, 1, 0.00001),
+    ):
+        fee = taker_fee("novig", price, contracts).fee
+        assert fee == want and math.copysign(1.0, fee) == 1.0, (price, contracts)
+
+
+def test_gemini_rounds_the_exact_decimal_fee() -> None:
+    # TS P0 regression: 0.07 * 144.730891 * 0.33 * 0.67 = 2.240000000007 -> $2.25.
+    assert taker_fee("gemini", 0.33, 144.730891) == TakerFeeResult(2.25, True, "taker")
+    # 0.1 + 0.2 is 0.30000000000000004, so raw fee is strictly above $1.47 -> $1.48.
+    assert taker_fee("gemini", 0.1 + 0.2, 100).fee == 1.48
+    # Large exact cent multiple must not overshoot to $66,500.01 under float math.
+    assert taker_fee("gemini", 0.95, 20_000_000).fee == 66_500.0
+    # Exact cent values remain exact despite binary float product noise.
+    for price, contracts, want in (
+        (0.5, 128, 2.24),
+        (0.2, 200, 2.24),
+        (0.4, 100, 1.68),
+        (0.9, 100, 0.63),
+        (0.5, 0.07 * 100, 0.13),
+        (0.0, 100, 0.0),
+        (-0.0, 100, 0.0),
+        (1.0, 100, 0.0),
+        (5e-324, 1, 0.01),
+    ):
+        fee = taker_fee("gemini", price, contracts).fee
+        assert fee == want and math.copysign(1.0, fee) == 1.0, (price, contracts)
+
+
+def test_kalshi_rounds_the_exact_decimal_net_fee() -> None:
+    # Exact subtraction eliminates 1-ULP float drift (3.01 - 2.88 == 0.13 exact).
+    assert taker_fee("kalshi", 0.36, 8) == TakerFeeResult(0.13, True, "general-nondirect")
+    # Cent-boundary share counts at $1 (matches TS fill-model/test/fees.test.ts).
+    assert fee_for_fill("kalshi", 1.0, 0.29999999999999993).fee == 7e-17
+    assert fee_for_fill("kalshi", 1.0, 0.3).fee == 0.0
+    assert fee_for_fill("kalshi", 1.0, 0.1 + 0.2).fee == 0.00999999999999996
+    assert fee_for_fill("kalshi", 1.0, 0.07 * 100).fee == 0.009999999999999
+    assert taker_fee("kalshi", 0.5, 0.07 * 100).fee == 0.1299999999999995
+    # Large exact cent multiples must not overshoot by a cent under float math.
+    assert taker_fee("kalshi", 0.95, 200_000).fee == 665.0
+    assert taker_fee("kalshi", 0.95, 20_000_000).fee == 66_500.0
+    # Sub-cent position cost and extreme finite contract counts match TS exactly.
+    assert taker_fee("kalshi", 0.12345, 1.5).fee == 0.014825
+    assert taker_fee("kalshi", 0.5, 1e306).fee == 1.75e304
+    assert taker_fee("kalshi", 0.5, sys.float_info.max).fee == math.inf
+    with pytest.raises(ValueError, match="finite"):
+        fee_for_fill("kalshi", 0.5, sys.float_info.max)
+    for price, contracts, want in (
+        (0.0, 100, 0.0),
+        (-0.0, 100, 0.0),
+        (5e-324, 1, 0.01),
+    ):
+        fee = taker_fee("kalshi", price, contracts).fee
+        assert fee == want and math.copysign(1.0, fee) == 1.0, (price, contracts)
+
+
+def test_decimal_fee_adversarial_boundaries() -> None:
+    # Bad types, non-finite numbers, out-of-range values, and blank venue slugs fail closed.
+    bad_prices: tuple[Any, ...] = (
+        None, "0.5", True, False, [], {}, float("nan"), float("inf"), -0.01, 1.01
+    )
+    for bad_price in bad_prices:
+        with pytest.raises(ValueError):
+            taker_fee("kalshi", bad_price, 10)
+        with pytest.raises(ValueError):
+            fee_for_fill("gemini", bad_price, 10)
+    bad_sizes: tuple[Any, ...] = (
+        None, "10", True, False, [], {}, float("nan"), float("inf"), 0, -1
+    )
+    for bad_contracts in bad_sizes:
+        with pytest.raises(ValueError):
+            taker_fee("novig", 0.5, bad_contracts)
+        with pytest.raises(ValueError):
+            fee_for_fill("polymarket", 0.5, bad_contracts)
+    for blank_venue in ("", "   "):
+        with pytest.raises(ValueError):
+            fee_for_fill(blank_venue, 0.5, 10)
+    # Extreme finite contract counts stay finite on exact quadratic-ceiling venues.
+    for venue, kw in (
+        ("polymarket", {"category": "crypto"}),
+        ("predictstreet", {"per_market_rate": 0.1}),
+        ("novig", {}),
+        ("gemini", {}),
+    ):
+        res = taker_fee(venue, 0.5, sys.float_info.max, **kw)
+        assert res is not None and math.isfinite(res.fee), venue
+
+
+def test_taker_fee_ignores_caller_decimal_rounded_trap_across_all_venues() -> None:
+    """Caller context with traps[Rounded] = True must never raise during intentional rounding."""
+    cases: tuple[tuple[str, float, float, dict[str, Any], float], ...] = (
+        ("gemini", 0.5, 1, {}, 0.02),
+        ("gemini", 0.5, 128, {}, 2.24),
+        ("kalshi", 0.5, 1, {}, 0.02),
+        ("kalshi", 0.45, 100, {}, 1.74),
+        ("kalshi", 0.95, 200_000, {}, 665.0),
+        ("polymarket", 0.33, 1, {"category": "crypto"}, 0.01548),
+        ("polymarket", 0.33, 1, {"per_market_rate": 0.03}, 0.00664),
+        ("polymarket", 0.95, 20_000, {"category": "sports"}, 47.5),
+        ("predictstreet", 0.33, 1, {"per_market_rate": 0.05}, 0.01106),
+        ("predictstreet", 0.95, 20_000, {"per_market_rate": 0.02}, 19.0),
+        ("novig", 0.33, 1, {}, 0.01327),
+        ("novig", 0.95, 20_000, {}, 57.0),
+        ("pascal", 0.33, 1, {"per_market_rate": 0.02}, 0.00443),
+        ("pascal", 0.95, 20_000, {"per_market_rate": 0.02}, 19.0),
+        ("polymarket_us", 0.5, 1, {}, 0.03),
+        ("polymarket_us", 0.41, 25, {}, 0.67),
+        ("polymarket_us", 0.5, 100, {}, 2.75),
+        ("opinion", 0.5, 100, {}, 0.5),
+        ("predictfun", 0.5, 1, {}, 0.01),
+        ("pred", 0.5, 1, {}, 0.0125),
+        ("sxbet", 0.5, 1, {}, 0.0),
+        ("xo", 0.5, 1, {"book_kind": "clob"}, 0.02),
+        ("limitless", 0.5, 1, {}, 0.03),
+        ("myriad", 0.5, 1, {"book_kind": "clob"}, 0.0075),
+        ("myriad", 0.5, 1, {}, 0.01),
+        ("hyperliquid", 0.5, 1, {}, 0.0007),
+    )
+    with decimal.localcontext():
+        decimal.getcontext().traps[decimal.Rounded] = True
+        for venue, price, contracts, kw, want in cases:
+            res = taker_fee(venue, price, contracts, **kw)
+            assert res is not None, (venue, price, contracts)
+            assert res.fee == pytest.approx(want, abs=FEE_TOLERANCE), (venue, price, contracts)
+        # Subnormal/extreme boundaries and fill/order wrappers also stay trap-safe.
+        assert taker_fee("gemini", 5e-324, 1).fee == 0.01
+        assert taker_fee("kalshi", 5e-324, 1).fee == 0.01
+        assert taker_fee("polymarket", 5e-324, 1, category="sports").fee == 0.00001
+        assert taker_fee("polymarket_us", 5e-324, 1).fee == 0.0
+        assert fee_for_fill("gemini", 0.5, 1).fee == 0.02
+        assert fee_for_order("kalshi", 0.45, 100).total == pytest.approx(1.74, abs=FEE_TOLERANCE)
+        # Caller's context trap setting must remain intact.
+        assert decimal.getcontext().traps[decimal.Rounded] is True
+
+
+# -- Kalshi signed balance-fee rounding parity (hotfix-3506 / Wave 2 #4) ----------
+
+
+def test_kalshi_taker_sell_rounds_signed_proceeds_down_to_whole_cents() -> None:
+    # $0.502 less $0.017500 trade fee credits $0.48 -> $0.022 net fee.
+    # A purchase at $0.502 debits $0.52 -> $0.018 net fee.
+    assert fee_for_fill(" KALSHI ", 0.502, 1, "sell").fee == 0.022
+    assert fee_for_order("kalshi", 0.502, 1, "sell").total == 0.022
+    assert fee_for_fill("kalshi", 0.502, 1, "buy").fee == 0.018
+    # At $1 with a fractional share count, buy rounds debit up and sell rounds proceeds down.
+    assert fee_for_fill("kalshi", 1.0, 0.29999999999999993, "sell").fee == 0.00999999999999993
+
+
+@pytest.mark.parametrize("liquidity", ["maker", "taker"])
+def test_kalshi_rounds_trade_fee_to_microdollars_before_credit(liquidity: str) -> None:
+    # $0.000010 of proceeds covers the $0.000001 trade fee, so the balance stays flat.
+    assert fee_for_fill("kalshi", 0.001, 0.01, "sell", liquidity).fee == 0.00001  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("liquidity", ["maker", "taker"])
+def test_kalshi_does_not_add_a_cent_to_sub_cent_buy_that_fits_in_debit(liquidity: str) -> None:
+    # $0.009990 plus a $0.000001 trade fee still fits in a one-cent debit.
+    assert fee_for_fill("kalshi", 0.999, 0.01, "buy", liquidity).fee == 0.00001  # type: ignore[arg-type]
+
+
+def test_kalshi_maker_exact_conversion_and_overflow_rejection() -> None:
+    # Single power-of-ten float conversion avoids 1e-12 double-rounding drift.
+    assert fee_for_fill("kalshi", 5e-324, 1, "sell", "maker").fee == 0.01
+    assert fee_for_fill("kalshi", 0.5, 1e-13, "buy", "maker").fee == 0.00999999999995
+    # Overflowing balance debit in cents must raise ValueError, never raw OverflowError.
+    for side in ("buy", "sell"):
+        with pytest.raises(ValueError, match="finite"):
+            fee_for_fill("kalshi", 0.5, sys.float_info.max, side, "maker")
+
+
+@pytest.mark.parametrize("side", ["buy", "sell"])
+@pytest.mark.parametrize(
+    ("price", "shares"),
+    [
+        (0.502, 1),
+        (0.503, 1),
+        (0.001, 0.01),
+        (0.999, 0.01),
+        (0.45, 100),
+        (0.12345, 1.5),
+        (0.0, 100),
+        (1.0, 100),
+        (5e-324, 1),
+    ],
+)
+def test_kalshi_maker_never_exceeds_taker_for_either_side(
+    side: str, price: float, shares: float
+) -> None:
+    maker = fee_for_fill("kalshi", price, shares, side, "maker")  # type: ignore[arg-type]
+    taker = fee_for_fill("kalshi", price, shares, side, "taker")  # type: ignore[arg-type]
+    assert maker.fee <= taker.fee
+    assert maker.fee >= 0.0 and math.copysign(1.0, maker.fee) == 1.0
+    assert taker.fee >= 0.0 and math.copysign(1.0, taker.fee) == 1.0
+
+
+def test_kalshi_sell_walk_conserves_proceeds_with_duplicate_bid_and_limit() -> None:
+    result = apply_fill_model(
+        SimOrder(side="sell", price=0.501, remaining=3, tif="IOC"),
+        Book(
+            ts_recv=1_000,
+            bids=[
+                BookLevel(price=0.5, size=10),
+                BookLevel(price=0.501, size=1),
+                BookLevel(price=0.502, size=1),
+                BookLevel(price=0.502, size=10),
+            ],
+        ),
+        "kalshi",
+        1_000,
+        config=FillModelConfig(participation_cap=1),
+    )
+    assert result.filled_size == 2
+    assert result.remaining == 1
+    assert result.disposition == "canceled"
+    assert result.duplicate_levels_dropped == 1
+    assert [(f.price, f.size, f.fee) for f in result.fills] == [
+        (0.502, 1, 0.022),
+        (0.501, 1, 0.021),
+    ]
+    gross = sum(f.size * f.price for f in result.fills)
+    assert gross - result.order_fee.total == pytest.approx(0.96, abs=1e-12)

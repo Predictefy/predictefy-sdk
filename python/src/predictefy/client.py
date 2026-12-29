@@ -42,7 +42,23 @@ from urllib.parse import quote
 
 import httpx
 
-from ._http import HttpClient, _declared_not_retryable, _json_object, parse_retry_after
+from ._http import (
+    _DROPPED_CONNECTION_ERRORS,
+    _ERROR_BODY_BYTES,
+    _MAX_RESPONSE_BYTES,
+    TRANSPORT_RETRY_DELAYS_MS,
+    HttpClient,
+    _assert_safe_path,
+    _declared_not_retryable,
+    _is_non_finite,
+    _json_object,
+    _query_text,
+    _read_bounded_bytes,
+    _refuse_json_constant,
+    _unwrap_data,
+    _with_query,
+    parse_retry_after,
+)
 from ._pm_scanner_phase3_validators import (
     is_pm_scanner_futures_hedge_result,
     is_pm_scanner_logical_item,
@@ -56,7 +72,15 @@ from ._pm_scanner_validators import (
     is_pm_scanner_middles_item,
     is_pm_scanner_plus_ev_item,
 )
-from .errors import NetworkError, PredictefyError, ValidationError
+from .agents import AgentsClient
+from .errors import (
+    NetworkError,
+    PredictefyError,
+    ValidationError,
+    _MaskedSecret,
+    redact_url_userinfo,
+    validate_api_key,
+)
 from .feeds import (
     FeedDirectoryEntry,
     FeedMarket,
@@ -108,8 +132,6 @@ from .sports import (
 from .volume_reporter import SdkVolumeReporter
 
 #: The hosted Predictefy Unified Data API.
-#: Legacy Railway host: https://reads-production.up.railway.app remains supported
-#: when callers pass it explicitly through ``base_url``.
 DEFAULT_BASE_URL = "https://data.predictefy.com"
 
 #: The hosted Predictefy execution service. It is the default ``exec_base_url`` only while
@@ -277,7 +299,7 @@ class FetchMarketsParams(TypedDict, total=False):
     Strings accept epoch milliseconds (not seconds), YYYY-MM-DD (UTC midnight), or RFC 3339
     with Z or a +HH:MM/-HH:MM offset. Strings and epoch-millisecond integers pass through unchanged.
     Datetimes must be timezone-aware; naive datetimes raise ValueError.
-    Aware datetimes use isoformat(). Dates use YYYY-MM-DD.
+    Aware datetimes use UTC with millisecond precision. Dates use YYYY-MM-DD.
     2026-10-05: A page from a server that ignored the bounds raises PredictefyError code
     CLOSE_BOUNDS_IGNORED (a returned market with no resolutionDate, one outside the window, or a
     sent bound this client cannot read, which a current server answers 400 to).
@@ -294,7 +316,9 @@ class FetchMarketsParams(TypedDict, total=False):
     sortDir: Literal["asc", "desc"]
     venues: list[str]
     volume24hMin: float
+    volume24hMax: float
     liquidityMin: float
+    liquidityMax: float
     priceMin: float
     priceMax: float
     # Inclusive signed probability delta in [-1, 1]; missing references do not match.
@@ -307,6 +331,8 @@ class FetchMarketsParams(TypedDict, total=False):
     status: Literal["active", "inactive", "closed", "resolved", "all"]
     query: str
     searchIn: Literal["title", "description", "both"]
+    # word matches whole tokens; prefix needs searchMode=lexical and searchIn=title or absent.
+    searchMatch: Literal["word", "prefix"]
     # 2026-11-07: Semantic/hybrid require query; vector timeouts or unavailable vector support
     # serve lexical results with meta["searchFallback"], retained on cursor pages.
     searchMode: SearchMode
@@ -340,21 +366,32 @@ class FetchEventsParams(TypedDict, total=False):
     sent bound this client cannot read, which a current server answers 400 to).
     """
 
+    topicProfile: Literal["event-native-topic-v1"]
+    topic: Literal["iran", "geopolitics"]
+    searchProfile: Literal["event-keyword-full-v1"]
+    searchMode: Literal["lexical"]
+    searchMatch: Literal["word"]
     closeAfter: Union[str, int, datetime, date]
     closeBefore: Union[str, int, datetime, date]
     # Applied before grouping. exclude/default retains unknown dates unless bounds are set;
     # include retains them beside dated matches. only selects unknown dates and rejects bounds.
     # Explicit modes are acknowledged by meta.undated, including empty pages.
     undated: Literal["exclude", "include", "only"]
+    venues: list[str]
     status: Literal["active", "inactive", "closed", "resolved", "all"]
     sort: Literal["volume", "totalVolume", "newest", "liquidity", "closeDate"]
+    sortDir: Literal["asc", "desc"]
     category: str
     categories: list[str]
     excludeCategories: list[str]
     tags: list[str]
     excludeTags: list[str]
     query: str
+    q: str
     series: str
+    volume24hMin: float
+    volume24hMax: float
+    eventAggregates: bool
     limit: int
     # Child markets per event on event lists only, from 1 to 100; server default 20.
     marketsLimit: int
@@ -397,9 +434,13 @@ class FetchArbitrageParams(TypedDict, total=False):
     stake: float
     category: str
     executableOnly: bool
+    venue: str
+    venues: Union[str, list[str]]
     limit: int
     offset: int
     page: int
+    cursor: str
+    snapshotTTL: int
 
 
 class FetchMarketMatchesParams(TypedDict, total=False):
@@ -882,6 +923,8 @@ class UnifiedMarket(_RequiredUnifiedMarket, total=False):
     volume24hAsOf: Optional[str]
     # 2026-10-05: Track oldest cached enrichment (ISO date-time); None without enrichment or in SQL.
     priceChangeAsOf: Optional[str]
+    dollarVolume24h: Optional[float]
+    dollarVolume24hBasis: Literal["exact", "estimated", "unknown"]
     # 2026-10-19 (terminal catalog): row write time (RFC 3339, UTC); older servers may omit it.
     updatedAt: str
     url: str
@@ -889,13 +932,18 @@ class UnifiedMarket(_RequiredUnifiedMarket, total=False):
     slug: str
     resolutionDate: Optional[str]
     volume: float
-    openInterest: float
+    volumeUnit: str
+    volumeAsOf: str
+    openInterest: Optional[float]
+    openInterestUnit: Optional[str]
     # Optional for older servers. Native points and budgets never become USD daily rates.
     rewards: MarketRewards
     rewardsDailyRate: Optional[float]
     image: Optional[str]
     # Parent event artwork, separate from the market's own image.
     eventImage: Optional[str]
+    eventTitle: Optional[str]
+    eventSlug: Optional[str]
     category: str
     tags: list[str]
     canonicalCategory: Optional[str]
@@ -919,6 +967,7 @@ class UnifiedMarket(_RequiredUnifiedMarket, total=False):
     asOf: Optional[str]
     provenance: JsonDict
     capabilities: JsonDict
+    catalogObservation: Optional[JsonDict]
 
 
 # 2026-10-29 (card 563): public name for the legacy branch, so typed callers can name the
@@ -1536,10 +1585,22 @@ class PriceCandle(_RequiredPriceCandle, total=False):
     isTrueCandle: bool
 
 
-class HistoryMeta(TypedDict):
-    """History provenance from the fetchOHLCV response envelope."""
-
+class _RequiredHistoryMeta(TypedDict):
     provenance: Literal["venue-native", "predictefy-store", "merged"]
+
+
+class HistoryMeta(_RequiredHistoryMeta, total=False):
+    """History provenance and completeness from the fetchOHLCV response envelope.
+
+    ``complete`` is sent only as ``False``: a read was cut, failed or timed out, so candles may
+    be missing. ``coveredFrom`` is the ISO start of the earliest returned candle, when only older
+    candles may be missing. Without it, candles may be missing anywhere, including the newest.
+    """
+
+    complete: bool
+    coveredFrom: str
+    asOf: str
+    emptyReason: str
 
 
 class _RequiredFetchOHLCVResponse(TypedDict):
@@ -1595,6 +1656,8 @@ class OrderBookMeta(TypedDict, total=False):
     """Archive metadata returned alongside order-book snapshots."""
 
     snapshotTs: str
+    source: Literal["tape", "poll"]
+    gapsInWindow: int
     count: int
     truncated: bool
     coverage: OrderBookCoverage
@@ -1631,6 +1694,41 @@ class SearchFallback(TypedDict):
     reason: Literal["timeout", "index_unavailable"]
 
 
+class MatchQualityMeta(TypedDict, total=False):
+    """2026-12-24: Match-label flags in ``PageList.meta`` on pair and discrepancy lists.
+
+    Both keys are optional: servers omit them on complete pages, and older servers never
+    send ``matchQualityDegraded``.
+    """
+
+    #: True when the page holds more than 1,000 pairs to label; the rest are unavailable.
+    matchQualityTruncated: bool
+    #: True or absent. True when verdicts could not be loaded for some pairs. Those labels are
+    #: unavailable, or the pairs are withheld from discrepancies that require a verdict; retry
+    #: later.
+    matchQualityDegraded: Literal[True]
+
+
+class DiscrepancyMeta(MatchQualityMeta, total=False):
+    """2026-12-24: ``.meta`` of a :meth:`Predictefy.fetch_discrepancies` page; all keys optional.
+
+    Lists the other keys the route sends so typed callers can still read them by name.
+    """
+
+    #: True when prices were recomputed from live order books.
+    live: bool
+    provenance: JsonDict
+    #: Live processing time in milliseconds: booksMs, recomputeMs, totalMs.
+    timings: dict[str, float]
+    #: Last exact-count time, present only while ``page["total"]`` is stale.
+    asOf: str
+    #: Why ``page["total"]`` is ``None``.
+    totalUnavailable: str
+    #: Candidates withheld by serve-time checks; add it to the next offset.
+    withheldClusters: int
+    judgeBeforeServe: JsonDict
+
+
 class PageList(list[_PageItem]):
     """A list-verb result with page, metadata, cursor, and exact-count hints attached.
 
@@ -1648,11 +1746,21 @@ class PageList(list[_PageItem]):
     #: search serves lexical rows. Cursor pages retain it; other responses omit it.
     #: 2026-10-05: meta["pairVenues"] lists the venues the server applied;
     #: if it is missing, the pairVenues filter was not applied.
+    #: 2026-12-24: Pair and discrepancy lists can carry the MatchQualityMeta flags.
     meta: Optional[JsonDict] = None
     #: Opaque cursor for the next page; ``None`` on the final page.
     next_cursor: Optional[str] = None
     #: Exact total count when the endpoint supplies ``totalCount``.
     total_count: Optional[int] = None
+
+
+class DiscrepancyPageList(PageList[_PageItem]):
+    """A :class:`PageList` whose ``.meta`` statically types the match-quality flags."""
+
+    # 2026-12-24: a subclass keeps every PageList[T] annotation valid; a second type parameter
+    # would need TypeVar defaults (Python 3.13). At runtime both are plain dicts, but checkers
+    # reject narrowing a mutable attribute, so the override is ignored here only.
+    meta: Optional[DiscrepancyMeta] = None  # type: ignore[assignment]
 
 
 ArbitrageAssessments: TypeAlias = PageList[ArbitrageAssessment]
@@ -1802,6 +1910,126 @@ class MappingResult(TypedDict):
     status: Optional[str]
 
 
+_REPLAY_MAX_PAGE_ROWS = 20_000
+_MAX_REPLAY_PAGES = 10_000
+_MAX_MARKET_PAGES = 10_000
+_MAX_REPLAY_CURSOR_LENGTH = 4096
+_SPORTS_CATALOG_MAX_LIMIT = 200
+_SPORTS_AVG_WEIGHT_MAX = 10
+
+
+def _require_positive_finite(value: Any, name: str, method: str) -> Union[int, float]:
+    """Reject non-numbers, bools, NaN/Infinity, zero, and negative values before network I/O."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValidationError(
+            status=400,
+            code="VALIDATION_ERROR",
+            message=f"{method}: {name} must be a finite number > 0",
+            retryable=False,
+        )
+    try:
+        numeric = float(value)
+    except OverflowError:
+        numeric = float("inf")
+    if not math.isfinite(numeric) or numeric <= 0.0:
+        raise ValidationError(
+            status=400,
+            code="VALIDATION_ERROR",
+            message=f"{method}: {name} must be a finite number > 0",
+            retryable=False,
+        )
+    return value
+
+
+def _require_paper_price(value: Any, method: str) -> Union[int, float]:
+    """Require a finite probability price strictly in (0, 1] (rejecting bool/NaN/Inf/<=0/>1)."""
+    checked = _require_positive_finite(value, "price", method)
+    if float(checked) > 1.0:
+        raise ValidationError(
+            status=400,
+            code="VALIDATION_ERROR",
+            message=f"{method}: price must be a finite number in (0, 1]",
+            retryable=False,
+        )
+    return checked
+
+
+def _require_nonblank_str(value: Any, name: str, method: str) -> str:
+    """Require a non-empty string without control characters."""
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+    ):
+        raise ValidationError(
+            status=400,
+            code="VALIDATION_ERROR",
+            message=f"{method}: {name} must be a non-empty string without control characters",
+            retryable=False,
+        )
+    return value
+
+
+def _format_avg_weights(avg_weights: Any, method: str) -> str:
+    """Validate and serialize sports avgWeights (venue:int in 0..10) without injection."""
+    if not isinstance(avg_weights, Mapping):
+        raise ValidationError(
+            status=400,
+            code="VALIDATION_ERROR",
+            message=f"{method}: avg_weights must be a mapping of venue to integer weight 0..{_SPORTS_AVG_WEIGHT_MAX}",
+            retryable=False,
+        )
+    parts: list[str] = []
+    for venue, weight in avg_weights.items():
+        if (
+            not isinstance(venue, str)
+            or not venue
+            or venue.strip() != venue
+            or any(
+                ch in ",:" or ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace()
+                for ch in venue
+            )
+        ):
+            raise ValidationError(
+                status=400,
+                code="VALIDATION_ERROR",
+                message=f"{method}: avg_weights venue must be a valid venue identifier",
+                retryable=False,
+            )
+        if type(weight) is not int or weight < 0 or weight > _SPORTS_AVG_WEIGHT_MAX:
+            raise ValidationError(
+                status=400,
+                code="VALIDATION_ERROR",
+                message=f"{method}: avg_weights weight must be an integer between 0 and {_SPORTS_AVG_WEIGHT_MAX}",
+                retryable=False,
+            )
+        parts.append(f"{venue}:{weight}")
+    return ",".join(parts)
+
+
+def _validate_pagination_cursor(cursor: str) -> str:
+    """Reject empty, whitespace-padded, or overlong continuation cursors."""
+    if not cursor or cursor.strip() != cursor or len(cursor) > _MAX_REPLAY_CURSOR_LENGTH:
+        raise _invalid_list_envelope("server returned an invalid continuation cursor")
+    return cursor
+
+
+def _sports_catalog_limit(limit: Optional[int], method: str) -> Optional[int]:
+    """Validate optional sports catalog limit (integer 1..200), matching TS sportsCatalogQuery."""
+    if limit is None:
+        return None
+    if type(limit) is not int or limit < 1 or limit > _SPORTS_CATALOG_MAX_LIMIT:
+        raise ValidationError(
+            status=400,
+            code="VALIDATION_ERROR",
+            message=(
+                f"{method}: limit must be an integer between 1 and {_SPORTS_CATALOG_MAX_LIMIT}"
+            ),
+            retryable=False,
+        )
+    return limit
+
+
 def _record_cursor(seen: set[str], cursor: Optional[str]) -> None:
     """Refuse a cursor this walk already used. The whole walk is tracked, because a cycle can
     span several different cursors and would otherwise fetch (and bill) the same pages forever."""
@@ -1867,11 +2095,83 @@ def _unwrap_list(env: Mapping[str, Any]) -> PageList[Any]:
     if nxt is None and isinstance(page, Mapping):
         nxt = page.get("nextCursor")
     if nxt is not None:
+        if not isinstance(nxt, str):
+            raise _invalid_list_envelope("unexpected nextCursor cursor in API response")
         out.next_cursor = nxt
     total = env.get("totalCount")
     if type(total) is int:
         out.total_count = total
     return out
+
+
+def _checked_envelope(env: dict[str, Any], *, rows: bool) -> dict[str, Any]:
+    """Return a whole candle or book envelope once ``data`` and ``meta`` have the right shape.
+
+    Without this, a malformed 200 would look like an empty answer instead of an error.
+    """
+    data, meta = env.get("data"), env.get("meta")
+    if not isinstance(data, list if rows else Mapping):
+        raise _invalid_list_envelope(
+            f"response 'data' was {_describe_json_type(data)}, "
+            f"expected {'an array' if rows else 'an object'}"
+        )
+    if "meta" in env and not isinstance(meta, Mapping):
+        raise _invalid_list_envelope(
+            f"response 'meta' was {_describe_json_type(meta)}, expected an object"
+        )
+    return env
+
+
+def _assert_native_detail_profile(profile: Any, meta: Any) -> None:
+    """Refuse a lookup response when the server did not acknowledge detailProfile."""
+    ack = meta if isinstance(meta, Mapping) else {}
+    if profile is not None and (
+        profile != "polymarket-native-catalog-v1" or ack.get("detailProfile") != profile
+    ):
+        raise PredictefyError(
+            status=0,
+            code="DETAIL_PROFILE_IGNORED",
+            retryable=False,
+            message="the server did not acknowledge the requested catalog detail profile",
+        )
+
+
+def _assert_native_lookup_acknowledged(
+    query: Mapping[str, Any], meta: Any, market: Any
+) -> None:
+    """Refuse a market from a server that ignored detailProfile or the native lookup.
+
+    An older server drops unknown parameters and answers 200 with ordinary data, so only its
+    exact acknowledgement proves the request was applied. Mirrors the TypeScript SDK.
+    """
+    _assert_native_detail_profile(query.get("detailProfile"), meta)
+    ack = meta if isinstance(meta, Mapping) else {}
+    kind, value = query.get("nativeLookupKind"), query.get("nativeLookupValue")
+    if kind is None and value is None:
+        return
+    if kind == "conditionId" and isinstance(value, str):
+        value = value.lower()  # the server echoes a condition id in lowercase
+    lookup = ack.get("nativeLookup")
+    row = market if isinstance(market, Mapping) else {}
+    market_id = row.get("marketId")
+    if (
+        kind not in ("tokenId", "conditionId")
+        or not isinstance(value, str)
+        or not value
+        or not isinstance(lookup, Mapping)
+        or lookup.get("kind") != kind
+        or lookup.get("value") != value
+        or not isinstance(market_id, str)
+        or not market_id
+        or lookup.get("marketId") != market_id
+        or row.get("sourceExchange") != "polymarket"
+    ):
+        raise PredictefyError(
+            status=0,
+            code="NATIVE_IDENTITY_LOOKUP_IGNORED",
+            retryable=False,
+            message="the server did not acknowledge the requested native identity lookup",
+        )
 
 
 def _describe_json_type(value: Any) -> str:
@@ -1898,7 +2198,8 @@ def _describe_json_type(value: Any) -> str:
 def _replay_row(line: str) -> JsonDict:
     """Decode one NDJSON replay line. A line that is not a JSON object is a broken contract."""
     try:
-        row = json.loads(line)
+        # Refuse NaN and Infinity constants, which are not valid JSON and which the TS SDK rejects.
+        row = json.loads(line, parse_constant=_refuse_json_constant)
     except ValueError as err:
         raise NetworkError(
             status=0,
@@ -1926,6 +2227,10 @@ def _unwrap_paper_list(env: Mapping[str, Any]) -> PageList[Any]:
     if meta is not None:
         cursor = meta.get("nextCursor")
         if cursor is not None:  # the route sends null on the last page
+            if not isinstance(cursor, str):
+                raise _invalid_list_envelope(
+                    "unexpected meta.nextCursor cursor in API response"
+                )
             out.next_cursor = cursor
         total = meta.get("total")
         if type(total) is int:
@@ -1943,6 +2248,10 @@ def _unwrap_book_event_list(env: Mapping[str, Any]) -> PageList[Any]:
     if meta is not None:
         cursor = meta.get("cursor")
         if cursor is not None:  # absent entirely on the last page
+            if not isinstance(cursor, str):
+                raise _invalid_list_envelope(
+                    "unexpected meta.cursor cursor in API response"
+                )
             out.next_cursor = cursor
     return out
 
@@ -1957,48 +2266,213 @@ def _unwrap_conditional_list(env: Mapping[str, Any]) -> PageList[Any]:
     if meta is not None:
         cursor = meta.get("nextCursor")
         if cursor is not None:  # the route sends null on the last page
+            if not isinstance(cursor, str):
+                raise _invalid_list_envelope(
+                    "unexpected meta.nextCursor cursor in API response"
+                )
             out.next_cursor = cursor
     return out
 
 
-# 2026-10-05: Normalize only close bounds so other endpoint timestamp behavior stays intact.
-def _close_date_params(params: Params) -> JsonDict:
-    """Serialize exclusive closeAfter/closeBefore bounds for markets and events.
+def _read_times(
+    params: Params, keys: tuple[str, ...], *, mode: Literal["milliseconds", "archive", "offset"] = "milliseconds"
+) -> JsonDict:
+    """Match Date.toISOString() for market, candle and book reads.
 
-    Datetimes must be timezone-aware; naive datetimes raise ValueError.
-    Aware datetimes retain their isoformat() offset.
-    Dates emit YYYY-MM-DD (UTC midnight). Integers are epoch milliseconds (not seconds).
-    Strings and integers pass through unchanged.
-    String date-times must be RFC 3339 with Z or a +HH:MM/-HH:MM offset (colon required).
+    Preserve archive microseconds and the original offset for event filters.
+    Dates use UTC midnight. Strings and epoch milliseconds pass through unchanged.
     """
     query = dict(params or {})
-    for key in ("closeAfter", "closeBefore"):
+    for key in keys:
         value = query.get(key)
         if isinstance(value, datetime):
             if value.utcoffset() is None:
                 # 2026-10-05: Match sports windows by refusing ambiguous local times.
                 raise ValueError(f"{key} must be a timezone-aware datetime")
-            query[key] = value.isoformat()
+            if mode == "offset":
+                query[key] = value.isoformat()
+                continue
+            utc = value.astimezone(timezone.utc)
+            precise = mode == "archive" and utc.microsecond % 1000
+            query[key] = utc.isoformat(timespec="microseconds" if precise else "milliseconds").replace("+00:00", "Z")
         elif isinstance(value, date):
             query[key] = value.isoformat()
+    return query
+
+
+def _csv_list_params(query: JsonDict, keys: tuple[str, ...]) -> JsonDict:
+    """Serialize sequence query values for ``keys`` as one comma-separated string.
+
+    Matches the TypeScript SDK buildQuery behavior (style=form, explode=false), including
+    sending an explicit empty string for empty lists so server validation runs identically.
+    """
+    for key in keys:
+        value = query.get(key)
+        if not isinstance(value, (list, tuple)):
+            continue
+        parts: list[str] = []
+        for item in value:
+            if _is_non_finite(item):
+                raise ValidationError(
+                    status=400,
+                    code="INVALID_QUERY_PARAM",
+                    message=f"query parameter {key} must be a finite number",
+                    retryable=False,
+                )
+            if isinstance(item, bool):
+                parts.append("true" if item else "false")
+            elif isinstance(item, (datetime, date)):
+                parts.append(item.isoformat())
+            else:
+                parts.append(str(item))
+        query[key] = ",".join(parts)
     return query
 
 
 # 2026-10-19 (terminal catalog): The ids parameter is form style and not exploded, so Python
 # lists must become one comma-separated value instead of repeated query keys.
 def _market_list_params(params: Params) -> JsonDict:
-    """Serialize market list controls: close bounds, ordered ids and incentive types as CSV.
+    """Serialize market list controls: close bounds and list filters as CSV.
 
     Whitespace is preserved inside each id; the server trims only around each item.
     """
-    query = _close_date_params(params)
-    ids = query.get("ids")
-    if isinstance(ids, (list, tuple)):
-        query["ids"] = ",".join(str(item) for item in ids)
-    incentives = query.get("incentives")
-    if isinstance(incentives, (list, tuple)):
-        query["incentives"] = ",".join(str(item) for item in incentives)
-    return query
+    return _csv_list_params(
+        _read_times(params, ("closeAfter", "closeBefore")),
+        ("ids", "incentives", "venues", "categories", "excludeCategories", "tags", "excludeTags"),
+    )
+
+
+def _event_list_params(params: Params) -> JsonDict:
+    """Serialize event list controls: close bounds, profile undated default, and CSV lists."""
+    query = _read_times(params, ("closeAfter", "closeBefore"), mode="offset")
+    profile = query.get("searchProfile") == "event-keyword-full-v1"
+    topic_profile = query.get("topicProfile") == "event-native-topic-v1"
+    if (profile or topic_profile) and query.get("undated") is None:
+        query["undated"] = "include"
+    return _csv_list_params(
+        query,
+        ("venues", "categories", "excludeCategories", "tags", "excludeTags"),
+    )
+
+
+def _assert_event_profile_acknowledged(
+    query: Mapping[str, Any], env: Mapping[str, Any], page: PageList[UnifiedEvent]
+) -> None:
+    """Mirror the TypeScript SDK fail-closed acknowledgements for event search/topic profiles."""
+    meta = page.meta if isinstance(page.meta, Mapping) else {}
+    page_info = page.page if isinstance(page.page, Mapping) else {}
+
+    def _has_bad_summary() -> bool:
+        for event in page:
+            if not isinstance(event, Mapping):
+                return True
+            summary = event.get("catalogSummary")
+            markets = event.get("markets")
+            first_market_id = (
+                markets[0].get("marketId")
+                if isinstance(markets, list) and markets and isinstance(markets[0], Mapping)
+                else None
+            )
+            if not isinstance(summary, Mapping):
+                return True
+            rep_market_id = summary.get("representativeMarketId")
+            if (
+                summary.get("scope") != "eligible-members-v1"
+                or summary.get("membershipComplete") is not True
+                or not isinstance(first_market_id, str)
+                or not first_market_id.strip()
+                or not isinstance(rep_market_id, str)
+                or rep_market_id != first_market_id
+            ):
+                return True
+        return False
+
+    def _resolve_keyword_query() -> Optional[str]:
+        def _normalize(raw: Any) -> Optional[str]:
+            if not isinstance(raw, str):
+                return None
+            normalized = re.sub(r"\s+", " ", raw.strip().lower())
+            return normalized or None
+
+        raw_query = query.get("query")
+        raw_q = query.get("q")
+        norm_query = _normalize(raw_query)
+        norm_q = _normalize(raw_q)
+        if raw_query is not None and raw_q is not None:
+            return norm_query if (norm_query is not None and norm_query == norm_q) else None
+        if raw_query is not None:
+            return norm_query
+        if raw_q is not None:
+            return norm_q
+        return None
+
+    if query.get("searchProfile") == "event-keyword-full-v1":
+        normalized_query = _resolve_keyword_query()
+        expected: dict[str, Any] = {
+            "searchProfile": "event-keyword-full-v1",
+            "searchCorpus": "member-question-title-v1",
+            "searchMode": "lexical",
+            "searchMatch": "word",
+            "query": normalized_query,
+            "searchSynonymsRevision": "search-synonyms-v1",
+            "aggregateScope": "eligible-members-v1",
+            "aggregatePolicy": "all-known-compatible-units-v1",
+            "representativePolicy": "full-group-price-volume-liquidity-v1",
+            "sort": "volume",
+            "sortDir": "desc",
+            "undated": "include",
+            "pagination": "mutable-offset",
+        }
+        if (
+            any(val is None or meta.get(k) != val for k, val in expected.items())
+            or page.next_cursor is not None
+            or page_info.get("nextCursor") is not None
+            or _has_bad_summary()
+        ):
+            raise PredictefyError(
+                status=0,
+                code="EVENT_SEARCH_PROFILE_IGNORED",
+                retryable=False,
+                message=(
+                    "the server did not acknowledge the complete mutable-offset event "
+                    "keyword profile; refusing the page"
+                ),
+            )
+
+    if query.get("topicProfile") == "event-native-topic-v1":
+        expected_topic: dict[str, Any] = {
+            "topicProfile": "event-native-topic-v1",
+            "topic": query.get("topic"),
+            "topicCorpus": "member-native-category-tags-v1",
+            "topicMatch": "ascii-case-whitespace-whole-field-v1",
+            "aggregateScope": "eligible-members-v1",
+            "aggregatePolicy": "all-known-compatible-units-v1",
+            "representativePolicy": "full-group-price-volume-liquidity-v1",
+            "sort": "volume",
+            "sortDir": "desc",
+            "undated": "include",
+            "pagination": "mutable-offset",
+        }
+        total = page_info.get("total")
+        total_ok = type(total) is int and total >= 0
+        if (
+            any(val is None or meta.get(k) != val for k, val in expected_topic.items())
+            or "nextCursor" not in env
+            or env.get("nextCursor") is not None
+            or "nextCursor" not in page_info
+            or page_info.get("nextCursor") is not None
+            or not total_ok
+            or _has_bad_summary()
+        ):
+            raise PredictefyError(
+                status=0,
+                code="EVENT_TOPIC_PROFILE_IGNORED",
+                retryable=False,
+                message=(
+                    "the server did not acknowledge the complete mutable-offset native "
+                    "event topic profile; refusing the page"
+                ),
+            )
 
 
 # 2026-10-05: The exact forms reads parseCloseBounds accepts (packages/reads/src/parse-utils.ts).
@@ -2064,10 +2538,8 @@ def _close_instant_ms(raw: Any) -> Optional[int]:
 
 
 def _sent_bound(value: Any) -> str:
-    """2026-10-05: The bound as httpx sends it: a bool as true/false, anything else with str()."""
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    return str(value)
+    """2026-10-05: The bound exactly as the query string carries it."""
+    return _query_text(value)
 
 
 def _close_bound_ms(value: Any) -> Optional[int]:
@@ -2172,6 +2644,46 @@ def _assert_close_bounds_applied(
             )
 
 
+def _path_segment(value: Any, name: str) -> str:
+    """Quote one URL path segment, refusing None/bool so they never stringify to 'None'."""
+    if value is None or isinstance(value, bool):
+        raise ValidationError(
+            status=400,
+            code="INVALID_PATH_SEGMENT",
+            message=f"{name} is required and must be a non-empty string",
+            retryable=False,
+        )
+    return quote(str(value), safe="")
+
+
+def _join_csv_arg(value: Any, name: str) -> str:
+    """Join a sequence of strings as CSV, refusing bare str/bytes to prevent char-splitting."""
+    if isinstance(value, (str, bytes, bytearray)):
+        raise ValidationError(
+            status=400,
+            code="INVALID_QUERY_PARAM",
+            message=f"{name} must be a sequence of strings, not a str",
+            retryable=False,
+        )
+    try:
+        items = list(value)
+    except TypeError:
+        raise ValidationError(
+            status=400,
+            code="INVALID_QUERY_PARAM",
+            message=f"{name} must be a sequence of strings",
+            retryable=False,
+        ) from None
+    if not all(isinstance(item, str) for item in items):
+        raise ValidationError(
+            status=400,
+            code="INVALID_QUERY_PARAM",
+            message=f"{name} must be a sequence of strings",
+            retryable=False,
+        )
+    return ",".join(items)
+
+
 class ExchangeClient:
     """All normalized verbs for one exchange. ``router`` is served narrowed — see RouterClient."""
 
@@ -2181,23 +2693,31 @@ class ExchangeClient:
         self.name = name
 
     def _path(self, verb: str) -> str:
-        return f"/api/{quote(self.name, safe='')}/{verb}"
+        return f"/api/{_path_segment(self.name, 'exchange')}/{verb}"
 
     def _trader_path(self, suffix: str) -> str:
-        return f"/v1/traders/{quote(self.name, safe='')}{suffix}"
+        return f"/v1/traders/{_path_segment(self.name, 'exchange')}{suffix}"
 
     def fetch_movers(
         self, params: Optional[FetchMoversParams] = None
     ) -> PageList[MoverMarket]:
         """GET /api/{exchange}/fetchMovers with captured changes and bounded page metadata."""
-        return _unwrap_list(self._http.request("GET", self._path("fetchMovers"), query=params or {}))
+        query: JsonDict = dict(params or {})
+        # Keep an explicit empty venues list on the wire (?venues=) so the server rejects it.
+        if isinstance(query.get("venues"), (list, tuple)) and len(query["venues"]) == 0:
+            query["venues"] = ""
+        return _unwrap_list(self._http.request("GET", self._path("fetchMovers"), query=query))
 
     def fetch_markets(
         self, params: Optional[FetchMarketsParams] = None
     ) -> PageList[UnifiedMarket]:
         """GET /api/{exchange}/fetchMarkets — a page of catalog markets."""
         query = _market_list_params(params)
-        page = _unwrap_list(self._http.request("GET", self._path("fetchMarkets"), query=query))
+        env = self._http.request("GET", self._path("fetchMarkets"), query=query)
+        for key in ("meta", "page"):
+            if key in env and env[key] is None:
+                raise _invalid_list_envelope(f"market response '{key}' was null, expected an object")
+        page = _unwrap_list(env)
         # 2026-10-05: Under close bounds, a page from a server that ignored them raises
         # CLOSE_BOUNDS_IGNORED. The alias, iterate_markets and the router delegate here.
         _assert_close_bounds_applied(query, page.meta, page)
@@ -2222,31 +2742,44 @@ class ExchangeClient:
         would otherwise outlive the server's 60s cursor TTL and 400 mid-iteration.
         """
         base: JsonDict = dict(params or {})
-        if "snapshotTTL" not in base:
+        if base.get("snapshotTTL") is None:
             base["snapshotTTL"] = 0
         cursor = base.get("cursor")
         seen: set[str] = set()
-        while True:
+        for _ in range(_MAX_MARKET_PAGES):
             _record_cursor(seen, cursor)
             page = self.fetch_markets(base if cursor is None else {**base, "cursor": cursor})
             yield from page
             if page.next_cursor is None or len(page) == 0:
                 return
-            cursor = page.next_cursor
+            cursor = _validate_pagination_cursor(page.next_cursor)
+        raise _invalid_list_envelope(
+            "market pagination page limit exceeded; resume with the last next_cursor"
+        )
 
     def fetch_market(self, params: Union[str, Mapping[str, Any]]) -> UnifiedMarket:
-        """GET /api/{exchange}/fetchMarket — one market by marketId (string form) or slug."""
-        query = {"marketId": params} if isinstance(params, str) else params
-        return self._http.request("GET", self._path("fetchMarket"), query=query)["data"]
+        """GET /api/{exchange}/fetchMarket: one market by marketId (string form) or slug.
+
+        Raises ``DETAIL_PROFILE_IGNORED`` or ``NATIVE_IDENTITY_LOOKUP_IGNORED`` when the server
+        does not acknowledge ``detailProfile`` or ``nativeLookupKind``/``nativeLookupValue``.
+        """
+        # A copy, so the check reads what was sent even if the caller changes params in flight.
+        query = {"marketId": params} if isinstance(params, str) else dict(params)
+        env = self._http.request("GET", self._path("fetchMarket"), query=query)
+        data = _unwrap_data(env)
+        _assert_native_lookup_acknowledged(query, env.get("meta"), data)
+        return data
 
     def fetch_events(self, params: Optional[FetchEventsParams] = None) -> PageList[UnifiedEvent]:
         """GET /api/{exchange}/fetchEvents — a page of catalog-derived events."""
-        query = _close_date_params(params)
-        page = _unwrap_list(self._http.request("GET", self._path("fetchEvents"), query=query))
+        query = _event_list_params(params)
+        env = self._http.request("GET", self._path("fetchEvents"), query=query)
+        page = _unwrap_list(env)
         # 2026-10-05: Under close bounds, a page from a server that ignored them raises
         # CLOSE_BOUNDS_IGNORED. The server filters member markets before grouping, so every
         # member must pass; the alias and the router delegate here.
         _assert_close_bounds_applied(query, page.meta, _event_members(page))
+        _assert_event_profile_acknowledged(query, env, page)
         return page
 
     def fetch_events_paginated(self, params: Optional[FetchEventsParams] = None) -> PageList[UnifiedEvent]:
@@ -2254,9 +2787,16 @@ class ExchangeClient:
         return self.fetch_events(params)
 
     def fetch_event(self, params: Union[str, Mapping[str, Any]]) -> UnifiedEvent:
-        """GET /api/{exchange}/fetchEvent — one event by eventId (string form) or slug."""
-        query = {"eventId": params} if isinstance(params, str) else params
-        return self._http.request("GET", self._path("fetchEvent"), query=query)["data"]
+        """GET /api/{exchange}/fetchEvent - one event by eventId (string form) or slug.
+
+        Raises ``DETAIL_PROFILE_IGNORED`` when the server does not acknowledge ``detailProfile``.
+        """
+        # Copy so the acknowledgement check uses the exact value sent even on caller mutation.
+        query = {"eventId": params} if isinstance(params, str) else dict(params)
+        env = self._http.request("GET", self._path("fetchEvent"), query=query)
+        data = _unwrap_data(env)
+        _assert_native_detail_profile(query.get("detailProfile"), env.get("meta"))
+        return data
 
     def fetch_event_metadata(self, params: Union[str, Mapping[str, Any]]) -> EventMetadata:
         """GET /api/{exchange}/fetchEventMetadata — venue-native Kalshi event metadata.
@@ -2268,8 +2808,12 @@ class ExchangeClient:
         return self._http.request("GET", self._path("fetchEventMetadata"), query=query)["data"]
 
     def fetch_series(self, params: Params = None) -> PageList:
-        """GET /api/{exchange}/fetchSeries — a page of series (empty where venues have none)."""
-        return _unwrap_list(self._http.request("GET", self._path("fetchSeries"), query=params or {}))
+        """GET /api/{exchange}/fetchSeries - a page of series (empty where venues have none)."""
+        query = _csv_list_params(
+            dict(params or {}),
+            ("categories", "excludeCategories", "tags", "excludeTags"),
+        )
+        return _unwrap_list(self._http.request("GET", self._path("fetchSeries"), query=query))
 
     def fetch_categories(self) -> list[CanonicalCategory]:
         """GET /api/{exchange}/fetchCategories — canonical categories and market aggregates."""
@@ -2295,7 +2839,9 @@ class ExchangeClient:
             5m/15m/30m/4h/6h are aggregated by Predictefy from stored 1m/1h history.
         Returns the full ``{success, data, meta?}`` envelope so provenance is preserved.
         """
-        return self._http.request("GET", self._path("fetchOHLCV"), query=params)
+        query = _read_times(params, ("start", "end"))
+        env = self._http.request("GET", self._path("fetchOHLCV"), query=query)
+        return _checked_envelope(env, rows=True)
 
     def fetch_sparklines(
         self,
@@ -2326,7 +2872,10 @@ class ExchangeClient:
         Returns the full envelope. ``data`` is one book, or an ASC list for ``since+until``.
         """
         query = {"outcomeId": params} if isinstance(params, str) else params
-        return self._http.request("GET", self._path("fetchOrderBook"), query=query)
+        query = _read_times(query, ("at", "since", "until"), mode="archive")
+        is_range = query.get("since") is not None and query.get("until") is not None
+        env = self._http.request("GET", self._path("fetchOrderBook"), query=query)
+        return _checked_envelope(env, rows=is_range)
 
     def fetch_order_books(self, outcome_ids: list[str]) -> dict[str, JsonDict]:
         """POST /api/{exchange}/fetchOrderBooks — batch books, keyed by outcome id."""
@@ -2335,34 +2884,51 @@ class ExchangeClient:
         )["data"]
 
     def fetch_trades(self, params: Union[str, Mapping[str, Any]]) -> PageList:
-        """GET /api/{exchange}/fetchTrades — the recent-trades tape for one outcome."""
+        """GET /api/{exchange}/fetchTrades - the recent-trades tape for one outcome."""
         query = {"outcomeId": params} if isinstance(params, str) else params
-        return _unwrap_list(self._http.request("GET", self._path("fetchTrades"), query=query))
+        query = _read_times(query, ("start", "end"))
+        env = self._http.request("GET", self._path("fetchTrades"), query=query)
+        for key in ("meta", "page"):
+            if key in env and env[key] is None:
+                raise _invalid_list_envelope(
+                    f"trade response '{key}' was null, expected an object"
+                )
+        page = _unwrap_list(env)
+        # Archive trade pages carry their continuation cursor inside meta.nextCursor.
+        if page.next_cursor is None and page.meta is not None and "nextCursor" in page.meta:
+            raw_cursor = page.meta["nextCursor"]
+            if raw_cursor is not None and not isinstance(raw_cursor, str):
+                raise _invalid_list_envelope(
+                    "unexpected meta.nextCursor cursor in API response"
+                )
+            if isinstance(raw_cursor, str):
+                page.next_cursor = raw_cursor
+        return page
 
     def fetch_trader_trades(self, market_id: str, params: Params = None) -> PageList:
-        """GET /v1/traders/{venue}/markets/{marketId}/trades — wallet-attributed tape."""
-        path = self._trader_path(f"/markets/{quote(str(market_id), safe='')}/trades")
+        """GET /v1/traders/{venue}/markets/{marketId}/trades - wallet-attributed tape."""
+        path = self._trader_path(f"/markets/{_path_segment(market_id, 'market_id')}/trades")
         return _unwrap_list(self._http.request("GET", path, query=params or {}))
 
     def fetch_holders(self, market_id: str, params: Params = None) -> PageList:
-        """GET /v1/traders/{venue}/markets/{marketId}/holders — top outcome holders."""
-        path = self._trader_path(f"/markets/{quote(str(market_id), safe='')}/holders")
+        """GET /v1/traders/{venue}/markets/{marketId}/holders - top outcome holders."""
+        path = self._trader_path(f"/markets/{_path_segment(market_id, 'market_id')}/holders")
         return _unwrap_list(self._http.request("GET", path, query=params or {}))
 
-    def fetch_leaderboard(self, params: Mapping[str, Any]) -> PageList:
-        """GET /v1/traders/{venue}/leaderboard — native or stored score ranking."""
+    def fetch_leaderboard(self, params: Params = None) -> PageList:
+        """GET /v1/traders/{venue}/leaderboard - native or stored score ranking."""
         return _unwrap_list(
-            self._http.request("GET", self._trader_path("/leaderboard"), query=params)
+            self._http.request("GET", self._trader_path("/leaderboard"), query=params or {})
         )
 
     def fetch_wallet_profile(self, addr: str) -> JsonDict:
-        """GET /v1/traders/{venue}/wallets/{addr} — scored wallet profile."""
-        path = self._trader_path(f"/wallets/{quote(str(addr), safe='')}")
+        """GET /v1/traders/{venue}/wallets/{addr} - scored wallet profile."""
+        path = self._trader_path(f"/wallets/{_path_segment(addr, 'addr')}")
         return self._http.request("GET", path)["data"]
 
     def fetch_wallet_trades(self, addr: str, params: Params = None) -> PageList:
-        """GET /v1/traders/{venue}/wallets/{addr}/trades — wallet trade history."""
-        path = self._trader_path(f"/wallets/{quote(str(addr), safe='')}/trades")
+        """GET /v1/traders/{venue}/wallets/{addr}/trades - wallet trade history."""
+        path = self._trader_path(f"/wallets/{_path_segment(addr, 'addr')}/trades")
         return _unwrap_list(self._http.request("GET", path, query=params or {}))
 
     def get_execution_price(
@@ -2372,17 +2938,27 @@ class ExchangeClient:
 
         Stateless calculator: pass ``fetch_order_book(...)["data"]`` for a single book.
         """
-        return self._http.request(
-            "POST", self._path("getExecutionPrice"), body={"args": [order_book, side, size]}
-        )["data"]
+        checked_size = _require_positive_finite(size, "size", "get_execution_price")
+        return _unwrap_data(
+            self._http.request(
+                "POST",
+                self._path("getExecutionPrice"),
+                body={"args": [order_book, side, checked_size]},
+            )
+        )
 
     def get_execution_price_detailed(
         self, order_book: Mapping[str, Any], side: str, size: float
     ) -> JsonDict:
         """POST /api/{exchange}/getExecutionPriceDetailed — VWAP + partial-fill breakdown."""
-        return self._http.request(
-            "POST", self._path("getExecutionPriceDetailed"), body={"args": [order_book, side, size]}
-        )["data"]
+        checked_size = _require_positive_finite(size, "size", "get_execution_price_detailed")
+        return _unwrap_data(
+            self._http.request(
+                "POST",
+                self._path("getExecutionPriceDetailed"),
+                body={"args": [order_book, side, checked_size]},
+            )
+        )
 
 
 # The verbs the server actually serves for `router` (the all-venues union): the list
@@ -2419,12 +2995,51 @@ _ROUTER_VERBS = (
 
 
 def _matched_query(params: Params) -> JsonDict:
-    """2026-10-05: Encode pairVenues lists as one CSV without mutating caller params."""
-    query = dict(params or {})
-    pair_venues = query.get("pairVenues")
-    if isinstance(pair_venues, list):
-        query["pairVenues"] = ",".join(pair_venues)
-    return query
+    """Encode pairVenues/venues/relations sequences as one CSV without mutating caller params."""
+    return _csv_list_params(dict(params or {}), ("pairVenues", "venues", "relations"))
+
+
+def _matched_cluster_params(params: Params) -> JsonDict:
+    """Encode matched-cluster list filters as CSV without mutating caller params."""
+    return _csv_list_params(dict(params or {}), ("venues", "excludeVenues", "relations"))
+
+
+def _matched_market_cluster_params(params: Params) -> JsonDict:
+    """Extract optional UnifiedMarket anchor shorthand before CSV-encoding cluster filters."""
+    if not isinstance(params, Mapping):
+        return _matched_cluster_params(params)
+    if "outcomes" in params:
+        market: Any = params
+        filters: JsonDict = {}
+    else:
+        filters = dict(params)
+        market = filters.pop("market", None)
+    if isinstance(market, Mapping):
+        if filters.get("marketId") is None and market.get("marketId") is not None:
+            source = market.get("sourceExchange")
+            filters["marketId"] = f"{source}:{market['marketId']}" if source else market["marketId"]
+        if filters.get("slug") is None and filters.get("marketId") is None and market.get("slug") is not None:
+            filters["slug"] = market["slug"]
+    return _matched_cluster_params(filters)
+
+
+def _matched_event_cluster_params(params: Params) -> JsonDict:
+    """Extract optional UnifiedEvent anchor shorthand before CSV-encoding cluster filters."""
+    if not isinstance(params, Mapping):
+        return _matched_cluster_params(params)
+    if "markets" in params and "id" in params:
+        event: Any = params
+        filters: JsonDict = {}
+    else:
+        filters = dict(params)
+        event = filters.pop("event", None)
+    if isinstance(event, Mapping):
+        if filters.get("eventId") is None and event.get("id") is not None:
+            source = event.get("sourceExchange")
+            filters["eventId"] = f"{source}:{event['id']}" if source else event["id"]
+        if filters.get("slug") is None and filters.get("eventId") is None and event.get("slug") is not None:
+            filters["slug"] = event["slug"]
+    return _matched_cluster_params(filters)
 
 
 class RouterClient:
@@ -2565,18 +3180,22 @@ class RouterClient:
     def fetch_matched_market_clusters(
         self, params: Optional[FetchMatchedMarketClustersParams] = None
     ) -> PageList[MatchedMarketCluster]:
-        """GET /api/router/fetchMatchedMarketClusters — full matched market clusters."""
+        """GET /api/router/fetchMatchedMarketClusters - full matched market clusters."""
         return _unwrap_list(
             self._ex._http.request(
-                "GET", self._ex._path("fetchMatchedMarketClusters"), query=params or {}
+                "GET",
+                self._ex._path("fetchMatchedMarketClusters"),
+                query=_matched_market_cluster_params(params),
             )
         )
 
     def fetch_matched_event_clusters(self, params: Params = None) -> PageList:
-        """GET /api/router/fetchMatchedEventClusters — full matched event clusters."""
+        """GET /api/router/fetchMatchedEventClusters - full matched event clusters."""
         return _unwrap_list(
             self._ex._http.request(
-                "GET", self._ex._path("fetchMatchedEventClusters"), query=params or {}
+                "GET",
+                self._ex._path("fetchMatchedEventClusters"),
+                query=_matched_event_cluster_params(params),
             )
         )
 
@@ -2590,12 +3209,15 @@ class RouterClient:
         limit must be <= 100 with stake. Sizing adds no credits to the existing request
         weight and does not change contracts or provide deeper-book coverage.
         """
-        query: JsonDict = dict(params or {})
+        query: JsonDict = _csv_list_params(dict(params or {}), ("venues",))
         stake = query.get("stake")
         if stake is not None:
-            # Check bounds first: isfinite can overflow while converting a huge integer.
+            # Reject bool (subclass of int) and non-numbers before numeric comparisons;
+            # check bounds before isfinite so a huge int cannot raise OverflowError.
             if (
-                stake <= 0
+                isinstance(stake, bool)
+                or not isinstance(stake, (int, float))
+                or stake <= 0
                 or stake > 1_000_000
                 or not math.isfinite(stake)
                 or round(stake, 2) != stake
@@ -2609,7 +3231,9 @@ class RouterClient:
                     retryable=False,
                 )
             limit = query.get("limit")
-            if limit is not None and limit > 100:
+            if limit is not None and (
+                isinstance(limit, bool) or not isinstance(limit, (int, float)) or limit > 100
+            ):
                 raise ValidationError(
                     status=400, code="VALIDATION_ERROR",
                     message="fetch_arbitrage: limit with stake must be <= 100", retryable=False,
@@ -2703,7 +3327,7 @@ class FeedsClient:
         self._http = http
 
     def _path(self, feed: str, verb: str) -> str:
-        return f"/api/feeds/{quote(str(feed), safe='')}/{verb}"
+        return f"/api/feeds/{_path_segment(feed, 'feed')}/{verb}"
 
     def list(self) -> list[FeedDirectoryEntry]:
         """GET /api/feeds: the feed directory with each feed's capability map."""
@@ -2784,8 +3408,8 @@ class WebhooksClient:
         return self._http.request("GET", "/v1/webhooks")["data"]
 
     def delete(self, endpoint_id: str) -> None:
-        """DELETE /v1/webhooks/{id} — delete one owned endpoint."""
-        path = f"/v1/webhooks/{quote(str(endpoint_id), safe='')}"
+        """DELETE /v1/webhooks/{id} - delete one owned endpoint."""
+        path = f"/v1/webhooks/{_path_segment(endpoint_id, 'endpoint_id')}"
         self._http.request("DELETE", path)
 
     def rotate(self, endpoint_id: str) -> WebhookEndpointRotated:
@@ -2793,12 +3417,12 @@ class WebhooksClient:
 
         Raises NotFoundError when the endpoint does not belong to this account.
         """
-        path = f"/v1/webhooks/{quote(str(endpoint_id), safe='')}/rotate"
+        path = f"/v1/webhooks/{_path_segment(endpoint_id, 'endpoint_id')}/rotate"
         return self._http.request("POST", path)["data"]
 
     def deliveries(self, endpoint_id: str, params: Params = None) -> JsonDict:
-        """GET /v1/webhooks/{id}/deliveries — poll a stable newest-last page."""
-        endpoint = quote(str(endpoint_id), safe="")
+        """GET /v1/webhooks/{id}/deliveries - poll a stable newest-last page."""
+        endpoint = _path_segment(endpoint_id, "endpoint_id")
         path = f"/v1/webhooks/{endpoint}/deliveries"
         return self._http.request("GET", path, query=params or {})["data"]
 
@@ -2810,10 +3434,10 @@ class AccountClient:
         self._http = http
 
     def _venue_path(self, venue: str, suffix: str) -> str:
-        return f"/v1/accounts/{quote(str(venue), safe='')}{suffix}"
+        return f"/v1/accounts/{_path_segment(venue, 'venue')}{suffix}"
 
     def _account_path(self, venue: str, account_id: str, suffix: str = "") -> str:
-        account = quote(str(account_id), safe="")
+        account = _path_segment(account_id, "account_id")
         return self._venue_path(venue, f"/{account}{suffix}")
 
     def _fetch_list(
@@ -3331,19 +3955,44 @@ def _require_idempotency_key(key: object, method: str) -> str:
 
     A missing key would be replaced by a fresh one, so a retry would act twice. A stringified
     missing value ("None") is a key the server accepts, so later calls would replay the first.
+    Control characters and non-ASCII bytes are rejected before reaching HTTP headers.
     """
     trimmed = key.strip() if isinstance(key, str) else ""
-    if not trimmed or trimmed.lower() in ("none", "null", "undefined"):
+    if (
+        not trimmed
+        or trimmed.lower() in ("none", "null", "undefined")
+        or not trimmed.isascii()
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in trimmed)
+    ):
         raise ValidationError(
             status=400,
             code="INVALID_IDEMPOTENCY_KEY",
             message=(
-                f"{method}: idempotency_key is required and must be a non-empty string; "
-                "reuse the SAME key when you retry"
+                f"{method}: idempotency_key is required and must be a non-empty ASCII string "
+                "without control characters; reuse the SAME key when you retry"
             ),
             retryable=False,
         )
     return trimmed
+
+
+def _optional_idempotency_key(key: object, method: str) -> str:
+    """Mint a UUID when omitted (None), or validate an explicit caller-supplied key."""
+    if key is None:
+        return _idempotency_key()
+    return _require_idempotency_key(key, method)
+
+
+def _order_idempotency_key(
+    params: Mapping[str, Any], idempotency_key: object, method: str
+) -> str:
+    """Resolve an order build key: explicit key, non-blank clientOrderId fallback, or fresh UUID."""
+    if idempotency_key is not None:
+        return _require_idempotency_key(idempotency_key, method)
+    client_order_id = params.get("clientOrderId")
+    if isinstance(client_order_id, str) and client_order_id.strip():
+        return _require_idempotency_key(client_order_id, method)
+    return _idempotency_key()
 
 
 def _exec_result(env: Mapping[str, Any]) -> Any:
@@ -3353,7 +4002,7 @@ def _exec_result(env: Mapping[str, Any]) -> Any:
     beside ``data``; dropping them would hide them at exactly the moment they matter —
     before the caller funds or signs.
     """
-    data = env["data"]
+    data = _unwrap_data(env)
     warnings = env.get("warnings")
     if warnings is None or not isinstance(data, dict):
         return data
@@ -3381,21 +4030,28 @@ class ExecClient:
         self._http = http
 
     def _path(self, venue: str, suffix: str = "") -> str:
-        return f"/v1/exec/{quote(str(venue), safe='')}{suffix}"
+        return f"/v1/exec/{_path_segment(venue, 'venue')}{suffix}"
 
     def _order_path(self, execution_id: str, suffix: str = "") -> str:
-        return f"/orders/{quote(str(execution_id), safe='')}{suffix}"
+        return f"/orders/{_path_segment(execution_id, 'execution_id')}{suffix}"
 
     def _post(
-        self, venue: str, suffix: str, body: Any, idempotency_key: Optional[str]
+        self,
+        venue: str,
+        suffix: str,
+        body: Any,
+        idempotency_key: Optional[str],
+        *,
+        method: str = "exec",
     ) -> Any:
         """POST one execution route with the route-mandatory Idempotency-Key header."""
+        key = _optional_idempotency_key(idempotency_key, method)
         return _exec_result(
             self._http.request(
                 "POST",
                 self._path(venue, suffix),
                 body=body,
-                headers={"idempotency-key": idempotency_key or _idempotency_key()},
+                headers={"idempotency-key": key},
             )
         )
 
@@ -3427,7 +4083,8 @@ class ExecClient:
         ``executions`` (every order, in action order). Sign the action ONCE, then submit with the
         leader's ``executionId``. Client-direct reserve and acknowledgment are refused for a group.
         """
-        return self._post(venue, "/orders/build", dict(params), idempotency_key)
+        key = _order_idempotency_key(params, idempotency_key, "build_order")
+        return self._post(venue, "/orders/build", dict(params), key, method="build_order")
 
     def precheck_order(
         self,
@@ -3464,7 +4121,7 @@ class ExecClient:
         a signature produced elsewhere, or the caller's own transient venue credentials.
         Signing never happens in this SDK. ``acked`` means accepted and relayed, not filled.
         """
-        return self._post(venue, "/orders/submit", dict(params), idempotency_key)
+        return self._post(venue, "/orders/submit", dict(params), idempotency_key, method="submit_order")
 
     def fetch_order(self, venue: str, execution_id: str) -> ExecutionWithFills:
         """GET /v1/exec/{venue}/orders/{executionId} — persisted state and observed fills.
@@ -3489,7 +4146,7 @@ class ExecClient:
         ``NOT_IMPLEMENTED``.
         """
         suffix = self._order_path(execution_id, "/cancel")
-        return self._post(venue, suffix, dict(params or {}), idempotency_key)
+        return self._post(venue, suffix, dict(params or {}), idempotency_key, method="build_cancel")
 
     def build_batch_cancel(
         self,
@@ -3508,7 +4165,9 @@ class ExecClient:
         if isinstance(execution_ids, str):  # a str would be sent as one id per character
             raise TypeError("execution_ids must be a sequence of execution ids, not a str")
         body = {"executionIds": list(execution_ids)}
-        return self._post(venue, "/orders/batch-cancel", body, idempotency_key)
+        return self._post(
+            venue, "/orders/batch-cancel", body, idempotency_key, method="build_batch_cancel"
+        )
 
     def build_modify(
         self,
@@ -3524,7 +4183,7 @@ class ExecClient:
         of ``price``, ``size``, or ``trigger``. Submit the returned build's own id.
         """
         suffix = self._order_path(execution_id, "/modify")
-        return self._post(venue, suffix, dict(params), idempotency_key)
+        return self._post(venue, suffix, dict(params), idempotency_key, method="build_modify")
 
     def refresh_order_status(
         self, venue: str, execution_id: str, params: Params = None
@@ -3564,27 +4223,48 @@ class ExecClient:
         status: Literal["open", "closed", "all"],
         cursor: Optional[str],
         limit: Optional[int],
+        end_user_ref: Optional[str] = None,
     ) -> PageList[Execution]:
-        query = {"status": status, "cursor": cursor, "limit": limit}
+        query = {
+            "status": status,
+            "cursor": cursor,
+            "limit": limit,
+            "endUserRef": end_user_ref,
+        }
         return _unwrap_list(self._http.request("GET", self._path(venue, "/orders"), query=query))
 
     def fetch_open_orders(
-        self, venue: str, *, cursor: Optional[str] = None, limit: Optional[int] = None
+        self,
+        venue: str,
+        *,
+        cursor: Optional[str] = None,
+        limit: Optional[int] = None,
+        end_user_ref: Optional[str] = None,
     ) -> PageList[Execution]:
         """GET /v1/exec/{venue}/orders?status=open: built, signed, submitted, acked, and partly_filled."""
-        return self._fetch_orders(venue, "open", cursor, limit)
+        return self._fetch_orders(venue, "open", cursor, limit, end_user_ref)
 
     def fetch_closed_orders(
-        self, venue: str, *, cursor: Optional[str] = None, limit: Optional[int] = None
+        self,
+        venue: str,
+        *,
+        cursor: Optional[str] = None,
+        limit: Optional[int] = None,
+        end_user_ref: Optional[str] = None,
     ) -> PageList[Execution]:
         """GET /v1/exec/{venue}/orders?status=closed — filled, failed, expired, canceled."""
-        return self._fetch_orders(venue, "closed", cursor, limit)
+        return self._fetch_orders(venue, "closed", cursor, limit, end_user_ref)
 
     def fetch_all_orders(
-        self, venue: str, *, cursor: Optional[str] = None, limit: Optional[int] = None
+        self,
+        venue: str,
+        *,
+        cursor: Optional[str] = None,
+        limit: Optional[int] = None,
+        end_user_ref: Optional[str] = None,
     ) -> PageList[Execution]:
         """GET /v1/exec/{venue}/orders?status=all — every owned execution for the venue."""
-        return self._fetch_orders(venue, "all", cursor, limit)
+        return self._fetch_orders(venue, "all", cursor, limit, end_user_ref)
 
     def fetch_my_trades(
         self, venue: str, *, cursor: Optional[str] = None, limit: Optional[int] = None
@@ -3669,28 +4349,37 @@ class ExecClient:
             # Narrowed here as well: a server that does not yet honor the query parameter
             # returns every mode, and a caller who ASKED for one must never be handed another.
             # Sliced in place so the page keeps its cursor and meta.
-            page[:] = [order for order in page if order.get("fireMode") == fire_mode]
+            page[:] = [
+                order
+                for order in page
+                if not isinstance(order, Mapping) or order.get("fireMode") == fire_mode
+            ]
         # What the SERVER sent, so a caller can see that narrowing shortened this page - and
         # that an EMPTY narrowed page is not the end of the window, only its cursor says that.
         page.meta = {**(page.meta or {}), "rawCount": raw_count}
         return page
 
     def get_conditional_order(self, conditional_id: str) -> ConditionalOrder:
-        """GET /v1/exec/conditional/{id} — one order plus the ``events`` trail behind it."""
-        path = f"/v1/exec/conditional/{quote(str(conditional_id), safe='')}"
+        """GET /v1/exec/conditional/{id} - one order plus the ``events`` trail behind it."""
+        path = f"/v1/exec/conditional/{_path_segment(conditional_id, 'conditional_id')}"
         return self._http.request("GET", path)["data"]
 
     def cancel_conditional_order(
         self, conditional_id: str, *, idempotency_key: Optional[str] = None
     ) -> ConditionalOrder:
-        """POST /v1/exec/conditional/{id}/cancel — armed → canceled, erasing any artifact.
+        """POST /v1/exec/conditional/{id}/cancel - armed -> canceled, erasing any artifact.
 
         Cancelling an already-canceled order is a no-op success, so the key defaults to a
         STABLE per-order value rather than a fresh uuid.
         """
-        suffix = f"/{quote(str(conditional_id), safe='')}/cancel"
-        key = idempotency_key or f"cancel-conditional:{conditional_id}"
-        return self._post("conditional", suffix, {}, key)
+        segment = _path_segment(conditional_id, "conditional_id")
+        suffix = f"/{segment}/cancel"
+        key = (
+            f"cancel-conditional:{conditional_id}"
+            if idempotency_key is None
+            else _require_idempotency_key(idempotency_key, "cancel_conditional_order")
+        )
+        return self._post("conditional", suffix, {}, key, method="cancel_conditional_order")
 
     def report_conditional_order(
         self,
@@ -3701,12 +4390,12 @@ class ExecClient:
         venue_ref: Optional[str] = None,
         idempotency_key: Optional[str] = None,
     ) -> ConditionalOrder:
-        """POST /v1/exec/conditional/{id}/report — CLIENT mode: close a triggered order
+        """POST /v1/exec/conditional/{id}/report - CLIENT mode: close a triggered order
         yourself, so its trail is complete.
 
         ``outcome="fired"`` (the server default when omitted) links the execution your own
         submit became; ``execution_id`` defaults to the armed one. ``outcome="not_submitted"``
-        says the venue never accepted it and settles the order ``fire_failed`` — send neither
+        says the venue never accepted it and settles the order ``fire_failed`` - send neither
         ``execution_id`` nor ``venue_ref`` with it, and expect a 409 if Predictefy recorded a
         submission of its own for that execution. Reporting is the way out of an order cancel
         refuses because a reservation was taken. Only a triggered order accepts a report.
@@ -3718,9 +4407,14 @@ class ExecClient:
             body["executionId"] = execution_id
         if venue_ref is not None:
             body["venueRef"] = venue_ref
-        suffix = f"/{quote(str(conditional_id), safe='')}/report"
-        key = idempotency_key or f"report-conditional:{conditional_id}"
-        return self._post("conditional", suffix, body, key)
+        segment = _path_segment(conditional_id, "conditional_id")
+        suffix = f"/{segment}/report"
+        key = (
+            f"report-conditional:{conditional_id}"
+            if idempotency_key is None
+            else _require_idempotency_key(idempotency_key, "report_conditional_order")
+        )
+        return self._post("conditional", suffix, body, key, method="report_conditional_order")
 
     def serve_conditional(
         self,
@@ -3814,18 +4508,38 @@ class ExecClient:
                     if on_error is not None:
                         on_error(exc)
                     break
+                malformed = False
                 for order in page:
                     # Re-checked BEFORE every callback: a stop can land while the list call is
                     # in flight, and a callback can stop us mid-batch. Shutdown must never
                     # start another submission.
                     if stop is not None and stop.is_set():
                         return
+                    if not isinstance(order, Mapping):
+                        if on_error is not None:
+                            on_error(
+                                _invalid_list_envelope(
+                                    "conditional order row was "
+                                    f"{_describe_json_type(order)}, expected an object"
+                                )
+                            )
+                        malformed = True
+                        break
                     # Filtered again here so an older server without the query filter still
                     # behaves: a hosted order is Predictefy's to fire, and the caller's report
                     # would be rejected.
                     if order.get("fireMode") != "client":
                         continue
-                    oid = order["id"]
+                    oid = order.get("id")
+                    if not isinstance(oid, str) or not oid.strip():
+                        if on_error is not None:
+                            on_error(
+                                _invalid_list_envelope(
+                                    "conditional order row is missing a valid string 'id'"
+                                )
+                            )
+                        malformed = True
+                        break
                     if oid in served:
                         # Already served: refresh its recency and stamp this sweep, no callback.
                         del served[oid]
@@ -3835,6 +4549,8 @@ class ExecClient:
                     served[oid] = sweep_id
                     while len(served) > _MAX_SERVED_IDS:
                         del served[next(iter(served))]  # least recently seen first
+                if malformed:
+                    break
                 # Paging is decided by the SERVER's cursor alone: local fireMode narrowing
                 # can empty a page whose continuation cursor is still good, and stopping there
                 # would restart at page one every poll and never reach the order behind it.
@@ -3845,12 +4561,13 @@ class ExecClient:
                         del served[stale]
                     break  # window exhausted
                 try:
-                    _record_cursor(seen, page.next_cursor)
+                    next_cursor = _validate_pagination_cursor(page.next_cursor)
+                    _record_cursor(seen, next_cursor)
                 except PredictefyError as exc:
                     if on_error is not None:
                         on_error(exc)
                     break
-                cursor = page.next_cursor
+                cursor = next_cursor
                 # Out of pages with the window unfinished: hand this cursor to the next poll.
                 # A FAILED page leaves it unset instead, so a bad cursor cannot pin the loop
                 # deep in the window - that poll simply restarts at page one.
@@ -4108,10 +4825,10 @@ class FundingClient:
         self._http = http
 
     def _venue_path(self, venue: str, suffix: str) -> str:
-        return f"/v1/funding/{quote(str(venue), safe='')}{suffix}"
+        return f"/v1/funding/{_path_segment(venue, 'venue')}{suffix}"
 
     def _session_path(self, session_id: str, suffix: str = "") -> str:
-        return f"/v1/bridge/session/{quote(str(session_id), safe='')}{suffix}"
+        return f"/v1/bridge/session/{_path_segment(session_id, 'session_id')}{suffix}"
 
     def get_requirements(self, venue: str) -> VenueFunding:
         """GET /v1/funding/{venue}/requirements — one venue's registry entry (no network).
@@ -4203,7 +4920,7 @@ class AuthClient:
 
     def scopes(self) -> AuthScopes:
         """GET /v1/auth/scopes: the key's permissions, such as ``read`` and ``trade``."""
-        return self._http.request("GET", "/v1/auth/scopes")["data"]
+        return _unwrap_data(self._http.request("GET", "/v1/auth/scopes"))
 
 
 class PaperClient:
@@ -4348,22 +5065,25 @@ class Predictefy:
         sleep: Optional[Any] = None,
         timeout: float = 30.0,
     ) -> None:
-        resolved_key = api_key if api_key is not None else os.environ.get("PREDICTEFY_API_KEY")
+        resolved_key = validate_api_key(
+            api_key if api_key is not None else os.environ.get("PREDICTEFY_API_KEY")
+        )
+        self._api_key: Optional[_MaskedSecret] = _MaskedSecret(resolved_key) if resolved_key else None
         # Kept so the isolated execution pool can be built lazily with the same options.
         self._http_options: dict[str, Any] = {
-            "api_key": resolved_key,
             "retry_on_429": retry_on_429,
             "transport": transport,
             "sleep": sleep,
             "timeout": timeout,
         }
-        self._http = HttpClient(base_url=base_url, **self._http_options)
+        self._http = HttpClient(base_url=base_url, api_key=resolved_key, **self._http_options)
         # Hosted reads imply hosted execution. Only an omitted value defaults: ``None`` opts out,
         # and a custom ``base_url`` never sends the API key to the hosted execution origin.
         if exec_base_url is _EXEC_BASE_URL_OMITTED:
             hosted = base_url.rstrip("/") == DEFAULT_BASE_URL
             exec_base_url = PREDICTEFY_EXEC_BASE_URL if hosted else None
         self._exec_base_url: Optional[str] = exec_base_url
+        self._exec_lock = threading.Lock()
         self._exec_http: Optional[HttpClient] = None
         self._exec_client: Optional[ExecClient] = None
         self._exchanges: dict[str, ExchangeClient] = {}
@@ -4399,6 +5119,8 @@ class Predictefy:
         self.billing = BillingClient(self._http)
         #: Permissions on the calling API key.
         self.auth = AuthClient(self._http)
+        #: Trading Agent Studio: strategies, backtests and simulated runs.
+        self.agents = AgentsClient(self._http)
         #: Practice trading with simulated money.
         self.paper = PaperClient(self)
         #: Preview a real-money order without building, signing or submitting it.
@@ -4438,9 +5160,19 @@ class Predictefy:
                 retryable=False,
             )
         if self._exec_client is None:
-            self._exec_http = HttpClient(base_url=self._exec_base_url, **self._http_options)
-            self._exec_client = ExecClient(self._exec_http)
+            with self._exec_lock:
+                if self._exec_client is None:
+                    raw_key = self._api_key.reveal() if self._api_key is not None else None
+                    self._exec_http = HttpClient(
+                        base_url=self._exec_base_url, api_key=raw_key, **self._http_options
+                    )
+                    self._exec_client = ExecClient(self._exec_http)
         return self._exec_client
+
+    def __repr__(self) -> str:
+        key_state = "'***'" if self._api_key is not None else "None"
+        safe_url = redact_url_userinfo(str(self._http._client.base_url))
+        return f"Predictefy(base_url={safe_url!r}, api_key={key_state})"
 
     def exchange(self, name: str) -> ExchangeClient:
         """Get (and cache) a client for any exchange name — incl. ones newer than this SDK."""
@@ -4455,11 +5187,11 @@ class Predictefy:
     def fetch_portfolio(
         self, address: str, *, venues: Optional[list[str]] = None
     ) -> JsonDict:
-        """GET /v1/portfolio — bounded public-address valuation across venues."""
+        """GET /v1/portfolio - bounded public-address valuation across venues."""
         query: JsonDict = {"address": address}
         if venues is not None:
-            query["venues"] = ",".join(venues)
-        return self._http.request("GET", "/v1/portfolio", query=query)["data"]
+            query["venues"] = _join_csv_arg(venues, "venues")
+        return _unwrap_data(self._http.request("GET", "/v1/portfolio", query=query))
 
     # -- Paper trading (/v1/paper/*) ------------------------------------------
     # The same order parameters as live execution, filled by the paper engine against
@@ -4474,7 +5206,7 @@ class Predictefy:
 
         ``reserved`` is a HOLD inside ``cash``, so free cash is ``cash - reserved``.
         """
-        return self._http.request("GET", "/v1/paper/account")["data"]
+        return _unwrap_data(self._http.request("GET", "/v1/paper/account"))
 
     def reset_paper_account(self, initial_cash: Optional[float] = None) -> JsonDict:
         """POST /v1/paper/account/reset — restart the simulation, keeping fills as history.
@@ -4483,8 +5215,10 @@ class Predictefy:
         """
         body: JsonDict = {}
         if initial_cash is not None:
-            body["initialCash"] = initial_cash
-        return self._http.request("POST", "/v1/paper/account/reset", body=body)["data"]
+            body["initialCash"] = _require_positive_finite(
+                initial_cash, "initial_cash", "reset_paper_account"
+            )
+        return _unwrap_data(self._http.request("POST", "/v1/paper/account/reset", body=body))
 
     def place_paper_order(
         self,
@@ -4507,13 +5241,25 @@ class Predictefy:
         replay returns the stored order unchanged.
         """
         key = _require_idempotency_key(idempotency_key, "place_paper_order")
+        checked_venue = _require_nonblank_str(venue, "venue", "place_paper_order")
+        checked_market_id = _require_nonblank_str(market_id, "market_id", "place_paper_order")
+        checked_outcome_id = _require_nonblank_str(outcome_id, "outcome_id", "place_paper_order")
+        if side not in ("buy", "sell"):
+            raise ValidationError(
+                status=400,
+                code="VALIDATION_ERROR",
+                message="place_paper_order: side must be 'buy' or 'sell'",
+                retryable=False,
+            )
+        checked_price = _require_paper_price(price, "place_paper_order")
+        checked_size = _require_positive_finite(size, "size", "place_paper_order")
         body: PaperOrderCreateParams = {
-            "venue": venue,
-            "marketId": market_id,
-            "outcomeId": outcome_id,
+            "venue": checked_venue,
+            "marketId": checked_market_id,
+            "outcomeId": checked_outcome_id,
             "side": side,
-            "price": price,
-            "size": size,
+            "price": checked_price,
+            "size": checked_size,
         }
         if tif is not None:
             body["tif"] = tif
@@ -4521,12 +5267,14 @@ class Predictefy:
             body["expiresAt"] = expires_at
         if client_order_id is not None:
             body["clientOrderId"] = client_order_id
-        return self._http.request(
-            "POST",
-            "/v1/paper/orders",
-            body=body,
-            headers={"idempotency-key": key},
-        )["data"]
+        return _unwrap_data(
+            self._http.request(
+                "POST",
+                "/v1/paper/orders",
+                body=body,
+                headers={"idempotency-key": key},
+            )
+        )
 
     def list_paper_orders(
         self,
@@ -4545,37 +5293,37 @@ class Predictefy:
         return _unwrap_paper_list(self._http.request("GET", "/v1/paper/orders", query=query))
 
     def get_paper_order(self, order_id: str) -> JsonDict:
-        """GET /v1/paper/orders/{id} — one owned order together with its ``fills``."""
-        path = f"/v1/paper/orders/{quote(str(order_id), safe='')}"
-        return self._http.request("GET", path)["data"]
+        """GET /v1/paper/orders/{id} - one owned order together with its ``fills``."""
+        path = f"/v1/paper/orders/{_path_segment(order_id, 'order_id')}"
+        return _unwrap_data(self._http.request("GET", path))
 
     def cancel_paper_order(self, order_id: str) -> JsonDict:
-        """POST /v1/paper/orders/{id}/cancel — cancel a working order, releasing its hold."""
-        path = f"/v1/paper/orders/{quote(str(order_id), safe='')}/cancel"
-        return self._http.request("POST", path)["data"]
+        """POST /v1/paper/orders/{id}/cancel - cancel a working order, releasing its hold."""
+        path = f"/v1/paper/orders/{_path_segment(order_id, 'order_id')}/cancel"
+        return _unwrap_data(self._http.request("POST", path))
 
     def list_paper_fills(
         self, *, limit: Optional[int] = None, cursor: Optional[str] = None
     ) -> PageList[JsonDict]:
-        """GET /v1/paper/fills — every simulated fill for the account, newest first."""
+        """GET /v1/paper/fills - every simulated fill for the account, newest first."""
         query: JsonDict = {"limit": limit, "cursor": cursor}
         return _unwrap_paper_list(self._http.request("GET", "/v1/paper/fills", query=query))
 
     def paper_positions(self) -> list[JsonDict]:
-        """GET /v1/paper/positions — per-outcome size, cost, and a catalog mark."""
-        return self._http.request("GET", "/v1/paper/positions")["data"]
+        """GET /v1/paper/positions - per-outcome size, cost, and a catalog mark."""
+        return _unwrap_data(self._http.request("GET", "/v1/paper/positions"))
 
     def paper_portfolio(self) -> JsonDict:
-        """GET /v1/paper/portfolio — the account, its positions, and their totals."""
-        return self._http.request("GET", "/v1/paper/portfolio")["data"]
+        """GET /v1/paper/portfolio - the account, its positions, and their totals."""
+        return _unwrap_data(self._http.request("GET", "/v1/paper/portfolio"))
 
     def fetch_clusters(self, params: Params = None) -> PageList:
-        """GET /v1/clusters — cross-venue matched clusters (stable clusterId, ``similarity``)."""
+        """GET /v1/clusters - cross-venue matched clusters (stable clusterId, ``similarity``)."""
         return _unwrap_list(self._http.request("GET", "/v1/clusters", query=params or {}))
 
     def fetch_cluster(self, cluster_id: str) -> JsonDict:
-        """GET /v1/clusters/{id} — one cluster with its per-venue members."""
-        path = f"/v1/clusters/{quote(str(cluster_id), safe='')}"
+        """GET /v1/clusters/{id} - one cluster with its per-venue members."""
+        path = f"/v1/clusters/{_path_segment(cluster_id, 'cluster_id')}"
         return self._http.request("GET", path)["data"]
 
     def fetch_mappings(self, pairs: Sequence[MappingPair]) -> list[MappingResult]:
@@ -4636,11 +5384,23 @@ class Predictefy:
         env = self._http.request(
             "GET", "/v1/usage", query={"limit": limit, "cursor": cursor}
         )
-        snapshot: JsonDict = dict(env["data"])
-        page = env.get("page") or {}
+        raw_data = _unwrap_data(env)
+        if not isinstance(raw_data, Mapping):
+            raise _invalid_list_envelope(
+                f"usage response 'data' was {_describe_json_type(raw_data)}, expected an object"
+            )
+        raw_page = env.get("page")
+        if raw_page is not None and not isinstance(raw_page, Mapping):
+            raise _invalid_list_envelope(
+                f"usage response 'page' was {_describe_json_type(raw_page)}, expected an object"
+            )
+        snapshot: JsonDict = dict(raw_data)
+        page = raw_page or {}
         snapshot["hasMore"] = page.get("hasMore") is True
-        next_cursor = env.get("nextCursor") or page.get("nextCursor")
-        if next_cursor is not None:  # absent entirely on the last page
+        next_cursor = env.get("nextCursor")
+        if next_cursor is None:
+            next_cursor = page.get("nextCursor")
+        if isinstance(next_cursor, str):  # absent entirely on the last page
             snapshot["nextCursor"] = next_cursor
         return snapshot
 
@@ -4662,7 +5422,7 @@ class Predictefy:
         limit: Optional[int] = None,
         offset: Optional[int] = None,
         expand: Optional[list[Literal["markets"]]] = None,
-    ) -> PageList:
+    ) -> DiscrepancyPageList[Any]:
         """GET /v1/discrepancies — indicative price discrepancies (never "arbitrage").
 
         All filters are KEYWORD-ONLY: a TS-style positional params dict raises TypeError
@@ -4682,6 +5442,9 @@ class Predictefy:
         when the market's volume source is known. The required keys except ``title``,
         ``venue``, and ``status`` are nullable. Only ``"markets"`` is supported today;
         an unrecognized value returns 400.
+
+        ``(page.meta or {}).get("matchQualityDegraded")`` is ``True`` when some verdicts
+        could not be loaded, so the page can be missing rows (see :class:`MatchQualityMeta`).
         """
         query: JsonDict = {}
         if category is not None:
@@ -4690,24 +5453,28 @@ class Predictefy:
             query["limit"] = limit
         if offset is not None:
             query["offset"] = offset
-        if expand:
-            query["expand"] = ",".join(expand)
+        if expand is not None:
+            query["expand"] = _join_csv_arg(expand, "expand")
         if live:
             query["live"] = True
-        return _unwrap_list(self._http.request("GET", "/v1/discrepancies", query=query))
+        page = _unwrap_list(self._http.request("GET", "/v1/discrepancies", query=query))
+        out: DiscrepancyPageList[Any] = DiscrepancyPageList(page)
+        vars(out).update(vars(page))  # carry over page, meta, next_cursor, and total_count
+        return out
 
     def qualify_discrepancy(
         self, params: QualifyDiscrepancyParams
     ) -> QualificationResponse:
         """GET one discrepancy's fail-closed live execution qualification evidence."""
         path = (
-            f"/v1/discrepancies/{quote(str(params['clusterId']), safe='')}/qualification"
+            f"/v1/discrepancies/{_path_segment(params['clusterId'], 'clusterId')}/qualification"
         )
-        query: JsonDict = {"size": params["size"]}
+        size = _require_positive_finite(params["size"], "size", "qualify_discrepancy")
+        query: JsonDict = {"size": size}
         venues = params.get("venues")
         if venues is not None:
-            query["venues"] = ",".join(venues)
-        return self._http.request("GET", path, query=query)["data"]
+            query["venues"] = _join_csv_arg(venues, "venues")
+        return _unwrap_data(self._http.request("GET", path, query=query))
 
     def fetch_discrepancy_history(
         self,
@@ -4812,12 +5579,12 @@ class Predictefy:
             "line": line,
             "from": from_,
             "to": to,
-            "status": ",".join(status) if status is not None else None,
+            "status": _join_csv_arg(status, "status") if status is not None else None,
             "team": team,
-            "venues": ",".join(venues) if venues is not None else None,
-            "avgVenues": ",".join(avg_venues) if avg_venues is not None else None,
+            "venues": _join_csv_arg(venues, "venues") if venues is not None else None,
+            "avgVenues": _join_csv_arg(avg_venues, "avg_venues") if avg_venues is not None else None,
             "avgWeights": (
-                ",".join(f"{venue}:{weight}" for venue, weight in avg_weights.items())
+                _format_avg_weights(avg_weights, "fetch_sports_screen")
                 if avg_weights is not None else None
             ),
             "sort": sort,
@@ -4826,17 +5593,24 @@ class Predictefy:
         }
         return _unwrap_list(self._http.request("GET", "/v1/sports/screen", query=query))
 
-    def fetch_sports_competitions(self, *, sport: Optional[str] = None) -> PageList:
+    def fetch_sports_competitions(
+        self, *, sport: Optional[str] = None, limit: Optional[int] = None
+    ) -> PageList:
         """GET /v1/sports/competitions, catalogue entries with .meta attached.
 
         On a deployment where the operator has it switched off, calls raise NotFoundError
         with code ROUTE_NOT_FOUND and are not charged. The screen has a second switch.
-        Metered with the sports weight; no paging.
+        Metered with the sports weight; no paging. ``limit`` caps returned rows (1..200).
         This is a price comparison catalogue, not an arbitrage claim; fair and
         edge are Predictefy's own definitions.
         """
+        checked_limit = _sports_catalog_limit(limit, "fetch_sports_competitions")
         return _unwrap_list(
-            self._http.request("GET", "/v1/sports/competitions", query={"sport": sport})
+            self._http.request(
+                "GET",
+                "/v1/sports/competitions",
+                query={"sport": sport, "limit": checked_limit},
+            )
         )
 
     def fetch_sports_teams(
@@ -4845,18 +5619,20 @@ class Predictefy:
         sport: Optional[str] = None,
         competition: Optional[str] = None,
         q: Optional[str] = None,
+        limit: Optional[int] = None,
     ) -> PageList:
         """GET /v1/sports/teams, up to 200 catalogue entries with .meta attached.
 
         On a deployment where the operator has it switched off, calls raise NotFoundError
         with code ROUTE_NOT_FOUND and are not charged. The screen has a second switch.
-        Metered with the sports weight; no paging. q is 1..64 chars.
+        Metered with the sports weight; no paging. q is 1..64 chars; limit is 1..200.
         This is a price comparison catalogue, not an arbitrage claim; fair and
         edge are Predictefy's own definitions.
         """
+        checked_limit = _sports_catalog_limit(limit, "fetch_sports_teams")
         return _unwrap_list(self._http.request(
             "GET", "/v1/sports/teams",
-            query={"sport": sport, "competition": competition, "q": q},
+            query={"sport": sport, "competition": competition, "q": q, "limit": checked_limit},
         ))
 
     def fetch_sports_fixtures(
@@ -4894,7 +5670,7 @@ class Predictefy:
             "from": from_,
             "to": to,
             "venue": venue,
-            "status": ",".join(status) if status is not None else None,
+            "status": _join_csv_arg(status, "status") if status is not None else None,
             "limit": limit,
             "cursor": cursor,
         }
@@ -4911,7 +5687,7 @@ class Predictefy:
         are Predictefy's own definitions. Final is not a settlement claim.
         """
         # WHY (2026-09-23, L12): an empty id would look like a dark unmatched route.
-        if not fixture_id.strip():
+        if not isinstance(fixture_id, str) or not fixture_id.strip():
             raise ValidationError(
                 status=400, code="VALIDATION_ERROR",
                 message="fetch_sports_fixture: fixture_id is required", retryable=False,
@@ -4944,7 +5720,7 @@ class Predictefy:
         and use gross with edgeOnGross; catalog and stale cells never win best.
         """
         # WHY (2026-09-23, L12): an empty id would look like a dark unmatched route.
-        if not fixture_id.strip():
+        if not isinstance(fixture_id, str) or not fixture_id.strip():
             raise ValidationError(
                 status=400, code="VALIDATION_ERROR",
                 message="compare_fixture_prices: fixture_id is required", retryable=False,
@@ -4954,10 +5730,10 @@ class Predictefy:
             "marketType": market_type,
             "period": period,
             "lineTeam": line_team,
-            "venues": ",".join(venues) if venues is not None else None,
-            "avgVenues": ",".join(avg_venues) if avg_venues is not None else None,
+            "venues": _join_csv_arg(venues, "venues") if venues is not None else None,
+            "avgVenues": _join_csv_arg(avg_venues, "avg_venues") if avg_venues is not None else None,
             "avgWeights": (
-                ",".join(f"{venue}:{weight}" for venue, weight in avg_weights.items())
+                _format_avg_weights(avg_weights, "compare_fixture_prices")
                 if avg_weights is not None else None
             ),
         }
@@ -4989,13 +5765,13 @@ class Predictefy:
         from_ and to accept a timezone-aware datetime, a date, or an ISO string. The
         window defaults to the seven days before the resolved to, never earlier than the
         plan's history-window cutoff, and is capped at 31 days. A from_ or to before that
-        cutoff raises ScopeError with code PLAN_REQUIRED.
+        cutoff raises PlanRequiredError (code PLAN_REQUIRED).
         Omitted interval selects the finest supported interval with at most 1000 buckets.
         No pagination; line and venues filter samples, while permanent marks can still
         contribute series for other lines and venues.
         """
         # An empty id would look like a dark unmatched route.
-        if not fixture_id.strip():
+        if not isinstance(fixture_id, str) or not fixture_id.strip():
             raise ValidationError(
                 status=400, code="VALIDATION_ERROR",
                 message="fetch_fixture_price_history: fixture_id is required", retryable=False,
@@ -5006,7 +5782,7 @@ class Predictefy:
             "period": period,
             "lineTeam": line_team,
             "line": line,
-            "venues": ",".join(venues) if venues is not None else None,
+            "venues": _join_csv_arg(venues, "venues") if venues is not None else None,
             "from": from_.isoformat() if isinstance(from_, (date, datetime)) else from_,
             "to": to.isoformat() if isinstance(to, (date, datetime)) else to,
             "interval": interval,
@@ -5048,37 +5824,67 @@ class Predictefy:
         check_item: Callable[[object], bool],
         max_limit: int = 200,
     ) -> dict[str, Any]:
-        """GET one bare page: one 429 retry, then the fail-closed page and row checks."""
+        """GET one bare page: dropped-GET and 429 retries, then fail-closed page/row checks."""
+        _assert_safe_path(path)
         http = self._http
-        req_kwargs: dict[str, Any] = {"params": query} if query else {}
+        url = _with_query(path, query)
         attempt = 0
+        drops = 0  # counted apart from `attempt`, so a drop never spends the 429 retry
         while True:
+            retry_delay: Optional[int] = None
+            responded = False
             try:
-                resp = http._client.request("GET", path, **req_kwargs)
+                with http._client.stream("GET", url) as resp:
+                    responded = True
+                    if resp.status_code == 429 and http._retry_on_429 and attempt == 0:
+                        raw = _read_bounded_bytes(resp, _ERROR_BODY_BYTES)
+                        body = _json_object(raw) if raw is not None else None
+                        if _declared_not_retryable(body):
+                            http._raise_api_error(resp, body)
+                        retry_delay = parse_retry_after(resp.headers.get("retry-after"))
+                    elif resp.is_success:
+                        raw = _read_bounded_bytes(resp, _MAX_RESPONSE_BYTES)
+                        if raw is None:
+                            raise NetworkError(
+                                status=resp.status_code,
+                                code="RESPONSE_TOO_LARGE",
+                                message=(
+                                    "response body exceeded maximum size of "
+                                    f"{_MAX_RESPONSE_BYTES} bytes"
+                                ),
+                                retryable=False,
+                                request_id=http._header_request_id(resp),
+                            )
+                        body = _json_object(raw)
+                        return validate_pm_scanner_page(
+                            body, status=resp.status_code, check_item=check_item, max_limit=max_limit
+                        )
+                    else:
+                        raw = _read_bounded_bytes(resp, _ERROR_BODY_BYTES)
+                        body = _json_object(raw) if raw is not None else None
+                        if (
+                            resp.status_code == 503
+                            and body is not None
+                            and "success" not in body
+                        ):
+                            return validate_pm_scanner_page(
+                                body, status=resp.status_code, check_item=check_item, max_limit=max_limit
+                            )
+                        http._raise_api_error(resp, body)
             except httpx.HTTPError as err:
-                raise NetworkError(
-                    status=0,
-                    code="NETWORK_ERROR",
-                    message=http._redact(f"request failed: {err}"),
-                    retryable=True,
-                ) from None
-            body = _json_object(resp.content)
-            if resp.status_code == 429 and http._retry_on_429 and attempt == 0:
-                if _declared_not_retryable(body):
-                    http._raise_api_error(resp, body)
-                delay = parse_retry_after(resp.headers.get("retry-after"))
-                http._backoff(delay, None)
-                attempt += 1
-                continue
-            if resp.is_success or (
-                resp.status_code == 503
-                and body is not None
-                and "success" not in body
-            ):
-                return validate_pm_scanner_page(
-                    body, status=resp.status_code, check_item=check_item, max_limit=max_limit
-                )
-            http._raise_api_error(resp, body)
+                if (
+                    not responded
+                    and isinstance(err, _DROPPED_CONNECTION_ERRORS)
+                    and drops < len(TRANSPORT_RETRY_DELAYS_MS)
+                ):
+                    http._backoff(TRANSPORT_RETRY_DELAYS_MS[drops], None)
+                    drops += 1
+                    continue
+                raise http._transport_error(err, method="GET") from None
+            assert retry_delay is not None
+            http._backoff(retry_delay, None)
+            attempt += 1
+            drops = 0  # the repeated request gets its own budget, as in HttpClient.request
 
     def fetch_pm_scanner_arbitrage(
         self,
@@ -5278,9 +6084,9 @@ class Predictefy:
             self._http.request("GET", "/v1/traders/smart-money", query=params or {})
         )
 
-    def fetch_top_traders(self, params: Mapping[str, Any]) -> PageList:
-        """GET /v1/traders/leaderboard?by=score — merged venue-tagged score ranking."""
-        query = {**params, "by": "score"}
+    def fetch_top_traders(self, params: Params = None) -> PageList:
+        """GET /v1/traders/leaderboard?by=score - merged venue-tagged score ranking."""
+        query = {**(params or {}), "by": "score"}
         return _unwrap_list(self._http.request("GET", "/v1/traders/leaderboard", query=query))
 
     def fetch_book_events(
@@ -5374,82 +6180,149 @@ class Predictefy:
                 never look like the end of the window).
             PredictefyError: ``CURSOR_LOOP`` if the server repeats a cursor this walk used.
         """
-        query: JsonDict = {
-            "venue": venue,
-            "outcomeId": outcome_id,
-            "kind": kind,
-            "since": since,
-            "until": until,
-            "limit": limit,
-        }
-        # Keep the selector on every cursor page without changing unscoped requests.
-        if market_id is not None:
-            query["marketId"] = market_id
-        if resolution is not None:
-            query["resolution"] = resolution
-        seen: set[str] = set()
-        while True:
-            _record_cursor(seen, cursor)
-            page_query = dict(query)
-            if cursor is not None:
-                page_query["cursor"] = cursor
-            next_cursor: Optional[str] = None
-            saw_cursor_line = False
-            delivered = 0
-            for line in self._http.stream_lines("GET", "/v1/history/replay", query=page_query):
-                row = _replay_row(line)
-                if row.get("k") == "cursor":
-                    # The cursor line terminates the page; anything after it is not a row.
-                    # The route ALWAYS sends both keys, so a footer missing one is a rewritten
-                    # or truncated body: an absent `next` reads as None, which is exactly what
-                    # the last page sends, and would report a short window as complete.
-                    if "next" not in row:
+        if type(limit) is not int or limit < 1 or limit > _REPLAY_MAX_PAGE_ROWS:
+            raise ValidationError(
+                status=400,
+                code="INVALID_REPLAY_LIMIT",
+                message=(
+                    f"limit must be a whole number of rows in 1..{_REPLAY_MAX_PAGE_ROWS} "
+                    f"(the server's per-page ceiling); received {limit!r}"
+                ),
+                retryable=False,
+            )
+
+        def _iter_replay() -> Iterator[JsonDict]:
+            query: JsonDict = {
+                "venue": venue,
+                "outcomeId": outcome_id,
+                "kind": kind,
+                "since": since,
+                "until": until,
+                "limit": limit,
+            }
+            # Keep the selector on every cursor page without changing unscoped requests.
+            if market_id is not None:
+                query["marketId"] = market_id
+            if resolution is not None:
+                query["resolution"] = resolution
+            seen: set[str] = set()
+            next_token = cursor
+            for _ in range(_MAX_REPLAY_PAGES):
+                _record_cursor(seen, next_token)
+                page_query = dict(query)
+                if next_token is not None:
+                    page_query["cursor"] = next_token
+                next_cursor: Optional[str] = None
+                saw_cursor_line = False
+                delivered = 0
+                for line in self._http.stream_lines(
+                    "GET",
+                    "/v1/history/replay",
+                    query=page_query,
+                    headers={"accept": "application/x-ndjson"},
+                ):
+                    if saw_cursor_line:
                         raise NetworkError(
                             status=0,
                             code="INVALID_RESPONSE",
-                            message="replay cursor line is missing 'next' (truncated body)",
+                            message="unexpected data after replay cursor",
                             retryable=False,
                         )
-                    declared = row.get("rows")
-                    # `type(...) is int` on purpose: bool subclasses int and True == 1, so
-                    # isinstance would let a `rows: true` footer pass on a one-row page.
-                    if type(declared) is not int:
+                    row = _replay_row(line)
+                    if row.get("k") == "cursor":
+                        # The cursor line terminates the page; anything after it is a protocol error.
+                        # The route ALWAYS sends both keys, so a footer missing one is a rewritten
+                        # or truncated body: an absent `next` reads as None, which is exactly what
+                        # the last page sends, and would report a short window as complete.
+                        if "next" not in row:
+                            raise NetworkError(
+                                status=0,
+                                code="INVALID_RESPONSE",
+                                message="replay cursor line is missing 'next' (truncated body)",
+                                retryable=False,
+                            )
+                        declared = row.get("rows")
+                        # `type(...) is int` on purpose: bool subclasses int and True == 1, so
+                        # isinstance would let a `rows: true` footer pass on a one-row page.
+                        if type(declared) is not int:
+                            raise NetworkError(
+                                status=0,
+                                code="INVALID_RESPONSE",
+                                message=(
+                                    "replay page declared its row count as "
+                                    f"{_describe_json_type(declared)}, expected an integer "
+                                    "(truncated body)"
+                                ),
+                                retryable=False,
+                            )
+                        if declared != delivered:
+                            # Only OUR count is named: the footer's own value is never echoed.
+                            raise NetworkError(
+                                status=0,
+                                code="INVALID_RESPONSE",
+                                message=(
+                                    f"replay page delivered {delivered} rows but its footer "
+                                    "declared a different count (truncated body)"
+                                ),
+                                retryable=False,
+                            )
+                        raw_next = row["next"]
+                        if raw_next is not None:
+                            if not isinstance(raw_next, str):
+                                raise NetworkError(
+                                    status=0,
+                                    code="INVALID_RESPONSE",
+                                    message=(
+                                        "replay cursor line carries "
+                                        f"{_describe_json_type(raw_next)} as next, "
+                                        "expected a string or null (truncated body)"
+                                    ),
+                                    retryable=False,
+                                )
+                            if (
+                                not raw_next
+                                or raw_next.strip() != raw_next
+                                or len(raw_next) > _MAX_REPLAY_CURSOR_LENGTH
+                            ):
+                                raise NetworkError(
+                                    status=0,
+                                    code="INVALID_RESPONSE",
+                                    message=(
+                                        "replay cursor line carries an invalid next "
+                                        "(truncated body)"
+                                    ),
+                                    retryable=False,
+                                )
+                        next_cursor = raw_next
+                        saw_cursor_line = True
+                        continue
+                    if delivered >= limit:
                         raise NetworkError(
                             status=0,
                             code="INVALID_RESPONSE",
-                            message=(
-                                "replay page declared its row count as "
-                                f"{_describe_json_type(declared)}, expected an integer "
-                                "(truncated body)"
-                            ),
+                            message="replay page exceeded its row limit",
                             retryable=False,
                         )
-                    if declared != delivered:
-                        # Only OUR count is named: the footer's own value is never echoed.
-                        raise NetworkError(
-                            status=0,
-                            code="INVALID_RESPONSE",
-                            message=(
-                                f"replay page delivered {delivered} rows but its footer "
-                                "declared a different count (truncated body)"
-                            ),
-                            retryable=False,
-                        )
-                    next_cursor = row["next"]
-                    saw_cursor_line = True
-                    break
-                delivered += 1
-                yield row
-            if not saw_cursor_line:
-                raise NetworkError(
-                    status=0,
-                    code="INVALID_RESPONSE",
-                    message="replay page ended without a cursor line (truncated body)",
-                    retryable=False,
-                )
-            if next_cursor is None:
-                return
-            cursor = next_cursor
+                    delivered += 1
+                    yield row
+                if not saw_cursor_line:
+                    raise NetworkError(
+                        status=0,
+                        code="INVALID_RESPONSE",
+                        message="replay page ended without a cursor line (truncated body)",
+                        retryable=False,
+                    )
+                if next_cursor is None:
+                    return
+                next_token = next_cursor
+            raise NetworkError(
+                status=0,
+                code="INVALID_RESPONSE",
+                message="replay page limit exceeded; resume with the last next cursor",
+                retryable=False,
+            )
+
+        return _iter_replay()
 
     # -- Lifecycle ------------------------------------------------------------
 
@@ -5460,9 +6333,13 @@ class Predictefy:
             self.volume_reporter.shutdown()
         except Exception:
             pass
-        self._http.close()
-        if self._exec_http is not None:
-            self._exec_http.close()
+        try:
+            self._http.close()
+        finally:
+            with self._exec_lock:
+                exec_http = self._exec_http
+            if exec_http is not None:
+                exec_http.close()
 
     def __enter__(self) -> "Predictefy":
         return self

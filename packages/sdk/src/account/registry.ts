@@ -202,6 +202,8 @@ export const SDK_SNAPSHOT_ROUTES: Readonly<
   predictfun: 'hosted_public',
 };
 
+export const predictfunVenueId = 'predictfun' satisfies SdkOwnerAccountVenue;
+
 export function sdkOwnerAccountVenue(venue: string): SdkOwnerAccountVenue | null {
   return venue === 'kalshi' ||
     venue === 'gemini' ||
@@ -209,7 +211,7 @@ export function sdkOwnerAccountVenue(venue: string): SdkOwnerAccountVenue | null
     venue === 'polymarket' ||
     venue === 'limitless' ||
     venue === 'opinion' ||
-    venue === 'predictfun'
+    venue === predictfunVenueId
     ? venue
     : null;
 }

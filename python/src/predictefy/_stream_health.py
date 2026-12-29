@@ -48,6 +48,8 @@ class ArbitrageHealth:
         self.published: Optional[Tuple[float, str]] = None
         self.advanced_at = now
         self.stale = False
+        #: Last arbitrage DATA frame; an ack proves the lane exists, not that it delivers.
+        self.data_at: Optional[float] = None
 
     def touch(self, now: float) -> None:
         """Any arbitrage ack or frame proves the lane is alive."""
@@ -56,6 +58,7 @@ class ArbitrageHealth:
     def observe(self, published_at: Any, ts: int, now: float) -> Optional[StreamArbitrageStatus]:
         """Record a frame; return a ``recovered`` status when ``publishedAt`` advances."""
         self.touch(now)
+        self.data_at = now
         if self.published is not None and published_at == self.published[1]:
             return None
         seconds = iso_seconds(published_at)

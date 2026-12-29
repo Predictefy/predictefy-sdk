@@ -1,0 +1,60 @@
+{
+  "id": "033",
+  "rule": 4,
+  "name": "a maker owes neither the taker fee nor the taker order minimum",
+  "note": "Opinion bills the taker only. The $0.25 minimum floors a taker fee, so an order only makers filled owes nothing, even once it completes.",
+  "input": {
+    "venue": "opinion",
+    "nowMs": 1757000001000,
+    "config": {
+      "participationCap": 1
+    },
+    "order": {
+      "side": "buy",
+      "price": 0.5,
+      "remaining": 100,
+      "tif": "GTC",
+      "resting": true
+    },
+    "book": {
+      "tsRecv": 1757000000000,
+      "bids": [],
+      "asks": [
+        {
+          "price": 0.48,
+          "size": 100
+        }
+      ]
+    }
+  },
+  "expected": {
+    "fills": [
+      {
+        "price": 0.5,
+        "size": 100,
+        "fee": 0,
+        "feeModel": "verified",
+        "liquidity": "maker",
+        "rule": "resting_cross",
+        "bookTs": 1757000000000
+      }
+    ],
+    "filledSize": 100,
+    "remaining": 0,
+    "disposition": "filled",
+    "consumed": {
+      "ask": [[0.48, 100]]
+    },
+    "duplicateLevelsDropped": 0,
+    "orderFee": {
+      "perFillFee": 0,
+      "orderMinimum": 0.25,
+      "fixedFee": 0,
+      "orderLevelDue": false,
+      "total": 0,
+      "feeModel": "verified",
+      "denomination": "cash",
+      "evidence": "verified"
+    }
+  }
+}

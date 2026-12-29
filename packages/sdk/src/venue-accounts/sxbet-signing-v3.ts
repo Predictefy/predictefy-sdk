@@ -18,7 +18,7 @@
  * Both retrieved 2026-08-16.
  */
 import { Wallet, hexlify, randomBytes, verifyTypedData, type TypedDataField } from 'ethers';
-import { assertSxbetBet } from './sxbet-signing.js';
+import { assertSxbetBet, assertSxbetOrderDomain, SXBET_MAX_UNIX_SECONDS } from './sxbet-signing.js';
 import { ValidationError } from '../errors.js';
 
 /** Rests on the book; IOC/FOK execute immediately and never rest. */
@@ -83,7 +83,12 @@ export async function signSxbetV3Order(
   domain: SxbetV3Domain,
 ): Promise<{ orderSignature: string; maker: string }> {
   assertSxbetBet(order.totalBetSize, order.percentageOdds, order.isMakerBettingOutcomeOne);
-  if (!Number.isSafeInteger(order.expiry) || order.expiry < 0) {
+  assertSxbetOrderDomain(domain);
+  if (
+    !Number.isSafeInteger(order.expiry) ||
+    order.expiry < 0 ||
+    order.expiry >= SXBET_MAX_UNIX_SECONDS
+  ) {
     throw validation('SX Bet V3 order expiry must be a non-negative Unix timestamp in seconds');
   }
   let wallet: Wallet;

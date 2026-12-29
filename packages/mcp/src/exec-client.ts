@@ -9,7 +9,13 @@
 // fetch (tests fake it — no real network). Zero logging (never log keys, signatures, or
 // venue creds).
 
-import { redactSecret, remainingToolTimeMs, withTimeout } from './guardrails.js';
+import {
+  HEADER_UNSAFE_HELP,
+  isHeaderSafe,
+  redactSecret,
+  remainingToolTimeMs,
+  withTimeout,
+} from './guardrails.js';
 
 /** One exec call: a venue, a client-chosen idempotency key, and the venue-shaped body. */
 export interface ExecCallInput {
@@ -30,6 +36,11 @@ export interface ExecOrderCallInput extends ExecCallInput {
   executionId: string;
 }
 
+/** A refresh is a read, so the execution service needs no idempotency key for it. */
+export type ExecRefreshInput = Omit<ExecOrderCallInput, 'idempotencyKey'> & {
+  idempotencyKey?: string;
+};
+
 /** A GET against one venue's exec account surface. */
 export interface ExecVenueQuery {
   venue: string;
@@ -40,7 +51,7 @@ export interface ExecVenueQuery {
 }
 
 export interface ExecAccountReadQuery extends ExecVenueQuery {
-  /** Transient venue credentials and filters; present selects POST, absent selects GET. */
+  /** Configured venue credentials plus filters; present selects POST, absent selects GET. */
   credentials?: Record<string, unknown>;
 }
 
@@ -63,8 +74,8 @@ export interface ExecClient {
   /** POST /v1/exec/:venue/orders/:id/modify — returns the UNSIGNED modify artifact. */
   modify(input: ExecOrderCallInput): Promise<unknown>;
   /** POST /v1/exec/:venue/orders/:id/refresh — re-reads venue status with the caller's
-   *  TRANSIENT credential (the service stores none). Changes no order state. */
-  refresh(input: ExecOrderCallInput): Promise<unknown>;
+   *  configured credential (the service stores none). Changes no order state. */
+  refresh(input: ExecRefreshInput): Promise<unknown>;
   /** GET /v1/exec/venues — the armed venues (build/submit/cancel/modify per venue). */
   listVenues(): Promise<unknown>;
   /** GET /v1/exec/:venue/orders/:id — one execution plus any fills. */
@@ -95,6 +106,9 @@ export class ExecHttpError extends Error {
   readonly retryable: boolean;
   readonly requestId: string | null;
   readonly details?: SubmitErrorDetails;
+  /** Why the service refused, such as `per_order_cap` or the operator's halt reason. */
+  readonly reason?: string;
+  readonly exchange?: string;
   constructor(args: {
     code: string;
     message: string;
@@ -102,6 +116,8 @@ export class ExecHttpError extends Error {
     retryable: boolean;
     requestId?: string | null;
     details?: SubmitErrorDetails;
+    reason?: string;
+    exchange?: string;
   }) {
     super(`${args.code}: ${args.message}`);
     this.name = 'ExecHttpError';
@@ -110,6 +126,8 @@ export class ExecHttpError extends Error {
     this.retryable = args.retryable;
     this.requestId = args.requestId ?? null;
     this.details = args.details;
+    this.reason = args.reason;
+    this.exchange = args.exchange;
   }
 }
 
@@ -124,27 +142,9 @@ function isLinkLocalIpv4(hostname: string): boolean {
   return octets[0] === 169 && octets[1] === 254;
 }
 
-/** Extract the embedded IPv4 from an IPv6-mapped IPv4 hostname (`::ffff:a.b.c.d` dotted-tail
- *  OR `::ffff:hhhh:hhhh` hex-group), else null. Node canonicalizes
- *  `http://[::ffff:169.254.169.254]/` to hostname `[::ffff:a9fe:a9fe]`, so a naive dotted-quad
- *  check misses the metadata address — we normalize BOTH forms back to dotted IPv4 and reuse the
- *  /16 link-local test. Pass the bracket-stripped, lowercased hostname. */
-function ipv6MappedIpv4(hostname: string): string | null {
-  const tail = /^::ffff:(.+)$/.exec(hostname)?.[1];
-  if (!tail) return null;
-  // Dotted-tail form: ::ffff:169.254.169.254
-  if (/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(tail)) return tail;
-  // Hex-group form: ::ffff:a9fe:a9fe → two 16-bit groups → four octets.
-  const hex = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
-  if (!hex) return null;
-  const g1 = parseInt(hex[1]!, 16);
-  const g2 = parseInt(hex[2]!, 16);
-  return `${(g1 >> 8) & 0xff}.${g1 & 0xff}.${(g2 >> 8) & 0xff}.${g2 & 0xff}`;
-}
-
-/** GCP metadata hostnames (same set as the gateway's pinned-fetch guard). Compare after
- *  lowercasing and stripping one trailing dot, so `metadata.google.internal.` is caught too. */
-const METADATA_HOSTNAMES = new Set(['metadata.google.internal', 'metadata']);
+/** GCP metadata hostnames and their subdomains (same set as the gateway's ssrf.ts guard). Test a
+ *  lowercased host; trailing dots are allowed, so `metadata.google.internal.` is caught too. */
+const METADATA_HOSTNAME = /^(?:metadata|(?:.+\.)?metadata\.(?:goog|google\.internal))\.*$/;
 
 /** Expand IPv6 text (bracket-stripped, lowercased) to its 8 hextets, else null. Prefix checks
  *  are then numeric, not spelling-sensitive (mirrors pinned-fetch.ts ipv6Hextets). */
@@ -161,11 +161,27 @@ function ipv6Hextets(address: string): number[] | null {
   return parts.map((p) => parseInt(p, 16));
 }
 
-/** True for the IPv6 link-local range fe80::/10 and the AWS IMDS IPv6 address fd00:ec2::254. */
+/** The high 16 bits of the IPv4 address an IPv6 address carries, else null. Every form can route
+ *  to that IPv4 host: compatible (::/96), mapped (::ffff:0:0/96), translated (::ffff:0:0:0/96),
+ *  NAT64 (64:ff9b::/96 and 64:ff9b:1::/48) and 6to4 (2002::/16). */
+function embeddedIpv4High(h: number[]): number | null {
+  if (h[0] === 0x2002) return h[1]!;
+  const prefix = h
+    .slice(0, 6)
+    .map((part) => part.toString(16))
+    .join(':');
+  const embeds =
+    /^0:0:0:0:(?:0:0|0:ffff|ffff:0)$/.test(prefix) || /^64:ff9b:(?:0:0:0:0$|1:)/.test(prefix);
+  return embeds ? h[6]! : null;
+}
+
+/** True for the IPv6 link-local range fe80::/10, the AWS IMDS IPv6 address fd00:ec2::254, and any
+ *  IPv6 spelling of an IPv4 link-local address (169.254.0.0/16 is the high half 0xa9fe). */
 function isBlockedIpv6(hostname: string): boolean {
   const h = ipv6Hextets(hostname);
   if (!h) return false;
   if ((h[0]! & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+  if (embeddedIpv4High(h) === 0xa9fe) return true;
   return (
     h[0] === 0xfd00 &&
     h[1] === 0x0ec2 &&
@@ -214,13 +230,7 @@ export function validateExecBaseUrl(rawUrl: string, allowedHosts?: ReadonlySet<s
   const host = url.hostname.toLowerCase();
   // Strip surrounding [ ] (Node keeps them on IPv6 hostnames) before the address checks.
   const bareHost = host.replace(/^\[/, '').replace(/\]$/, '');
-  const mappedIpv4 = ipv6MappedIpv4(bareHost);
-  if (
-    METADATA_HOSTNAMES.has(bareHost.replace(/\.$/, '')) ||
-    isLinkLocalIpv4(bareHost) ||
-    (mappedIpv4 !== null && isLinkLocalIpv4(mappedIpv4)) ||
-    isBlockedIpv6(bareHost)
-  ) {
+  if (METADATA_HOSTNAME.test(bareHost) || isLinkLocalIpv4(bareHost) || isBlockedIpv6(bareHost)) {
     throw new Error(
       `MCP_EXEC_BASE_URL points at a link-local / cloud-metadata address (${host}) — refusing to send credentials there`,
     );
@@ -241,12 +251,23 @@ function invalidRequest(message: string): ExecHttpError {
 
 /** A venue, executionId, idempotency key, or cursor must carry text. A blank one became an
  *  empty path segment (`/v1/exec//orders/build`), an empty `Idempotency-Key` header, or
- *  `cursor=`. Padded non-blank values pass through untouched; callers own trimming. */
+ *  `cursor=`. Padded non-blank values pass through untouched; callers own trimming. A lone UTF-16
+ *  surrogate has no UTF-8 form: it threw a bare URIError in a path and was silently rewritten to
+ *  U+FFFD in a cursor, so it is refused here. */
 function requireText(value: unknown, field: string): string {
   if (typeof value !== 'string' || value.trim() === '') {
     throw invalidRequest(`${field} must be a non-blank string`);
   }
+  if (/\p{Surrogate}/u.test(value)) throw invalidRequest(`${field} must be valid Unicode text`);
   return value;
+}
+
+/** The replay key travels as a header. fetch throws on text a header cannot carry, which read as a
+ *  retryable network failure although no retry could ever succeed. */
+function requireIdempotencyKey(value: unknown): string {
+  const key = requireText(value, 'idempotencyKey');
+  if (!isHeaderSafe(key)) throw invalidRequest(`idempotencyKey ${HEADER_UNSAFE_HELP}`);
+  return key;
 }
 
 /** A venue or executionId becomes one URL path segment. encodeURIComponent leaves `.`
@@ -272,7 +293,7 @@ function requireVenue(value: unknown): string {
 /** An executionId is an opaque service id: a `/` in it is path-encoded (`ex/1` -> `ex%2F1`,
  *  the exec-client.test.ts contract), never refused. It must not be whitespace-padded,
  *  because a padded id would name a different order than the one the caller saw. */
-function requireExecutionId(value: unknown): string {
+export function requireExecutionId(value: unknown): string {
   const text = requireSegmentText(value, 'executionId');
   if (text !== text.trim()) throw invalidRequest('executionId must not be whitespace-padded');
   return text;
@@ -440,6 +461,21 @@ export function createHttpExecClient(opts: HttpExecClientOptions): ExecClient {
         retryable: !init.submit,
       });
     }
+    /** A server string with the API key removed, or undefined for any other type. */
+    const redacted = (value: unknown): string | undefined =>
+      typeof value === 'string' ? redactSecret(value, opts.apiKey) : undefined;
+    // The trading halt is the one refusal sent as a plain string. It is checked before any relay,
+    // so a halted submit is a definite refusal and never an unconfirmed one.
+    const halt = parsed as { error?: unknown; reason?: unknown } | null | undefined;
+    if (!res.ok && halt?.error === 'TRADING_HALTED') {
+      throw new ExecHttpError({
+        code: halt.error,
+        message: 'trading is halted',
+        status: res.status,
+        retryable: !init.submit,
+        reason: redacted(halt.reason),
+      });
+    }
     const env = parsed as
       | {
           success?: unknown;
@@ -452,6 +488,9 @@ export function createHttpExecClient(opts: HttpExecClientOptions): ExecClient {
             message?: unknown;
             retryable?: unknown;
             requestId?: unknown;
+            exchange?: unknown;
+            reason?: unknown;
+            hint?: unknown;
           };
         }
       | undefined;
@@ -468,21 +507,23 @@ export function createHttpExecClient(opts: HttpExecClientOptions): ExecClient {
     // Error path (or a mis-statused {success:false}) — surface the server's code+message
     // honestly, never a generic "failed". Spend-cap/scope/validation/relay errors flow through.
     if (env?.success === false && env.error) {
+      const hint = redacted(env.error.hint);
       throw new ExecHttpError({
         code:
           typeof env.error.code === 'string'
             ? redactSecret(env.error.code, opts.apiKey)
             : `HTTP_${res.status}`,
         message:
-          typeof env.error.message === 'string'
-            ? redactSecret(env.error.message, opts.apiKey)
-            : `execution error (HTTP ${res.status})`,
+          (redacted(env.error.message) ?? `execution error (HTTP ${res.status})`) +
+          (hint ? ` (${hint})` : ''),
         status: res.status,
         retryable: !init.submit && env.error.retryable === true,
         requestId:
           typeof env.error.requestId === 'string'
             ? redactSecret(env.error.requestId, opts.apiKey)
             : null,
+        reason: redacted(env.error.reason),
+        exchange: redacted(env.error.exchange),
       });
     }
     throw new ExecHttpError({
@@ -513,7 +554,7 @@ export function createHttpExecClient(opts: HttpExecClientOptions): ExecClient {
   /** A mutating POST: the path is validated first, then the caller's replay key. */
   const mutate = (path: string, input: ExecCallInput): Promise<unknown> =>
     data('POST', path, {
-      idempotencyKey: requireText(input.idempotencyKey, 'idempotencyKey'),
+      idempotencyKey: requireIdempotencyKey(input.idempotencyKey),
       body: input.body,
     });
 
@@ -538,7 +579,7 @@ export function createHttpExecClient(opts: HttpExecClientOptions): ExecClient {
     build: async (input) => mutate(venuePath(input.venue, '/orders/build'), input),
     submit: async (input) => {
       const path = venuePath(input.venue, '/orders/submit');
-      const idempotencyKey = requireText(input.idempotencyKey, 'idempotencyKey');
+      const idempotencyKey = requireIdempotencyKey(input.idempotencyKey);
       const executionId = requireExecutionId(
         (input.body as { executionId?: unknown } | null)?.executionId,
       );
@@ -552,7 +593,12 @@ export function createHttpExecClient(opts: HttpExecClientOptions): ExecClient {
     // completed action (hard rule 7: this server holds no key and signs nothing).
     cancel: async (input) => mutate(orderPath(input, '/cancel'), input),
     modify: async (input) => mutate(orderPath(input, '/modify'), input),
-    refresh: async (input) => mutate(orderPath(input, '/refresh'), input),
+    // The key is optional here, but a supplied one must still carry text.
+    refresh: async (input) => {
+      const path = orderPath(input, '/refresh');
+      if (input.idempotencyKey === undefined) return data('POST', path, { body: input.body });
+      return mutate(path, { ...input, idempotencyKey: input.idempotencyKey });
+    },
     listVenues: () => data('GET', '/v1/exec/venues'),
     getOrder: async (input) => data('GET', orderPath(input)),
     listOrders: async (q) =>

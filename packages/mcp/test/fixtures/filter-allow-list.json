@@ -121,14 +121,14 @@
   },
   "get_trades": {
     "routes": ["/api/{exchange}/fetchTrades"],
-    "forwarded": ["start", "end"],
+    "forwarded": ["start", "end", "marketId"],
     "refused": [],
     "ignored": {},
     "renamed": {}
   },
   "get_orderbook": {
     "routes": ["/api/{exchange}/fetchOrderBook"],
-    "forwarded": ["side", "at", "since", "until"],
+    "forwarded": ["side", "at", "since", "until", "marketId"],
     "refused": [],
     "ignored": {},
     "renamed": {}

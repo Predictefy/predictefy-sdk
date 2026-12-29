@@ -15,7 +15,7 @@ import type {
   RainOrder,
   RainVenueCredentials,
 } from './types.js';
-import { resolveFetch } from './shared.js';
+import { markOrderUnknown, orderWrite, resolveFetch, venueTransportReason } from './shared.js';
 import { plainDecimal } from './lossless-decimal.js';
 import { VenueVolumeSink, type VenueVolumeOptions } from './volume-sink.js';
 import { sdkVolumeAmount } from '../volume-observations.js';
@@ -54,13 +54,13 @@ const TRADE_ABI = [
   'function cancelSellOrders(uint256 option,uint8[] optionSide,uint256[] price,uint256[] orderID)',
   'function baseToken() view returns (address)',
   'function baseTokenDecimals() view returns (uint256)',
-  // UNVERIFIED for V2. This shape is corroborated only by the READS layer
-  // (the venues Rain ABI and account indexer), whose sibling
-  // `EnterOption(uint256,uint256,uint256,address)` carries no `optionSide` and so reads as V1.
-  // Rain's verified V2 event shape is not recoverable from this repository. This is fail-safe
-  // rather than fail-wrong: ethers matches an event by topic0 (the hash of the full signature),
-  // so a V2 event that differs simply will not match and placement reports the missing-id error
-  // below — it can never silently decode a wrong order id.
+  // The event topic distinguishes V2's extra YES/NO word from legacy five-field receipts.
+  // Arbitrum mainnet tx 0x38d24aef0bfb13cdc35aa99aaf2da0487862050a8f558b8b475936665d604443
+  // on 0x769949c6b3ecb459e6ef3d001b1e728855cebd7a confirms the V2 PlaceBuyOrder layout
+  // (orderOption, optionSide, orderPrice, orderAmount, orderID, indexed maker).
+  // orderAmount matches calldata word 3 exactly: 1,000,000 base-token atoms.
+  'event PlaceBuyOrder(uint256 orderOption,uint8 optionSide,uint256 orderPrice,uint256 orderAmount,uint256 orderID,address indexed maker)',
+  'event PlaceSellOrder(uint256 orderOption,uint8 optionSide,uint256 orderPrice,uint256 orderAmount,uint256 orderID,address indexed maker)',
   'event PlaceBuyOrder(uint256 orderOption,uint256 orderPrice,uint256 orderAmount,uint256 orderID,address indexed maker)',
   'event PlaceSellOrder(uint256 orderOption,uint256 orderPrice,uint256 orderAmount,uint256 orderID,address indexed maker)',
 ] as const;
@@ -388,13 +388,13 @@ export function signRainTransaction(
  */
 export class RainAccountClient {
   private readonly volume: VenueVolumeSink;
-  private readonly credentials?: RainVenueCredentials;
+  readonly #credentials?: RainVenueCredentials;
   private readonly fetchImpl: typeof fetch;
-  private readonly apiUrlOverride?: string;
-  private readonly rpcUrl: string;
+  readonly #apiUrlOverride?: string;
+  readonly #rpcUrl: string;
   private readonly clock: () => number;
   private rpcId = 0;
-  private wallet?: Wallet;
+  #wallet?: Wallet;
 
   constructor(
     opts: {
@@ -407,19 +407,19 @@ export class RainAccountClient {
     } = {},
   ) {
     this.volume = new VenueVolumeSink('rain', opts);
-    this.credentials = opts.credentials;
+    this.#credentials = opts.credentials;
     this.fetchImpl = resolveFetch(opts.fetchImpl);
-    this.apiUrlOverride = opts.apiUrl?.replace(/\/+$/, '');
-    this.rpcUrl = opts.credentials?.rpcUrl ?? DEFAULT_ARBITRUM_RPC_URL;
+    this.#apiUrlOverride = opts.apiUrl?.replace(/\/+$/, '');
+    this.#rpcUrl = opts.credentials?.rpcUrl ?? DEFAULT_ARBITRUM_RPC_URL;
     this.clock = opts.clock ?? Date.now;
   }
 
   /** Resolve, approve, locally sign, and broadcast a normalized Rain order. */
   async createOrder(params: RainCreateOrderParams): Promise<RainOrder> {
     validateOrderDirection(params);
-    const choiceIndex = this.choiceIndex(params);
+    const { marketId, outcomeId, choiceIndex } = this.orderIds(params);
     const wallet = this.requireWallet();
-    const market = await this.resolveMarket(params.marketId);
+    const market = await this.resolveMarket(marketId);
     await this.assertArbitrum();
     const raw = buildRainOrderTransaction(
       params.type === 'market'
@@ -446,32 +446,32 @@ export class RainAccountClient {
           },
     );
     // Validate the full order before a buy can spend gas on an approval.
+    const amount = positiveUnits(params.amount, market.decimals, 'Rain order amount');
     if (params.side === 'buy') {
-      const amount = positiveUnits(params.amount, market.decimals, 'Rain order amount');
       await this.ensureApproval(wallet, market, amount);
     }
-    const txHash = await this.send(wallet, raw);
-    const receipt = await this.waitForReceipt(txHash);
+    const txHash = await this.send(wallet, raw, true);
+    const receipt = await this.waitForOrderReceipt(txHash);
     const price1e18 = params.type === 'limit' ? priceUnits(params.price) : 0n;
-    const rainOrderId =
-      params.type === 'limit'
-        ? this.placementOrderId(receipt, params.side, market.contractAddress)
-        : 0n;
-    const id = this.encodeOrderId({
+    const ref = {
       contractAddress: market.contractAddress,
       side: params.side,
       choiceIndex,
       optionSide: params.optionSide,
       price1e18,
-      rainOrderId,
       txHash,
-    });
+    };
+    const rainOrderId =
+      params.type === 'limit'
+        ? this.placementOrderId(receipt, ref, wallet.address, amount, params.postOnly)
+        : 0n;
+    const id = this.encodeOrderId({ ...ref, rainOrderId });
     const marketOrder = params.type === 'market';
     // 2026-12-02: Rain's own order id is too long for the wire id, so the placement transaction
     // hash is the order reference. The cancel path reports the same hash.
     this.volume.placed({
-      instrumentId: params.marketId,
-      outcomeId: params.outcomeId,
+      instrumentId: marketId,
+      outcomeId,
       orderId: txHash,
       // Buys spend base tokens; sells spend shares.
       quantity: sdkVolumeAmount(params.amount, params.side === 'buy' ? 'base-token' : 'share'),
@@ -481,8 +481,8 @@ export class RainAccountClient {
     });
     return {
       id,
-      marketId: params.marketId,
-      outcomeId: params.outcomeId,
+      marketId,
+      outcomeId,
       side: params.side,
       type: params.type,
       // Market orders are AMM swaps with no caller-chosen price to echo back.
@@ -542,8 +542,8 @@ export class RainAccountClient {
   }
 
   private requireWallet(): Wallet {
-    if (this.wallet) return this.wallet;
-    if (!this.credentials?.privateKey) {
+    if (this.#wallet) return this.#wallet;
+    if (!this.#credentials?.privateKey) {
       throw new PredictefyError({
         status: 0,
         code: 'VENUE_CREDENTIALS_REQUIRED',
@@ -553,33 +553,38 @@ export class RainAccountClient {
       });
     }
     try {
-      this.wallet = new Wallet(this.credentials.privateKey);
-      return this.wallet;
+      this.#wallet = new Wallet(this.#credentials.privateKey);
+      return this.#wallet;
     } catch {
       throw validation('Rain privateKey is invalid');
     }
   }
 
-  private choiceIndex(params: RainCreateOrderParams): number {
-    const marketParts = params.marketId.split(':');
-    const outcomeParts = params.outcomeId.split(':');
-    if (marketParts[0] !== 'rain' || marketParts.length < 2) {
+  private orderIds(params: RainCreateOrderParams) {
+    // Exchange reads omit the venue prefix. Each ID can come from either SDK surface.
+    const normalize = (id: string) => {
+      if (typeof id !== 'string') throw validation('Rain IDs must be strings');
+      return /^v[12]:/.test(id) ? `rain:${id}` : id;
+    };
+    const marketId = normalize(params.marketId);
+    const outcomeId = normalize(params.outcomeId);
+    const nativeId = /^rain:(?:v[12]:)?([a-zA-Z0-9_-]+)$/.exec(marketId)?.[1];
+    if (!nativeId || (/^0x/i.test(nativeId) && !isAddress(nativeId))) {
       throw validation(`Invalid Rain marketId "${params.marketId}"; expected rain:{marketId}`);
     }
-    if (
-      outcomeParts[0] !== 'rain' ||
-      outcomeParts.length < 3 ||
-      outcomeParts.slice(0, -1).join(':') !== params.marketId
-    ) {
+    const separator = outcomeId.lastIndexOf(':');
+    if (outcomeId.slice(0, separator) !== marketId) {
       throw validation(
         `Invalid Rain outcomeId "${params.outcomeId}"; expected rain:{marketId}:{choiceIndex}`,
       );
     }
-    const choice = Number(outcomeParts.at(-1));
-    if (!Number.isSafeInteger(choice) || choice < 0) {
+    const choice = outcomeId.slice(separator + 1);
+    const choiceIndex = Number(choice);
+    if (!/^\d+$/.test(choice) || !Number.isSafeInteger(choiceIndex)) {
       throw validation(`Invalid Rain choice index in outcomeId "${params.outcomeId}"`);
     }
-    return choice;
+    marketOption(choiceIndex);
+    return { marketId, outcomeId, choiceIndex };
   }
 
   private async resolveMarket(marketId: string): Promise<RainMarketContext> {
@@ -598,7 +603,7 @@ export class RainAccountClient {
     }
     const nativeId = parts.length === 3 ? parts[2] : parts[1];
     if (!nativeId) throw validation(`Invalid Rain marketId "${marketId}"`);
-    const apiUrl = this.apiUrlOverride ?? resolveRainApiUrl(generation);
+    const apiUrl = this.#apiUrlOverride ?? resolveRainApiUrl(generation);
     const response = await this.venueJson(`${apiUrl}/pools/pool/${encodeURIComponent(nativeId)}`);
     const root = this.record(response);
     if (!root) throw validation(`Rain market ${marketId} returned a malformed response`);
@@ -677,7 +682,9 @@ export class RainAccountClient {
     return this.rpc<string>('eth_call', [{ to, data }, 'latest']);
   }
 
-  private async send(wallet: Wallet, raw: RainRawTransaction): Promise<string> {
+  /** `isOrder` marks the broadcast that must not be repeated blindly. An approval or a cancel
+   *  can be sent again safely. */
+  private async send(wallet: Wallet, raw: RainRawTransaction, isOrder = false): Promise<string> {
     const nonceHex = await this.rpc<string>('eth_getTransactionCount', [wallet.address, 'pending']);
     const gasPriceHex = await this.rpc<string>('eth_gasPrice', []);
     const estimate = await this.rpc<string>('eth_estimateGas', [
@@ -693,11 +700,15 @@ export class RainAccountClient {
     const signed = await signRainTransaction(wallet.privateKey, {
       ...raw,
       nonce,
-      gasPrice: BigInt(gasPriceHex),
-      gasLimit: BigInt(estimate),
+      // Leave room for Arbitrum fee and gas changes between estimation and inclusion.
+      gasPrice: (BigInt(gasPriceHex) * 125n + 99n) / 100n,
+      gasLimit: (BigInt(estimate) * 120n + 99n) / 100n,
     });
     const localHash = keccak256(signed);
-    const rpcHash = await this.rpc<string>('eth_sendRawTransaction', [signed]);
+    const broadcast = this.rpc<string>('eth_sendRawTransaction', [signed]);
+    const rpcHash = await (isOrder
+      ? orderWrite(broadcast, `check transaction ${localHash} on Arbitrum`)
+      : broadcast);
     if (rpcHash.toLowerCase() !== localHash.toLowerCase()) {
       throw new PredictefyError({
         status: 0,
@@ -737,21 +748,48 @@ export class RainAccountClient {
     });
   }
 
+  /** The order is already broadcast, and a repeated call takes the next nonce and places a second
+   *  one. So every failed read, a 429 included, names the transaction and refuses a retry. Only a
+   *  revert is final: that order was not placed. */
+  private async waitForOrderReceipt(txHash: string): Promise<RpcReceipt> {
+    try {
+      return await this.waitForReceipt(txHash);
+    } catch (error) {
+      if (error instanceof PredictefyError && error.code !== 'VENUE_TRANSACTION_REVERTED') {
+        markOrderUnknown(error, `check transaction ${txHash} on Arbitrum`);
+      }
+      throw error;
+    }
+  }
+
   private placementOrderId(
     receipt: RpcReceipt,
-    side: 'buy' | 'sell',
-    contractAddress: string,
+    ref: Omit<RainOrderRef, 'rainOrderId'>,
+    maker: string,
+    amount: bigint,
+    postOnly = false,
   ): bigint {
-    const eventName = side === 'buy' ? 'PlaceBuyOrder' : 'PlaceSellOrder';
+    const eventName = ref.side === 'buy' ? 'PlaceBuyOrder' : 'PlaceSellOrder';
     for (const log of receipt.logs ?? []) {
-      if (log.address.toLowerCase() !== contractAddress.toLowerCase()) continue;
+      if (log.address.toLowerCase() !== ref.contractAddress.toLowerCase()) continue;
       try {
         const parsed = tradeInterface.parseLog({ data: log.data, topics: log.topics });
-        // Read the id BY NAME, not by position, so the declared ABI order is the only thing
-        // that has to be right. parseLog matches on topic0, so a Rain event whose real V2
-        // signature differs from the declared one cannot match here at all — it falls through
-        // to the refusal below rather than decoding some other field as an order id.
-        if (parsed?.name === eventName) return BigInt(String(parsed.args.orderID));
+        if (parsed?.name !== eventName) continue;
+        const args = parsed.args;
+        // V1 omits optionSide. A V2 receipt must confirm the requested cancellation key.
+        const optionSide = Number(args.optionSide ?? ref.optionSide);
+        if (
+          args.maker !== maker ||
+          args.orderOption !== BigInt(ref.choiceIndex) ||
+          optionSide !== ref.optionSide ||
+          args.orderPrice !== ref.price1e18 ||
+          args.orderID <= 0n
+        )
+          continue;
+        // A crossing order can leave a zero remainder on the book.
+        if (args.orderAmount > amount) continue;
+        if (postOnly && args.orderAmount !== amount) continue;
+        return args.orderID;
       } catch {
         // Ignore unrelated logs from the market transaction.
       }
@@ -760,8 +798,8 @@ export class RainAccountClient {
       status: 0,
       code: 'VENUE_ORDER_ID_MISSING',
       message:
-        `Rain ${eventName} event was missing from the confirmed transaction receipt. The order ` +
-        `may have been placed: this SDK's ${eventName} shape is unverified for Rain V2.`,
+        `No matching Rain ${eventName} event in confirmed transaction ${ref.txHash}. ` +
+        'The order may have been placed. Check the transaction before placing another order.',
       retryable: false,
       exchange: 'Rain',
     });
@@ -843,11 +881,10 @@ export class RainAccountClient {
         redirect: 'error',
       });
     } catch (error) {
-      const cause = error instanceof Error ? error.message : String(error);
       throw new NetworkError({
         status: 0,
         code: 'VENUE_NETWORK_ERROR',
-        message: `Rain venue request failed: ${cause}`,
+        message: `Rain venue request failed: ${venueTransportReason(error, url)}`,
         retryable: true,
         exchange: 'Rain',
       });
@@ -859,7 +896,7 @@ export class RainAccountClient {
         status: response.status,
         code: 'VENUE_HTTP_ERROR',
         message: `Rain venue request failed with HTTP ${response.status}`,
-        retryable: response.status >= 500,
+        retryable: response.status === 429 || response.status >= 500,
         exchange: 'Rain',
       });
     }
@@ -883,41 +920,54 @@ export class RainAccountClient {
     const id = ++this.rpcId;
     let response: Response;
     try {
-      response = await this.fetchImpl(this.rpcUrl, {
+      response = await this.fetchImpl(this.#rpcUrl, {
         method: 'POST',
         headers: { accept: 'application/json', 'content-type': 'application/json' },
         body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
         redirect: 'error',
       });
     } catch (error) {
-      const cause = error instanceof Error ? error.message : String(error);
       throw new NetworkError({
         status: 0,
         code: 'VENUE_RPC_NETWORK_ERROR',
-        message: `Rain RPC ${method} failed: ${cause}`,
+        message: `Rain RPC ${method} failed: ${venueTransportReason(error, this.#rpcUrl)}`,
         retryable: true,
         exchange: 'Rain',
       });
     }
     let payload: unknown;
+    let unread = 'the response had no result';
     try {
       payload = await response.json();
-    } catch {
-      payload = undefined;
+    } catch (error) {
+      unread = venueTransportReason(error, this.#rpcUrl);
     }
     const body = this.record(payload);
     const rpcError = this.record(body?.error);
-    if (!response.ok || rpcError || body?.result === undefined) {
+    if (response.ok && !rpcError && body?.result === undefined) {
+      // A 2xx without an answer (cut off, timed out or empty) is a lost answer, not a refusal.
+      throw new NetworkError({
+        status: 0,
+        code: 'VENUE_RPC_NETWORK_ERROR',
+        message: `Rain RPC ${method} gave no usable answer: ${unread}`,
+        retryable: true,
+        exchange: 'Rain',
+      });
+    }
+    if (!response.ok || rpcError) {
       const detail =
-        typeof rpcError?.message === 'string' ? rpcError.message : `HTTP ${response.status}`;
+        typeof rpcError?.message === 'string'
+          ? // RPC providers can echo the endpoint, and its URL carries the caller's key.
+            venueTransportReason(rpcError.message, this.#rpcUrl)
+          : `HTTP ${response.status}`;
       throw new PredictefyError({
         status: response.status,
         code: 'VENUE_RPC_ERROR',
         message: `Rain RPC ${method} failed: ${detail}`,
-        retryable: response.status >= 500,
+        retryable: response.status === 429 || response.status >= 500,
         exchange: 'Rain',
       });
     }
-    return body.result as T;
+    return body?.result as T;
   }
 }

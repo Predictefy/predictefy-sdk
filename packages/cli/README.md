@@ -67,6 +67,16 @@ predictefy config init
 
 Set `PREDICTEFY_HOME` to move the Predictefy config directory. The CLI reads `$PREDICTEFY_HOME/config.toml` when it is set. The path must be absolute, so the CLI never reads a config from the current directory; an unexpanded `~/...` is a usage error (exit 2). Environment authentication takes precedence over the config file.
 
+To use another API deployment, set `PREDICTEFY_API_URL` or pass `--base-url <url>`. The flag wins. The address receives your API key, so it must be `https://` (plain `http://` only on localhost), with no credentials, query, or fragment:
+
+```bash
+export PREDICTEFY_API_URL='http://localhost:3000'
+predictefy whoami
+predictefy status --base-url https://api.example.com
+```
+
+`watch` streams only from the hosted service, so it refuses a custom API address (exit 2). Execution commands never use this address: they need `PREDICTEFY_EXEC_BASE_URL`.
+
 API keys are never accepted as command arguments. `config show` always redacts the stored key:
 
 ```bash
@@ -129,7 +139,7 @@ Show the public service snapshot:
 predictefy status
 ```
 
-Prove the configured key works:
+Check the configured key and list its scopes:
 
 ```bash
 predictefy whoami
@@ -308,6 +318,15 @@ Fetch candles:
 
 ```bash
 predictefy candles outcome-token-id --venue polymarket --timeframe 1h --limit 100
+```
+
+`trades` and `candles` accept `--start <time>` and `--end <time>` (an ISO timestamp or epoch
+milliseconds), and `--market-id <id>` when an outcome id is listed by more than one market. An older
+window reads the trade archive. To get its next page, repeat the command with `--cursor` set to
+`meta.nextCursor` from the `--json` output:
+
+```bash
+predictefy trades outcome-token-id --venue polymarket --start 2026-10-01T00:00:00Z --end 2026-10-02T00:00:00Z --json
 ```
 
 These three SDK verbs are outcome-keyed. The positional argument keeps the owner-approved `<marketId>` CLI spelling, but callers must supply the venue's outcome/CLOB token identifier used by `fetchOrderBook`, `fetchTrades`, and `fetchOHLCV`.
@@ -585,8 +604,8 @@ which keys apply. Both verbs require an explicit `--venue`:
 
 ```bash
 predictefy funding requirements --venue polymarket
-predictefy funding steps --venue polymarket --owner 0xabc --target-amount 250
-predictefy funding steps --venue hyperliquid --owner 0xabc --field <key>=<value>
+predictefy funding steps --venue polymarket --field amount=250 --field sourceAsset=pusd --field exchange=ctf
+predictefy funding steps --venue hyperliquid --owner 0xabc --target-amount 250
 ```
 
 Plan a withdraw-bridge-approve route between two venues. This verb names both venues itself, so it
@@ -656,7 +675,7 @@ predictefy webhooks listen --endpoint <id>
 
 Without `--endpoint`, `listen` creates a temporary endpoint at the clearly non-routable
 `https://predictefy-cli-listen.invalid/temporary`, subscribes to `--events` (or all three v1
-events), polls until `SIGINT`, and deletes the endpoint on exit. Cleanup is best-effort; a failed
+events), polls until `SIGINT`, `SIGTERM`, or `SIGHUP`, and deletes the endpoint on exit. Cleanup is best-effort; a failed
 delete prints the endpoint id and a manual cleanup reminder.
 
 Forward payloads to a local development server:
@@ -666,10 +685,157 @@ predictefy webhooks listen --endpoint <id> --forward http://localhost:3000/hooks
 ```
 
 Forwarding accepts only `localhost`, `127.0.0.1`, or `::1`. It POSTs the delivery payload with
-`X-Predictefy-Event` and rejects HTTP redirects. The listener reports forward failures on stderr
+`X-Predictefy-Event` and rejects HTTP redirects. A URL with a username or password is refused. Each
+forward waits at most 10 seconds for a response. The listener reports forward failures on stderr
 and keeps polling. Use `--interval <seconds>` to change the polling interval. Human output is one
 line per delivery. `--json` emits the delivery object verbatim as one NDJSON line, not an API
 envelope.
+
+### Trading Agent Studio
+
+`predictefy agents` lets you browse strategy templates, copy one, follow its backtests and runs, and
+stop a run. It covers backtests and runs in `alerts` or `paper` mode only. Orders, positions, and
+profit and loss are simulated, and no `agents` command can place a real order.
+
+Use a personal API key. Organization keys are refused with `ORG_KEY_NOT_ALLOWED`. `halt`, `kill`,
+`kill-switch engage`, and `kill-switch reset` need a key with `trade` permission. Only
+`agents templates --public` and `agents template <slug> --public` work without a key. While Studio is
+not open on the service you call, these commands exit 1 with the code `NOT_ENABLED`.
+
+Browse templates and their settings:
+
+```bash
+predictefy agents templates --public --type scanner --venue kalshi
+predictefy agents template <slug> --public
+predictefy agents schema
+```
+
+`--type` accepts `scanner`, `alert`, `maker`, or `research`. `--sort` accepts `name` or `inputs`, the
+number of settings. `agents schema` lists each setting with
+its bounds, the venues, and the plan limits. `agents templates` is the only `agents` command that
+accepts `--venue`; the others refuse it with exit 2.
+
+Copy a template or one of your own strategies into a new private strategy, then read it back:
+
+```bash
+predictefy agents fork <id> --name "My copy" --idempotency-key <key>
+predictefy agents strategies --scope mine --limit 20
+predictefy agents strategy <id>
+predictefy agents revisions <strategy-id>
+```
+
+`fork` takes the template's `id`, not its slug, and `--revision <n>` copies an older revision.
+`--org-id <id>` makes an organization the owner of the copy. Every id except a template slug is a UUID,
+and any other form is refused with exit 2.
+
+Read backtests and runs:
+
+```bash
+predictefy agents backtests <strategy-id>
+predictefy agents backtest <id>
+predictefy agents runs --strategy-id <strategy-id>
+predictefy agents run <id>
+predictefy agents run-events <id> --after-seq 0 --limit 100
+```
+
+Narrow a list with these filters:
+
+- `backtests --revision <n>` keeps the backtests of one strategy revision.
+- `runs --status <status>` and `runs --mode alerts|paper` keep runs in one state or mode.
+- `run-events --kind <kind>` keeps one kind of event, for example `fill` or `alert`.
+
+The CLI does not edit or validate a strategy, and it does not start a backtest or a run. For those,
+use `client.agents` in `@predictefy/sdk`, for example `client.agents.validateDefinition(definition)`.
+
+Stop a run, or use the kill switch of your account:
+
+```bash
+predictefy agents halt <run-id> --idempotency-key <key> --confirm
+predictefy agents kill <run-id> --idempotency-key <key> --confirm
+predictefy agents kill-switch status
+predictefy agents kill-switch engage --run-id <run-id> --idempotency-key <key> --confirm
+predictefy agents kill-switch engage --idempotency-key <key> --confirm
+predictefy agents kill-switch reset --idempotency-key <key> --confirm
+```
+
+Choose the command by how much you want to stop:
+
+| Command | What it stops | New runs afterwards | When to use it |
+| --- | --- | --- | --- |
+| `halt <run-id>` | One run, which ends as `halted` | Not blocked by this command | You are done with a run and want an orderly stop. |
+| `kill <run-id>` | One run, which ends as `killed` | Not blocked by this command | One run misbehaves and you want an emergency stop. |
+| `kill-switch engage --run-id <run-id>` | The same run-level emergency stop as `kill` | Not blocked by this command | Your script already uses `kill-switch engage` and must stop only one run. |
+| `kill-switch engage` | **Every** active run of your account, and its queued or running backtests | **Blocked**, and new backtests too, until you reset | Something is wrong across runs, or you do not know which run is at fault. |
+
+All four treat simulated orders and positions in the same way:
+
+- The stop attempts to cancel open simulated orders (including the unfilled part of partially filled
+  orders) and release the simulated cash reserved for canceled orders. It reports how many
+  cancellations succeeded and warns if any failed so you can check `agents run <id>` for remaining
+  open orders.
+- Filled positions stay open and are listed in the output. The stop never invents a closing fill.
+- A stopped run cannot be restarted.
+
+`kill-switch reset` allows new runs and backtests again on the whole account, so it refuses
+`--run-id`. It never restarts a stopped run, and each new run needs a new readiness check. You need
+`kill-switch reset` only after `kill-switch engage` without `--run-id`.
+
+- Without `--confirm`, `halt`, `kill`, `kill-switch engage`, and `kill-switch reset` send nothing and
+  exit 2.
+- `halt`, `kill`, and `kill-switch engage` accept `--reason <text>`, at most 200 characters.
+
+`fork` and all four stop and reset commands require `--idempotency-key`, your own id for that action.
+If you repeat `--idempotency-key` or `--run-id`, the CLI exits with code 2 and sends nothing.
+A key has 1 to 200 printable ASCII characters with no whitespace or commas. It cannot start with `-`
+or be the text `undefined` or `null`. The CLI rejects invalid keys with exit 2 and never trims them.
+Use a new key for each new action, even when the command is the same as before.
+The API keeps each key for 24 hours:
+
+- The same request with the same key returns the stored answer and does nothing new. A repeated
+  `kill-switch engage` therefore does not stop runs that started after the first one.
+- A different request with a used key, such as the same command with another `--reason`, fails with
+  HTTP 422 `IDEMPOTENCY_KEY_REUSED` and does nothing.
+- After 24 hours the key counts as new, so the same command can act again.
+
+If the CLI says the outcome is not confirmed, repeat the same command with the same key within 24 hours.
+Later than that, check the current state first, for example with `agents run <id>`.
+
+### Live trading and version 2 strategies
+
+`agents-live` (also `agents-v1.3`) and `agents-v2` use separate contract headers.
+Availability depends on the service and your account permissions. Use `--help` on each command
+for its required flags. Use UUIDs for IDs. Supply a fresh `--idempotency-key <key>` for each
+write, including readiness checks. Omit it on reads. Both output modes mask credentials.
+
+**CAUTION:** `agents-live run start --confirm-live` authorizes trading with real money.
+Only accept terms you have reviewed. Create a binding with a verified credential ID or relay ID.
+Never paste a private key into a command. Run `agents-live readiness <strategy-id>` first.
+Repeat the same revision, binding IDs, leg policy and caps on start, with the returned
+`--readiness-id`. Supply six positive whole-number flags or a `--caps <file>` like this one.
+
+```json
+{
+  "maxOrderUsd": "1",
+  "maxOpenExposureUsd": "2",
+  "maxDailySpendUsd": "2",
+  "maxDailyLossUsd": "1",
+  "maxOrdersPerMinute": 1,
+  "maxOpenOrders": 1
+}
+```
+
+Both `run halt` and `run kill` require `--confirm`. They leave positions open.
+Use `agents-live orders <run-id>` and `agents-live reconciliation <run-id> --json`
+to distinguish requested cancellations from venue confirmations. Positions can change until
+`positionsFinal` is true.
+
+Use `agents-v2 capabilities` to read the strategy schema. `sweep create` and `proposal create`
+take a strategy UUID and a JSON request via `--file`. Inspect a proposal with
+`agents-v2 proposal get <proposal-id>`. Approval checks `--expected-parent-revision` and
+`--base-definition-hash` against that proposal before applying it with `--confirm`.
+Both `share create` and `share update` set the strategy's organization access.
+Use `share list --org-id <id>` to list shared strategies and `strategy fork <strategy-id>`
+to make a copy.
 
 ### Streaming
 
@@ -799,6 +965,26 @@ predictefy trade sell <marketId> NO <size> --venue <slug> --price <limitPrice> -
 
 The CLI preserves long token IDs and IDs with leading zeros exactly as entered.
 
+Pass `--idempotency-key <key>` to give the order your own id. Repeating the command with the same key
+returns the same stored preview, so it uses your daily spend limit once:
+
+```bash
+predictefy trade buy <marketId> YES <size> --venue <slug> --price <limitPrice> --idempotency-key <key>
+```
+
+Use a new key for each new order. A reused key returns the earlier order, even if you change the
+price or size. If that order was already submitted, the CLI prints its status and creates nothing.
+If the earlier order has a different side, market, outcome or `endUserRef`, the CLI refuses it. On
+Hyperliquid it also refuses a different `reduceOnly`, `tif` or `trigger`. On Predict.fun it also refuses
+a different `isPostOnly`, and a different strategy, time in force or self-trade prevention.
+Except on Hyperliquid, the CLI checks the order with a dry run
+first. If that check fails, or the venue's order does not name both a contract and a side, the CLI
+stores nothing and exits with an error. To find an earlier order, run
+`predictefy exec orders --status all --venue <slug>`.
+`trade submit` accepts the option too, as an id for that submit. A blank key is a usage error.
+On `trade buy`, `trade sell`, and `trade submit`, you can shorten `--idempotency-key <key>` to
+`--idem <key>`. Use only one spelling per command.
+
 The preview prints a canonical digest and its exact second-step command. After a human confirms
 the artifact, submit that persisted execution instead of rebuilding it:
 
@@ -812,7 +998,8 @@ it differs from `--artifact-digest`. Under `--json`, confirmation details go to 
 stays a clean API envelope. The old one-shot `trade buy|sell --yes` path no longer exists.
 
 **Read that artifact — it is your verification surface for the values the pins cannot cover.** The
-order amounts (`makerAmount`/`takerAmount`) and the outcome `tokenId` are NOT pinned. Amounts are
+order amounts (`makerAmount`/`takerAmount`) and the outcome `tokenId` (or `positionId` on Predict.fun
+`PREDICT` markets) are NOT pinned. Amounts are
 each venue's own tick- and decimal-scaled derivation of price times size, and the token is resolved
 from your market through the venue's catalog, so the CLI cannot re-derive either without duplicating
 every venue's rounding rules, which would refuse legitimate orders. The honest consequence: an
@@ -847,7 +1034,8 @@ predictefy trade buy <marketId> YES <size> --venue <slug> --price <limitPrice> -
 ```
 
 `--field` is additive only. It cannot set `venue`, `owner`, `signer`, `funder`, `isBuy`, `side`,
-`price`, `size`, `outcome`, `outcomeSide`, `asset`, `targetAmount`, `dryRun`, or `idempotencyKey`:
+`price`, `size`, `outcome`, `outcomeSide`, `asset`, `targetAmount`, `dryRun`, `idempotencyKey`, or
+`clientOrderId` (use `--idempotency-key` for your own order id):
 those come from the command's own arguments, `--venue`, its dedicated flags, and the signing key,
 and the safety gates already ran against them. Setting one would move the request to a different
 venue, account, side, price, or size than the one you typed, past the gate that checked it. Passing
@@ -888,6 +1076,16 @@ The name is `PREDICTEFY_VENUE_CRED_<VENUE>_<FIELD>`. `<VENUE>` is the venue slug
 separators removed, so `polymarket_us` becomes `POLYMARKETUS` and can never be confused with
 `POLYMARKET`. `<FIELD>` is the request field in `SCREAMING_SNAKE_CASE`, so `ACCESS_TOKEN` becomes
 `accessToken`. Any value set this way is redacted from CLI output like the other secrets.
+
+For Predict.fun (BNB Chain dual-protocol `LEGACY` + `PREDICT` from January 4, 2027), set
+`PREDICTEFY_VENUE_CRED_PREDICTFUN_AUTH_TOKEN` to your venue-issued session JWT
+(`/v1/auth/message` -> `/v1/auth`, paired with `x-api-key` on direct venue calls). The CLI never
+accepts credentials through `--field`. `LEGACY` markets approve their per-market-type CTF Exchange;
+`PREDICT` buys need one shared USDT (`0x55d398326f99059fF775485246999027B3197955`) allowance for
+Exchange `0x00000000009b45227835cf7dFfe6385d4EE937CC` covering all open buys plus unsigned
+market-set fees (`feeRateBps`, `makerFeeBps`, `feeExponent`, with bid fees held in USDT on top of
+spend; sells need no position approval). Optional migration of `LEGACY` positions uses
+`setApprovalForAll` for `LegacyCtfMigrator` (`0x0000000000De75f7289c96C33009A79015e24fe1`).
 
 ### Execution lifecycle
 
@@ -940,4 +1138,4 @@ predictefy doctor
 predictefy markets search "central bank" --venue router --json
 ```
 
-`--read-only` records that posture in the manifest and forbids webhook mutations, temporary listeners, confirmed trades, and cancellation. Existing-endpoint listening remains read-only.
+`--read-only` records that posture in the manifest and forbids webhook mutations, temporary listeners, trade previews, confirmed trades, order changes and cancellation, billing, and bridge sessions. It also forbids the `agents` commands that change or stop something: `agents fork`, `agents halt`, `agents kill`, `agents kill-switch engage`, and `agents kill-switch reset`. Existing-endpoint listening remains read-only. These are instructions to the AI agent; they do not block the commands in your terminal.

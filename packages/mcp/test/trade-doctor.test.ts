@@ -327,4 +327,59 @@ describe('trade_doctor tool', () => {
       /MCP_EXEC_BASE_URL/,
     );
   });
+
+  it('evaluates Predict.fun authToken presence and routes to the predict-fun trading guide', () => {
+    const predictfunRow = {
+      venue: 'predictfun',
+      submit: true,
+      gating: { armed: true, geoRestricted: false, artifactBounds: true },
+      readiness: { buildable: true },
+      requirements: {
+        credentials: [
+          { field: 'walletSigner', kind: 'wallet_signer' },
+          { field: 'authToken', kind: 'session_token' },
+        ],
+        guideUrl: '/guides/trading/predict-fun',
+      },
+    };
+    const missingToken = evaluateTradeDoctorRow(predictfunRow, {
+      scopes: ['read', 'trade'],
+      env: { venueCredentialNames: [], evmPrivateKey: true },
+      isLocalSigningVenue,
+    });
+    expect(missingToken).toEqual({
+      venue: 'predictfun',
+      armed: true,
+      buildable: true,
+      credentials: 'missing',
+      wallet_signer: 'unknown',
+      approvals: 'unknown',
+      funding: 'unknown',
+      nextStep: {
+        code: 'SET_VENUE_CREDENTIALS',
+        url: 'https://docs.predictefy.com/guides/trading/predict-fun',
+      },
+    });
+    const withToken = evaluateTradeDoctorRow(predictfunRow, {
+      scopes: ['read', 'trade'],
+      env: {
+        venueCredentialNames: ['PREDICTEFY_VENUE_CRED_PREDICTFUN_AUTH_TOKEN'],
+        evmPrivateKey: true,
+      },
+      isLocalSigningVenue,
+    });
+    expect(withToken).toEqual({
+      venue: 'predictfun',
+      armed: true,
+      buildable: true,
+      credentials: 'present',
+      wallet_signer: 'unknown',
+      approvals: 'unknown',
+      funding: 'unknown',
+      nextStep: {
+        code: 'REVIEW_VENUE_SETUP',
+        url: 'https://docs.predictefy.com/guides/trading/predict-fun',
+      },
+    });
+  });
 });

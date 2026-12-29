@@ -23,6 +23,24 @@ export function plainDecimal(value: number): string {
     : digits.padEnd(exponent + 1, '0');
 }
 
+function signedDigits(value: number): { digits: bigint; scale: number } {
+  const [whole, fraction = ''] = plainDecimal(Math.abs(value)).split('.');
+  const digits = BigInt(`${whole}${fraction}`);
+  return { digits: value < 0 ? -digits : digits, scale: fraction.length };
+}
+
+/** `left - right` on the decimal digits both numbers print, so 0.3 - 0.1 is 0.2 and never
+ *  0.19999999999999998. A non-finite input keeps the plain float result. */
+export function subtractDecimal(left: number, right: number): number {
+  if (!Number.isFinite(left) || !Number.isFinite(right)) return left - right;
+  const a = signedDigits(left);
+  const b = signedDigits(right);
+  const scale = Math.max(a.scale, b.scale);
+  const units =
+    a.digits * 10n ** BigInt(scale - a.scale) - b.digits * 10n ** BigInt(scale - b.scale);
+  return Number(`${units}e-${scale}`);
+}
+
 function plainDecimalUnits(value: string): bigint | null {
   const match = PLAIN_DECIMAL_RE.exec(value);
   const fraction = match?.[1] ?? '';

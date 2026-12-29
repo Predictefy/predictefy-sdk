@@ -24,6 +24,7 @@
 import { parseUnits, type TypedDataField } from 'ethers';
 import { ValidationError } from '../errors.js';
 import { EVM_ADDRESS_RE } from './shared.js';
+import { isSxbetUint256, SXBET_MAX_UNIX_SECONDS } from './sxbet-signing.js';
 
 /**
  * The venue refuses a permit that expires in under an hour ("a permit expiring in
@@ -267,7 +268,7 @@ export function assertSxbetAddress(value: unknown, label: string): string {
 
 /** Base-unit integer strings only; the venue rejects decimals and signs the exact digits. */
 export function assertBaseUnits(value: unknown, label: string): string {
-  if (typeof value !== 'string' || !/^\d+$/.test(value) || BigInt(value) <= 0n) {
+  if (!isSxbetUint256(value) || BigInt(value) <= 0n) {
     throw validation(`SX Bet ${label} must be a positive base-unit integer string`);
   }
   return value;
@@ -296,6 +297,16 @@ export function parseSxbetTokenAmount(
   if (!/^\d+(\.\d+)?$/.test(text)) {
     throw validation(`SX Bet ${label} must be a positive decimal amount`);
   }
+  // A double keeps 15 significant digits. Past that, a fraction may already have been rounded.
+  if (
+    typeof amount === 'number' &&
+    !Number.isInteger(amount) &&
+    text.replace('.', '').replace(/^0+/, '').length > 15
+  ) {
+    throw validation(
+      `SX Bet ${label} is not exactly representable as a number; pass it as a string`,
+    );
+  }
   let units: bigint;
   try {
     units = parseUnits(text, decimals);
@@ -303,6 +314,7 @@ export function parseSxbetTokenAmount(
     throw validation(`SX Bet ${label} has more than ${decimals} decimal places`);
   }
   if (units <= 0n) throw validation(`SX Bet ${label} must be greater than 0`);
+  if (!isSxbetUint256(units.toString())) throw validation(`SX Bet ${label} is too large`);
   return units.toString();
 }
 
@@ -333,6 +345,10 @@ export function resolvePermitDeadline(
   const deadline = Number(text);
   if (!Number.isSafeInteger(deadline)) {
     throw validation('SX Bet permit deadline is out of range for Unix seconds');
+  }
+  // A millisecond value would sign a permit that stays valid for tens of thousands of years.
+  if (deadline >= SXBET_MAX_UNIX_SECONDS) {
+    throw validation('SX Bet permit deadline must be Unix seconds, not milliseconds');
   }
   // Require the floor PLUS a margin. The venue documents a one-hour minimum but not whether
   // the comparison is inclusive, and a floor-exact permit has already slipped under the floor

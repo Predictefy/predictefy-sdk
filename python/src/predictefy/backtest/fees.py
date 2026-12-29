@@ -35,8 +35,8 @@ Verified sources (re-verify before adding venues or on venue fee announcements):
                2026-08-16): "Taker Fee = Taker Rate x C x P x (1 - P)", taker rate 0.07;
                "Fee Precision": rounded UP to the next cent — we CEIL to the cent.
   pascal     — https://docs.pascal.trade/#fees (read 2026-08-22): fees are configured per
-               market and MarketSpec publishes taker_fee_rate. The model drops (1-P) and
-               CEILS to 5dp, a conservative bound from the venue-published rate.
+               market and MarketSpec publishes taker_fee_rate. Re-read 2026-12-26:
+               fee = size x P x (1-P) x taker_fee_rate. We CEIL it to 5dp.
   predictstreet: https://docs.predictstreet.com/concepts/trading/fees (read
                2026-08-30): PS_QUADRATIC_V1 is fee = k x P x (1-P) x outcomeTokens,
                feeRateBps = k x 10,000, signed rate capped at 1000 bps.
@@ -69,10 +69,11 @@ Verified sources (re-verify before adding venues or on venue fee announcements):
                published CLOB tent "feeRate(p) = peak x min(p,1-p)/0.5", peak 1.5%, takers
                only — but only with a CLOB attestation; an unknown book kind takes the 2%
                AMM CEILING. The flat $0.0085 app fee is per ORDER (perOrderFee), not here.
-  opinion    — https://docs.opinion.trade/trade-on-opinion.trade/fees (read 2026-07-05):
-               effective rate = topic_rate x p x (1-p) x discounts, published ceiling 1%;
-               we charge the 1%-of-trade-value CEILING. The $0.25 per-order minimum is
-               perOrderFee, not per fill.
+  opinion:     https://docs.opinion.trade/trade-on-opinion.trade/fees (re-read
+               2026-12-26): fee = trade value x topic_rate x p x (1-p) x discounts. The
+               published 1% maximum at p=0.5 caps topic_rate at 0.04, which we charge. The
+               venue applies its $0.25 minimum per matched fill, so `fee_for_fill` adds it to
+               every taker fill (taker_fill_minimum). perOrderFee keeps it as an order floor.
   polymarket_us: https://docs.polymarket.us/fees.md (re-read live 2026-12-12): the CFTC
                DCM's own schedule, "Fee = Theta x C x p x (1-p)", rounded to the nearest
                CENT half-to-even (banker's). App/Web taker Theta is 0.11 at Tier 1
@@ -89,10 +90,11 @@ Verified sources (re-verify before adding venues or on venue fee announcements):
 from __future__ import annotations
 
 import math
+import sys
 from dataclasses import dataclass
-from decimal import ROUND_HALF_EVEN, Decimal, Inexact, localcontext
+from decimal import ROUND_CEILING, ROUND_HALF_EVEN, Decimal, Inexact, Rounded, localcontext
 from numbers import Real
-from typing import Literal, Optional
+from typing import Literal, Optional, TypeGuard
 
 #: How the fee on a fill was proven — mirrors `paper.fills.fee_model`.
 FeeModel = Literal["verified", "per_market", "unverified"]
@@ -161,6 +163,8 @@ def fee_evidence_for(rate_basis: str, price: float) -> FeeEvidence:
 #: one, and a Literal alias is a runtime value: the reverse direction would be a real
 #: import cycle. `fill_model` re-exports it, so `Side` keeps its old import path.
 Side = Literal["buy", "sell"]
+#: Which side of a fill supplied liquidity; re-exported by `fill_model` the same way.
+Liquidity = Literal["maker", "taker"]
 
 #: Polymarket per-category taker rates (official docs table, read 2026-07-05).
 #: 2026-10-14 (Polymarket sports fee): re-read live at https://docs.polymarket.com/trading/fees;
@@ -195,6 +199,8 @@ POLYMARKET_US_TAKER_RATE = 0.11
 POLYMARKET_US_API_TAKER_RATE = 0.0695
 
 KALSHI_GENERAL_RATE = 0.07
+#: Opinion's published minimum fee, billed on every matched taker fill.
+OPINION_MIN_FEE_USD = 0.25
 #: Deliberate twin of execution's XO_MAX_FEE_RATE_BPS (on-chain getMaxFeeRate(), read
 #: 2026-08-18 at block 9466183). If one copy moves, move all three.
 XO_MAX_FEE_RATE_BPS = 800
@@ -293,30 +299,58 @@ class TakerFeeResult:
     basis: str
 
 
-def _ceil_to_centicent(x: float) -> float:
-    return math.ceil(x * 10_000 - 1e-9) / 10_000
-
-
-def _ceil_to_cent(x: float) -> float:
-    return math.ceil(x * 100 - 1e-9) / 100
-
-
-def _ceil_to_5dp(x: float) -> float:
-    """Ceil to Polymarket's published 5-decimal fee precision (0 stays exactly 0)."""
-    r = math.ceil(x * 100_000 - 1e-9) / 100_000
-    return 0.0 if r == 0 else r
-
-
-#: Enough digits to hold Theta x C x p x (1 - p) exactly for any finite float inputs
-#: (1 - 5e-324 alone has 324 digits); the Inexact trap proves the product never rounded.
+#: Enough digits to hold Theta x C x p x (1 - p) and Kalshi balance arithmetic exactly for
+#: any finite float inputs (1 - 5e-324 alone has 324 digits, and 5e-324 * 5e-324 + 0.0001
+#: needs 644 digits); the Inexact trap proves no intermediate ever rounded.
 _EXACT_PREC = 1000
+_CENT = Decimal("0.01")
+_CENTICENT = Decimal("0.0001")
+_FIVE_DP = Decimal("0.00001")
+_KALSHI_GENERAL_RATE_DEC = Decimal(str(KALSHI_GENERAL_RATE))
+
+
+def _to_exact_decimal(value: float) -> Decimal:
+    """Convert a validated finite float to its exact shortest round-trip decimal.
+
+    Normalizes -0.0 to +0.0 (matching TS `p + 0`) so zero fees never carry a negative sign.
+    """
+    return Decimal(str(float(value) + 0.0))
+
+
+def _exact_ceil_quadratic(rate: float, c: float, p: float, quantum: Decimal) -> float:
+    """The exact decimal `rate x c x p x (1 - p)`, rounded up to `quantum` in one step.
+
+    Matches the TypeScript exact path (`ceilQuadraticFee`). A float product can land just
+    above a whole step (0.02 x 20,000 x 0.95 x 0.05 is exactly $19, not $19.00001) or
+    swallow a real sub-epsilon excess when using a float epsilon guard.
+    """
+    with localcontext() as ctx:
+        ctx.prec = _EXACT_PREC
+        ctx.traps[Inexact] = True
+        ctx.traps[Rounded] = True
+        dp = _to_exact_decimal(p)
+        fee = _to_exact_decimal(rate) * _to_exact_decimal(c) * dp * (1 - dp)
+        ctx.traps[Inexact] = False  # the one intended rounding: up to quantum
+        ctx.traps[Rounded] = False
+        result = float(fee.quantize(quantum, rounding=ROUND_CEILING))
+        return 0.0 if result == 0 else result
+
+
+def _exact_ceil_5dp(rate: float, c: float, p: float) -> float:
+    """Exact decimal `rate x c x p x (1 - p)`, rounded up to 5 decimals."""
+    return _exact_ceil_quadratic(rate, c, p, _FIVE_DP)
+
+
+def _exact_ceil_cent(rate: float, c: float, p: float) -> float:
+    """Exact decimal `rate x c x p x (1 - p)`, rounded up to the cent."""
+    return _exact_ceil_quadratic(rate, c, p, _CENT)
 
 
 def _bankers_round_cent(rate: float, c: float, p: float) -> float:
     """Half-to-even to the cent of the exact decimal `rate x c x p x (1 - p)`.
 
     polymarket_us's published rule. Each float enters as the decimal it was written as
-    (its shortest round-trip `repr`, the same digits as JavaScript's `String`), the
+    (its shortest round-trip `str`, the same digits as JavaScript's `String`), the
     product is exact, and it is rounded straight to cents in ONE step, matching the
     TypeScript BigInt path bit-for-bit. An earlier version snapped to millicents first,
     and that double rounding turned $0.665225 into a false $0.665 tie and charged $0.66
@@ -325,15 +359,18 @@ def _bankers_round_cent(rate: float, c: float, p: float) -> float:
     with localcontext() as ctx:
         ctx.prec = _EXACT_PREC
         ctx.traps[Inexact] = True
-        dp = Decimal(repr(p))
-        fee = Decimal(repr(rate)) * Decimal(repr(c)) * dp * (1 - dp)
+        ctx.traps[Rounded] = True
+        dp = _to_exact_decimal(p)
+        fee = _to_exact_decimal(rate) * _to_exact_decimal(c) * dp * (1 - dp)
         ctx.traps[Inexact] = False  # the one intended rounding: straight to the cent
-        return float(fee.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN))
+        ctx.traps[Rounded] = False
+        result = float(fee.quantize(_CENT, rounding=ROUND_HALF_EVEN))
+        return 0.0 if result == 0 else result
 
 
 def _limitless_buy_pct(p: float) -> float:
     """Between published points the LOWER-price bracket applies: the curve declines with
-    price, so bracketing can only OVERSTATE — never interpolate down."""
+    price, so bracketing can only OVERSTATE -- never interpolate down."""
     pct = LIMITLESS_BUY_TABLE[0][1]  # <= 0.50 -> 3.00%
     for breakpoint_price, table_pct in LIMITLESS_BUY_TABLE:
         # STRICT >=: a price a float-hair below a breakpoint must stay in the dearer
@@ -345,13 +382,36 @@ def _limitless_buy_pct(p: float) -> float:
     return pct
 
 
-def _kalshi_net_fee(raw_fee: float, position_cost: float) -> float:
+def _kalshi_net_fee(c: float, p: float) -> float:
     """Kalshi NON-direct-member net fee per fill (fee_rounding doc): the trade fee is
     ceiled to $0.0001, then the balance change is floored to the member's $0.01
-    precision — so net = ceilToCent(cost + tradeFee) - cost. Direct members' $0.0001
+    precision, so net = ceilToCent(cost + tradeFee) - cost. Direct members' $0.0001
     target charges less; modeling the default class never understates."""
-    trade_fee = _ceil_to_centicent(raw_fee)
-    return _ceil_to_cent(position_cost + trade_fee) - position_cost
+    with localcontext() as ctx:
+        ctx.prec = _EXACT_PREC
+        ctx.traps[Inexact] = True
+        ctx.traps[Rounded] = True
+        dp = _to_exact_decimal(p)
+        dc = _to_exact_decimal(c)
+        position_cost = dc * dp
+        raw_fee = _KALSHI_GENERAL_RATE_DEC * position_cost * (1 - dp)
+        ctx.traps[Inexact] = False
+        ctx.traps[Rounded] = False
+        trade_fee = raw_fee.quantize(_CENTICENT, rounding=ROUND_CEILING)
+        ctx.traps[Inexact] = True
+        ctx.traps[Rounded] = True
+        before_cent_ceil = position_cost + trade_fee
+        ctx.traps[Inexact] = False
+        ctx.traps[Rounded] = False
+        total_debit = before_cent_ceil.quantize(_CENT, rounding=ROUND_CEILING)
+        # Preserve the overflow rejection when the balance debit cannot fit in cents
+        # (matching TypeScript `kalshiNetFee`).
+        if c > sys.float_info.max / 100 and not math.isfinite(float(total_debit) * 100):
+            return math.inf
+        ctx.traps[Inexact] = True
+        ctx.traps[Rounded] = True
+        result = float(total_debit - position_cost)
+        return 0.0 if result <= 0 else result
 
 
 def taker_fee(
@@ -372,9 +432,9 @@ def taker_fee(
         per_market_rate: venue-published market rate for models that vary by market.
         book_kind: 'clob' attests a REAL order book (myriad, xo need this evidence).
     """
-    if not 0 <= price <= 1:
+    if not is_finite_number(price) or not 0 <= price <= 1:
         raise ValueError(f"taker_fee: price must be in [0, 1] dollars, got {price}")
-    if not math.isfinite(contracts) or contracts <= 0:
+    if not is_finite_number(contracts) or contracts <= 0:
         raise ValueError(f"taker_fee: contracts must be a finite number > 0, got {contracts}")
 
     p, c = price, contracts
@@ -383,20 +443,13 @@ def taker_fee(
     # kalshi-demo (sandbox) deliberately absent: it is paper data excluded from the
     # product surface, and the pinned schedule is the PRODUCTION exchange's.
     if slug == "kalshi":
-        position_cost = c * p
-        fee = _kalshi_net_fee(KALSHI_GENERAL_RATE * c * p * (1 - p), position_cost)
-        return TakerFeeResult(fee, True, "general-nondirect")
+        return TakerFeeResult(_kalshi_net_fee(c, p), True, "general-nondirect")
     if slug == "polymarket":
         # A valid venue-published per-market rate beats the category table (TS twin).
         market_rate = per_market_rate
-        if (
-            isinstance(market_rate, (int, float))
-            and not isinstance(market_rate, bool)
-            and math.isfinite(market_rate)
-            and 0 <= market_rate <= POLYMARKET_MAX_PER_MARKET_RATE
-        ):
+        if is_finite_number(market_rate) and 0 <= market_rate <= POLYMARKET_MAX_PER_MARKET_RATE:
             return TakerFeeResult(
-                _ceil_to_5dp(market_rate * c * p * (1 - p)), True, "venue_per_market_rate"
+                _exact_ceil_5dp(market_rate, c, p), True, "venue_per_market_rate"
             )
         normalized = (category or "").strip().lower()
         rate = (
@@ -409,25 +462,25 @@ def taker_fee(
             if normalized and normalized in POLYMARKET_CATEGORY_RATES
             else "unknown-category-conservative"
         )
-        return TakerFeeResult(_ceil_to_5dp(rate * c * p * (1 - p)), True, basis)
+        return TakerFeeResult(_exact_ceil_5dp(rate, c, p), True, basis)
     if slug == "gemini":
         # Same functional form and taker rate as kalshi, but the plain cent ceil (not
         # kalshi's centicent-then-balance model). A per-level ceil can only OVERSTATE.
-        return TakerFeeResult(_ceil_to_cent(0.07 * c * p * (1 - p)), True, "taker")
+        return TakerFeeResult(_exact_ceil_cent(0.07, c, p), True, "taker")
     if slug == "pascal":
-        rate = per_market_rate
-        if rate is None or not math.isfinite(rate) or rate < 0 or rate > 0.5:
+        market_rate = per_market_rate
+        if not is_finite_number(market_rate) or market_rate < 0 or market_rate > 0.5:
             return None
-        return TakerFeeResult(_ceil_to_5dp(rate * p * c), True, "venue_per_market_rate")
+        return TakerFeeResult(_exact_ceil_5dp(market_rate, c, p), True, "venue_per_market_rate")
     if slug == "predictstreet":
-        rate = per_market_rate
-        if rate is None or not math.isfinite(rate) or rate < 0 or rate > 0.1:
+        market_rate = per_market_rate
+        if not is_finite_number(market_rate) or market_rate < 0 or market_rate > 0.1:
             return None
-        return TakerFeeResult(_ceil_to_5dp(rate * c * p * (1 - p)), True, "venue_per_market_rate")
+        return TakerFeeResult(_exact_ceil_5dp(market_rate, c, p), True, "venue_per_market_rate")
     if slug == "novig":
         # Use the live rate because this estimate cannot guarantee match-time liveness.
         return TakerFeeResult(
-            _ceil_to_5dp(0.06 * c * p * (1 - p)), True, "straight-in-game-worst-case"
+            _exact_ceil_5dp(0.06, c, p), True, "straight-in-game-worst-case"
         )
     if slug == "predictfun":
         # EXACT published formula (no-discount worst case): 2% x min(P, 1-P) x C.
@@ -459,9 +512,9 @@ def taker_fee(
             return TakerFeeResult(0.015 * (min(p, 1 - p) / 0.5) * c * p, True, "clob-tent")
         return TakerFeeResult(0.02 * c * p, True, "amm-ceiling")
     if slug == "opinion":
-        # Published effective-rate CEILING (1% of trade value; topic_rate is per-market
-        # and unpublished). The $0.25 per-order minimum is perOrderFee, not per fill.
-        return TakerFeeResult(0.01 * c * p, True, "ceiling")
+        # trade value x topic_rate x p x (1 - p) at 0.04, the highest topic_rate the published
+        # 1% maximum allows. The $0.25 minimum is taker_fill_minimum.
+        return TakerFeeResult(0.04 * c * p * p * (1 - p), True, "ceiling")
     if slug == "polymarket_us":
         # CFTC DCM schedule at the Tier 1 ceiling Theta = 0.11 (caller tier unknown), with
         # the published banker's cent rounding. 2026-12-12: was the obsolete 0.06.
@@ -494,6 +547,11 @@ def fee_model_kind(venue: str) -> FeeModel:
     return "verified" if has_verified_fees(venue) else "unverified"
 
 
+def taker_fill_minimum(venue: str) -> float:
+    """The least a venue bills for ONE taker fill, 0 when it publishes no such minimum."""
+    return OPINION_MIN_FEE_USD if venue.strip().lower() == "opinion" else 0.0
+
+
 def per_order_fee(venue: str) -> Optional[PerOrderFee]:
     """Charges that apply ONCE per order — never per book level. None = neither applies.
 
@@ -504,12 +562,13 @@ def per_order_fee(venue: str) -> Optional[PerOrderFee]:
     if slug == "myriad":
         return PerOrderFee(fixed=0.0085)  # flat per-transaction app fee (official docs)
     if slug == "opinion":
-        return PerOrderFee(min_fee=0.25)  # "$0.25 min fee" per order (official docs)
+        # The venue bills this per fill (taker_fill_minimum). Once per order is only a floor.
+        return PerOrderFee(min_fee=OPINION_MIN_FEE_USD)
     # predictstreet's PS_QUADRATIC_V1 is per fill; it has no separate per-order charge.
     return None
 
 
-def is_finite_number(value: object) -> bool:
+def is_finite_number(value: object) -> TypeGuard[float]:
     """JavaScript's `Number.isFinite`, so both ports refuse the same input: a real number,
     never a bool, a string or None, and not NaN or infinite."""
     if isinstance(value, bool) or not isinstance(value, Real):
@@ -525,18 +584,113 @@ def _validate_venue(venue: str) -> None:
         raise ValueError("Expected a venue slug")
 
 
-def fee_for_fill(venue: str, price: float, shares: float, side: Side = "buy") -> FillFee:
+#: Venues whose own fee page says makers pay nothing, mirroring `fees.ts` in
+#: packages/fill-model, where each source is pinned (read live 2026-12-24).
+_FREE_MAKER_VENUES = frozenset(
+    {
+        "polymarket",
+        "polymarket_us",
+        "novig",
+        "predictfun",
+        "pred",
+        "sxbet",
+        "limitless",
+        "myriad",
+        "opinion",
+    }
+)
+
+def _decimal_ratio(value: float) -> tuple[int, int]:
+    """Read validated finite quantities as exact decimal ratios, including scientific notation."""
+    mantissa, _, exponent = str(float(value) + 0.0).partition("e")
+    whole, _, fraction = mantissa.partition(".")
+    coefficient = int(whole + fraction)
+    places = len(fraction) - int(exponent or "0")
+    if places >= 0:
+        return coefficient, 10**places
+    return coefficient * 10**-places, 1
+
+
+def _ceil_ratio(numerator: int, denominator: int) -> int:
+    """Round a ratio with a positive denominator up to a whole number, negative ratios included."""
+    return -(-numerator // denominator)
+
+
+def _quadratic_fee(price: float, shares: float, rate_bps: int) -> tuple[int, int, int, int]:
+    """Exact notional, scale, and quadratic fee ratio before venue rounding."""
+    c, c_scale = _decimal_ratio(shares)
+    p, p_scale = _decimal_ratio(price)
+    notional = c * p
+    scale = c_scale * p_scale
+    return notional, scale, rate_bps * notional * (p_scale - p), 10_000 * scale * p_scale
+
+
+def _kalshi_balance_fee(
+    price: float, shares: float, side: Side, taker_buy_fee: Optional[float] = None
+) -> float:
+    """Kalshi's non-direct balance change, before any order-level rounding rebates.
+
+    https://docs.kalshi.com/getting_started/fee_rounding rounds the trade fee up to
+    microdollars, then floors signed revenue less that fee to whole cents.
+    """
+    # kalshi.com/docs/kalshi-fee-schedule.pdf, listed maker and general taker rates.
+    rate_bps = 175 if taker_buy_fee is None else 700
+    notional, scale, n, d = _quadratic_fee(price, shares, rate_bps)
+    cost = -notional if side == "sell" else notional
+    # The shared taker model rounds a debit at $0.0001 precision. That gives the same
+    # cent result for buys on that grid and for either side at whole-cent notionals.
+    if taker_buy_fee is not None and (cost * (10_000 if side == "buy" else 100)) % scale == 0:
+        return taker_buy_fee
+    trade_micros = _ceil_ratio(n * 1_000_000, d)
+    debit_cents = _ceil_ratio(cost * 1_000_000 + trade_micros * scale, scale * 10_000)
+    try:
+        debit_cents_float = float(debit_cents)
+    except OverflowError as error:
+        raise ValueError("Fill debit must be finite in cents") from error
+    if not math.isfinite(debit_cents_float):
+        raise ValueError("Fill debit must be finite in cents")
+    # The denominator is 100 * scale, a power of ten. Convert once, even for subnormal prices.
+    fee_units = debit_cents * scale - cost * 100
+    result = float(f"{fee_units}e-{len(str(scale)) + 1}")
+    return 0.0 if result == 0 else result
+
+
+def _maker_fee(
+    venue: str, price: float, shares: float, side: Side
+) -> Optional[tuple[float, FeeEvidence]]:
+    """The published maker fee for one fill, or None when the venue publishes no maker
+    schedule. Exact decimal arithmetic, so both ports round the same number."""
+    if venue in _FREE_MAKER_VENUES:
+        return 0.0, "verified"
+    if venue == "gemini":
+        # gemini.com/fees/predictions: maker rate 0.0175, each fee rounded up to the next cent.
+        _, _, n, d = _quadratic_fee(price, shares, 175)
+        return _ceil_ratio(n * 100, d) / 100, "verified"
+    if venue == "kalshi":
+        # kalshi-fee-schedule.pdf, "Maker Fees": 0.0175 on the listed series and 0 elsewhere.
+        # A fill does not carry its series, so it pays the listed rate as a ceiling.
+        return _kalshi_balance_fee(price, shares, side), "estimated"
+    return None
+
+
+def fee_for_fill(
+    venue: str,
+    price: float,
+    shares: float,
+    side: Side = "buy",
+    liquidity: Liquidity = "taker",
+) -> FillFee:
     """The fee charged for `shares` contracts filled at `price` on `venue` (rule 4).
 
     Zero is only ever returned as a CLAIM: either a venue whose published schedule really
     is free (`sxbet`, 'verified'), or a venue with no proven model on this path
     ('unverified'). The two are distinguished by the label, never collapsed.
 
-    Maker fills use the same function in v1 (no maker rebates modelled); the fill row
-    records which side supplied liquidity.
-
     `side` defaults to 'buy', the answer this function gave before the argument existed.
     PRED and limitless use buy-only fee models.
+
+    `liquidity` defaults to 'taker', the dearer side, so a caller can reserve the most an
+    order could owe. A maker fill pays only what the venue publishes for makers.
     """
     # Validate even when the venue or side has no published fee schedule.
     _validate_venue(venue)
@@ -546,12 +700,21 @@ def fee_for_fill(venue: str, price: float, shares: float, side: Side = "buy") ->
         raise ValueError("Fill price must be finite and in [0, 1]")
     if not is_finite_number(shares) or shares <= 0:
         raise ValueError("Filled shares must be finite and positive")
+    if liquidity not in ("maker", "taker"):
+        raise ValueError("Expected maker or taker liquidity")
     # limitless publishes a taker-BUY table only, valued in outcome tokens; its separate
     # sell curve is deliberately modelled nowhere in this codebase. Charging the buy curve
     # on a sell billed $3 against $1 of proceeds (Codex #1371 F2), so a sell is LABELLED
     # unverified rather than guessed.
     # 2026-10-18: PRED's buy-share model does not prove a sell-side charge either.
     normalized = venue.strip().lower()
+    # hyperliquid charges at close or settlement whichever side opened, so its exit ceiling
+    # below covers a maker fill too.
+    if liquidity == "maker" and normalized != "hyperliquid":
+        maker = _maker_fee(normalized, price, shares, side)
+        if maker is None:
+            return UNPROVEN_FEE
+        return FillFee(maker[0], "verified", "cash", maker[1])
     if normalized in ("limitless", "pred") and side == "sell":
         return UNPROVEN_FEE
 
@@ -570,9 +733,15 @@ def fee_for_fill(venue: str, price: float, shares: float, side: Side = "buy") ->
         return UNPROVEN_FEE
     if not math.isfinite(result.fee):
         raise ValueError("Fill fee must be finite")
+    fee = (
+        _kalshi_balance_fee(price, shares, side, result.fee)
+        if normalized == "kalshi"
+        else result.fee
+    )
     return FillFee(
-        # Subtracting cost from a rounded balance can leave a tiny negative residue.
-        max(0.0, result.fee),
+        # Opinion's minimum applies here, before fills are summed. The floor is 0 elsewhere:
+        # subtracting cost from a rounded balance can leave a tiny negative residue.
+        max(taker_fill_minimum(venue), fee),
         kind,
         "outcome_token" if result.basis in TOKEN_DENOMINATED_BASES else "cash",
         fee_evidence_for(result.basis, price),
@@ -584,7 +753,9 @@ def fee_for_fill(venue: str, price: float, shares: float, side: Side = "buy") ->
 UNPROVEN_FEE = FillFee(0.0, "unverified", "cash", "unverified")
 
 
-def fill_fee_model(venue: str, price: float, side: Side = "buy") -> FeeProvenance:
+def fill_fee_model(
+    venue: str, price: float, side: Side = "buy", liquidity: Liquidity = "taker"
+) -> FeeProvenance:
     """The provenance label a fill on `venue` would carry, without a fill to price.
 
     Every venue model is linear in shares, and the cases that yield no verified result — a
@@ -593,7 +764,7 @@ def fill_fee_model(venue: str, price: float, side: Side = "buy") -> FeeProvenanc
     is what lets an evaluation that filled NOTHING still report how a fee here would have
     been proven.
     """
-    charged = fee_for_fill(venue, price, 1, side)
+    charged = fee_for_fill(venue, price, 1, side, liquidity)
     return FeeProvenance(charged.fee_model, charged.denomination, charged.evidence)
 
 
@@ -607,18 +778,28 @@ def order_fee_from(
     has sent yet. Neither may reimplement the combination rule.
     """
     _validate_venue(venue)
+    if not is_finite_number(per_fill_fee) or per_fill_fee < 0:
+        raise ValueError("Per-fill fee must be finite and >= 0")
+    if not isinstance(order_level_due, bool):
+        raise ValueError("Expected a boolean order_level_due flag")
+    normalized_fee = 0.0 if per_fill_fee == 0 else float(per_fill_fee)
     components = per_order_fee(venue)
     order_minimum = components.min_fee if components else 0.0
     fixed_fee = components.fixed if components else 0.0
+    total = (
+        (max(normalized_fee, order_minimum) + fixed_fee) if order_level_due else normalized_fee
+    )
+    if not math.isfinite(total):
+        raise ValueError("Order fee total must be finite")
     return OrderFee(
-        per_fill_fee=per_fill_fee,
+        per_fill_fee=normalized_fee,
         order_minimum=order_minimum,
         fixed_fee=fixed_fee,
         order_level_due=order_level_due,
         # The minimum is a FLOOR on the whole ORDER's per-fill fee (never per level, never
-        # per evaluation), and the flat charge is added once on top — the arbitrage
-        # layer's own rule. Neither is owed before the order ends.
-        total=(max(per_fill_fee, order_minimum) + fixed_fee) if order_level_due else per_fill_fee,
+        # per evaluation), and the flat charge is added once on top: the arbitrage layer's
+        # own rule. Neither is owed before the order ends.
+        total=total,
         # The order-level components are cash charges. No venue today publishes both one of
         # those AND a token-denominated per-fill fee; one that did would need `total` split
         # by denomination rather than summed, and the fee tests fail the day that changes.

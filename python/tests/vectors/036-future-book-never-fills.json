@@ -1,0 +1,49 @@
+{
+  "id": "036",
+  "rule": 5,
+  "name": "a book stamped past the clock-skew tolerance never fills",
+  "note": "One millisecond past the 5000 ms tolerance. A book from the future proves nothing about its own age, so even an IOC waits for a real one.",
+  "input": {
+    "venue": "sxbet",
+    "nowMs": 1756999994999,
+    "config": {
+      "participationCap": 1
+    },
+    "order": {
+      "side": "buy",
+      "price": 0.5,
+      "remaining": 100,
+      "tif": "IOC",
+      "resting": false
+    },
+    "book": {
+      "tsRecv": 1757000000000,
+      "bids": [],
+      "asks": [
+        {
+          "price": 0.5,
+          "size": 100
+        }
+      ]
+    }
+  },
+  "expected": {
+    "fills": [],
+    "filledSize": 0,
+    "remaining": 100,
+    "disposition": "open",
+    "skipReason": "future_book",
+    "consumed": {},
+    "duplicateLevelsDropped": 0,
+    "orderFee": {
+      "perFillFee": 0,
+      "orderMinimum": 0,
+      "fixedFee": 0,
+      "orderLevelDue": false,
+      "total": 0,
+      "feeModel": "verified",
+      "denomination": "cash",
+      "evidence": "verified"
+    }
+  }
+}

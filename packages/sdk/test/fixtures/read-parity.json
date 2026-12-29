@@ -1,0 +1,513 @@
+{
+  "requests": [
+    { "name": "no parameters", "verb": "fetchMarkets", "params": {}, "query": "" },
+    {
+      "name": "lists, booleans, nulls and an empty list",
+      "verb": "fetchMarkets",
+      "params": {
+        "ids": ["venue-a:m#1", "venue-a:m/2"],
+        "tags": [],
+        "rewardsOnly": true,
+        "cursor": null,
+        "limit": 5
+      },
+      "query": "ids=venue-a%3Am%231%2Cvenue-a%3Am%2F2&tags=&rewardsOnly=true&limit=5"
+    },
+    {
+      "name": "whole-number decimals",
+      "verb": "fetchMarkets",
+      "params": { "volume24hMin": 1000.0, "priceMin": 0.25, "limit": 5.0 },
+      "query": "volume24hMin=1000&priceMin=0.25&limit=5"
+    },
+    {
+      "name": "id with a hash, a colon and a slash",
+      "verb": "fetchMarket",
+      "params": "venue-a:abc/def#1",
+      "query": "marketId=venue-a%3Aabc%2Fdef%231"
+    },
+    {
+      "name": "id that already looks percent-encoded",
+      "verb": "fetchOrderBook",
+      "params": "a%2Fb%23c 50%25~*",
+      "query": "outcomeId=a%252Fb%2523c+50%2525%7E*"
+    },
+    {
+      "name": "unset archive selectors",
+      "verb": "fetchOrderBook",
+      "params": { "outcomeId": "o#1", "since": null, "until": null, "limit": 10 },
+      "query": "outcomeId=o%231&limit=10"
+    },
+    {
+      "name": "archive range",
+      "verb": "fetchOrderBook",
+      "params": { "outcomeId": "o-1", "since": 1766793600000, "until": "2026-12-27T01:00:00Z" },
+      "query": "outcomeId=o-1&since=1766793600000&until=2026-12-27T01%3A00%3A00Z"
+    },
+    {
+      "name": "epoch milliseconds held as a decimal",
+      "verb": "fetchOHLCV",
+      "params": {
+        "outcomeId": "o-1",
+        "resolution": "1h",
+        "start": 1766793600000.0,
+        "end": "2026-12-27T00:00:00Z"
+      },
+      "query": "outcomeId=o-1&resolution=1h&start=1766793600000&end=2026-12-27T00%3A00%3A00Z"
+    },
+    {
+      "name": "trade window and cursor",
+      "verb": "fetchTrades",
+      "params": { "outcomeId": "o:1", "start": 1766793600000, "cursor": "a+b/c==" },
+      "query": "outcomeId=o%3A1&start=1766793600000&cursor=a%2Bb%2Fc%3D%3D"
+    },
+    {
+      "name": "event search text",
+      "verb": "fetchEvents",
+      "params": { "query": "élection & 50% #1", "venues": ["venue-a", "venue-b"] },
+      "query": "query=%C3%A9lection+%26+50%25+%231&venues=venue-a%2Cvenue-b"
+    },
+    {
+      "name": "stake and venue list",
+      "verb": "fetchArbitrage",
+      "params": { "stake": 0.29, "venues": ["venue-a", "venue-b"], "executableOnly": false },
+      "query": "stake=0.29&venues=venue-a%2Cvenue-b&executableOnly=false"
+    },
+    {
+      "name": "unset stake",
+      "verb": "fetchArbitrage",
+      "params": { "stake": null, "limit": 500 },
+      "query": "limit=500"
+    },
+    {
+      "name": "decimal and exponent thresholds",
+      "verb": "fetchMarkets",
+      "params": { "priceMin": 1e-7, "priceMax": 1e-6, "volume24hMin": 1.25e-5 },
+      "query": "priceMin=1e-7&priceMax=0.000001&volume24hMin=0.0000125"
+    },
+    {
+      "name": "native close time",
+      "verb": "fetchMarkets",
+      "params": { "closeAfter": "2026-01-01T01:00:00.123+01:00" },
+      "dateKey": "closeAfter",
+      "query": "closeAfter=2026-01-01T00%3A00%3A00.123Z"
+    },
+    {
+      "name": "native snapshot time",
+      "verb": "fetchOrderBook",
+      "params": {
+        "outcomeId": "o+2",
+        "marketId": "m/2",
+        "at": "2026-01-01T01:00:00+01:00",
+        "side": "asks",
+        "limit": 5
+      },
+      "dateKey": "at",
+      "query": "outcomeId=o%2B2&marketId=m%2F2&at=2026-01-01T00%3A00%3A00.000Z&side=asks&limit=5"
+    },
+    {
+      "name": "native candle time and id alias",
+      "verb": "fetchOHLCV",
+      "params": {
+        "id": "o+2",
+        "marketId": "m/2",
+        "resolution": "5m",
+        "start": "2026-01-01T01:00:00+01:00",
+        "limit": 5
+      },
+      "dateKey": "start",
+      "query": "id=o%2B2&marketId=m%2F2&resolution=5m&start=2026-01-01T00%3A00%3A00.000Z&limit=5"
+    },
+    {
+      "name": "ISO window with limit 24 and market selector",
+      "verb": "fetchOHLCV",
+      "params": {
+        "outcomeId": "o-24",
+        "marketId": "venue-a:m/24",
+        "resolution": "1h",
+        "start": "2026-12-27T02:00:00Z",
+        "end": "2026-12-28T02:00:00Z",
+        "limit": 24
+      },
+      "query": "outcomeId=o-24&marketId=venue-a%3Am%2F24&resolution=1h&start=2026-12-27T02%3A00%3A00Z&end=2026-12-28T02%3A00%3A00Z&limit=24"
+    },
+    {
+      "name": "native start and end with non-UTC offsets",
+      "verb": "fetchOHLCV",
+      "params": {
+        "outcomeId": "o-tz",
+        "resolution": "1h",
+        "start": "2026-12-26T21:00:00-05:00",
+        "end": "2026-12-28T11:00:00+09:00",
+        "limit": 24
+      },
+      "dateKeys": ["start", "end"],
+      "query": "outcomeId=o-tz&resolution=1h&start=2026-12-27T02%3A00%3A00.000Z&end=2026-12-28T02%3A00%3A00.000Z&limit=24"
+    },
+    {
+      "name": "unset optional candle selectors",
+      "verb": "fetchOHLCV",
+      "params": {
+        "outcomeId": "o-opt",
+        "marketId": null,
+        "resolution": "1h",
+        "start": "2026-12-27T02:00:00Z",
+        "end": null,
+        "limit": 24
+      },
+      "query": "outcomeId=o-opt&resolution=1h&start=2026-12-27T02%3A00%3A00Z&limit=24"
+    },
+    {
+      "name": "native trade window with non-UTC offsets",
+      "verb": "fetchTrades",
+      "params": {
+        "outcomeId": "o:tz",
+        "marketId": "m/tz",
+        "start": "2026-12-26T21:00:00-05:00",
+        "end": "2026-12-28T11:00:00+09:00",
+        "limit": 24
+      },
+      "dateKeys": ["start", "end"],
+      "query": "outcomeId=o%3Atz&marketId=m%2Ftz&start=2026-12-27T02%3A00%3A00.000Z&end=2026-12-28T02%3A00%3A00.000Z&limit=24"
+    }
+  ],
+  "replies": [
+    {
+      "name": "markets keep nulls, extra fields and server order",
+      "verb": "fetchMarkets",
+      "params": {},
+      "body": {
+        "success": true,
+        "data": [
+          { "marketId": "m2", "yes": 0.1, "volume24h": null, "protocolVersion": "v2" },
+          { "marketId": "m1", "yes": 0.30000000000000004, "futureField": [1, { "a": null }] }
+        ],
+        "nextCursor": "c2",
+        "page": { "total": null, "hasMore": true },
+        "meta": { "totalUnavailable": true }
+      },
+      "nextCursor": "c2"
+    },
+    {
+      "name": "cursor carried only inside page",
+      "verb": "fetchEvents",
+      "params": {},
+      "body": { "success": true, "data": [{ "eventId": "e1" }], "page": { "nextCursor": "p2" } },
+      "nextCursor": "p2"
+    },
+    {
+      "name": "cursor carried only inside trade meta",
+      "verb": "fetchTrades",
+      "params": "o-1",
+      "body": {
+        "success": true,
+        "data": [{ "id": "t1", "timestamp": 1766793600000, "price": 0.52, "amount": 10 }],
+        "meta": { "nextCursor": "t2" }
+      },
+      "nextCursor": "t2"
+    },
+    {
+      "name": "book levels keep the server order and precision",
+      "verb": "fetchOrderBook",
+      "params": "o-1",
+      "body": {
+        "success": true,
+        "data": {
+          "bids": [
+            { "price": 0.49, "size": 10 },
+            { "price": 0.485, "size": 1e-6 }
+          ],
+          "asks": [{ "price": 0.51, "size": 12.5 }],
+          "timestamp": 1766793600000
+        }
+      }
+    },
+    {
+      "name": "book range",
+      "verb": "fetchOrderBook",
+      "params": { "outcomeId": "o-1", "since": 1, "until": 2 },
+      "body": {
+        "success": true,
+        "data": [{ "bids": [], "asks": [], "timestamp": 1 }],
+        "meta": { "truncated": true }
+      }
+    },
+    {
+      "name": "candles keep epoch milliseconds and null volume",
+      "verb": "fetchOHLCV",
+      "params": { "outcomeId": "o-1", "resolution": "1h" },
+      "body": {
+        "success": true,
+        "data": [
+          {
+            "timestamp": 1766793600000,
+            "open": 0.4,
+            "high": 0.6,
+            "low": 0.35,
+            "close": 0.55,
+            "volume": null
+          }
+        ],
+        "meta": { "provenance": "predictefy-store" }
+      }
+    },
+    {
+      "name": "arbitrage page",
+      "verb": "fetchArbitrage",
+      "params": {},
+      "body": {
+        "success": true,
+        "data": [{ "label": "indicative price discrepancy", "netEdge": null }],
+        "nextCursor": "a2"
+      },
+      "nextCursor": "a2"
+    },
+    {
+      "name": "acknowledged token lookup",
+      "verb": "fetchMarket",
+      "params": {
+        "detailProfile": "polymarket-native-catalog-v1",
+        "nativeLookupKind": "conditionId",
+        "nativeLookupValue": "0xAB"
+      },
+      "body": {
+        "success": true,
+        "data": { "marketId": "m1", "sourceExchange": "polymarket" },
+        "meta": {
+          "detailProfile": "polymarket-native-catalog-v1",
+          "nativeLookup": { "kind": "conditionId", "value": "0xab", "marketId": "m1" }
+        }
+      }
+    },
+    {
+      "name": "unset lookup controls need no acknowledgement",
+      "verb": "fetchMarket",
+      "params": { "marketId": "m1", "detailProfile": null, "nativeLookupKind": null },
+      "body": { "success": true, "data": { "marketId": "m1" } }
+    },
+    {
+      "name": "point snapshot metadata",
+      "verb": "fetchOrderBook",
+      "params": { "outcomeId": "o", "at": 1766793600000 },
+      "body": {
+        "success": true,
+        "data": { "bids": [], "asks": [] },
+        "meta": {
+          "snapshotTs": "2025-12-27T00:00:00.000Z",
+          "source": "tape",
+          "gapsInWindow": 1,
+          "provenance": { "source": "archive" },
+          "reconstruction": "snapshot-series"
+        }
+      }
+    },
+    {
+      "name": "empty series metadata",
+      "verb": "fetchOHLCV",
+      "params": { "outcomeId": "o", "resolution": "1h" },
+      "body": {
+        "success": true,
+        "data": [],
+        "meta": {
+          "provenance": "predictefy-store",
+          "emptyReason": "no_captured_data_in_window",
+          "asOf": "2026-01-01T00:00:00Z"
+        }
+      }
+    },
+    {
+      "name": "partial candle series keeps server order and completeness metadata",
+      "verb": "fetchOHLCV",
+      "params": {
+        "outcomeId": "o-24",
+        "resolution": "1h",
+        "start": "2026-12-27T02:00:00Z",
+        "limit": 24
+      },
+      "body": {
+        "success": true,
+        "data": [
+          {
+            "timestamp": 1766804400000,
+            "open": 0.42,
+            "high": 0.48,
+            "low": 0.41,
+            "close": 0.46,
+            "volume": 120.5,
+            "source": "official",
+            "sourceType": "true-candle",
+            "quality": "ok",
+            "isTrueCandle": true
+          },
+          {
+            "timestamp": 1766800800000,
+            "open": 0.4,
+            "high": 0.45,
+            "low": 0.39,
+            "close": 0.42,
+            "volume": null,
+            "source": "derived",
+            "sourceType": "rollup",
+            "quality": "partial",
+            "isTrueCandle": false
+          }
+        ],
+        "meta": {
+          "provenance": "merged",
+          "complete": false,
+          "coveredFrom": "2026-12-27T02:00:00.000Z",
+          "asOf": "2026-12-27T03:00:00.000Z"
+        }
+      }
+    }
+  ],
+  "refusals": [
+    {
+      "name": "ignored detail profile",
+      "verb": "fetchMarket",
+      "params": { "marketId": "m1", "detailProfile": "polymarket-native-catalog-v1" },
+      "body": { "success": true, "data": { "marketId": "m1" } },
+      "code": "DETAIL_PROFILE_IGNORED"
+    },
+    {
+      "name": "unknown detail profile, even when echoed",
+      "verb": "fetchMarket",
+      "params": { "marketId": "m1", "detailProfile": "other" },
+      "body": {
+        "success": true,
+        "data": { "marketId": "m1" },
+        "meta": { "detailProfile": "other" }
+      },
+      "code": "DETAIL_PROFILE_IGNORED"
+    },
+    {
+      "name": "token lookup answered for a different market",
+      "verb": "fetchMarket",
+      "params": {
+        "detailProfile": "polymarket-native-catalog-v1",
+        "nativeLookupKind": "tokenId",
+        "nativeLookupValue": "12"
+      },
+      "body": {
+        "success": true,
+        "data": { "marketId": "m2", "sourceExchange": "polymarket" },
+        "meta": {
+          "detailProfile": "polymarket-native-catalog-v1",
+          "nativeLookup": { "kind": "tokenId", "value": "12", "marketId": "m1" }
+        }
+      },
+      "code": "NATIVE_IDENTITY_LOOKUP_IGNORED"
+    },
+    {
+      "name": "token lookup without a value",
+      "verb": "fetchMarket",
+      "params": { "marketId": "m1", "nativeLookupKind": "tokenId" },
+      "body": { "success": true, "data": { "marketId": "m1", "sourceExchange": "polymarket" } },
+      "code": "NATIVE_IDENTITY_LOOKUP_IGNORED"
+    },
+    {
+      "name": "null candles",
+      "verb": "fetchOHLCV",
+      "params": { "outcomeId": "o-1", "resolution": "1h" },
+      "body": { "success": true, "data": null },
+      "code": "INVALID_RESPONSE"
+    },
+    {
+      "name": "candles as an object",
+      "verb": "fetchOHLCV",
+      "params": { "outcomeId": "o-1", "resolution": "1h" },
+      "body": { "success": true, "data": { "0": {} } },
+      "code": "INVALID_RESPONSE"
+    },
+    {
+      "name": "candle meta as a list",
+      "verb": "fetchOHLCV",
+      "params": { "outcomeId": "o-1", "resolution": "1h" },
+      "body": { "success": true, "data": [], "meta": [] },
+      "code": "INVALID_RESPONSE"
+    },
+    {
+      "name": "missing book",
+      "verb": "fetchOrderBook",
+      "params": "o-1",
+      "body": { "success": true },
+      "code": "INVALID_RESPONSE"
+    },
+    {
+      "name": "book list for a single read",
+      "verb": "fetchOrderBook",
+      "params": { "outcomeId": "o-1", "since": 1 },
+      "body": { "success": true, "data": [] },
+      "code": "INVALID_RESPONSE"
+    },
+    {
+      "name": "single book for a range read",
+      "verb": "fetchOrderBook",
+      "params": { "outcomeId": "o-1", "since": 1, "until": 2 },
+      "body": { "success": true, "data": { "bids": [], "asks": [] } },
+      "code": "INVALID_RESPONSE"
+    },
+    {
+      "name": "book meta as text",
+      "verb": "fetchOrderBook",
+      "params": "o-1",
+      "body": { "success": true, "data": { "bids": [], "asks": [] }, "meta": "archive" },
+      "code": "INVALID_RESPONSE"
+    },
+    {
+      "name": "numeric cursor",
+      "verb": "fetchMarkets",
+      "params": {},
+      "body": { "success": true, "data": [{ "marketId": "m1" }], "nextCursor": 123 },
+      "code": "INVALID_RESPONSE"
+    },
+    {
+      "name": "object cursor inside page",
+      "verb": "fetchArbitrage",
+      "params": {},
+      "body": { "success": true, "data": [], "page": { "nextCursor": {} } },
+      "code": "INVALID_RESPONSE"
+    },
+    {
+      "name": "explicit null meta",
+      "verb": "fetchMarkets",
+      "params": {},
+      "body": { "success": true, "data": [], "meta": null },
+      "code": "INVALID_RESPONSE"
+    },
+    {
+      "name": "explicit null page",
+      "verb": "fetchMarkets",
+      "params": {},
+      "body": { "success": true, "data": [], "page": null },
+      "code": "INVALID_RESPONSE"
+    },
+    {
+      "name": "explicit null meta",
+      "verb": "fetchOrderBook",
+      "params": "o",
+      "body": { "success": true, "data": { "bids": [], "asks": [] }, "meta": null },
+      "code": "INVALID_RESPONSE"
+    },
+    {
+      "name": "explicit null meta",
+      "verb": "fetchOHLCV",
+      "params": { "outcomeId": "o", "resolution": "1h" },
+      "body": { "success": true, "data": [], "meta": null },
+      "code": "INVALID_RESPONSE"
+    },
+    {
+      "name": "explicit null meta",
+      "verb": "fetchTrades",
+      "params": "o-1",
+      "body": { "success": true, "data": [], "meta": null },
+      "code": "INVALID_RESPONSE"
+    },
+    {
+      "name": "explicit null page",
+      "verb": "fetchTrades",
+      "params": "o-1",
+      "body": { "success": true, "data": [], "page": null },
+      "code": "INVALID_RESPONSE"
+    }
+  ]
+}

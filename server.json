@@ -3,7 +3,7 @@
   "name": "com.predictefy/prediction-markets",
   "title": "Predictefy",
   "description": "Prediction market data and order execution across 16+ venues, including Polymarket and Kalshi.",
-  "version": "1.0.0-beta.23",
+  "version": "1.0.0-beta.24",
   "repository": {
     "url": "https://github.com/Predictefy/predictefy-sdk",
     "source": "github",
@@ -15,7 +15,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@predictefy/mcp",
-      "version": "1.0.0-beta.23",
+      "version": "1.0.0-beta.24",
       "transport": {
         "type": "stdio"
       },
@@ -25,6 +25,21 @@
           "description": "Predictefy API key for authenticated prediction market data reads.",
           "isRequired": true,
           "isSecret": true,
+          "format": "string"
+        },
+        {
+          "name": "MCP_ENABLE_TRADE",
+          "description": "Set to true to register the opt-in trading tools. Order build, submit, cancel, modify and status tools need a trade-scoped API key; exec_venues, exec_quote, prepare_funding and get_funding_artifacts also accept a read-scoped key.",
+          "isRequired": false,
+          "isSecret": false,
+          "format": "boolean",
+          "default": "false"
+        },
+        {
+          "name": "MCP_EXEC_BASE_URL",
+          "description": "Execution service address for the trading tools. Unset uses https://exec.predictefy.com with the hosted API; a custom PREDICTEFY_API_URL requires it.",
+          "isRequired": false,
+          "isSecret": false,
           "format": "string"
         }
       ]

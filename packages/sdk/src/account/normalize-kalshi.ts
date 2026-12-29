@@ -27,14 +27,16 @@ function tradeSide(raw: Record<string, unknown>): 'buy' | 'sell' | null {
   return value === 'buy' || value === 'sell' ? value : null;
 }
 
+// The integer-cent and whole-contract fields are deprecated and rounded, so each one is only a
+// fallback for its exact fixed-point field.
 function outcomePrice(raw: Record<string, unknown>): number | null {
   const selected = outcome(raw);
   if (!selected) return null;
-  return centsField(raw, `${selected}_price`) ?? decimalField(raw, `${selected}_price_dollars`);
+  return decimalField(raw, `${selected}_price_dollars`) ?? centsField(raw, `${selected}_price`);
 }
 
 function realizedPnl(raw: Record<string, unknown>): number | null {
-  return centsField(raw, 'realized_pnl') ?? decimalField(raw, 'realized_pnl_dollars');
+  return decimalField(raw, 'realized_pnl_dollars') ?? centsField(raw, 'realized_pnl');
 }
 
 /** Normalize Kalshi's required integer-cent cash balance; portfolio value stays raw-only. */
@@ -75,7 +77,7 @@ function normalizeMarketPosition(
     outcomeId: null,
     // The supplied evidence does not define signed position as YES versus NO.
     side: null,
-    size: decimalField(raw, 'position') ?? decimalField(raw, 'position_fp'),
+    size: decimalField(raw, 'position_fp') ?? decimalField(raw, 'position'),
     avgEntryPrice: null,
     markPrice: null,
     unrealizedPnl: null,

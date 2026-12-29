@@ -21,6 +21,7 @@ from predictefy import (
     NetworkError,
     Predictefy,
     RateLimitError,
+    PlanRequiredError,
     ScopeError,
     ServerError,
     ValidationError,
@@ -339,7 +340,7 @@ def test_platform_outage_keeps_its_error_envelope() -> None:
         (400, "INVALID_QUERY", ValidationError),
         (401, "UNAUTHORIZED", AuthenticationError),
         (403, "SCOPE_MISSING", ScopeError),
-        (403, "PLAN_REQUIRED", ScopeError),
+        (403, "PLAN_REQUIRED", PlanRequiredError),
     ],
 )
 def test_error_envelopes_map_to_typed_errors(

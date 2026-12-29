@@ -1,4 +1,4 @@
-import { Interface } from 'ethers';
+import { getAddress, Interface } from 'ethers';
 import { readBoundedText } from '../bounded-body.js';
 import {
   FundingUnavailableError,
@@ -121,10 +121,11 @@ const POLYMARKET_PUSD = '0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB';
 
 const SXBET_CHAIN_ID = 4162;
 const SXBET_USDC = '0x6629Ce1Cf35Cc1329ebB4F63202F3f197b3F050B';
+/** Retired V2 spender. Only buildPermitRequest uses it, and only under a V2 sandbox pin. */
 const SXBET_TOKEN_TRANSFER_PROXY = '0x38aef22152BC8965bf0af7Cf53586e4b0C4E9936';
 
 const ETHEREUM_CHAIN_ID = 1;
-const ETHEREUM_USDC = '0xA0b86991c6218b36c1d19d4a2e9eb0ce3606eB48';
+const ETHEREUM_USDC = '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48';
 const SX_ORBIT_PARENT_ERC20_GATEWAY = '0xB4968C66BECc8fb4f73b50354301c1aDb2Abaa91';
 const SX_ORBIT_PARENT_GATEWAY_ROUTER = '0x5F00446D785421d65B50c192D7129e3C3906438A';
 const POLYMARKET_WITHDRAW_URL = 'https://bridge.polymarket.com/withdraw' as const;
@@ -214,7 +215,7 @@ function uintString(value: string | number, name: string, positive = false): str
 }
 
 function requiredString(value: string, name: string): string {
-  if (typeof value !== 'string' || value.length === 0) {
+  if (typeof value !== 'string' || value.trim().length === 0) {
     throw validation(`${name} is required and must be read from the token contract`);
   }
   return value;
@@ -240,7 +241,24 @@ function isWithdrawalResponse(value: unknown): value is PolymarketWithdrawalAddr
 }
 
 function checkedAddress(address: string, name: string): string {
-  if (!ADDRESS_PATTERN.test(address)) throw validation(`${name} must be a 0x-prefixed address`);
+  if (typeof address !== 'string' || !ADDRESS_PATTERN.test(address)) {
+    throw validation(`${name} must be a 0x-prefixed address`);
+  }
+  return address;
+}
+
+/**
+ * An address that receives funds or an allowance. A mistyped one cannot be recovered on-chain, so
+ * mixed case must match its EIP-55 checksum. All-lowercase and all-uppercase carry no checksum.
+ */
+function recipientAddress(address: string, name: string): string {
+  checkedAddress(address, name);
+  if (/^0x0{40}$/.test(address)) throw validation(`${name} must not be the zero address`);
+  try {
+    getAddress(address);
+  } catch {
+    throw validation(`${name} has an invalid EIP-55 checksum; copy the address again`);
+  }
   return address;
 }
 
@@ -332,6 +350,7 @@ export class FundingClient {
           retryable: false,
           requestId: error.requestId,
           exchange: 'hyperliquid',
+          details: error.details,
         });
       }
       throw error;
@@ -427,7 +446,11 @@ export class FundingClient {
       throw unsupported(funding.notes);
     }
     if (funding.approval?.kind === 'eip2612_permit') {
-      throw unsupported('use buildPermitRequest for the EIP-2612 permit flow');
+      throw unsupported(
+        sxbetApiVersion() === 'v2'
+          ? 'use buildPermitRequest for the EIP-2612 permit flow'
+          : 'SX Bet V3 has no approval transaction; fund the proxy wallet with SxbetAccountClient.depositToProxy',
+      );
     }
     if (!funding.approval || !funding.collateral?.address || funding.chainId === null) {
       throw unsupported(funding.notes);
@@ -437,13 +460,17 @@ export class FundingClient {
     if (dynamic && !params.marketSpender) {
       throw validation(`${funding.approval.spender} approval requires marketSpender`);
     }
-    let spender = dynamic ? params.marketSpender! : funding.approval.spender;
+    let spender = dynamic
+      ? recipientAddress(params.marketSpender!, 'marketSpender')
+      : funding.approval.spender;
     // A caller-chosen spender must be on the verified list, so a phished address is never approved.
     const selectable = selectableSpenders(params.venue);
     if (selectable && params.marketSpender !== undefined) {
       const wanted = checkedAddress(params.marketSpender, 'marketSpender').toLowerCase();
       const verified = selectable.find((address) => address.toLowerCase() === wanted);
-      if (!verified) throw validation('marketSpender is not a verified exchange for this venue');
+      if (!verified) {
+        throw validation(`marketSpender is not a verified spender for ${params.venue}`);
+      }
       spender = verified;
     } else if (!dynamic && params.marketSpender !== undefined) {
       // Refuse a different spender, so the caller never signs an approval they did not ask for.
@@ -516,7 +543,7 @@ export class FundingClient {
    */
   buildWithdrawRequest(params: BuildWithdrawRequestParams): HyperliquidWithdrawRequest {
     requireVenue(params.venue, 'hyperliquid', 'buildWithdrawRequest');
-    const destination = checkedAddress(params.destination, 'destination').toLowerCase();
+    const destination = recipientAddress(params.destination, 'destination').toLowerCase();
     const units = parseUnits(params.amount, 6);
     if (units <= 1_000_000n) {
       throw validation('withdrawal amount must exceed the $1 flat fee');
@@ -570,7 +597,7 @@ export class FundingClient {
    */
   buildCollateralWrapTxs(params: BuildCollateralWrapTxsParams): UnsignedFundingTx[] {
     requireVenue(params.venue, 'polymarket', 'buildCollateralWrapTxs', true);
-    const to = checkedAddress(params.to, 'to');
+    const to = recipientAddress(params.to, 'to');
     const units = parseUnits(params.amount, 6);
     return [
       {
@@ -595,7 +622,7 @@ export class FundingClient {
    */
   buildDepositWalletFundingTx(params: BuildDepositWalletFundingTxParams): UnsignedFundingTx {
     requireVenue(params.venue, 'polymarket', 'buildDepositWalletFundingTx', true);
-    const depositWallet = checkedAddress(params.depositWallet, 'depositWallet');
+    const depositWallet = recipientAddress(params.depositWallet, 'depositWallet');
     const units = parseUnits(params.amount, 6);
     return {
       to: POLYMARKET_PUSD,
@@ -617,6 +644,13 @@ export class FundingClient {
     const toChainId = uintString(params.toChainId, 'toChainId', true);
     const toTokenAddress = requiredString(params.toTokenAddress, 'toTokenAddress');
     const recipientAddr = requiredString(params.recipientAddr, 'recipientAddr');
+    // No address format has spaces or control characters, and padding would skip the check below.
+    if (/[^\x21-\x7e]/.test(recipientAddr)) {
+      throw validation('recipientAddr must not contain spaces or control characters');
+    }
+    // Solana and Bitcoin recipients have their own formats, which the bridge checks. Neither can
+    // start with 0x, so a malformed EVM address is refused here.
+    if (/^0x/i.test(recipientAddr)) recipientAddress(recipientAddr, 'recipientAddr');
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (params.builderCode !== undefined) {
       headers['X-Builder-Code'] = requiredString(params.builderCode, 'builderCode');
@@ -691,7 +725,7 @@ export class FundingClient {
    */
   buildSxOrbitDepositTxs(params: BuildSxOrbitDepositTxsParams): UnsignedFundingTx[] {
     const units = parseUnits(params.amount, 6);
-    const recipient = checkedAddress(params.recipient, 'recipient');
+    const recipient = recipientAddress(params.recipient, 'recipient');
     const maxGas = uintString(params.maxGas, 'maxGas', true);
     const gasPriceBid = uintString(params.gasPriceBid, 'gasPriceBid', true);
     const data = requiredBytes(params.data, 'data');
@@ -705,8 +739,7 @@ export class FundingClient {
       {
         to: SX_ORBIT_PARENT_GATEWAY_ROUTER,
         data: sxOrbitRouterInterface.encodeFunctionData('outboundTransfer', [
-          // The evidence-pinned display casing is not EIP-55; lowercase preserves the bytes.
-          ETHEREUM_USDC.toLowerCase(),
+          ETHEREUM_USDC,
           recipient,
           units,
           maxGas,
@@ -724,9 +757,8 @@ export class FundingClient {
    * from name() and nonces(owner). `version` is "1" for SX Network USDC — version() does
    * not exist on that contract; the value was proven on 2026-07-27 by matching
    * DOMAIN_SEPARATOR() (0xd5f9c155…3c732df2) on chain 4162. No defaults are guessed.
-   * SX Bet's venue minimum order is 10 USDC.
    *
-   * **V2 ONLY, and V2 dies 2026-08-25 10:00 ET.** This emits the "enable betting" permit:
+   * **V2 sandbox only. SX Bet retired V2 on 2026-08-26 14:00 UTC.** This emits the "enable betting" permit:
    * a TokenTransferProxy allowance submitted to `POST /orders/approve`. V3 removes BOTH —
    * the endpoint is gone and the approval model is replaced by a proxy wallet that holds
    * the funds outright, so under V3 this permit would approve a dead spender against a
@@ -749,7 +781,7 @@ export class FundingClient {
     // operator's cutover declaration and application code must never be able to outrank it:
     // with `??`, any non-nullish value — 'V3', 'v3 ', '', 0, false — would replace the env
     // and, failing the equality test, silently switch the gate off. Under an OR, junk simply
-    // fails to tighten. Default stays v2, so nothing changes before an operator declares it.
+    // fails to tighten. The default is v3, so only an explicit SXBET_API_VERSION=v2 gets past here.
     if (params.sxbetApiVersion === 'v3' || sxbetApiVersion() === 'v3') {
       throw unsupported(
         'SX Bet buildPermitRequest is V2-only: V3 removed POST /orders/approve and the TokenTransferProxy approval. Fund the proxy wallet with SxbetAccountClient.depositToProxy (POST /user/transfer-to-proxy) instead',

@@ -28,27 +28,27 @@ const { SxbetDirectAdapter } = await import('../src/venue-accounts/index.js');
 const { DirectSession, DirectWal, WarmVenuePool } =
   await import('../src/direct-transport/index.js');
 
-// Golden constants shared with crates/exec-core-napi/ci/sxbet.cjs.
+// The order inputs match crates/exec-core-napi/ci/sxbet.cjs. The SDK uses the live OBv3 escrow.
 const KEY_HEX = '42'.repeat(32);
 const OTHER_KEY_HEX = '43'.repeat(32);
 const MAKER_ADDRESS = '0x17c5185167401eD00cF5F5b2fc97D9BBfDb7D025';
 const OTHER_ADDRESS = '0x5975c152fE58cDcB7E25586A3c9b994A16dbB615';
 const BASE_TOKEN = '0x6629Ce1Cf35Cc1329ebB4F63202F3f197b3F050B';
-const MAINNET_ESCROW = '0xF946f2AE410bCeF6cFe53FB27D4F178A79B7863D';
+const MAINNET_ESCROW = '0x890482680C3a0116aBB003B17e7D694D13a6c1eB';
 const MARKET_HASH = '0x' + 'ab'.repeat(32);
 const OTHER_MARKET_HASH = '0x' + 'cd'.repeat(32);
 const ORDER_ID = '0x' + '11'.repeat(32);
 const OTHER_ORDER_ID = '0x' + '22'.repeat(32);
 const FILL_HASH = '0x' + '33'.repeat(32);
 const GOLDEN_SALT = '0xfedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210';
-const GOLDEN_DIGEST_TRUE = '0xec8aa44f8f17bb269996735bea33d01fe590025f610a2135fd46d2b674886935';
+const GOLDEN_DIGEST_TRUE = '0xb6440b4eb15ab78686b180cce1495e1aa69d5dfacc8643f1d6223ed9b416eacd';
 const GOLDEN_SIG_TRUE =
-  '0x166425c906293faaaa64c61eba419c498091f31b7e71a7205d587d196cc56566041462658972b49f8e3a88618e7c7c9fbd1f0952cfabbcf778ab57a9da5047011b';
-const GOLDEN_DIGEST_FALSE = '0x8985ff8a3314bc38ff78608a9a97487d669dc16c755fac4cc40bc3a47156fd0c';
+  '0xa49cf02e278bf1ae5f4f9ea231b7b5e8fed10c095c7c046c0efa7583151a6a2d5d28e66ca0144cbcbc45c1a59e2c30a4575cec697c9a4a464b9b67f0be599de61c';
+const GOLDEN_DIGEST_FALSE = '0x8959106b919bd06ef7abb258dbf33dae86676a3dd81359f242c474b2d72439a1';
 const GOLDEN_SIG_FALSE =
-  '0x39985b31cabdeffc6dc1ebf8711fcf6db92ca941113ef7b842d67588682e621239e8c30afa7b8a617d9268a15d8cb32e8d967f10ec62d8e08f6afa13a387eab01c';
+  '0x0ff207435b802b7734311dba373d81230c19707614cfd5bb439370145821897f20db9b0d1e36d3716400710d409a95ec0815145b0b0c9a646c8f9202fa05105a1c';
 const HIGH_S_TWIN =
-  '0x166425c906293faaaa64c61eba419c498091f31b7e71a7205d587d196cc56566fbeb9d9a768d4b6071c5779e7183835efd8fd393df9ce344472706e2f5e5fa401c';
+  '0xa49cf02e278bf1ae5f4f9ea231b7b5e8fed10c095c7c046c0efa7583151a6a2da2d719935febb34343ba3e5a61d3cf5a6351f07d32ae55f57436f69c11dca35b1b';
 const API_KEY = 'sxbet-test-api-key-secret';
 const NOW_SECONDS = 1_800_000_000 - 3600;
 const NOW_MS = NOW_SECONDS * 1000;
@@ -271,7 +271,17 @@ function makeSessionHarness(
 }
 
 describe('SxbetDirectAdapter EIP-712 signing & native/fallback lifecycle', () => {
-  it('matches golden Rust/ethers V3 EIP-712 vectors in pure-JS fallback mode', () => {
+  it('signs for the live OBv3 escrow when the market spec omits the exchange address', () => {
+    const adapter = adapterFor({ signer: false });
+    try {
+      const req = adapter.signOrder(baseOrder, { ...baseSpec, exchangeContract: null }, 0);
+      expect(JSON.parse(req.body).orders[0].orderSignature).toBe(GOLDEN_SIG_TRUE);
+    } finally {
+      adapter.close();
+    }
+  });
+
+  it('matches golden viem V3 EIP-712 vectors in pure-JS fallback mode', () => {
     nativeAddon.mockReturnValue(undefined);
     const adapter = adapterFor();
     try {
@@ -638,17 +648,6 @@ describe('SxbetDirectAdapter parseOrder & parseCancel fail-closed guarantees', (
           baseOrder,
         ),
       ).toEqual({ accepted: false, venueOrderId: ORDER_ID });
-
-      // TIMEOUT without fill
-      expect(
-        adapter.parseOrder(
-          jsonResponse({
-            status: 'success',
-            data: { orders: [{ orderId: ORDER_ID, outcome: { state: 'TIMEOUT' } }] },
-          }),
-          baseOrder,
-        ),
-      ).toEqual({ accepted: true, venueOrderId: ORDER_ID });
 
       // Definitive row FAILED and envelope failure
       expect(
@@ -1437,6 +1436,27 @@ describe('SxbetDirectAdapter parseOrder & parseCancel fail-closed guarantees', (
 });
 
 describe('SxbetDirectAdapter DirectSession & WAL integration (zero #pending leak)', () => {
+  it.each([
+    { state: 'TIMEOUT' },
+    { state: 'TIMEOUT', fillAmount: '0' },
+    { state: 'TIMEOUT', fillAmount: '4000000', avgExecutionPrice: '0.625' },
+  ])('holds the order reservation for an unknown SX Bet outcome %j', async (outcome) => {
+    nativeAddon.mockReturnValue(undefined);
+    const adapter = adapterFor();
+    const harness = makeSessionHarness(adapter, async () =>
+      jsonResponse({ status: 'success', data: { orders: [{ orderId: ORDER_ID, outcome }] } }),
+    );
+    const session = await harness.start();
+    try {
+      await expect(session.placeOrder(baseOrder)).rejects.toThrow('Venue outcome unknown');
+      expect(harness.wal.hasReservation('lease-sxbet-1', baseOrder.id)).toBe(true);
+    } finally {
+      session.close();
+      adapter.close();
+      harness.cleanup();
+    }
+  });
+
   it('commits accepted fills, releases definitive rejects, and holds WAL on unknown errors without leaking state', async () => {
     nativeAddon.mockReturnValue(undefined);
     const adapter = adapterFor({ saltFn: (s) => '0x' + BigInt(s).toString(16).padStart(64, '0') });

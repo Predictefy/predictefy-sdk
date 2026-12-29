@@ -1,0 +1,80 @@
+{
+  "id": "038",
+  "rule": 1,
+  "name": "an out-of-order ladder is walked best price first",
+  "note": "Printed order would stop at 0.70, past the limit, and fill nothing. Sorted, the walk pays 0.40 then 0.50.",
+  "input": {
+    "venue": "sxbet",
+    "nowMs": 1757000001000,
+    "config": {
+      "participationCap": 1
+    },
+    "order": {
+      "side": "buy",
+      "price": 0.6,
+      "remaining": 100,
+      "tif": "GTC",
+      "resting": false
+    },
+    "book": {
+      "tsRecv": 1757000000000,
+      "bids": [],
+      "asks": [
+        {
+          "price": 0.7,
+          "size": 50
+        },
+        {
+          "price": 0.5,
+          "size": 60
+        },
+        {
+          "price": 0.4,
+          "size": 60
+        }
+      ]
+    }
+  },
+  "expected": {
+    "fills": [
+      {
+        "price": 0.4,
+        "size": 60,
+        "fee": 0,
+        "feeModel": "verified",
+        "liquidity": "taker",
+        "rule": "marketable_walk",
+        "bookTs": 1757000000000
+      },
+      {
+        "price": 0.5,
+        "size": 40,
+        "fee": 0,
+        "feeModel": "verified",
+        "liquidity": "taker",
+        "rule": "marketable_walk",
+        "bookTs": 1757000000000
+      }
+    ],
+    "filledSize": 100,
+    "remaining": 0,
+    "disposition": "filled",
+    "consumed": {
+      "ask": [
+        [0.4, 60],
+        [0.5, 40]
+      ]
+    },
+    "duplicateLevelsDropped": 0,
+    "orderFee": {
+      "perFillFee": 0,
+      "orderMinimum": 0,
+      "fixedFee": 0,
+      "orderLevelDue": true,
+      "total": 0,
+      "feeModel": "verified",
+      "denomination": "cash",
+      "evidence": "verified"
+    }
+  }
+}

@@ -38,6 +38,22 @@ const WRITE_FAMILY = [
   'paper_portfolio',
   'paper_positions',
   'paper_reset_account',
+  'agents_engage_kill_switch',
+  'agents_fork_template',
+  'agents_get_backtest',
+  'agents_get_kill_switch',
+  'agents_get_run',
+  'agents_get_strategy',
+  'agents_get_template',
+  'agents_halt_run',
+  'agents_kill_run',
+  'agents_list_backtests',
+  'agents_list_run_events',
+  'agents_list_runs',
+  'agents_list_strategies',
+  'agents_list_templates',
+  'agents_reset_kill_switch',
+  'agents_validate_strategy',
   ...READ_ONLY_EXCLUDED_ACCOUNT_TOOLS,
 ];
 
@@ -110,7 +126,7 @@ describe('createRemoteMcpServer', () => {
     for (const name of [...HOSTED_REMOTE_HELD_TOOLS, ...WRITE_FAMILY]) {
       expect(names.has(name)).toBe(false);
     }
-    expect([...names].some((name) => /^(exec_|paper_)/.test(name))).toBe(false);
+    expect([...names].some((name) => /^(exec_|paper_|agents_)/.test(name))).toBe(false);
   });
 
   it('annotates every exposed tool read-only and never destructive', async () => {

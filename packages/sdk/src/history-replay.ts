@@ -15,14 +15,19 @@ import {
   mapApiError,
   NetworkError,
   PredictefyError,
-  redactSecret,
-  sanitizeErrorDetail,
+  redactTransportText,
+  responseErrorDetail,
   ValidationError,
 } from './errors.js';
 import { readBoundedText } from './bounded-body.js';
 import { isEpochMs, isoTimeMs } from './timestamp.js';
 import { recordCursor } from './cursor.js';
-import { DEFAULT_USER_AGENT, isRedirectError, parseRetryAfter } from './http.js';
+import {
+  assertHeaderValues,
+  DEFAULT_USER_AGENT,
+  isRedirectError,
+  parseRetryAfter,
+} from './http.js';
 import type {
   CoverageMechanism,
   ErrorDetail,
@@ -123,13 +128,22 @@ export interface ReplayCandleRow {
 
 export type ReplayRow = ReplayTobRow | ReplayTradeRow | ReplayCandleRow;
 
-/** The line that CLOSES a page — the only signal that the page ended. */
+/** Why an empty first replay page returned zero rows. Open union so new server reasons stay readable. */
+export type ReplayEmptyReason =
+  | 'venue_dataset_unsupported'
+  | 'no_records_in_window'
+  | 'no_captured_data_in_window'
+  | (string & {});
+
+/** The line that CLOSES a page: the only signal that the page ended. */
 export interface ReplayCursorLine {
   k: 'cursor';
   /** Null on the last page of the window. */
   next: string | null;
   /** How many rows preceded it on this page. */
   rows: number;
+  /** Present on an empty first page when the server classified why no rows were returned. */
+  emptyReason?: ReplayEmptyReason;
 }
 
 /** The rows one page carries: a `kind: 'trades'` page carries ONLY trade rows. */
@@ -145,6 +159,8 @@ export interface HistoryReplayPage<R extends ReplayRow = ReplayRow> {
   /** Pass back as `cursor` for the next page; null means the window is finished. */
   next: string | null;
   rowCount: number;
+  /** Present on an empty first page when the server classified why no rows were returned. */
+  emptyReason?: ReplayEmptyReason;
 }
 
 /** What a replay page read needs: the same base URL, key, fetch and User-Agent the client uses. */
@@ -175,7 +191,7 @@ export async function* historyReplayPages<K extends ReplayKind>(
 ): AsyncGenerator<HistoryReplayPage<ReplayRowFor<K>>, void, undefined> {
   const request = replayRequest(params);
   const seen = new Set<string>();
-  let cursor = request.cursor;
+  let cursor = request.cursor ?? undefined;
   for (let i = 0; i < MAX_REPLAY_PAGES; i++) {
     recordCursor(seen, cursor);
     const page = decodePage(await fetchPage(http, request, cursor), request);
@@ -188,8 +204,8 @@ export async function* historyReplayPages<K extends ReplayKind>(
 }
 
 /** Reject an out-of-range `limit` here rather than spending a request on a certain 400. */
-function assertLimit(limit: number | undefined): void {
-  if (limit === undefined) return;
+function assertLimit(limit: number | null | undefined): void {
+  if (limit == null) return;
   if (!Number.isInteger(limit) || limit < 1 || limit > REPLAY_MAX_PAGE_ROWS) {
     throw new ValidationError({
       status: 400,
@@ -208,19 +224,23 @@ function assertLimit(limit: number | undefined): void {
 function replayRequest<K extends ReplayKind>(
   params: HistoryReplayParams<K>,
 ): HistoryReplayParams<K> {
-  assertLimit(params.limit);
+  const limit = params.limit ?? undefined;
+  const marketId = params.marketId ?? undefined;
+  const cursor = params.cursor ?? undefined;
+  const resolution = params.resolution ?? undefined;
+  assertLimit(limit);
   const ids: Array<[string, unknown]> = [
     ['venue', params.venue],
     ['outcomeId', params.outcomeId],
   ];
-  if (params.marketId !== undefined) ids.push(['marketId', params.marketId]);
-  if (params.cursor !== undefined) ids.push(['cursor', params.cursor]);
+  if (marketId !== undefined) ids.push(['marketId', marketId]);
+  if (cursor !== undefined) ids.push(['cursor', cursor]);
   for (const [name, value] of ids) {
     if (typeof value !== 'string' || value === '' || value.trim() !== value) {
       throw invalidParam(`${name} must be a non-empty string without surrounding whitespace`);
     }
   }
-  if (params.cursor !== undefined && params.cursor.length > MAX_CURSOR_LENGTH) {
+  if (cursor !== undefined && cursor.length > MAX_CURSOR_LENGTH) {
     throw invalidParam('cursor exceeds replay length limit');
   }
   const since = timestampMs(params.since);
@@ -229,7 +249,15 @@ function replayRequest<K extends ReplayKind>(
     throw invalidParam('replay requires valid ordered timestamps at most 31 days apart');
   }
   // Snapshot mutable Dates and selectors before the first await.
-  return { ...params, since: timeParam(params.since), until: timeParam(params.until) };
+  return {
+    ...params,
+    since: timeParam(params.since),
+    until: timeParam(params.until),
+    limit,
+    marketId,
+    cursor,
+    resolution,
+  };
 }
 
 function timestampMs(value: unknown): number | null {
@@ -260,10 +288,10 @@ function replayQuery(params: HistoryReplayParams, cursor: string | undefined): s
     since: timeParam(params.since),
     until: timeParam(params.until),
   });
-  if (params.marketId !== undefined) search.set('marketId', params.marketId);
-  if (params.resolution !== undefined) search.set('resolution', params.resolution);
-  if (params.limit !== undefined) search.set('limit', String(params.limit));
-  if (cursor !== undefined) search.set('cursor', cursor);
+  if (params.marketId != null) search.set('marketId', params.marketId);
+  if (params.resolution != null) search.set('resolution', params.resolution);
+  if (params.limit != null) search.set('limit', String(params.limit));
+  if (cursor != null) search.set('cursor', cursor);
   return search.toString();
 }
 
@@ -286,6 +314,7 @@ async function fetchPage(
     'user-agent': http.userAgent ?? DEFAULT_USER_AGENT,
   };
   if (http.apiKey) headers.authorization = `Bearer ${http.apiKey}`;
+  assertHeaderValues(headers);
   // `redirect: 'error'`: the Bearer key must never follow a redirect to another host.
   const init: RequestInit = { method: 'GET', headers, redirect: 'error' };
   // Handed to fetch so an abort cancels a request already on the wire.
@@ -302,7 +331,7 @@ async function fetchPage(
     throw new NetworkError({
       status: 0,
       code: 'NETWORK_ERROR',
-      message: redactSecret(`request failed: ${cause}`, http.apiKey),
+      message: redactTransportText(`request failed: ${cause}`, http.apiKey),
       // A refused redirect repeats identically, so the caller must not loop on it.
       retryable: !isRedirectError(err),
     });
@@ -327,7 +356,7 @@ function replayError(res: Response, body: string, apiKey: string | undefined): P
   // NEVER swallow the body's code/message — the platform's codes are the contract. The
   // redaction covers every field, not just the message: code/requestId/exchange are
   // enumerable on the thrown error and would otherwise ship an echoed key.
-  const detail = sanitizeErrorDetail(envelope?.error, apiKey, res.status);
+  const detail = responseErrorDetail(envelope?.error, apiKey, res);
   return mapApiError(
     res.status,
     detail,
@@ -344,7 +373,7 @@ function decodePage<K extends ReplayKind>(
 ): HistoryReplayPage<ReplayRowFor<K>> {
   const rows: ReplayRowFor<K>[] = [];
   const limit = params.limit ?? REPLAY_MAX_PAGE_ROWS;
-  let next: string | null | undefined;
+  let footer: { next: string | null; emptyReason?: ReplayEmptyReason } | undefined;
   // A newline flood must not allocate one array entry per byte via split().
   for (let start = 0; start < body.length; ) {
     const newline = body.indexOf('\n', start);
@@ -352,17 +381,24 @@ function decodePage<K extends ReplayKind>(
     const trimmed = body.slice(start, end).trim();
     start = end + 1;
     if (trimmed === '') continue;
-    if (next !== undefined) throw invalidResponse('unexpected data after replay cursor');
+    if (footer !== undefined) throw invalidResponse('unexpected data after replay cursor');
     const parsed = parseLine(trimmed);
     if (parsed.k === 'cursor') {
-      next = cursorNext(parsed, rows.length);
+      footer = cursorFooter(parsed, rows.length);
       continue;
     }
     if (rows.length >= limit) throw invalidResponse('replay page exceeded its row limit');
     if (!isReplayRow(parsed, params)) throw invalidResponse('invalid replay row');
     rows.push(parsed);
   }
-  if (next !== undefined) return { rows, next, rowCount: rows.length };
+  if (footer !== undefined) {
+    return {
+      rows,
+      next: footer.next,
+      rowCount: rows.length,
+      ...(footer.emptyReason === undefined ? {} : { emptyReason: footer.emptyReason }),
+    };
+  }
   // A body that ends without a cursor line was truncated in transport. Treating it as the
   // end of the window is how a backtest quietly loses a day of data and still prints a number.
   throw invalidResponse('replay page ended without a cursor line (truncated body)');
@@ -429,10 +465,14 @@ function parseLine(line: string): Record<string, unknown> {
   return parsed as Record<string, unknown>;
 }
 
-/** Validate the page footer and return its cursor. The route ALWAYS sends both keys, so a
- *  footer missing one is a rewritten or truncated body: an absent `next` reads as null,
- *  which is exactly what the last page sends, and would report a short window as complete. */
-function cursorNext(line: Record<string, unknown>, delivered: number): string | null {
+/** Validate the page footer and return its cursor and optional emptyReason. The route ALWAYS
+ *  sends `next` and `rows`, so a footer missing one is a rewritten or truncated body: an absent
+ *  `next` reads as null, which is exactly what the last page sends, and would report a short
+ *  window as complete. */
+function cursorFooter(
+  line: Record<string, unknown>,
+  delivered: number,
+): { next: string | null; emptyReason?: ReplayEmptyReason } {
   if (!('next' in line)) {
     throw invalidResponse("replay cursor line is missing 'next' (truncated body)");
   }
@@ -460,7 +500,13 @@ function cursorNext(line: Record<string, unknown>, delivered: number): string | 
   ) {
     throw invalidResponse('replay cursor line carries an invalid next (truncated body)');
   }
-  return next;
+  if ('emptyReason' in line && line.emptyReason !== undefined) {
+    if (!nonblank(line.emptyReason)) {
+      throw invalidResponse('replay cursor line carries an invalid emptyReason (truncated body)');
+    }
+    return { next, emptyReason: line.emptyReason as ReplayEmptyReason };
+  }
+  return { next };
 }
 
 function invalidResponse(message: string): NetworkError {

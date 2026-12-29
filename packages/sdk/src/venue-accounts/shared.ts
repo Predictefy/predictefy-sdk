@@ -1,10 +1,80 @@
 import { DECIMAL_TEXT_RE } from '../account/normalize-shared.js';
+import { readBoundedText } from '../bounded-body.js';
 import { mapApiError, NetworkError, PredictefyError } from '../errors.js';
+import { DEFAULT_TIMEOUT_MS, RequestDeadline } from '../http.js';
 
 export const EVM_ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 
+export function accountBaseUrl(raw: string): string {
+  if (typeof raw !== 'string' || !URL.canParse(raw)) throw Error('Invalid venue base URL');
+  const url = new URL(raw);
+  // Account tests use local HTTP servers. Require a literal loopback host before URL normalization.
+  const local = /^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/|$)/.test(raw);
+  if (
+    (!/^https:\/\//i.test(raw) && !local) ||
+    url.username ||
+    url.password ||
+    raw.includes('?') ||
+    raw.includes('#')
+  ) {
+    throw Error('Invalid venue base URL');
+  }
+  return raw.replace(/\/+$/, '');
+}
+
+/** Deadline for one request sent directly to a venue, response body included. */
+export const VENUE_TIMEOUT_MS = DEFAULT_TIMEOUT_MS;
+/** Far above any real venue page: it only stops a body that would exhaust the process. */
+export const VENUE_RESPONSE_MAX_BYTES = 32 * 1024 * 1024;
+
+/** Fetches resolveFetch already bounded, so a client can hand its own to a helper. */
+const boundedFetches = new WeakSet<typeof fetch>();
+
+/** The fetch every venue client uses. Without a deadline a silent venue would hang an order call,
+ *  so each request ends after VENUE_TIMEOUT_MS even when a custom fetch ignores its signal. */
 export function resolveFetch(fetchImpl: typeof fetch | undefined): typeof fetch {
-  return fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
+  if (fetchImpl && boundedFetches.has(fetchImpl)) return fetchImpl;
+  // Wrap the global so an unbound reference stays safe on every runtime.
+  const send = fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
+  const bounded: typeof fetch = async (input, init) => {
+    const deadline = new RequestDeadline(VENUE_TIMEOUT_MS, init?.signal ?? undefined);
+    try {
+      const response = await deadline.race(send(input, { ...init, signal: deadline.signal }));
+      return boundResponse(response, deadline);
+    } catch (err) {
+      deadline.clear();
+      throw err;
+    }
+  };
+  boundedFetches.add(bounded);
+  return bounded;
+}
+
+/** Keep the deadline running through the body read, and cap its size. The response object itself is
+ *  returned, so its `url`, `redirected` and `body` stay as the runtime set them. */
+function boundResponse(response: Response, deadline: RequestDeadline): Response {
+  // Duck-typed: a custom fetch such as node-fetch returns its own response class.
+  if (typeof response?.text !== 'function') return response;
+  const replacedText = Object.hasOwn(response, 'text');
+  const original = { text: response.text.bind(response), clone: response.clone?.bind(response) };
+  const text = async (): Promise<string> => {
+    // `body` is read here, not earlier: clone() replaces it. A wrapper that replaced text() is
+    // honored instead of the raw stream.
+    const body = replacedText ? null : response.body;
+    const source = { status: response.status, body, text: original.text };
+    try {
+      const read = readBoundedText(source as Response, VENUE_RESPONSE_MAX_BYTES, true);
+      return (await deadline.race(read)) ?? '';
+    } finally {
+      deadline.clear();
+    }
+  };
+  const json = async (): Promise<unknown> => JSON.parse(await text()) as unknown;
+  const clone = (): Response => boundResponse(original.clone(), deadline);
+  for (const [name, value] of Object.entries({ text, json, clone })) {
+    Object.defineProperty(response, name, { value, configurable: true, writable: true });
+  }
+  return response;
 }
 
 export function finiteNumber(value: unknown): number | null {
@@ -44,6 +114,26 @@ export function buildQuery(params: Record<string, unknown> | undefined): string 
   return query.toString();
 }
 
+const HTTP_URL_RE = /\bhttps?:\/\/[^\s"'<>]+/gi;
+
+/** Why a venue request got no answer, safe to surface. Runtimes put the rejected header value or
+ *  the whole URL in the message ("Failed to parse URL from ..."), and an RPC URL carries its key. */
+export function venueTransportReason(
+  err: unknown,
+  url: string,
+  headers: RequestInit['headers'] = {},
+): string {
+  const values: unknown[] = Object.values(headers);
+  const secrets = [url, ...values].filter(
+    // Shorter values ('0', 'GET') are not secrets, and removing them would garble the reason.
+    (value): value is string => typeof value === 'string' && value.trim().length >= 4,
+  );
+  let text = err instanceof Error ? err.message : String(err);
+  // Exact values first: a malformed one is not recognizable by shape.
+  for (const secret of secrets) text = text.replaceAll(secret.trim(), REDACTED);
+  return sanitizeVenueText(text.replace(HTTP_URL_RE, REDACTED));
+}
+
 export async function fetchVenueJson<T>(
   fetchImpl: typeof fetch,
   url: string,
@@ -53,11 +143,10 @@ export async function fetchVenueJson<T>(
   try {
     res = await fetchImpl(url, { ...init, redirect: 'error' });
   } catch (err) {
-    const cause = err instanceof Error ? err.message : String(err);
     throw new NetworkError({
       status: 0,
       code: 'VENUE_NETWORK_ERROR',
-      message: `venue request failed: ${cause}`,
+      message: `venue request failed: ${venueTransportReason(err, url, init.headers)}`,
       retryable: true,
     });
   }
@@ -66,8 +155,18 @@ export async function fetchVenueJson<T>(
   let raw = '';
   try {
     raw = await res.text();
-  } catch {
-    raw = '';
+  } catch (err) {
+    // A 2xx whose body never arrived is a lost answer, not an empty success. An HTTP error keeps
+    // its status below.
+    if (res.ok) {
+      if (err instanceof NetworkError) throw err;
+      throw new NetworkError({
+        status: 0,
+        code: 'VENUE_NETWORK_ERROR',
+        message: `venue response was cut off: ${venueTransportReason(err, url, init.headers)}`,
+        retryable: true,
+      });
+    }
   }
   let body: unknown;
   try {
@@ -82,7 +181,7 @@ export async function fetchVenueJson<T>(
   throw mapApiError(res.status, {
     code: typeof code === 'string' ? code : 'VENUE_HTTP_ERROR',
     message:
-      venueErrorMessage(body === undefined ? raw : body) ??
+      venueErrorMessage(body === undefined ? raw : body, url) ??
       `venue request failed with HTTP ${res.status}`,
   });
 }
@@ -94,15 +193,18 @@ export async function orderWrite<T>(write: Promise<T>, reconcile: string): Promi
     return await write;
   } catch (error) {
     const unknown = error instanceof PredictefyError && (error.status === 0 || error.status >= 500);
-    if (unknown && error.retryable) {
-      // Kept on the same error object so its class, code and status stay unchanged for callers.
-      Object.assign(error, {
-        retryable: false,
-        message: `${error.message}. The order may have reached the venue: ${reconcile} before sending it again.`,
-      });
-    }
+    if (unknown && error.retryable) markOrderUnknown(error, reconcile);
     throw error;
   }
+}
+
+/** Turn a venue error into "the order may be live". Kept on the same error object so its class,
+ *  code and status stay unchanged for callers. */
+export function markOrderUnknown(error: PredictefyError, reconcile: string): void {
+  Object.assign(error, {
+    retryable: false,
+    message: `${error.message}. The order may have reached the venue: ${reconcile} before sending it again.`,
+  });
 }
 
 const MAX_VENUE_ERROR_LENGTH = 300;
@@ -152,7 +254,7 @@ function sanitizeVenueText(raw: string): string {
  *  flat `{ error: "..." }`, NestJS `{ message: string | string[] }`, `{ detail }`, or plain text.
  *  HTML pages and blank values yield undefined so the caller falls back to the HTTP status.
  *  Credentials are redacted and the result is bounded so a large error page cannot flood logs. */
-function venueErrorMessage(body: unknown): string | undefined {
+function venueErrorMessage(body: unknown, url: string): string | undefined {
   const clean = (value: unknown): string | undefined => {
     if (Array.isArray(value)) {
       // Blank entries are dropped first, so `["", " "]` falls through instead of joining to ";".
@@ -163,7 +265,8 @@ function venueErrorMessage(body: unknown): string | undefined {
         .join('; ');
     }
     if (typeof value !== 'string' || HTML_PAGE_RE.test(value)) return undefined;
-    return sanitizeVenueText(value) || undefined;
+    // An RPC provider can echo the request URL, and that URL carries the caller's key.
+    return venueTransportReason(value, url) || undefined;
   };
   if (typeof body === 'string') return clean(body);
   if (!body || typeof body !== 'object') return undefined;

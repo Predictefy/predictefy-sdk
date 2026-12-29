@@ -41,7 +41,9 @@ import {
 } from './guardrails.js';
 import { createHttpExecClient, type ExecClient } from './exec-client.js';
 import { registerTradeTools } from './trade-tools.js';
-import { createLocalSigning, redactingRun, venueCredentialEnv } from './local-signer.js';
+import { createLocalSigning, redactingRun } from './local-signer.js';
+import { secretRedactor, secretValues, venueCredentialEnv } from './venue-credentials.js';
+import { parseBaseUrl } from './remote-env.js';
 import { registerIntelTools } from './intel-tools.js';
 import { registerSportsTools } from './sports-tools.js';
 import { registerPmScannerTools } from './pm-scanner-tools.js';
@@ -60,6 +62,7 @@ import {
   type TradingEnvPresence,
 } from './platform-tools.js';
 import { registerPaperTools } from './paper-tools.js';
+import { registerAgentsTools } from './agents-tools.js';
 import {
   assertModesCompatible,
   describeMode,
@@ -75,7 +78,7 @@ import {
   capCompleteSet,
   cursorArg,
   eventsPayload,
-  guardReadToolSchemas,
+  guardToolSchemas,
   marketSortValues,
   offsetArg,
   rejectUnsupported,
@@ -120,7 +123,7 @@ export interface PredictefyMcpOptions {
    *  otherwise MCP_ENABLE_TRADE=true/1 can opt in when this option is omitted. */
   enableTrade?: boolean;
   /** 2026-12-15 (P1-2): opt-in read-only mode. True registers only the 49 read tools (market
-   *  data plus the get_account, get_usage and trade_doctor reads): no trade, paper_*, webhook or billing tools. When omitted, MCP_READ_ONLY=true/1 can opt in.
+   *  data plus the get_account, get_usage and trade_doctor reads): no trade, paper_*, agents_*, webhook or billing tools. When omitted, MCP_READ_ONLY=true/1 can opt in.
    *  Read-only mode with trade mode enabled refuses to start (read-only-mode.ts). */
   readOnly?: boolean;
   /** 2026-12-15 (P2 #129 hosted remote): optional registration filter. A tool whose name it
@@ -129,7 +132,8 @@ export interface PredictefyMcpOptions {
   toolFilter?: (name: string) => boolean;
   /** Base URL of the ISOLATED execution service (MCP_EXEC_BASE_URL) — a SEPARATE origin from
    *  the reads API. Used by exec_prepare/exec_submit; exec_quote is a pure read and needs
-   *  only the reads API. Defaults to the canonical hosted origin DEFAULT_EXEC_BASE_URL; the legacy
+   *  only the reads API. Defaults to the canonical hosted origin DEFAULT_EXEC_BASE_URL only while
+   *  the reads origin is hosted; a custom baseUrl gets no default. The legacy
    *  retired Railway execution origin was deleted 2026-08-28; use https://exec.predictefy.com.
    *  Validated fail-closed (well-formed http(s), never cloud-metadata). */
   execBaseUrl?: string;
@@ -140,7 +144,8 @@ export interface PredictefyMcpOptions {
   execClient?: ExecClient;
   /** Board #94: opt-in local signing key (PREDICTEFY_EVM_PRIVATE_KEY); trade tools only. */
   evmPrivateKey?: string;
-  /** PREDICTEFY_VENUE_CRED_<VENUE>_<FIELD> entries merged into locally signed submits. */
+  /** PREDICTEFY_VENUE_CRED_<VENUE>_<FIELD> entries sent with that venue's submits, refreshes and
+   *  credentialed account reads. Trade tools only; never a tool argument. */
   venueCredentialEnv?: Record<string, string>;
   /** Which trading variables are set, for trade_doctor: names and a boolean, never values.
    *  Ignored when evmPrivateKey or venueCredentialEnv is supplied: those are reported instead. */
@@ -176,9 +181,12 @@ export function optionsFromEnv(env: NodeJS.ProcessEnv = process.env): Predictefy
   }
   // Board #94: local signing needs BOTH the trade opt-in and a non-empty key in this env.
   const evmPrivateKey = env.PREDICTEFY_EVM_PRIVATE_KEY?.trim();
-  if (options.enableTrade && evmPrivateKey) {
-    options.evmPrivateKey = evmPrivateKey;
-    options.venueCredentialEnv = venueCredentialEnv(env);
+  if (options.enableTrade && evmPrivateKey) options.evmPrivateKey = evmPrivateKey;
+  // MCP-07: venue credentials need only the trade opt-in, because an externally signed submit, a
+  // refresh and an account read use them too, and no tool accepts them as an argument.
+  const venueCreds = venueCredentialEnv(env);
+  if (options.enableTrade && Object.keys(venueCreds).length > 0) {
+    options.venueCredentialEnv = venueCreds;
   }
   options.tradingEnv = tradingEnvPresence(env);
   return options;
@@ -287,16 +295,95 @@ export function withAmbientSignal(
   };
 }
 
+/** True when the reads URL is the hosted API. Parsing makes host case and a default port irrelevant,
+ *  while any other path, query, hash, credential, port or origin still counts as custom. */
+function isHostedReadsUrl(readsUrl: string): boolean {
+  try {
+    return new URL(readsUrl).href === new URL(DEFAULT_BASE_URL).href;
+  } catch {
+    return false;
+  }
+}
+
+/** Redact embedded URL userinfo credentials (e.g. https://user:pass@host) while keeping host/path. */
+export function redactUrlCredentials(text: string): string {
+  return text.replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s@"'`<>]+)@/gi, '$1[redacted]@');
+}
+
+/** Format a CLI startup failure for stderr without leaking API keys, private keys, venue
+ *  credentials, Bearer tokens, or URL credentials. */
+export function formatStartupError(err: unknown, env: NodeJS.ProcessEnv = {}): string {
+  const secrets = [
+    env.PREDICTEFY_API_KEY?.trim(),
+    env.PREDICTEFY_EVM_PRIVATE_KEY?.trim(),
+    ...secretValues(venueCredentialEnv(env)),
+  ].filter((value): value is string => typeof value === 'string' && value.length > 0);
+  const redact = secretRedactor(secrets);
+  return redact(redactUrlCredentials(formatToolError(err)));
+}
+
+/** Bounded UTF-8 JSON reader for traderGet, preventing unbounded response buffering. */
+const MAX_TRADER_RESPONSE_BYTES = 1024 * 1024;
+
+async function readBoundedJson(response: Response, signal?: AbortSignal): Promise<unknown> {
+  const reader = response.body?.getReader();
+  if (!reader) return undefined;
+  const cancel = () => {
+    void reader.cancel().catch(() => {});
+  };
+  signal?.addEventListener('abort', cancel, { once: true });
+  try {
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    let bytes = 0;
+    let text = '';
+    while (!signal?.aborted) {
+      const { done, value } = await reader.read();
+      if (done) return JSON.parse(text + decoder.decode());
+      bytes += value.byteLength;
+      if (bytes > MAX_TRADER_RESPONSE_BYTES) break;
+      text += decoder.decode(value, { stream: true });
+    }
+    cancel();
+  } catch {
+    cancel();
+  } finally {
+    signal?.removeEventListener('abort', cancel);
+    reader.releaseLock();
+  }
+  return undefined;
+}
+
+/** One id in a trader route. encodeURIComponent keeps `.` and `..`, so the URL parser would send the
+ *  Bearer key to a sibling route, and an empty id would hit a list route. The SDK applies the same
+ *  rule to its own paths, but traderGet does not go through the SDK. */
+function traderPathId(value: string, field: string): string {
+  if (/^\.{0,2}$/.test(value) || value !== value.trim() || /\p{Cc}/u.test(value)) {
+    throw new PredictefyError({
+      status: 400,
+      code: 'INVALID_PATH_SEGMENT',
+      message: `${field} must not be blank, padded, a dot segment (. or ..) or hold a control character`,
+      retryable: false,
+    });
+  }
+  return encodeURIComponent(value);
+}
+
 export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
-  const apiKey = options.apiKey ?? process.env.PREDICTEFY_API_KEY;
+  // Trimmed because fetch trims the header: an untrimmed copy would not match the key that an
+  // upstream error echoes, so redaction would miss it.
+  const apiKey = (options.apiKey ?? process.env.PREDICTEFY_API_KEY)?.trim();
   // DEFAULT_BASE_URL is canonical; the retired Railway reads host (deleted 2026-08-28)
   // remains a valid explicit override through baseUrl or PREDICTEFY_API_URL.
-  const readsBaseUrl = (
-    options.baseUrl ??
-    process.env.PREDICTEFY_API_URL ??
-    DEFAULT_BASE_URL
-  ).replace(/\/+$/, '');
-  const timeoutMs = Math.min(options.timeoutMs ?? DEFAULT_TIMEOUT_MS, MAX_TIMER_MS);
+  // A blank value means unset. Any other bad value refuses to start: this address gets the API key.
+  const readsBaseUrl = parseBaseUrl(
+    (options.baseUrl ?? process.env.PREDICTEFY_API_URL)?.trim() || undefined,
+  );
+  // setTimeout turns NaN, 0 and negatives into 1 ms, which would time out every call.
+  const requestedTimeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const timeoutMs = Math.min(
+    requestedTimeoutMs > 0 ? requestedTimeoutMs : DEFAULT_TIMEOUT_MS,
+    MAX_TIMER_MS,
+  );
   const apiMaxOffset = resolveApiMaxOffset(
     options.apiMaxOffset ?? process.env.PREDICTEFY_API_MAX_OFFSET,
   );
@@ -312,6 +399,23 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
       ? parseReadOnlyEnv(process.env.MCP_READ_ONLY)
       : options.readOnly === true;
   assertModesCompatible({ readOnly, enableTrade });
+  // Signing material and venue credentials must also be removed from diagnostics on read tools.
+  let localSigning: ReturnType<typeof createLocalSigning> | undefined;
+  if (enableTrade && options.evmPrivateKey) {
+    try {
+      localSigning = createLocalSigning(options.evmPrivateKey, options.venueCredentialEnv);
+    } catch (err) {
+      const redactInit = secretRedactor([
+        options.evmPrivateKey,
+        ...secretValues(options.venueCredentialEnv),
+      ]);
+      throw new Error(redactInit(redactUrlCredentials(formatToolError(err))));
+    }
+  }
+  const redactConfigured =
+    localSigning?.redact ??
+    secretRedactor(enableTrade ? secretValues(options.venueCredentialEnv) : []);
+  const redactApiKey = secretRedactor(apiKey ? [apiKey] : []);
   // Ambient abort signal for the ACTIVE tool call (AsyncLocalStorage flows
   // through the SDK's awaits): a timed-out call must tear down its in-flight
   // fetch and any pending 429 retry sleep, never leave work running behind an
@@ -330,7 +434,7 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
   const signalFetch = withAmbientSignal(baseFetch, requestSignal);
   const api = new Predictefy({
     apiKey,
-    baseUrl: options.baseUrl ?? process.env.PREDICTEFY_API_URL,
+    baseUrl: readsBaseUrl,
     // The trade tools use their own validated execution client, so this one never gets an origin.
     execBaseUrl: null,
     fetch: signalFetch,
@@ -343,10 +447,13 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
     title: `Predictefy ${describeMode({ readOnly, enableTrade })}`,
     version: VERSION,
   });
+  const sanitizeError = (err: unknown): string =>
+    redactConfigured(
+      redactApiKey(redactSecret(redactUrlCredentials(formatToolError(err)), apiKey)),
+    );
   // 2026-10-29: the class guard lives here, before any tool
-  // registers. Every readOnly tool gets a strict schema that names an undeclared argument and
-  // lists the accepted ones; write tools keep their schemas.
-  guardReadToolSchemas(server);
+  // registers. A write must never run after silently discarding an instruction.
+  guardToolSchemas(server, sanitizeError);
   // 2026-12-15 (P2 #129 hosted remote): applied before any tool registers, so a filtered tool
   // never exists on this server.
   if (options.toolFilter) restrictToolRegistrations(server, options.toolFilter);
@@ -377,8 +484,8 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
       return { content: [{ type: 'text', text }] };
     } catch (err) {
       // MCP has no response headers, so keep typed error metadata in the visible error text.
-      const message = formatToolError(err);
-      return { isError: true, content: [{ type: 'text', text: redactSecret(message, apiKey) }] };
+      const text = sanitizeError(err);
+      return { isError: true, content: [{ type: 'text', text }] };
     }
   }
 
@@ -394,6 +501,16 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
     if (page.page !== undefined) result.page = page.page;
     result.data = [...page];
     return result as PageResult;
+  }
+
+  /** A trades page. The archive nests its cursor in `meta`, so lift it to the top-level `nextCursor`:
+   *  the budget helper withholds that key when it drops rows, but it never edits `meta`. */
+  function tradePageResult(page: TradePage): PageResult {
+    const { nextCursor } = page;
+    if (nextCursor === undefined) return listPageResult(page);
+    const { data, ...envelope } = listPageResult(page);
+    const { nextCursor: _nested, ...meta } = page.meta ?? {};
+    return { ...envelope, ...(page.meta === undefined ? {} : { meta }), nextCursor, data };
   }
 
   /** 2026-10-29: serialize a list page without skipping rows. The
@@ -447,12 +564,7 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
       });
     }
 
-    let body: unknown;
-    try {
-      body = await response.json();
-    } catch {
-      body = undefined;
-    }
+    const body = await readBoundedJson(response, requestSignal());
     const envelope = body as
       | {
           success?: unknown;
@@ -500,6 +612,14 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
   /** 2026-10-29: normalize a paged trader envelope.
    *  Key order matches the old serializer, so a fitting page stays byte-identical. */
   function traderPageResult(envelope: TraderEnvelope<unknown[]>): PageResult {
+    if (!Array.isArray(envelope.data)) {
+      throw new PredictefyError({
+        status: 502,
+        code: 'INVALID_RESPONSE',
+        message: 'trader list data is not an array; refusing a fabricated empty list',
+        retryable: false,
+      });
+    }
     const result: Record<string, unknown> = {};
     if (envelope.meta !== undefined) result.meta = envelope.meta;
     if (envelope.page !== undefined) result.page = envelope.page;
@@ -1320,6 +1440,13 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
           .enum(['bids', 'asks'])
           .optional()
           .describe('Keep only this book side; requires at or since/until.'),
+        marketId: z
+          .string()
+          .optional()
+          .describe(
+            'Market that lists the outcome; needed when outcomeId is only an index inside one ' +
+              'market. Requires at or since/until.',
+          ),
         limit: listLimit,
       },
       annotations: READ_ONLY,
@@ -1340,6 +1467,11 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
               'a live book has no side filter.',
           );
         }
+        if (args.marketId !== undefined && args.at === undefined && args.since === undefined) {
+          throw new Error(
+            'get_orderbook: marketId requires an archive selector (at, or since with optional until).',
+          );
+        }
         // ALWAYS send an explicit capped depth: reads only slices when a
         // limit is present, so omitting it would fetch up to the route max
         // (1000) and bypass the clamp this tool documents (a review finding).
@@ -1351,6 +1483,7 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
               limit,
               at: args.at,
               side: args.side,
+              marketId: args.marketId,
             })
           : args.since !== undefined
             ? exchange.fetchOrderBook({
@@ -1359,6 +1492,7 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
                 since: args.since,
                 until: args.until,
                 side: args.side,
+                marketId: args.marketId,
               })
             : exchange.fetchOrderBook({ outcomeId: args.outcomeId, limit }));
         return capPayload(book);
@@ -1410,8 +1544,9 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
       title: 'Get recent trades',
       description:
         'Fetch the recent public trades tape for one outcome (venue + outcomeId), on ' +
-        'venues that expose one (see list_venues publicTrades).' +
-        NO_CURSOR_SENTENCE,
+        'venues that expose one (see list_venues publicTrades). An older `start` or `end` reads ' +
+        'the trade archive, which pages with `cursor`.' +
+        TOP_CURSOR_SENTENCE,
       inputSchema: {
         venue: venueRequired,
         outcomeId: z.string().describe('Unified outcome id.'),
@@ -1424,22 +1559,36 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
           .string()
           .optional()
           .describe('ISO timestamp, epoch ms, or Date upper bound on the recent tape.'),
+        marketId: z
+          .string()
+          .optional()
+          .describe('Market that lists the outcome, when the outcome id is ambiguous.'),
         limit: listLimit,
+        cursor: z
+          .string()
+          .optional()
+          .describe('Archive cursor from the prior page. Repeat the same start and end.'),
       },
       annotations: READ_ONLY,
     },
     async (args) =>
       run(async () => {
         // 2026-10-29: refetch the same page at a fitting limit.
-        return listPayload(
-          (limit) =>
-            venueClient(args.venue).fetchTrades({
-              outcomeId: args.outcomeId,
-              start: args.start,
-              end: args.end,
-              limit,
-            }),
+        return fetchPageWithinBudget(
+          async (limit) =>
+            tradePageResult(
+              await venueClient(args.venue).fetchTrades({
+                outcomeId: args.outcomeId,
+                marketId: args.marketId,
+                start: args.start,
+                end: args.end,
+                cursor: args.cursor,
+                limit,
+              }),
+            ),
           clampLimit(args.limit, MAX_LIST_LIMIT, 50),
+          (result) => JSON.stringify(result),
+          MAX_RESPONSE_BYTES,
           'get_trades',
         );
       }),
@@ -1468,7 +1617,7 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
         return traderPayload(
           (limit) =>
             traderGet<unknown[]>(
-              `/v1/traders/${encodeURIComponent(args.venue)}/markets/${encodeURIComponent(args.marketId)}/trades`,
+              `/v1/traders/${encodeURIComponent(args.venue)}/markets/${traderPathId(args.marketId, 'marketId')}/trades`,
               { limit, cursor: args.cursor },
             ),
           clampLimit(args.limit, MAX_LIST_LIMIT, 50),
@@ -1499,7 +1648,7 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
         return traderPayload(
           (limit) =>
             traderGet<unknown[]>(
-              `/v1/traders/${encodeURIComponent(args.venue)}/markets/${encodeURIComponent(args.marketId)}/holders`,
+              `/v1/traders/${encodeURIComponent(args.venue)}/markets/${traderPathId(args.marketId, 'marketId')}/holders`,
               { limit },
             ),
           clampLimit(args.limit, MAX_LIST_LIMIT, 50),
@@ -1562,7 +1711,7 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
       run(async () => {
         assertVenue(args.venue);
         const envelope = await traderGet<unknown>(
-          `/v1/traders/${encodeURIComponent(args.venue)}/wallets/${encodeURIComponent(args.address)}`,
+          `/v1/traders/${encodeURIComponent(args.venue)}/wallets/${traderPathId(args.address, 'address')}`,
         );
         return traderPayload(envelope);
       }),
@@ -1643,20 +1792,24 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
   // trade_doctor's execution client. It is built on first use, so a bad MCP_EXEC_BASE_URL cannot
   // stop a server that has trading off, and it never falls back to the hosted execution service
   // when the reads origin is custom, because that would send the API key to another deployment.
+  // The trade tools below share this origin rule: with a custom reads origin, only an explicit
+  // MCP_EXEC_BASE_URL is used.
+  const execOrigin = (
+    options.execBaseUrl ??
+    process.env.MCP_EXEC_BASE_URL ??
+    (isHostedReadsUrl(readsBaseUrl) ? DEFAULT_EXEC_BASE_URL : undefined)
+  )?.trim();
   let doctorExec = options.execClient;
   const getExec = (): ExecClient => {
     if (doctorExec) return doctorExec;
-    const configured = options.execBaseUrl ?? process.env.MCP_EXEC_BASE_URL;
-    const hosted = readsBaseUrl === DEFAULT_BASE_URL ? DEFAULT_EXEC_BASE_URL : undefined;
-    const origin = (configured ?? hosted)?.trim();
-    if (!origin) {
+    if (!execOrigin) {
       throw Object.assign(new Error('MCP_EXEC_BASE_URL is required'), {
         code: 'EXEC_BASE_URL_REQUIRED',
       });
     }
     try {
       doctorExec = createHttpExecClient({
-        baseUrl: origin,
+        baseUrl: execOrigin,
         apiKey,
         allowedHosts: options.execAllowedHosts && new Set(options.execAllowedHosts),
         fetch: signalFetch,
@@ -1694,35 +1847,38 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
   // surfaces as a tool error naming the scope or the plan (paper-tools.ts). Read-only mode drops
   // all nine.
   if (!readOnly) registerPaperTools(server, { run, api });
+  // Trading Agent Studio follows the paper rule: its runs are alerts or simulations, so the trade
+  // gate would gate nothing, and read-only mode drops all 16 tools because some of them write.
+  if (!readOnly) registerAgentsTools(server, api, run);
 
   // Execution still requires a trade-scoped key and uses the isolated HTTP service.
   // prepare_funding and get_funding_artifacts share this gate because they return
   // caller-signable collateral transactions, even though they use the reads API.
   // enableTrade is resolved at the top of this function; read-only mode already refused it.
   if (enableTrade) {
-    const execBaseUrl =
-      options.execBaseUrl ?? process.env.MCP_EXEC_BASE_URL ?? DEFAULT_EXEC_BASE_URL;
     const allowedHosts = options.execAllowedHosts && new Set(options.execAllowedHosts);
     // createHttpExecClient validates execBaseUrl fail-closed — a malformed or
     // cloud-metadata/link-local URL THROWS here, so a misconfigured trade deployment refuses
     // to boot rather than risk shipping the client's key + signed order to the wrong host.
     const exec =
       options.execClient ??
-      (execBaseUrl
+      (execOrigin
         ? createHttpExecClient({
-            baseUrl: execBaseUrl,
+            baseUrl: execOrigin,
             apiKey,
             allowedHosts,
             fetch: signalFetch,
             userAgent: USER_AGENT,
           })
         : undefined);
-    // Board #94: a malformed key throws here, so the server refuses to boot.
-    const localSigning = options.evmPrivateKey
-      ? createLocalSigning(options.evmPrivateKey, options.venueCredentialEnv)
-      : undefined;
-    const tradeRun = localSigning ? redactingRun(run, localSigning.redact) : run;
-    registerTradeTools(server, { run: tradeRun, venueClient, exec, api, localSigning });
+    registerTradeTools(server, {
+      run: redactingRun(run, redactConfigured),
+      venueClient,
+      exec,
+      api,
+      localSigning,
+      venueCredentialEnv: options.venueCredentialEnv,
+    });
   }
 
   return server;

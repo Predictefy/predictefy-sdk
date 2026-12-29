@@ -253,6 +253,26 @@ describe('hosted accounts', () => {
 });
 
 describe('funding and bridge', () => {
+  it.each([
+    ['1.10', '1.10'],
+    ['1234567890123.123456', '1234567890123.123456'],
+    ['"25"', '25'],
+    ['null', null],
+  ])('sends the funding steps amount %s without rewriting it', async (typed, amount) => {
+    const { client, funding } = mockSdk();
+    const { deps } = harness(client, { env: KEY });
+    const args = ['funding', 'steps', '--venue', 'polymarket', '--field', `amount=${typed}`];
+    expect(
+      await runCli([...args, '--field', 'exchange=ctf', '--field', 'sourceAsset=pusd'], deps),
+    ).toBe(0);
+    expect(funding.buildFundingSteps).toHaveBeenCalledWith({
+      venue: 'polymarket',
+      amount,
+      exchange: 'ctf',
+      sourceAsset: 'pusd',
+    });
+  });
+
   it('routes the three funding verbs', async () => {
     const { client, funding } = mockSdk();
     const { deps } = harness(client, { env: KEY });
@@ -268,7 +288,8 @@ describe('funding and bridge', () => {
     expect(funding.buildFundingSteps).toHaveBeenCalledWith({
       venue: 'polymarket',
       owner: '0xabc',
-      amount: 25,
+      // The Polymarket steps route refuses a JSON number, so the amount stays the typed text.
+      amount: '25',
     });
 
     expect(
@@ -383,7 +404,6 @@ describe('data feeds', () => {
     [['feeds', 'ticker', 'binance', 'BTC/USDT'], 'fetchTicker'],
     [['feeds', 'tickers', 'binance', '--symbols', 'BTC/USDT,ETH/USDT'], 'fetchTickers'],
     [['feeds', 'candles', 'binance', 'BTC/USDT', '--timeframe', '1h'], 'fetchOHLCV'],
-    [['feeds', 'orderbook', 'binance'], 'feedFetchOrderBook'],
     [['feeds', 'oracle-round', 'chainlink', 'BTC/USD'], 'fetchOracleRound'],
     [['feeds', 'oracle-history', 'chainlink', 'BTC/USD', '--limit', '5'], 'fetchOracleHistory'],
     [['feeds', 'history', 'binance', 'BTC/USDT', '--max-size', '10'], 'fetchHistoricalPrices'],
@@ -392,6 +412,14 @@ describe('data feeds', () => {
     const { deps } = harness(client, { env: KEY });
     expect(await runCli(args, deps)).toBe(0);
     expect(feeds[method as keyof typeof feeds]).toHaveBeenCalled();
+  });
+
+  it('routes feed orderbook without reporting missing depth as success', async () => {
+    const { client, feeds } = mockSdk();
+    const { deps, stdout } = harness(client, { env: KEY });
+    expect(await runCli(['feeds', 'orderbook', 'binance'], deps)).toBe(1);
+    expect(feeds.feedFetchOrderBook).toHaveBeenCalledWith({ feed: 'binance' });
+    expect(stdout).toEqual([]);
   });
 
   it('splits the symbols list and forwards feed bounds', async () => {

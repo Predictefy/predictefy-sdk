@@ -18,6 +18,8 @@ import {
   executionArtifactDigest,
   signClobOrder,
   type ClobTypedDataSigner,
+  type ExecBuildOrderParams,
+  type ExecDryRunBuild,
   type ExecSigner,
   type ExecutionDTO,
   type ExecVenueCapability,
@@ -25,6 +27,7 @@ import {
 import {
   addCursorOptions,
   additiveFields,
+  idempotencyKey,
   keyValue,
   positiveNumber,
   probability,
@@ -33,6 +36,7 @@ import {
 import { formatTable } from '../output.js';
 import { defined, requiredVenue, type CommandContext } from './context.js';
 import { registerTradeDoctor } from './trade-doctor.js';
+import { assertComparablePreview, assertL1Side, assertReplayMatches } from './trade-replay.js';
 
 /** The signer the CLI builds from the local EVM key. ONE key, BOTH local signing paths:
  *  callable as an ExecSigner for Hyperliquid L1 artifacts, and a ClobTypedDataSigner for
@@ -51,7 +55,15 @@ interface OrderOptions {
   /** Undefined unless the user passed --tif: only hyperliquid's builder accepts the field. */
   tif?: 'Alo' | 'Ioc' | 'Gtc';
   preview?: boolean;
+  idempotencyKey?: string;
+  idem?: string;
   field?: Record<string, unknown>;
+}
+
+function idemOption(): Option {
+  return new Option('--idem <key>', 'alias for --idempotency-key')
+    .argParser(idempotencyKey)
+    .conflicts('idempotencyKey');
 }
 
 /** A lifecycle verb as the registry names it. */
@@ -59,6 +71,31 @@ type Verb = 'build' | 'submit' | 'cancel' | 'modify';
 
 /** The venue whose native L1 agent envelope the local EVM key signs directly. */
 const HYPERLIQUID = 'hyperliquid';
+
+/** Hyperliquid numbers an outcome contract as this base + 10 * outcome + (YES ? 0 : 1). */
+const HYPERLIQUID_OUTCOME_ASSET_BASE = 100_000_000;
+
+/** The L1 contract number of a typed order, or undefined on a venue without native L1 orders. */
+function l1OutcomeAsset(
+  params: Pick<ExecBuildOrderParams, 'venue' | 'outcome' | 'outcomeSide'>,
+): number | undefined {
+  if (params.venue !== HYPERLIQUID) return undefined;
+  const raw = typeof params.outcome === 'string' ? params.outcome : String(params.outcome);
+  if (!/^\d+$/.test(raw)) {
+    throw new UsageError(
+      'hyperliquid marketId must be a non-negative base-10 integer when using --idempotency-key',
+    );
+  }
+  const market = Number(raw);
+  const asset =
+    HYPERLIQUID_OUTCOME_ASSET_BASE + 10 * market + (params.outcomeSide === 'YES' ? 0 : 1);
+  if (!Number.isSafeInteger(market) || !Number.isSafeInteger(asset)) {
+    throw new UsageError(
+      'hyperliquid marketId must be a safe non-negative integer when using --idempotency-key',
+    );
+  }
+  return asset;
+}
 
 /** Only hyperliquid's builder takes `tif`; ten of the other paths hard-reject the key and
  *  pascal rejects the VALUE (its enum is GTC|GTT|IOC). The flag is therefore venue-scoped
@@ -76,6 +113,10 @@ const GENERIC_BODY_UNSUPPORTED: Readonly<Record<string, string>> = Object.freeze
   }),
 );
 
+/** A venue-qualified outcome id whose last part is the outcome index: 0 is YES, 1 is NO. A builder
+ *  that takes this id rejects a separate `outcomeSide`. The index is absent on a bare market id. */
+const INDEXED_OUTCOME_ID = /^([a-z0-9_]+):(?:amm|ob):\d+:\d+(?::(-?\d+))?$/;
+
 export function registerTrade(context: CommandContext, deps: TradeDependencies): void {
   const { program, client, remote, stdout, stderr } = context;
 
@@ -88,8 +129,8 @@ export function registerTrade(context: CommandContext, deps: TradeDependencies):
   ): Promise<ExecVenueCapability> => {
     const rows = await (await client()).exec.execListVenues();
     const row = rows.find((entry) => entry.venue === venue);
-    if (!row) throw new Error(notArmed(venue, rows, verbs));
-    const missing = verbs.filter((verb) => !row[verb]);
+    if (row?.gating?.armed !== true) throw new Error(notArmed(venue, rows, verbs));
+    const missing = verbs.filter((verb) => row[verb] !== true);
     if (missing.length > 0) {
       throw new Error(
         `NOT_SUPPORTED: the execution service does not arm ${missing.join(' + ')} for ${venue}. ` +
@@ -98,13 +139,22 @@ export function registerTrade(context: CommandContext, deps: TradeDependencies):
     }
     // Gating the registry already knows about must refuse BEFORE a signature exists, not
     // after the venue rejects the submit.
-    if (signing && row.gating?.geoRestricted) {
+    if (
+      signing &&
+      (typeof row.gating.geoRestricted !== 'boolean' ||
+        typeof row.gating.artifactBounds !== 'boolean')
+    ) {
+      throw new Error(
+        `NOT_SUPPORTED: incomplete signing checks for ${venue}. Nothing was signed or sent.`,
+      );
+    }
+    if (signing && row.gating.geoRestricted !== false) {
       throw new Error(
         `NOT_SUPPORTED: ${venue} is geo-restricted for this deployment and will reject the ` +
           'submit. Nothing was signed or sent.',
       );
     }
-    if (signing && row.gating?.artifactBounds === false) {
+    if (signing && row.gating.artifactBounds !== true) {
       throw new Error(
         `NOT_SUPPORTED: ${venue} is armed without artifact bounds, so the server cannot ` +
           're-derive the order it asked you to sign. Nothing was signed or sent.',
@@ -114,6 +164,15 @@ export function registerTrade(context: CommandContext, deps: TradeDependencies):
   };
 
   const trade = program.command('trade').description('preview and submit guarded trades');
+
+  trade.hook('preAction', (_trade, command) => {
+    // Every trade action with a positional argument starts with its target ID.
+    if (command.args[0] !== undefined && !command.args[0].trim()) {
+      throw new UsageError(
+        `${context.venue(command)} ${command.registeredArguments[0]!.name()} must not be blank`,
+      );
+    }
+  });
 
   const addOrder = (name: 'buy' | 'sell') => {
     const command = trade
@@ -125,12 +184,19 @@ export function registerTrade(context: CommandContext, deps: TradeDependencies):
     );
     command.option('--preview', 'explicitly preview without signing or submitting');
     command.option(
+      '--idempotency-key <key>',
+      'your own id for this order; repeat it to get the same stored preview back',
+      idempotencyKey,
+    );
+    command.addOption(idemOption());
+    command.option(
       '--field <key=value>',
       'additive venue-shaped build field (repeatable)',
       keyValue,
     );
     command.action(async (marketId: string, outcome: string, size: string) => {
       const local = command.opts<OrderOptions>();
+      const key = local.idempotencyKey ?? local.idem;
       const venue = requiredVenue(context, command, `trade ${name}`);
       const unsupported = GENERIC_BODY_UNSUPPORTED[venue];
       if (unsupported) {
@@ -143,34 +209,71 @@ export function registerTrade(context: CommandContext, deps: TradeDependencies):
         throw new UsageError(tifRefusal(venue));
       }
       const fields = additiveFields(local.field, `trade ${name}`);
+      if (
+        (local.tif !== undefined || venue === TIF_VENUE) &&
+        Object.prototype.hasOwnProperty.call(fields, 'tif')
+      ) {
+        throw new UsageError(
+          `--field cannot set tif on trade ${name} for ${venue}: use --tif to set time in force.`,
+        );
+      }
+      const outcomeSide = binaryOutcome(outcome);
+      const sideInId = idCarriesSide(venue, marketId, outcomeSide);
+      const outcomeValue = outcomeId(marketId);
+      const l1Asset =
+        key !== undefined
+          ? l1OutcomeAsset({ venue, outcome: outcomeValue, outcomeSide })
+          : undefined;
       // Local gates and usage errors first: a disabled config must never cost a network call.
       // The signing key is read even for a preview because the artifact is built FOR that
       // account — its address is the only thing taken from the key, and nothing is signed.
       const privateKey = await requireTrading(deps, true);
       if (local.price === undefined) throw new UsageError('--price is required for a limit order');
       const contracts = orderSize(size);
-      await requireArmed(venue, ['build']);
+      const row = await requireArmed(venue, ['build']);
       const signer = deps.makeSigner({ privateKey: privateKey! });
       const params = {
+        ...fields,
         venue,
-        outcome: outcomeId(marketId),
-        outcomeSide: binaryOutcome(outcome),
+        outcome: outcomeValue,
+        ...(sideInId ? {} : { outcomeSide }),
         isBuy: name === 'buy',
         price: local.price,
         size: contracts,
-        owner: signer.owner,
-        ...(local.tif ? { tif: local.tif } : {}),
-        ...fields,
+        ...(tradesWithoutWallet(row) ? {} : { owner: signer.owner }),
+        ...defined({ tif: local.tif, idempotencyKey: key }),
       };
 
       const json = command.optsWithGlobals<{ json?: boolean }>().json ?? false;
       return remote(
         command,
         async () => {
-          const built = persistedBuild(
-            (await (await client()).exec.buildOrder(params)) as ExecutionDTO,
-            venue,
-          );
+          const { exec } = await client();
+          // Only a caller key can return an earlier order. Hyperliquid's artifact is checked on its
+          // own. Elsewhere the free dry run must pass FIRST: a build holds daily spend, so no order
+          // is stored that could not be checked afterwards.
+          let preview: ExecDryRunBuild | undefined;
+          if (key !== undefined && venue !== HYPERLIQUID) {
+            try {
+              preview = (await exec.buildOrder({
+                ...params,
+                idempotencyKey: undefined,
+                dryRun: true,
+              })) as ExecDryRunBuild;
+              assertComparablePreview(preview);
+            } catch (error) {
+              stderr(
+                'The order check failed, so this command stored and sent no order. If you used ' +
+                  'this key before, find that order with: ' +
+                  `predictefy exec orders --status all --venue ${venue}\n`,
+              );
+              throw error;
+            }
+          }
+          const built = persistedBuild((await exec.buildOrder(params)) as ExecutionDTO, venue);
+          if (key !== undefined) {
+            assertReplayMatches(built, params, preview, l1Asset);
+          }
           if (json) stderr(confirmation(built, name));
           return built;
         },
@@ -188,9 +291,17 @@ export function registerTrade(context: CommandContext, deps: TradeDependencies):
     new Option('--side <side>', 'caller-confirmed order side').choices(['buy', 'sell']),
   );
   submit.option('--artifact-digest <digest>', 'digest printed by the persisted preview');
+  submit.option('--idempotency-key <key>', 'your own id for this submit', idempotencyKey);
+  submit.addOption(idemOption());
   submit.option('--yes', 'confirm signing and submission of this exact digest');
   submit.action(async (executionId: string) => {
-    const local = submit.opts<{ side?: 'buy' | 'sell'; artifactDigest?: string; yes?: boolean }>();
+    const local = submit.opts<{
+      side?: 'buy' | 'sell';
+      artifactDigest?: string;
+      idempotencyKey?: string;
+      idem?: string;
+      yes?: boolean;
+    }>();
     const expectedDigest = local.artifactDigest;
     if (!local.yes) throw new UsageError('trade submit requires --yes');
     if (!local.side) throw new UsageError('trade submit requires --side buy|sell');
@@ -218,10 +329,15 @@ export function registerTrade(context: CommandContext, deps: TradeDependencies):
         );
       }
       (json ? stderr : stdout)(signing(built));
-      return submitSigned(sdk, venue, built, signer, deps.env, {
-        owner: signer.owner,
-        isBuy: local.side === 'buy',
-      });
+      return submitSigned(
+        sdk,
+        venue,
+        built,
+        signer,
+        deps.env,
+        { owner: signer.owner, isBuy: local.side === 'buy' },
+        local.idempotencyKey ?? local.idem,
+      );
     });
   });
 
@@ -376,6 +492,7 @@ async function submitSigned(
   signer: LocalSigner,
   env: NodeJS.ProcessEnv,
   intent: { owner: string; isBuy: boolean },
+  key: string | undefined,
 ): Promise<ExecutionDTO> {
   const unsigned = built.unsigned;
   // A server that returns an artifact stamped for another venue is either confused or
@@ -388,11 +505,13 @@ async function submitSigned(
     );
   }
   if (venue === HYPERLIQUID) {
+    assertL1Side(venue, unsigned, intent.isBuy);
     const signed = await signer(unsigned);
     return sdk.exec.submitOrder({
       venue,
       executionId: built.executionId,
       ...signedFields(signed),
+      ...defined({ idempotencyKey: key }),
     });
   }
   if (CLOB_SIGNING_ENVELOPES[venue]) {
@@ -406,6 +525,7 @@ async function submitSigned(
       owner: signer.owner,
       // Venue API credentials the path requires at submit time — env-only, never argv.
       ...venueCredentials(env, venue),
+      ...defined({ idempotencyKey: key }),
     });
   }
   throw new Error(localSigningRefusal(venue));
@@ -529,20 +649,41 @@ function notArmed(venue: string, rows: ExecVenueCapability[], verbs: Verb[]): st
 
 /** Always name what IS available, from the registry — never a message this file invented. */
 function armedFor(rows: ExecVenueCapability[], verbs: Verb[]): string {
-  const armed = rows.filter((row) => verbs.every((verb) => row[verb])).map((row) => row.venue);
+  const armed = rows
+    .filter((row) => row.gating?.armed === true && verbs.every((verb) => row[verb] === true))
+    .map((row) => row.venue);
   const label = verbs.join(' + ');
   return armed.length > 0
     ? `Venues arming ${label}: ${armed.join(', ')}.`
     : `No venue currently arms ${label}.`;
 }
 
+/** Safe unquoted CLI token: starts with alnum and contains no shell metacharacters or controls. */
+const SAFE_SHELL_TOKEN = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
+
+function isSafeShellToken(value: unknown): value is string {
+  return typeof value === 'string' && SAFE_SHELL_TOKEN.test(value);
+}
+
 function confirmation(value: ExecutionDTO, side: 'buy' | 'sell'): string {
+  const safeCommandTarget = isSafeShellToken(value.executionId) && isSafeShellToken(value.venue);
+  // A reused --idempotency-key returns its original execution, which may be past the preview stage.
+  if (value.status !== 'built') {
+    const command = safeCommandTarget
+      ? `Check it with: predictefy trade status ${value.executionId} --venue ${value.venue}\n`
+      : 'Copyable status command omitted because the server returned an unexpected executionId or venue.\n';
+    return (
+      `This --idempotency-key already belongs to execution ${printable(value.executionId)} ` +
+      `(status: ${printable(value.status)}). No new order was created.\n` +
+      command
+    );
+  }
   const digest = executionArtifactDigest(value);
-  return (
-    `${artifact(value)}Nothing was signed or sent.\n` +
-    `Confirm this exact artifact with: predictefy trade submit ${value.executionId} ` +
-    `--venue ${value.venue} --side ${side} --artifact-digest ${digest} --yes\n`
-  );
+  const command = safeCommandTarget
+    ? `Confirm this exact artifact with: predictefy trade submit ${value.executionId} ` +
+      `--venue ${value.venue} --side ${side} --artifact-digest ${digest} --yes\n`
+    : 'Copyable submit command omitted because the server returned an unexpected executionId or venue.\n';
+  return `${artifact(value)}Nothing was signed or sent.\n${command}`;
 }
 
 /** The persisted artifact whose digest was confirmed in an earlier preview. */
@@ -555,8 +696,38 @@ function artifact(value: unknown): string {
   return (
     `Unsigned artifact:\n${JSON.stringify(execution.unsigned, null, 2)}\n` +
     `Bounds: notionalUsd=${execution.notionalUsd ?? 'unknown'} feeEstimate=${JSON.stringify(execution.feeEstimate)}\n` +
-    `Artifact digest: ${executionArtifactDigest(execution)}\n`
+    `Artifact digest: ${executionArtifactDigest(execution)}\n` +
+    warningSection((value as { warnings?: unknown }).warnings)
   );
+}
+
+/** Build advisories (funding shortfall, relay restriction) the user must see before confirming.
+ *  The API sends strings; any other shape is still printed, and only an entry with no content at
+ *  all is left out. */
+function warningSection(warnings: unknown): string {
+  const entries = Array.isArray(warnings) ? warnings : warnings == null ? [] : [warnings];
+  const lines = entries.map(warningText).filter((text) => text !== '');
+  if (lines.length === 0) return '';
+  return `Warnings:\n${lines.map((line) => `  - ${line}\n`).join('')}`;
+}
+
+/** One printable line, or '' when the entry holds nothing to show. */
+function warningText(entry: unknown): string {
+  const { code, message } = record(entry) ?? {};
+  const text = printable(typeof entry === 'string' ? entry : message);
+  if (text) {
+    const label = printable(code);
+    return label ? `${label}: ${text}` : text;
+  }
+  // No usable message: show the whole entry, because its other fields may explain the problem.
+  const serialized = typeof entry === 'string' ? '' : printable(JSON.stringify(entry));
+  return serialized === '{}' || serialized === '[]' ? '' : serialized;
+}
+
+/** Server text must not move the cursor or reorder the confirmation around it. */
+function printable(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  return value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, ' ').trim();
 }
 
 function formatVenueLanes(value: unknown): string {
@@ -598,4 +769,45 @@ function binaryOutcome(value: string): 'YES' | 'NO' {
     throw new UsageError('outcome must be YES or NO');
   }
   return normalized;
+}
+
+/** True when the id itself names the side, so `outcomeSide` must stay off the wire. The server then
+ *  never sees the typed side, so an id that contradicts it is refused here instead of building the
+ *  opposite outcome. */
+function idCarriesSide(venue: string, id: string, side: 'YES' | 'NO'): boolean {
+  const match = INDEXED_OUTCOME_ID.exec(id);
+  if (match?.[1] !== venue) return false;
+  const index = side === 'YES' ? '0' : '1';
+  if (match[2] !== index) {
+    throw new UsageError(
+      `a ${side} order on ${venue} needs an outcome id ending in :${index} ` +
+        '(<venue>:ob:<networkId>:<marketId>:<index>, where 0 is YES and 1 is NO). ' +
+        'Nothing was built, signed or sent.',
+    );
+  }
+  return true;
+}
+
+/** Every credential kind the registry publishes except wallet_signer. An unlisted kind keeps `owner`. */
+const NON_WALLET_CREDENTIAL_KINDS: ReadonlySet<unknown> = new Set([
+  'venue_api_key',
+  'venue_api_secret',
+  'venue_api_passphrase',
+  'session_token',
+  'oauth_client_pair',
+  'access_token',
+  'none',
+]);
+
+/** The registry lists a wallet_signer credential for every venue whose orders belong to a wallet.
+ *  Builders without one authenticate with venue-issued keys and reject `owner` as an unknown field.
+ *  A row whose requirements are missing, malformed or unrecognized proves nothing, so it keeps
+ *  `owner`. An empty list is valid: caller-signed venues publish no body credential. */
+function tradesWithoutWallet(row: ExecVenueCapability): boolean {
+  const credentials: unknown = record(row.requirements)?.credentials;
+  if (!Array.isArray(credentials)) return false;
+  // Array.from visits holes too, which `every` would skip.
+  return Array.from(credentials, (entry) => record(entry)?.kind).every((kind) =>
+    NON_WALLET_CREDENTIAL_KINDS.has(kind),
+  );
 }

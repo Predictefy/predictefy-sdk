@@ -21,9 +21,10 @@ from itertools import count
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping, Optional, Protocol, Sequence, Union, cast, runtime_checkable
 
+from .._http import _refuse_json_constant
 from ..client import ReplayKind
 from ..errors import NetworkError
-from .events import Event, availability_ts, parse_event
+from .events import Event, availability_ts, parse_event, resolution_ms
 
 #: Replay ``kind`` query values, and the row ``k`` each one yields.
 KIND_ROW: dict[str, str] = {"tob": "tob", "trades": "trade", "candles": "candle"}
@@ -33,8 +34,9 @@ KIND_ROW: dict[str, str] = {"tob": "tob", "trades": "trade", "candles": "candle"
 #: the trade, then the bar close. Deterministic, and the same for both feeds.
 KIND_ORDER: dict[str, int] = {"tob": 0, "trade": 1, "candle": 2}
 
-#: The route's default page size (``limit`` 1..20,000).
+#: The route's default and maximum page sizes (``limit`` 1..20,000).
 DEFAULT_PAGE_ROWS = 5_000
+MAX_PAGE_ROWS = 20_000
 
 #: ISO-8601 string, epoch milliseconds, or anything ``_build_query`` can serialize.
 Timestamp = Any
@@ -146,8 +148,12 @@ class ReplayFeed:
             raise ValueError(f"unknown replay kind(s) {unknown}; expected {sorted(KIND_ROW)}")
         if not kinds:
             raise ValueError("ReplayFeed needs at least one kind")
-        if "candles" in kinds and not resolution:
-            raise ValueError("kind 'candles' requires a resolution")
+        if "candles" in kinds:
+            if not resolution:
+                raise ValueError("kind 'candles' requires a resolution")
+            resolution_ms(resolution)
+        if isinstance(page_rows, bool) or not isinstance(page_rows, int) or not 1 <= page_rows <= MAX_PAGE_ROWS:
+            raise ValueError(f"page_rows must be an integer in 1..{MAX_PAGE_ROWS}, got {page_rows!r}")
         # Validate scoped clients before iteration without making a replay request.
         if market_id is not None:
             try:
@@ -227,7 +233,7 @@ class NdjsonFileFeed:
                 if not line:
                     continue
                 try:
-                    row = json.loads(line)
+                    row = json.loads(line, parse_constant=_refuse_json_constant)
                 except ValueError as err:
                     raise ValueError(f"{path}:{lineno}: not JSON: {err}") from err
                 if not isinstance(row, dict):

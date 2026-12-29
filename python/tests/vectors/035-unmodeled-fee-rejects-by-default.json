@@ -1,0 +1,49 @@
+{
+  "id": "035",
+  "rule": 4,
+  "name": "a fill whose fee nothing proves is refused, not filled for free",
+  "note": "xo charges up to 8 percent through its curve, but its rate needs evidence a fill does not carry. Without allowUnmodeledFees the order is rejected and the lot stays whole. Vector 018 is the opt-in.",
+  "input": {
+    "venue": "xo",
+    "nowMs": 1757000001000,
+    "config": {
+      "participationCap": 1
+    },
+    "order": {
+      "side": "buy",
+      "price": 0.5,
+      "remaining": 100,
+      "tif": "GTC",
+      "resting": false
+    },
+    "book": {
+      "tsRecv": 1757000000000,
+      "bids": [],
+      "asks": [
+        {
+          "price": 0.5,
+          "size": 100
+        }
+      ]
+    }
+  },
+  "expected": {
+    "fills": [],
+    "filledSize": 0,
+    "remaining": 100,
+    "disposition": "rejected",
+    "skipReason": "unmodeled_fee",
+    "consumed": {},
+    "duplicateLevelsDropped": 0,
+    "orderFee": {
+      "perFillFee": 0,
+      "orderMinimum": 0,
+      "fixedFee": 0,
+      "orderLevelDue": false,
+      "total": 0,
+      "feeModel": "unverified",
+      "denomination": "cash",
+      "evidence": "unverified"
+    }
+  }
+}

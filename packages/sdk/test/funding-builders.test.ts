@@ -5,7 +5,7 @@ import { NotSupportedError, Predictefy, ValidationError } from '../src/index.js'
 import { ok } from './helpers.js';
 
 const OWNER = '0x1234567890abcdef1234567890abcdef12345678';
-const DESTINATION = '0xABCDEFabcdefABCDEFabcdefABCDEFabcdefABCD';
+const DESTINATION = '0xABcdEFABcdEFabcdEfAbCdefabcdeFABcDEFabCD';
 const DEPOSIT_WALLET = '0x1111111111111111111111111111111111111111';
 
 const HYPERLIQUID_FIVE_USDC =

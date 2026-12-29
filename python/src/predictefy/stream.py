@@ -15,6 +15,7 @@ so a flapping link cannot burn prepaid connection-minutes.
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import random
 import time
@@ -34,6 +35,13 @@ from typing import (
     Union,
 )
 
+from ._http import _extract_url_body_secrets
+from .errors import (
+    _contains_secret,
+    _has_forbidden_api_key_chars,
+    redact_text_secrets,
+    redact_url_userinfo,
+)
 from . import _stream_protocol as proto
 from ._stream_buffers import (
     ArbitrageConsumer,
@@ -64,6 +72,35 @@ from ._stream_transport import (
 
 ARBITRAGE_KEY: proto.SubKey = ("arbitrage",)
 _RESUBSCRIBE_RATE_RETRIES = 5
+
+
+def _validate_stream_seconds(
+    value: Any, name: str, *, allow_zero: bool = False, allow_none: bool = False
+) -> Optional[float]:
+    if value is None and allow_none:
+        return None
+    if type(value) not in (int, float):
+        raise PredictefyStreamError(
+            "INVALID_STREAM_CONFIG", f"{name} must be a finite number"
+        )
+    try:
+        secs = float(value)
+    except OverflowError:
+        secs = float("inf")
+    if not math.isfinite(secs) or (secs < 0.0 if allow_zero else secs <= 0.0):
+        bound = ">= 0" if allow_zero else "> 0"
+        raise PredictefyStreamError(
+            "INVALID_STREAM_CONFIG", f"{name} must be a finite number {bound}"
+        )
+    return secs
+
+
+def _validate_stream_int(value: Any, name: str, *, min_value: int) -> int:
+    if type(value) is not int or value < min_value:
+        raise PredictefyStreamError(
+            "INVALID_STREAM_CONFIG", f"{name} must be an integer >= {min_value}"
+        )
+    return value
 
 
 class AsyncPredictefyStream:
@@ -98,28 +135,70 @@ class AsyncPredictefyStream:
         sleep: Optional[Callable[[float], Awaitable[Any]]] = None,
     ) -> None:
         key = api_key if api_key is not None else os.environ.get("PREDICTEFY_API_KEY")
-        if not key or not key.strip():
+        if not isinstance(key, str) or not key or not key.strip():
             raise PredictefyStreamError(
                 "STREAM_AUTH_REQUIRED",
                 "the hosted stream requires an API key: pass api_key or set PREDICTEFY_API_KEY",
             )
+        if _has_forbidden_api_key_chars(key):
+            raise PredictefyStreamError(
+                "INVALID_API_KEY",
+                "api_key must not contain control characters, whitespace, or non-ASCII characters",
+            )
         self._key = _Secret(key)
         self.stream_url = proto.validate_stream_url(stream_url)
-        self._auth_timeout = auth_timeout
-        self._subscribe_timeout = subscribe_timeout
-        self._max_retries = max(0, int(max_retries))
-        self._backoff = (max(0.0, backoff_base), max(0.0, backoff_max))
-        self._stable_reset_s = stable_reset_s
-        self._max_per_minute = max(1, int(max_reconnects_per_minute))
-        self._max_trade_queue = max_trade_queue_size
+        self._url_secrets = _extract_url_body_secrets(self.stream_url)
+        valid_ping_interval = _validate_stream_seconds(ping_interval, "ping_interval", allow_none=True)
+        valid_ping_timeout = _validate_stream_seconds(ping_timeout, "ping_timeout", allow_none=True)
+        valid_auth_timeout = _validate_stream_seconds(auth_timeout, "auth_timeout")
+        valid_subscribe_timeout = _validate_stream_seconds(subscribe_timeout, "subscribe_timeout")
+        valid_backoff_base = _validate_stream_seconds(backoff_base, "backoff_base", allow_zero=True)
+        valid_backoff_max = _validate_stream_seconds(backoff_max, "backoff_max", allow_zero=True)
+        valid_stable_reset = _validate_stream_seconds(stable_reset_s, "stable_reset_s", allow_zero=True)
+        valid_arb_silence = _validate_stream_seconds(arbitrage_silence_s, "arbitrage_silence_s")
+        valid_arb_stale = _validate_stream_seconds(arbitrage_stale_s, "arbitrage_stale_s")
+        valid_watchdog = _validate_stream_seconds(watchdog_interval_s, "watchdog_interval_s")
+        valid_max_retries = _validate_stream_int(max_retries, "max_retries", min_value=0)
+        valid_max_per_minute = _validate_stream_int(
+            max_reconnects_per_minute, "max_reconnects_per_minute", min_value=1
+        )
+        valid_max_trade_queue = _validate_stream_int(
+            max_trade_queue_size, "max_trade_queue_size", min_value=1
+        )
+        assert (
+            valid_auth_timeout is not None
+            and valid_subscribe_timeout is not None
+            and valid_backoff_base is not None
+            and valid_backoff_max is not None
+            and valid_stable_reset is not None
+            and valid_arb_silence is not None
+            and valid_arb_stale is not None
+            and valid_watchdog is not None
+        )
+        self._auth_timeout = valid_auth_timeout
+        self._subscribe_timeout = valid_subscribe_timeout
+        self._max_retries = valid_max_retries
+        self._backoff = (valid_backoff_base, valid_backoff_max)
+        self._stable_reset_s = valid_stable_reset
+        self._max_per_minute = valid_max_per_minute
+        self._max_trade_queue = valid_max_trade_queue
         self._on_error = on_error
         self._on_arb_status = on_arbitrage_status
         self._ws_connect: WsConnect = ws_connect or (
             lambda url: websockets_connect(
-                url, ping_interval, ping_timeout, open_timeout=auth_timeout
+                url, valid_ping_interval, valid_ping_timeout, open_timeout=valid_auth_timeout
             )
         )
-        self._watchdog_interval = watchdog_interval_s
+        # A dead peer is detected within one ping round trip, so an open socket proves it was alive
+        # this many seconds ago. None: no built-in pings, so only received frames prove it.
+        self._ping_lag: Optional[float] = (
+            valid_ping_interval + valid_ping_timeout
+            if ws_connect is None and valid_ping_interval is not None and valid_ping_timeout is not None
+            else None
+        )
+        self._last_inbound = 0.0
+        self._silence_closed = False
+        self._watchdog_interval = valid_watchdog
         self._clock = clock or time.monotonic
         self._sleep = sleep or asyncio.sleep
 
@@ -130,18 +209,21 @@ class AsyncPredictefyStream:
         self._runner: Optional["asyncio.Task[None]"] = None
         self._tasks: Set["asyncio.Task[Any]"] = set()
         self._ready = asyncio.Event()  # first auth, fatal error, or close
+        self._close_done = asyncio.Event()
+        self._close_task: Optional["asyncio.Task[None]"] = None
         self._fatal: Optional[PredictefyStreamError] = None
         self._closed = False
         self._conn_error: Optional[StreamErrorEvent] = None
         self._attempts: Deque[float] = deque()
         self._sub_ops: Deque[float] = deque()
         self._assembler = proto.ArbitrageSurfaceAssembler()
-        self._arb_health = ArbitrageHealth(arbitrage_silence_s, arbitrage_stale_s)
+        self._arb_health = ArbitrageHealth(valid_arb_silence, valid_arb_stale)
         #: Authenticated connections opened so far (observability and tests).
         self.connections = 0
 
     def __repr__(self) -> str:
-        return f"AsyncPredictefyStream(stream_url={self.stream_url!r}, api_key='***')"
+        safe_url = redact_url_userinfo(self.stream_url)
+        return f"AsyncPredictefyStream(stream_url={safe_url!r}, api_key='***')"
 
     # ---------- lifecycle ----------
 
@@ -155,24 +237,39 @@ class AsyncPredictefyStream:
         return self
 
     async def __aenter__(self) -> "AsyncPredictefyStream":
-        return await self.connect()
+        try:
+            return await self.connect()
+        except BaseException:
+            await self.close()
+            raise
 
     async def __aexit__(self, *exc: object) -> None:
         await self.close()
 
     async def close(self) -> None:
         """Close the socket and end every iterator (they stop with ``StopAsyncIteration``)."""
-        if self._closed:
-            return
-        self._closed = True
-        self._terminate(None)
-        transport, self._transport = self._transport, None
-        tasks = [t for t in (self._runner, *self._tasks) if t not in (None, asyncio.current_task())]
-        for task in tasks:
-            task.cancel()
+        if self._close_task is None:
+            self._closed = True
+            self._terminate(None)
+            transport, self._transport = self._transport, None
+            tasks = [
+                t for t in (self._runner, *self._tasks) if t not in (None, asyncio.current_task())
+            ]
+            for task in tasks:
+                task.cancel()
+            self._close_task = asyncio.ensure_future(self._finish_close(transport, tasks))
+        await asyncio.shield(self._close_task)
+
+    async def _finish_close(
+        self,
+        transport: Optional[StreamTransport],
+        tasks: List["asyncio.Task[Any]"],
+    ) -> None:
         if transport is not None:
             await self._close_transport(transport)
-        await asyncio.gather(*tasks, return_exceptions=True)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._close_done.set()
 
     def _raise_if_unusable(self) -> None:
         if self._fatal is not None:
@@ -184,6 +281,7 @@ class AsyncPredictefyStream:
         """Wake every iterator and ack waiter with ``exc`` (or a clean close)."""
         for consumer in list(self._consumers):
             consumer.fail(exc) if exc is not None else consumer.finish()
+        self._consumers.clear()
         closed = exc or PredictefyStreamError("STREAM_CLOSED", "the stream client is closed")
         for sub in self._subs.values():
             sub.error = sub.error or closed
@@ -191,6 +289,32 @@ class AsyncPredictefyStream:
         self._subs.clear()
         self._inflight.clear()
         self._ready.set()
+
+    def _redact_error_event(self, err: StreamErrorEvent) -> StreamErrorEvent:
+        """Redact the API key, URL userinfo, Bearer tokens, and query secrets from error frames."""
+        secrets = (self._key.reveal(), *(s.reveal() for s in self._url_secrets))
+        code = (
+            "STREAM_ERROR"
+            if any(_contains_secret(err.code, secret) for secret in secrets)
+            or redact_text_secrets(err.code, *secrets) != err.code
+            else err.code
+        )
+        return StreamErrorEvent(
+            code=code,
+            message=redact_text_secrets(err.message, *secrets),
+            venue=redact_text_secrets(err.venue, *secrets) if err.venue is not None else None,
+            market_id=(
+                redact_text_secrets(err.market_id, *secrets) if err.market_id is not None else None
+            ),
+            fixture_id=(
+                redact_text_secrets(err.fixture_id, *secrets)
+                if err.fixture_id is not None
+                else None
+            ),
+            channel=redact_text_secrets(err.channel, *secrets) if err.channel is not None else None,
+            feed=redact_text_secrets(err.feed, *secrets) if err.feed is not None else None,
+            symbol=redact_text_secrets(err.symbol, *secrets) if err.symbol is not None else None,
+        )
 
     def _fail_all(self, exc: PredictefyStreamError) -> None:
         self._fatal = exc
@@ -232,40 +356,50 @@ class AsyncPredictefyStream:
 
     async def _run(self) -> None:
         retries = 0
-        while not self._closed:
-            await self._respect_reconnect_cap()
-            if self._closed:
-                return
-            close_code, healthy_for = await self._connect_once()
-            if self._closed:
-                return
-            if close_code in proto.FATAL_CLOSE_CODES:
-                err = self._conn_error
-                code = err.code if err else proto.FATAL_CLOSE_CODES[close_code]
-                message = err.message if err else f"stream closed with {close_code}"
-                self._fail_all(PredictefyStreamError(code, message, close_code=close_code))
-                return
-            # Credit-burn guard: only a connection that stayed healthy resets the budget.
-            if healthy_for >= self._stable_reset_s:
-                retries = 0
-            retries += 1
-            if retries > self._max_retries:
-                self._fail_all(
-                    PredictefyStreamError(
-                        "STREAM_RECONNECT_EXHAUSTED",
-                        f"stream exhausted {self._max_retries} reconnect attempts",
-                        close_code=close_code,
+        try:
+            while not self._closed:
+                await self._respect_reconnect_cap()
+                if self._closed:
+                    return
+                close_code, healthy_for = await self._connect_once()
+                if self._closed:
+                    return
+                if close_code in proto.FATAL_CLOSE_CODES:
+                    err = self._conn_error
+                    code = err.code if err else proto.FATAL_CLOSE_CODES[close_code]
+                    message = err.message if err else f"stream closed with {close_code}"
+                    self._fail_all(PredictefyStreamError(code, message, close_code=close_code))
+                    return
+                # Credit-burn guard: only a connection that stayed healthy resets the budget.
+                if healthy_for >= self._stable_reset_s:
+                    retries = 0
+                retries += 1
+                if retries > self._max_retries:
+                    self._fail_all(
+                        PredictefyStreamError(
+                            "STREAM_RECONNECT_EXHAUSTED",
+                            f"stream exhausted {self._max_retries} reconnect attempts",
+                            close_code=close_code,
+                        )
                     )
-                )
-                return
-            delay = self._backoff_delay(retries)
-            if close_code == proto.AUTH_RATE_LIMIT_CLOSE_CODE:
-                delay = max(delay, proto.AUTH_RATE_LIMIT_WAIT_S)
-            await self._sleep(delay)
+                    return
+                delay = self._backoff_delay(retries)
+                if close_code == proto.AUTH_RATE_LIMIT_CLOSE_CODE:
+                    delay = max(delay, proto.AUTH_RATE_LIMIT_WAIT_S)
+                await self._sleep(delay)
+        finally:
+            # Cancel any helper tasks (_resubscribe_all, _retry_rate_limited) so fatal exits
+            # never leave sleeping tasks alive after _run() finishes.
+            tasks = [t for t in list(self._tasks) if t is not asyncio.current_task()]
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _connect_once(self) -> Tuple[Optional[int], float]:
         """Run one connection to completion; return (close code, seconds healthy after auth)."""
         self._conn_error = None
+        self._silence_closed = False
         try:
             transport = await self._ws_connect(self.stream_url)
         except Exception:
@@ -274,15 +408,19 @@ class AsyncPredictefyStream:
         close_code: Optional[int] = None
         watchdog: Optional["asyncio.Task[None]"] = None
         try:
+            if self._closed:
+                return None, 0.0
             await transport.send(proto.encode(proto.auth_frame(self._key.reveal())))
             await asyncio.wait_for(self._await_auth(transport), self._auth_timeout)
             if self._closed:
                 return None, 0.0
-            authed_at = self._clock()
+            authed_at = self._last_inbound = self._clock()
             self._on_authenticated(transport)
             watchdog = asyncio.ensure_future(self._watchdog(transport))
             while True:
-                self._dispatch(proto.parse_server_frame(await transport.recv()))
+                raw = await transport.recv()
+                self._last_inbound = self._clock()
+                self._dispatch(proto.parse_server_frame(raw))
         except StreamTransportClosed as closed:
             close_code = closed.code
         except Exception:  # auth timeout or a transport fault: retried with backoff
@@ -294,7 +432,29 @@ class AsyncPredictefyStream:
             if self._transport is transport:
                 self._transport = None
             await self._close_transport(transport)
-        return close_code, (self._clock() - authed_at) if authed_at is not None else 0.0
+        return close_code, self._healthy_for(authed_at, close_code)
+
+    def _healthy_for(self, authed_at: Optional[float], close_code: Optional[int]) -> float:
+        """Seconds after auth for which the connection is PROVEN to have been healthy.
+
+        Elapsed time is not proof. A silent wait on an arbitrage subscription must not reset
+        the backoff, whether the watchdog closes the socket or the server closes first.
+        """
+        if authed_at is None:
+            return 0.0
+        now = self._clock()
+        if self._silence_closed or ARBITRAGE_KEY in self._subs:
+            # Other channels may be busy, but only arbitrage data proves an arbitrage connection
+            # healthy, even if the server closes before the watchdog polls.
+            data_at = self._arb_health.data_at
+            alive_at = authed_at if data_at is None else data_at
+        elif close_code is not None:
+            alive_at = now  # the server's own close frame just arrived
+        else:
+            alive_at = self._last_inbound
+            if self._ping_lag is not None:
+                alive_at = max(alive_at, now - self._ping_lag)
+        return max(0.0, alive_at - authed_at)
 
     async def _await_auth(self, transport: StreamTransport) -> None:
         while True:
@@ -302,8 +462,9 @@ class AsyncPredictefyStream:
             if isinstance(frame, proto.AuthOk):
                 return
             if isinstance(frame, StreamErrorEvent):
-                self._conn_error = frame
-                self._call(self._on_error, frame)
+                redacted = self._redact_error_event(frame)
+                self._conn_error = redacted
+                self._call(self._on_error, redacted)
 
     async def _close_transport(self, transport: StreamTransport) -> None:
         try:
@@ -316,6 +477,7 @@ class AsyncPredictefyStream:
         self._transport = transport
         self._inflight.clear()
         self._assembler.reset()  # a replacement snapshot may restart the sequence
+        self._arb_health.data_at = None
         self._arb_health.touch(self._clock())
         for sub in self._subs.values():
             sub.state = "pending"
@@ -353,6 +515,10 @@ class AsyncPredictefyStream:
         try:
             await transport.send(proto.encode(sub.subscribe))
         except Exception:
+            try:
+                self._inflight.remove(sub)
+            except ValueError:
+                pass
             sub.state = "pending"  # the next connection resubscribes it
 
     async def _retry_rate_limited(self, sub: _Sub) -> None:
@@ -387,7 +553,12 @@ class AsyncPredictefyStream:
             )
         elif isinstance(frame, StreamTradeEvent):
             sub = self._subs.get(("trades", frame.venue, frame.market_id))
-            if sub is not None and sub.disclosure is not None:
+            if sub is None:
+                return
+            requested = sub.subscribe.get("filters", {}).get("status")
+            if not proto.matches_trade_status(frame.status, requested):
+                return
+            if sub.disclosure is not None:
                 frame = replace(frame, disclosure=sub.disclosure)
             self._fan_out(("trades", frame.venue, frame.market_id), None, frame)
         elif isinstance(frame, StreamFeedTickerEvent):
@@ -406,6 +577,7 @@ class AsyncPredictefyStream:
                 consumer.push(conflate_key, item)
 
     def _on_error_frame(self, err: StreamErrorEvent) -> None:
+        err = self._redact_error_event(err)
         self._call(self._on_error, err)
         key = proto.error_key(err)
         if key is not None:
@@ -461,6 +633,7 @@ class AsyncPredictefyStream:
                 continue
             verdict = self._arb_health.check(self._clock())
             if verdict == RECONNECT:
+                self._silence_closed = True
                 await self._close_transport(transport)  # the reader sees the close and retries
                 return
             if isinstance(verdict, StreamArbitrageStatus):
@@ -524,10 +697,16 @@ class AsyncPredictefyStream:
             if sub.consumers or self._subs.get(sub.key) is not sub:
                 continue
             del self._subs[sub.key]
+            # Keep any already-sent entry in _inflight as a detached slot (not _live) so a
+            # delayed ack or error consumes it in FIFO order instead of falsely activating or
+            # rejecting a replacement subscription on the same key. Connection reset / close
+            # clears _inflight.
+            was_sent = sub.state in ("sent", "active")
+            sub.state = "detached"
             if sub.key == ARBITRAGE_KEY:
                 self._assembler.reset()
             transport = self._transport
-            if transport is not None and sub.state in ("sent", "active"):
+            if transport is not None and was_sent:
                 try:
                     await transport.send(proto.encode(sub.unsubscribe))
                 except Exception:

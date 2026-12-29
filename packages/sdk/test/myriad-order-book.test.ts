@@ -477,6 +477,39 @@ describe('Myriad venue-direct trading', () => {
     );
   });
 
+  // A non-2xx answer is raised by fetchVenueJson, a 2xx one by the JSON-RPC error branch.
+  it.each([
+    [200, 'VENUE_RPC_ERROR'],
+    [429, 'VENUE_HTTP_ERROR'],
+  ])('keeps the RPC key out of an RPC-authored HTTP %i error message', async (status, code) => {
+    const rpcUrl = `${RPC}/v2/myriad-rpc-key`;
+    const accounts = createVenueAccountsClient({
+      fetchImpl: async (input) =>
+        String(input) === rpcUrl
+          ? Response.json({ error: { message: `quota exceeded for ${rpcUrl}` } }, { status })
+          : json({ tradingModel: 'ob' }),
+      myriadBaseUrl: API,
+      venueCredentials: {
+        myriad: { privateKey: PRIVATE_KEY, apiKey: API_KEY, apiSecret: API_SECRET, rpcUrl },
+      },
+    });
+
+    await expect(
+      accounts.myriad.createOrder({
+        marketId: 'myriad:ob:56:42',
+        outcomeId: 'myriad:ob:56:42:1',
+        side: 'sell',
+        type: 'limit',
+        amount: 1.25,
+        price: 0.57,
+        nonce: '7',
+      }),
+    ).rejects.toMatchObject({
+      code,
+      message: 'quota exceeded for (redacted)',
+    });
+  });
+
   it('rejects unsafe or undocumented market-order mappings with typed errors', async () => {
     const accounts = createVenueAccountsClient({
       venueCredentials: { myriad: { privateKey: PRIVATE_KEY, rpcUrl: RPC } },

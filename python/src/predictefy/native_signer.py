@@ -193,7 +193,7 @@ def _bad(field: str) -> NativeSignerError:
 def _uint(v: object, field: str, limit: int, digits: re.Pattern[str] = _DECIMAL) -> int:
     if type(v) is int and 0 <= v <= limit:
         return v
-    if isinstance(v, str) and digits.match(v) and int(v) <= limit:
+    if type(v) is str and digits.match(v) and int(v) <= limit:
         return int(v)
     raise _bad(field)
 
@@ -207,7 +207,7 @@ def _leg(v: object, field: str) -> int:
 
 
 def _hex(v: object, field: str, shape: re.Pattern[str] = _ADDRESS) -> bytes:
-    if not (isinstance(v, str) and shape.match(v) and (shape is _BYTES32 or _checksum_ok(v))):
+    if not (type(v) is str and shape.match(v) and (shape is _BYTES32 or _checksum_ok(v))):
         raise _bad(field)
     return bytes.fromhex(v[2:])
 
@@ -276,7 +276,7 @@ def encode_packed_order_record(rec: PackedRecordInput) -> bytes:
 def parse_rust_signer_mode(value: object) -> SignerMode:
     if value is None or value == "":
         return "off"
-    if isinstance(value, str) and value in _MODES:
+    if type(value) is str and value in _MODES:
         return value  # type: ignore[return-value]
     raise NativeSignerError("INVALID_SIGNER_MODE", field=MODE_ENV)
 
@@ -379,7 +379,7 @@ def _python_sign(
             raise NativeSignerError("SIGNER_MISMATCH", field="signer", mode=mode)
     signer = python_signer or _eth_account_signer
     out = _guarded("PYTHON_SIGNER_FAILED", mode, signer, dict(message), dict(domain), key)
-    ok = isinstance(out, tuple) and len(out) == 2 and all(isinstance(v, str) for v in out)
+    ok = isinstance(out, tuple) and len(out) == 2 and all(type(v) is str for v in out)
     if not (ok and _HEX_OUT[0].match(out[0]) and _HEX_OUT[1].match(out[1])):
         raise NativeSignerError("PYTHON_SIGNER_FAILED", mode=mode, backend="python")
     return out[0], out[1]
@@ -538,7 +538,7 @@ def _copy_kalshi_pem(pem: object, mode: str) -> bytearray:
                     ok = True
         except (ValueError, TypeError):
             ok = False
-    if ok and buf is not None:
+    if ok and buf is not None and b"\x00" not in buf:
         utf8_ok = False
         try:
             buf.decode("utf-8", errors="strict")

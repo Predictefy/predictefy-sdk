@@ -12,7 +12,8 @@ import type {
   ExecutionDTO,
 } from '../types.js';
 import type { PascalVenueCredentials } from './types.js';
-import { resolveFetch, finiteNumber } from './shared.js';
+import { subtractDecimal } from './lossless-decimal.js';
+import { resolveFetch, finiteNumber, venueTransportReason } from './shared.js';
 import { VenueVolumeSink, type VenueVolumeOptions } from './volume-sink.js';
 import { sdkVolumeAmount } from '../volume-observations.js';
 
@@ -642,7 +643,9 @@ export function normalizePascalOrder(
   const filledSize = finiteNumber(row.filled_size);
   const remainingSize =
     finiteNumber(row.size_remaining) ??
-    (originalSize !== null && filledSize !== null ? Math.max(0, originalSize - filledSize) : null);
+    (originalSize !== null && filledSize !== null
+      ? Math.max(0, subtractDecimal(originalSize, filledSize))
+      : null);
   const status =
     stringValue(row.status) ??
     (remainingSize === null ? 'unknown' : remainingSize === 0 ? 'FILLED' : 'OPEN');
@@ -672,9 +675,9 @@ export function normalizePascalOrder(
 export class PascalAccountClient {
   private readonly fetchImpl: typeof fetch;
   private readonly volume: VenueVolumeSink;
-  private readonly credentials?: PascalVenueCredentials;
-  private readonly dataApiUrl: string;
-  private readonly tradeApiUrl: string;
+  readonly #credentials?: PascalVenueCredentials;
+  readonly #dataApiUrl: string;
+  readonly #tradeApiUrl: string;
   private readonly clock: () => number;
   private readonly buildOrder?: (params: PascalDirectCreateOrderParams) => Promise<ExecutionDTO>;
   private readonly buildCancel?: (params: PascalDirectCancelParams) => Promise<ExecutionDTO>;
@@ -698,9 +701,9 @@ export class PascalAccountClient {
   ) {
     this.fetchImpl = resolveFetch(opts.fetchImpl);
     this.volume = new VenueVolumeSink('pascal', opts);
-    this.credentials = opts.credentials;
-    this.dataApiUrl = (opts.dataApiUrl ?? PASCAL_DATA_API_URL).replace(/\/+$/, '');
-    this.tradeApiUrl = (opts.tradeApiUrl ?? PASCAL_TRADE_API_URL).replace(/\/+$/, '');
+    this.#credentials = opts.credentials;
+    this.#dataApiUrl = (opts.dataApiUrl ?? PASCAL_DATA_API_URL).replace(/\/+$/, '');
+    this.#tradeApiUrl = (opts.tradeApiUrl ?? PASCAL_TRADE_API_URL).replace(/\/+$/, '');
     this.clock = opts.clock ?? Date.now;
     this.buildOrder = opts.buildOrder;
     this.buildCancel = opts.buildCancel;
@@ -709,7 +712,7 @@ export class PascalAccountClient {
   }
 
   isConfigured(): boolean {
-    return Boolean(this.credentials?.owner);
+    return Boolean(this.#credentials?.owner);
   }
 
   private async fetchJson<T>(
@@ -732,11 +735,10 @@ export class PascalAccountClient {
         redirect: 'error',
       });
     } catch (err) {
-      const cause = err instanceof Error ? err.message : String(err);
       throw new NetworkError({
         status: 0,
         code: 'VENUE_NETWORK_ERROR',
-        message: `Pascal request failed: ${cause}`,
+        message: `Pascal request failed: ${venueTransportReason(err, url, headers)}`,
         retryable: true,
       });
     }
@@ -761,7 +763,8 @@ export class PascalAccountClient {
     throw new PredictefyError({
       status: res.status,
       code: res.status === 403 ? 'VENUE_GEO_BLOCKED' : 'VENUE_HTTP_ERROR',
-      message: msg,
+      // Venue text can echo the signed request, so it is redacted like a transport failure.
+      message: venueTransportReason(msg, url, headers),
       retryable: res.status === 429 || res.status >= 500,
       exchange: 'pascal',
     });
@@ -793,8 +796,8 @@ export class PascalAccountClient {
       });
     }
 
-    const owner = params.owner ?? this.credentials?.owner;
-    const signerAddress = params.signer ?? this.credentials?.signer;
+    const owner = params.owner ?? this.#credentials?.owner;
+    const signerAddress = params.signer ?? this.#credentials?.signer;
     if (!owner || !signerAddress) {
       throw invalidServerOrder('owner and registered signer are required');
     }
@@ -833,7 +836,7 @@ export class PascalAccountClient {
     });
     let raw: unknown;
     try {
-      raw = await this.fetchJson<unknown>('POST', `${this.tradeApiUrl}/api/v1/orders`, [
+      raw = await this.fetchJson<unknown>('POST', `${this.#tradeApiUrl}/api/v1/orders`, [
         requestPayload,
       ]);
     } catch (err) {
@@ -851,7 +854,7 @@ export class PascalAccountClient {
       throw new PredictefyError({
         status: 0,
         code: 'VENUE_ORDER_REJECTED',
-        message: err,
+        message: venueTransportReason(err, this.#tradeApiUrl),
         retryable: false,
         exchange: 'pascal',
       });
@@ -914,8 +917,8 @@ export class PascalAccountClient {
       });
     }
 
-    const owner = params.owner ?? this.credentials?.owner;
-    const signerAddress = params.signer ?? this.credentials?.signer;
+    const owner = params.owner ?? this.#credentials?.owner;
+    const signerAddress = params.signer ?? this.#credentials?.signer;
     if (!owner || !signerAddress) {
       throw invalidServerOrder('owner and registered signer are required');
     }
@@ -946,7 +949,7 @@ export class PascalAccountClient {
 
     let raw: unknown;
     try {
-      raw = await this.fetchJson<unknown>('POST', `${this.tradeApiUrl}/api/v1/cancels`, [
+      raw = await this.fetchJson<unknown>('POST', `${this.#tradeApiUrl}/api/v1/cancels`, [
         requestPayload,
       ]);
     } catch (err) {
@@ -966,7 +969,7 @@ export class PascalAccountClient {
       throw new PredictefyError({
         status: 0,
         code: 'VENUE_CANCEL_REJECTED',
-        message: err,
+        message: venueTransportReason(err, this.#tradeApiUrl),
         retryable: false,
         exchange: 'pascal',
       });
@@ -1026,7 +1029,7 @@ export class PascalAccountClient {
   async fetchOpenOrders(owner: string, symbol: string): Promise<AccountOpenOrderRow[]> {
     const raw = await this.fetchJson<{ status?: string; data?: { orders?: unknown[] } }>(
       'GET',
-      `${this.dataApiUrl}/api/v1/accounts/${encodeURIComponent(owner)}?symbol=${encodeURIComponent(symbol)}`,
+      `${this.#dataApiUrl}/api/v1/accounts/${encodeURIComponent(owner)}?symbol=${encodeURIComponent(symbol)}`,
     );
 
     const orders = Array.isArray(raw?.data?.orders) ? raw.data.orders : [];
@@ -1038,7 +1041,7 @@ export class PascalAccountClient {
   async fetchAccountFills(owner: string, symbol: string, limit = 100): Promise<unknown[]> {
     const raw = await this.fetchJson<{ status?: string; data?: { items?: unknown[] } }>(
       'GET',
-      `${this.dataApiUrl}/api/v1/accounts/${encodeURIComponent(owner)}/fills?symbols=${encodeURIComponent(symbol)}&limit=${limit}`,
+      `${this.#dataApiUrl}/api/v1/accounts/${encodeURIComponent(owner)}/fills?symbols=${encodeURIComponent(symbol)}&limit=${limit}`,
     );
     return Array.isArray(raw?.data?.items) ? raw.data.items : [];
   }
@@ -1046,7 +1049,7 @@ export class PascalAccountClient {
   async fetchMarket(symbol: string): Promise<Record<string, unknown>> {
     const raw = await this.fetchJson<{ status?: string; data?: unknown[] }>(
       'POST',
-      `${this.dataApiUrl}/api/v1/markets/search`,
+      `${this.#dataApiUrl}/api/v1/markets/search`,
       { symbols: [symbol], events: [], games: [] },
     );
     const list = Array.isArray(raw?.data) ? raw.data : [];

@@ -1,5 +1,16 @@
+import {
+  LIMITLESS_APPROVAL_CONTRACTS,
+  LIMITLESS_KNOWN_SPENDERS,
+} from '../venue-accounts/limitless.js';
 import { POLYMARKET_APPROVAL_CONTRACTS } from '../venue-accounts/polymarket.js';
-import { PREDICTFUN_KNOWN_EXCHANGES } from '../venue-accounts/predictfun.js';
+import {
+  PREDICTFUN_CTF_EXCHANGE,
+  PREDICTFUN_KNOWN_EXCHANGES,
+  PREDICTFUN_NEG_RISK_CTF_EXCHANGE,
+  PREDICTFUN_YIELD_BEARING_CTF_EXCHANGE,
+  PREDICTFUN_YIELD_BEARING_NEG_RISK_CTF_EXCHANGE,
+} from '../venue-accounts/predictfun.js';
+import { EXCHANGE as PREDICTFUN_PREDICT_EXCHANGE } from '../venue-accounts/predictfun-protocol.js';
 import type { FundingClass, VenueFunding } from './types.js';
 
 /** SDK-local subset needed to build or reject approval transactions without a server call. */
@@ -56,16 +67,20 @@ export const FUNDING_REGISTRY: Readonly<Record<string, FundingRegistryEntry>> = 
   },
   limitless: {
     fundingClass: 'trade_from_wallet',
-    chainId: 8453,
+    chainId: LIMITLESS_APPROVAL_CONTRACTS.chainId,
     collateral: {
       symbol: 'USDC',
-      address: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913',
+      address: LIMITLESS_APPROVAL_CONTRACTS.usdc,
       decimals: 6,
     },
     approval: {
-      spender: '0x05c748E2f4DcDe0ec9Fa8DDc40DE6b867f923fa5',
+      spender: LIMITLESS_APPROVAL_CONTRACTS.exchange,
       kind: 'erc20_approve',
-      note: 'per-market venue.exchange remains authoritative',
+      note:
+        `NegRisk ${LIMITLESS_APPROVAL_CONTRACTS.negRiskExchange} for neg-risk markets; ` +
+        `fee-enabled markets also require USDC approval to venue.feeModule ` +
+        `(${LIMITLESS_APPROVAL_CONTRACTS.feeModule} standard, ${LIMITLESS_APPROVAL_CONTRACTS.negRiskFeeModule} NegRisk) ` +
+        `for non-postOnly orders; per-market venue.exchange and venue.feeModule remain authoritative`,
     },
     notes: 'Base native USDC trades from the user wallet',
   },
@@ -92,12 +107,13 @@ export const FUNDING_REGISTRY: Readonly<Record<string, FundingRegistryEntry>> = 
       decimals: 6,
     },
     approval: {
-      spender: '0x38aef22152BC8965bf0af7Cf53586e4b0C4E9936',
+      spender: '0xfC3dbB46D0703703fC1D1677E7e0BaBF971adcfF',
       kind: 'eip2612_permit',
-      note: 'use buildPermitRequest',
+      // Same text as the server registry's note; a parity test pins it.
+      note: 'SX Bet OBv3 on SX Network chain 4162 funds the user SX Bet proxy via an EIP-2612 USDC permit/transfer to transferToProxyExecutorAddress (0xfC3dbB46D0703703fC1D1677E7e0BaBF971adcfF) submitted to POST https://api.sx.bet/user/transfer-to-proxy (do not ERC-20 approve USDC directly to the escrow to fund orders). OBv3 orders sign against domain.verifyingContract / activeAsset.escrowAddress (live 0x890482680C3a0116aBB003B17e7D694D13a6c1eB). Read both addresses and order limits dynamically from GET https://api.sx.bet/metadata/obv3.',
     },
     notes:
-      'The EIP-2612 approval below is V2 only: V3 (from 2026-08-25) drops it entirely — capital moves into a proxy wallet via SxbetAccountClient.depositToProxy, so this spender and its POST /orders/approve route both die at the cutover. Separately, and in BOTH versions, buildSxOrbitDepositTxs remains an EXPERIMENTAL native-bridge fallback pending a live-verified golden vector',
+      'fund the SX Bet proxy wallet with SxbetAccountClient.depositToProxy, or use buildProxyDepositPermit and submitProxyDeposit with an external signer; buildPermitRequest works only against a V2 sandbox and is refused by default; buildSxOrbitDepositTxs remains an EXPERIMENTAL native-bridge fallback pending a live-verified golden vector',
   },
   predictfun: {
     fundingClass: 'trade_from_wallet',
@@ -108,11 +124,21 @@ export const FUNDING_REGISTRY: Readonly<Record<string, FundingRegistryEntry>> = 
       decimals: 18,
     },
     approval: {
-      spender: '0x8BC070BEdAB741406F4B1Eb65A72bee27894B689',
+      // The LEGACY standard exchange stays the default, so existing callers keep their spender.
+      spender: PREDICTFUN_CTF_EXCHANGE,
       kind: 'erc20_approve',
-      note: 'market type can select a different spender',
+      note:
+        `LEGACY markets use one exchange per market type: standard ${PREDICTFUN_CTF_EXCHANGE}, ` +
+        `NegRisk ${PREDICTFUN_NEG_RISK_CTF_EXCHANGE}, YieldBearing ${PREDICTFUN_YIELD_BEARING_CTF_EXCHANGE}, ` +
+        `YieldBearing NegRisk ${PREDICTFUN_YIELD_BEARING_NEG_RISK_CTF_EXCHANGE}. ` +
+        `Every PREDICT market uses one Exchange ${PREDICTFUN_PREDICT_EXCHANGE}; markets move to PREDICT in stages from 2027-01-04. ` +
+        `Read protocol from the market's category (GET /v1/categories/{slug}) before you approve, because it can change, ` +
+        `and pass the matching exchange as marketSpender; omitting it approves the LEGACY standard exchange. ` +
+        `A LEGACY allowance does not cover PREDICT. approve() replaces the allowance, ` +
+        `so size a PREDICT approval for all open PREDICT buys plus fees; PREDICT sells need no approval`,
     },
-    notes: 'BSC USDT uses market-type-specific exchanges',
+    notes:
+      'BSC USDT trades from the user wallet; the spender depends on the market protocol (LEGACY or PREDICT) and, for LEGACY, the market type',
   },
   rain: {
     fundingClass: 'trade_from_wallet',
@@ -152,15 +178,24 @@ export const FUNDING_REGISTRY: Readonly<Record<string, FundingRegistryEntry>> = 
 
 /** Returns the SDK-local approval subset for a venue. */
 export function fundingRegistryEntry(venue: string): FundingRegistryEntry | null {
-  return FUNDING_REGISTRY[venue] ?? null;
+  // Own keys only, so an inherited name such as "constructor" is an unknown venue.
+  return Object.hasOwn(FUNDING_REGISTRY, venue) ? FUNDING_REGISTRY[venue]! : null;
 }
 
+/** Funding only: LEGACY order signing keeps its own list without the PREDICT Exchange. */
+const PREDICTFUN_SPENDERS: readonly string[] = [
+  ...PREDICTFUN_KNOWN_EXCHANGES,
+  PREDICTFUN_PREDICT_EXCHANGE,
+];
+
 /**
- * The verified spenders a caller may choose in place of a venue's fixed default, because the
- * market type picks the exchange. Undefined means the venue offers no such choice.
+ * The verified spenders a caller may choose in place of a venue's default spender, because the
+ * market protocol, market type or fee module picks the contract. Undefined means the venue offers no such choice.
  */
 export function selectableSpenders(venue: string): readonly string[] | undefined {
-  return venue === 'predictfun' ? PREDICTFUN_KNOWN_EXCHANGES : undefined;
+  if (venue === 'predictfun') return PREDICTFUN_SPENDERS;
+  if (venue === 'limitless') return LIMITLESS_KNOWN_SPENDERS;
+  return undefined;
 }
 
 /** Compile-time anchor for the legal funding-class union in this registry. */

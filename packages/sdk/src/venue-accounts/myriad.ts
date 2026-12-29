@@ -24,7 +24,7 @@ import type {
   MyriadRawOrder,
   MyriadVenueCredentials,
 } from './types.js';
-import { fetchVenueJson, resolveFetch } from './shared.js';
+import { fetchVenueJson, orderWrite, resolveFetch, venueTransportReason } from './shared.js';
 import { plainDecimal } from './lossless-decimal.js';
 import { VenueVolumeSink, type VenueVolumeOptions } from './volume-sink.js';
 import { sdkVolumeAmount } from '../volume-observations.js';
@@ -562,14 +562,14 @@ function normalizeStatus(status: string | undefined): MyriadOrder['status'] {
 /** Client-side signer and venue-direct REST client for Myriad's official Order Book. */
 export class MyriadAccountClient {
   private readonly volume: VenueVolumeSink;
-  private readonly credentials?: MyriadVenueCredentials;
+  readonly #credentials?: MyriadVenueCredentials;
   private readonly fetchImpl: typeof fetch;
-  private readonly baseUrl: string;
-  private readonly rpcUrl: string;
+  readonly #baseUrl: string;
+  readonly #rpcUrl: string;
   private readonly clock: () => number;
   private readonly decimalsByMarket: LruCache<number, number>;
   private readonly orders: LruCache<string, CachedOrder>;
-  private wallet?: Wallet;
+  #wallet?: Wallet;
   private rpcId = 0;
   private chainVerified = false;
 
@@ -590,10 +590,10 @@ export class MyriadAccountClient {
     this.orders = new LruCache(cacheCap('maxCachedOrders', opts.maxCachedOrders));
     this.decimalsByMarket = new LruCache(cacheCap('maxMarketDecimals', opts.maxMarketDecimals));
     this.volume = new VenueVolumeSink('myriad', opts);
-    this.credentials = opts.credentials;
+    this.#credentials = opts.credentials;
     this.fetchImpl = resolveFetch(opts.fetchImpl);
-    this.baseUrl = (opts.baseUrl ?? DEFAULT_MYRIAD_BASE_URL).replace(/\/+$/, '');
-    this.rpcUrl = opts.credentials?.rpcUrl ?? DEFAULT_BNB_RPC_URL;
+    this.#baseUrl = (opts.baseUrl ?? DEFAULT_MYRIAD_BASE_URL).replace(/\/+$/, '');
+    this.#rpcUrl = opts.credentials?.rpcUrl ?? DEFAULT_BNB_RPC_URL;
     this.clock = opts.clock ?? Date.now;
   }
 
@@ -606,7 +606,7 @@ export class MyriadAccountClient {
       );
     }
     if (params.price === undefined) throw validation('Myriad limit orders require a price');
-    if (params.clientOrderId && !this.credentials?.apiKey) {
+    if (params.clientOrderId && !this.#credentials?.apiKey) {
       throw validation('Myriad clientOrderId requires an API key');
     }
     if (params.clientOrderId && !CLIENT_ORDER_ID_RE.test(params.clientOrderId)) {
@@ -615,7 +615,7 @@ export class MyriadAccountClient {
       );
     }
     // Fail before public/RPC reads when the private request cannot authenticate.
-    resolveMyriadRequestAuth(this.credentials);
+    resolveMyriadRequestAuth(this.#credentials);
 
     const ids = parseIds(params);
     const wallet = this.requireWallet();
@@ -633,22 +633,21 @@ export class MyriadAccountClient {
       price: params.price,
       nonce: params.nonce ?? BigInt(hexlify(randomBytes(32))).toString(),
     });
-    const signed = await signMyriadOrder(this.credentials!.privateKey, order);
+    const signed = await signMyriadOrder(this.#credentials!.privateKey, order);
     const request = { order, signature: signed.signature, network_id: MYRIAD_BNB_CHAIN_ID as 56 };
     const body = {
       ...request,
       time_in_force: 'GTC',
       ...(params.clientOrderId ? { client_order_id: params.clientOrderId } : {}),
     };
-    const raw = unwrap(
-      await this.authenticatedJson<MyriadPlaceResponse | { data?: MyriadPlaceResponse }>(
-        'POST',
-        '/orders',
-        body,
-      ),
-    );
-    const id = raw.orderHash ?? signed.orderHash;
-    if (!ORDER_HASH_RE.test(id)) {
+    const write = this.authenticatedJson<
+      MyriadPlaceResponse | { data?: MyriadPlaceResponse } | null
+    >('POST', '/orders', body);
+    // The default nonce is random, so a repeated call signs a second order.
+    const raw = unwrap(await orderWrite(write, `look up order ${signed.orderHash}`));
+    // An empty 2xx body does not prove the order was accepted. A real receipt may omit orderHash.
+    const id = raw ? (raw.orderHash ?? signed.orderHash) : '';
+    if (!raw || !ORDER_HASH_RE.test(id)) {
       throw new NetworkError({
         status: 0,
         code: 'INVALID_RESPONSE',
@@ -703,7 +702,7 @@ export class MyriadAccountClient {
   /** Cancel an open order through Myriad using the original signed order payload. */
   async cancelOrder(orderId: string): Promise<MyriadOrder> {
     if (!ORDER_HASH_RE.test(orderId)) throw validation('Myriad orderId must be an order hash');
-    resolveMyriadRequestAuth(this.credentials);
+    resolveMyriadRequestAuth(this.#credentials);
     const cached =
       this.orders.get(canonicalOrderHash(orderId)) ?? (await this.loadOrderForCancel(orderId));
     const raw = unwrap(
@@ -782,8 +781,8 @@ export class MyriadAccountClient {
   }
 
   private requireWallet(): Wallet {
-    if (this.wallet) return this.wallet;
-    if (!this.credentials?.privateKey) {
+    if (this.#wallet) return this.#wallet;
+    if (!this.#credentials?.privateKey) {
       throw new PredictefyError({
         status: 0,
         code: 'VENUE_CREDENTIALS_REQUIRED',
@@ -793,8 +792,8 @@ export class MyriadAccountClient {
       });
     }
     try {
-      this.wallet = new Wallet(this.credentials.privateKey);
-      return this.wallet;
+      this.#wallet = new Wallet(this.#credentials.privateKey);
+      return this.#wallet;
     } catch {
       throw validation('Myriad privateKey is invalid');
     }
@@ -804,7 +803,7 @@ export class MyriadAccountClient {
     const market = unwrap(
       await fetchVenueJson<MyriadMarketResponse | { data?: MyriadMarketResponse }>(
         this.fetchImpl,
-        `${this.baseUrl}/markets/${marketId}?trading_model=ob&network_id=${MYRIAD_BNB_CHAIN_ID}`,
+        `${this.#baseUrl}/markets/${marketId}?trading_model=ob&network_id=${MYRIAD_BNB_CHAIN_ID}`,
         {
           method: 'GET',
           headers: { accept: 'application/json' },
@@ -859,7 +858,7 @@ export class MyriadAccountClient {
   }
 
   private async rpc(method: string, params: unknown[]): Promise<unknown> {
-    const response = await fetchVenueJson<RpcResponse>(this.fetchImpl, this.rpcUrl, {
+    const response = await fetchVenueJson<RpcResponse>(this.fetchImpl, this.#rpcUrl, {
       method: 'POST',
       headers: { accept: 'application/json', 'content-type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: ++this.rpcId, method, params }),
@@ -868,7 +867,8 @@ export class MyriadAccountClient {
     if (response.error || response.result === undefined) {
       const message =
         typeof response.error?.message === 'string'
-          ? response.error.message
+          ? // RPC providers can echo the endpoint, and its URL carries the caller's key.
+            venueTransportReason(response.error.message, this.#rpcUrl)
           : `Myriad RPC ${method} failed`;
       throw new NetworkError({
         status: 0,
@@ -889,7 +889,7 @@ export class MyriadAccountClient {
       >('GET', `/orders/${orderId}`),
     );
     const order = this.storedOrder(raw.order);
-    const { signature, orderHash } = await signMyriadOrder(this.credentials!.privateKey, order);
+    const { signature, orderHash } = await signMyriadOrder(this.#credentials!.privateKey, order);
     // The reloaded payload must hash to the requested id, or a different order would be signed and canceled.
     if (canonicalOrderHash(orderHash) !== canonicalOrderHash(orderId)) {
       throw validation('Myriad order payload does not match the requested order hash');
@@ -933,11 +933,11 @@ export class MyriadAccountClient {
     pathWithQuery: string,
     payload?: unknown,
   ): Promise<T> {
-    const auth = resolveMyriadRequestAuth(this.credentials);
+    const auth = resolveMyriadRequestAuth(this.#credentials);
     const rawBody = payload === undefined ? undefined : JSON.stringify(payload);
     const timestampSeconds = auth.kind === 'hmac' ? this.requestTimestampSeconds() : undefined;
     const headers = buildMyriadRequestHeaders({
-      credentials: this.credentials ?? {},
+      credentials: this.#credentials ?? {},
       method,
       pathWithQuery,
       ...(rawBody === undefined ? {} : { rawBody }),
@@ -945,7 +945,7 @@ export class MyriadAccountClient {
     });
     let response: Response;
     try {
-      response = await this.fetchImpl(`${this.baseUrl}${pathWithQuery}`, {
+      response = await this.fetchImpl(`${this.#baseUrl}${pathWithQuery}`, {
         method,
         headers,
         ...(rawBody === undefined ? {} : { body: rawBody }),

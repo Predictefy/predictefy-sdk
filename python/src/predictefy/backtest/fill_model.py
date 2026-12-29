@@ -34,16 +34,21 @@ from typing import Literal, Mapping, Optional, Sequence
 from .fees import (
     FeeEvidence,
     FeeModel,
+    Liquidity,
     OrderFee,
     Side,
+    _decimal_ratio,
     fee_for_fill,
     fill_fee_model,
     is_finite_number,
     order_fee_from,
+    per_order_fee,
 )
 
 DEFAULT_PARTICIPATION_CAP = 0.25
 DEFAULT_STALENESS_MS = 30_000
+#: How far ahead of the evaluation clock a book may be stamped: host clock skew, no more.
+MAX_BOOK_FUTURE_SKEW_MS = 5_000
 
 #: Strictly below 1e9 shares, so every micro-share count the model can produce has at
 #: most 15 significant digits: exact in a float64, and unchanged by a JSON round trip, in
@@ -83,6 +88,8 @@ _PARTICIPATION_CAP_MESSAGE = "Fill model participation cap must be finite and in
 #: Rule 5's budget is an age in milliseconds; zero means only a book received now is
 #: fresh, and a negative budget is not a budget.
 _STALENESS_MESSAGE = "Fill model staleness budget must be finite and >= 0"
+
+_UNMODELED_FEES_MESSAGE = "Fill model allow_unmodeled_fees must be a boolean"
 
 #: Shares an earlier order already took from a lot at this book timestamp.
 _CONSUMED_SIZE_MESSAGE = "Fill model consumed sizes must be finite and >= 0"
@@ -185,6 +192,10 @@ def _validate_matching_input(
             raise FillModelInputError("Expected prior fill totals")
         if prior_fills.evidence not in ("verified", "estimated", "unverified"):
             raise FillModelInputError("Invalid prior fee evidence")
+        if prior_fills.had_taker_fill is not None and not isinstance(
+            prior_fills.had_taker_fill, bool
+        ):
+            raise FillModelInputError("Invalid prior taker flag")
 
 
 def _validate_config(cfg: FillModelConfig) -> None:
@@ -199,6 +210,8 @@ def _validate_config(cfg: FillModelConfig) -> None:
         raise FillModelInputError(_PARTICIPATION_CAP_MESSAGE)
     if not is_finite_number(cfg.staleness_ms) or cfg.staleness_ms < 0:
         raise FillModelInputError(_STALENESS_MESSAGE)
+    if cfg.allow_unmodeled_fees is not None and not isinstance(cfg.allow_unmodeled_fees, bool):
+        raise FillModelInputError(_UNMODELED_FEES_MESSAGE)
 
 
 def _assert_safe_micro_shares(micro: int) -> int:
@@ -263,7 +276,6 @@ def _order_micro_shares(size: float) -> int:
 #: Time in force. Governs the REMAINDER after an evaluation, not the fill.
 Tif = Literal["GTC", "IOC", "FOK"]
 #: Which side of the trade supplied liquidity (`paper.fills.liquidity`).
-Liquidity = Literal["maker", "taker"]
 #: Which fill-model rule produced a fill (`paper.fills.rule`).
 FillRule = Literal["marketable_walk", "resting_cross"]
 #: Which side of the book a level sits on. A buy consumes asks, a sell hits bids.
@@ -272,7 +284,15 @@ BookSide = Literal["bid", "ask"]
 #: `partially_filled` to the caller.
 Disposition = Literal["filled", "open", "canceled", "rejected"]
 #: Why an evaluation produced no fill. None when something filled.
-SkipReason = Literal["stale_book", "not_marketable", "no_cross", "no_displayed_size"]
+SkipReason = Literal[
+    "stale_book",
+    "future_book",
+    "crossed_book",
+    "not_marketable",
+    "no_cross",
+    "no_displayed_size",
+    "unmodeled_fee",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -338,6 +358,10 @@ class PriorFills:
     #: Weakest evidence among these prior fills. Omission conservatively defaults to
     #: unverified when size > 0; evidence for zero prior fills is ignored.
     evidence: FeeEvidence = "unverified"
+    #: Whether any of these prior fills took liquidity. Order-level charges bill takers, and a
+    #: taker fill can cost $0, so `fees` cannot answer this. None with prior fills
+    #: conservatively counts as True.
+    had_taker_fill: Optional[bool] = None
 
 
 #: An order's first look has filled nothing anywhere.
@@ -348,13 +372,18 @@ NO_PRIOR_FILLS = PriorFills()
 class FillModelConfig:
     """Tunables, both with the paper engine's defaults."""
 
-    #: Fraction of a level's displayed size one order may take per book update
+    #: Fraction of a displayed lot one order may take across book updates
     #: (`PAPER_PARTICIPATION_CAP`). Finite and in (0, 1]: taking more than a level
     #: displays is not a cap, and taking none is not a market.
     participation_cap: float = DEFAULT_PARTICIPATION_CAP
     #: A book older than this never fills (`PAPER_STALENESS_MS`). Finite and >= 0 —
     #: zero leaves only a book received now fresh.
     staleness_ms: int = DEFAULT_STALENESS_MS
+    #: What to do when a fill's fee has no proven model (xo, rain, a limitless sell).
+    #: False rejects the order with `unmodeled_fee` and takes nothing. True fills it at
+    #: fee 0 labelled `unverified`, so the caller owns that gap. None means the caller did not
+    #: choose: `apply_fill_model` then rejects, and `Backtest` fills and labels.
+    allow_unmodeled_fees: Optional[bool] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -399,6 +428,49 @@ class _PlannedTake:
     size_micro: int
 
 
+def book_time_skip(
+    ts_recv: float, now_ms: float, staleness_ms: float
+) -> Optional[Literal["stale_book", "future_book"]]:
+    """Rule 5, the one book-time rule: why a book received at `ts_recv` cannot be read at
+    `now_ms`, or None when it can. Exported so a caller can decline the same book before
+    it consumes any order state."""
+    # Standalone callers use this before input validation. An unknown age cannot prove freshness.
+    if (
+        not is_finite_number(ts_recv)
+        or not is_finite_number(now_ms)
+        or not is_finite_number(staleness_ms)
+        or staleness_ms < 0
+    ):
+        return "stale_book"
+    if now_ms - ts_recv > staleness_ms:
+        return "stale_book"
+    # A book from the future says our clock or its stamp is wrong, so its age proves nothing.
+    if ts_recv - now_ms > MAX_BOOK_FUTURE_SKEW_MS:
+        return "future_book"
+    return None
+
+
+def _best_sized_price(levels: Sequence[BookLevel], side: BookSide) -> Optional[float]:
+    """The best price that shows a size, exactly as a fill prints it. None when there is none."""
+    for level in _dedupe_levels(levels, side)[0]:
+        if level.size > 0:
+            return level.price
+    return None
+
+
+def is_crossed(book: Book) -> bool:
+    """Whether the best bid is strictly above the best ask, as Agent Studio's `isCrossed` rules.
+
+    Such a book is a feed fault, and filling both of its sides would create profit from
+    nothing. A locked book (equal prices) is valid (vectors 013/014). Prices must be finite.
+    Raw prices are compared because fills print at raw prices: rounding here would let a
+    cross smaller than the rounding step fill at a profit.
+    """
+    bid = _best_sized_price(book.bids, "bid")
+    ask = _best_sized_price(book.asks, "ask")
+    return bid is not None and ask is not None and bid > ask
+
+
 def apply_fill_model(
     order: SimOrder,
     book: Book,
@@ -413,6 +485,20 @@ def apply_fill_model(
     Pure: no clock, no I/O, no venue calls. The caller supplies `now_ms` and carries
     `consumed` across the orders it evaluates against the SAME book.
     """
+    return _apply_fill_model(order, book, venue, now_ms, consumed, config, prior_fills, 0)
+
+
+def _apply_fill_model(
+    order: SimOrder,
+    book: Book,
+    venue: str,
+    now_ms: int,
+    consumed: Optional[Mapping[BookSide, Mapping[float, float]]],
+    config: Optional[FillModelConfig],
+    prior_fills: Optional[PriorFills],
+    own_micro: int,
+) -> FillModelResult:
+    """Only a resting order can have previous takes at the current touch."""
     _validate_matching_input(order, book, venue, now_ms, config, prior_fills)
     # Rule 4's order-level charges are measured over the order's WHOLE filled quantity,
     # so an evaluation needs what earlier books already filled.
@@ -427,29 +513,49 @@ def apply_fill_model(
     _validate_levels(book.asks)
     cfg = config or FillModelConfig()
     _validate_config(cfg)
-    # `_clone_ledger` validates every lot as it copies — a caller's ledger is an input too.
+    # `_clone_ledger` validates every lot as it copies - a caller's ledger is an input too.
     ledger = _clone_ledger(consumed)
 
-    # Rule 5 — staleness. An old book is not evidence about the present, so the order
+    # Rule 5: staleness. An old book is not evidence about the present, so the order
     # simply waits. The caller counts the skip per venue in its run log.
-    if now_ms - book.ts_recv > cfg.staleness_ms:
-        return _no_fill(order, venue, prior, ledger, "stale_book")
+    time_skip = book_time_skip(book.ts_recv, now_ms, cfg.staleness_ms)
+    if time_skip is not None:
+        return _no_fill(order, venue, prior, ledger, time_skip)
+    # Agent Studio refuses a crossed book before it calls the TypeScript model, which has no such
+    # check. This port is public, so it refuses the book itself. No shared vector holds one.
+    if is_crossed(book):
+        return _no_fill(order, venue, prior, ledger, "crossed_book")
 
-    # A buy consumes asks, a sell hits bids. Both arrive best-price-first.
+    # A buy consumes asks, a sell hits bids. `_dedupe_levels` puts the best price first.
     book_side = _book_side_for(order.side)
-    levels, duplicates_dropped = _dedupe_levels(book.asks if book_side == "ask" else book.bids)
+    levels, duplicates_dropped = _dedupe_levels(
+        book.asks if book_side == "ask" else book.bids, book_side
+    )
     if not levels:
         return _no_fill(order, venue, prior, ledger, "no_displayed_size", duplicates_dropped)
 
     # Only this side's lots are in play: what a buy took from the asks says nothing
     # about the bids a sell would hit.
     taken_here = _levels_taken_on(ledger, book_side)
+    # A withdrawn zero-size top level must not hide a crossing positive-size quote behind it
+    # (parity with TypeScript packages/fill-model/src/fill.ts).
+    resting_touch = next((level for level in levels if level.size > 0), levels[0])
     takes = (
-        _plan_resting_cross(order, levels[0], cfg.participation_cap, taken_here)
+        _plan_resting_cross(order, resting_touch, cfg.participation_cap, taken_here, own_micro)
         if order.resting
         else _plan_marketable_walk(order, levels, cfg.participation_cap, taken_here)
     )
-    return _settle(order, venue, book, takes, ledger, order.resting, prior, duplicates_dropped)
+    return _settle(
+        order,
+        venue,
+        book,
+        takes,
+        ledger,
+        order.resting,
+        prior,
+        duplicates_dropped,
+        cfg.allow_unmodeled_fees is True,
+    )
 
 
 def _book_side_for(side: Side) -> BookSide:
@@ -508,6 +614,7 @@ def _plan_resting_cross(
     touch: BookLevel,
     participation_cap: float,
     consumed: Mapping[float, float],
+    own_micro: int,
 ) -> list[_PlannedTake]:
     """Rule 2 — a resting order fills only when the opposite quote CROSSES its limit
     (strictly through it), never when it merely touches. Touching would require knowing
@@ -520,7 +627,8 @@ def _plan_resting_cross(
     if not crosses:
         return []
     size_micro = min(
-        _order_micro_shares(order.remaining), _available_at(touch, participation_cap, consumed)
+        _order_micro_shares(order.remaining),
+        _available_at(touch, participation_cap, consumed, own_micro),
     )
     # A fractional micro-share of capacity cannot support a fill.
     if size_micro <= 0:
@@ -561,7 +669,9 @@ def _plan_marketable_walk(
     return takes
 
 
-def _dedupe_levels(levels: Sequence[BookLevel]) -> tuple[list[BookLevel], int]:
+def _dedupe_levels(
+    levels: Sequence[BookLevel], side: BookSide
+) -> tuple[list[BookLevel], int]:
     """Rule 3, first — one PRICE is one lot. A ladder may repeat a price (the book-bus
     decoder accepts duplicate levels), and each copy used to get its own participation
     allowance while sharing one lot, so the cap applied once per level instead of once per
@@ -574,8 +684,8 @@ def _dedupe_levels(levels: Sequence[BookLevel]) -> tuple[list[BookLevel], int]:
     the largest would be the same optimism by another route. The rest are counted so the
     caller can see the book was dirty.
 
-    Insertion order is the book's order, so the ladder stays sorted by price and the walk
-    still meets the touch first.
+    An out-of-order ladder is then sorted best price first. Walking it as printed took a
+    worse price while a better one stood, or stopped at the first level past the limit.
     """
     by_price: dict[float, BookLevel] = {}
     duplicates_dropped = 0
@@ -584,21 +694,20 @@ def _dedupe_levels(levels: Sequence[BookLevel]) -> tuple[list[BookLevel], int]:
             duplicates_dropped += 1
         else:
             by_price[level.price] = level
-    return list(by_price.values()), duplicates_dropped
+    ladder = sorted(by_price.values(), key=lambda level: level.price, reverse=side == "bid")
+    return ladder, duplicates_dropped
 
 
 def _available_at(
     level: BookLevel,
     participation_cap: float,
     consumed: Mapping[float, float],
+    own_micro: int = 0,
 ) -> int:
     """Rule 3 — how much of one level this order may take: at most `participation_cap` of
     the DISPLAYED size, in whole micro-shares, and never more than the lot still holds
-    after earlier orders at the same book timestamp. The two bounds are independent — the
-    cap limits this order, the lot limits everyone.
+    after all earlier takes. The cap limits this order, the lot limits everyone.
     """
-    # `_dedupe_levels` has already collapsed repeated prices, so one walk visits a price
-    # once and this order's own earlier takes cannot be double-counted here.
     already_taken = consumed.get(level.price, 0.0)
     # Depth past the model's domain is unlimited liquidity for our purposes: clamp it, so
     # venue data can never abort an evaluation (F1). BOTH bounds use the clamped lot —
@@ -610,23 +719,13 @@ def _available_at(
     taken_units, taken_scale = _decimal_ratio(already_taken)
     # Decimal products and differences stay exact until the final micro-share floor.
     # In particular, 0.000996 at 25 percent must retain all 249 micro-shares (031).
-    participation = units * cap_units * 1_000_000 // (scale * cap_scale)
+    # Like paper's cappedBook, charge this order's prior takes only against its cap.
+    participation = units * cap_units * 1_000_000 // (scale * cap_scale) - own_micro
     lot_left = (
         (units * taken_scale - taken_units * scale) * 1_000_000 // (scale * taken_scale)
     )
     # Never round capacity up: half a micro-share is not available liquidity.
     return _assert_safe_micro_shares(max(0, min(participation, lot_left)))
-
-
-def _decimal_ratio(value: float) -> tuple[int, int]:
-    """Read validated finite quantities as exact decimal ratios, including scientific notation."""
-    mantissa, _, exponent = str(value).partition("e")
-    whole, _, fraction = mantissa.partition(".")
-    coefficient = int(whole + fraction)
-    places = len(fraction) - int(exponent or "0")
-    if places >= 0:
-        return coefficient, 10**places
-    return coefficient * 10**-places, 1
 
 
 def _settle(
@@ -638,6 +737,7 @@ def _settle(
     resting: bool,
     prior_fills: PriorFills,
     duplicate_levels_dropped: int,
+    allow_unmodeled_fees: bool,
 ) -> FillModelResult:
     """Turn the plan into fills, apply time in force to the remainder, and record what
     the order consumed."""
@@ -678,15 +778,24 @@ def _settle(
         )
 
     liquidity: Liquidity = "maker" if resting else "taker"
+    # Rule 4: fees are charged per FILL, at that fill's own price and size. Pricing the
+    # order in aggregate would misstate a multi-level walk. The side goes with it, because a
+    # venue may publish a curve for one side only (Codex #1371 F2), and so does the
+    # liquidity, because makers and takers pay different schedules.
+    charges = [
+        fee_for_fill(venue, take.fill_price, take.size_micro / 1_000_000, order.side, liquidity)
+        for take in takes
+    ]
+    # Refuse before the ledger is written, so a fill nobody can price takes no depth.
+    if not allow_unmodeled_fees and any(c.fee_model == "unverified" for c in charges):
+        return _no_fill(
+            order, venue, prior_fills, consumed, "unmodeled_fee", duplicate_levels_dropped
+        )
     taken_here = _levels_to_record_on(consumed, _book_side_for(order.side))
     fills: list[SimFill] = []
     evidence_here: FeeEvidence = "verified"
-    for take in takes:
+    for take, charged in zip(takes, charges):
         size = take.size_micro / 1_000_000
-        # Rule 4 — fees are charged per FILL, at that fill's own price and size. Pricing
-        # the order in aggregate would misstate a multi-level walk.
-        # The side goes with it: a venue may publish a curve for one side only.
-        charged = fee_for_fill(venue, take.fill_price, size, order.side)
         evidence_here = _weakest_evidence(evidence_here, charged.evidence)
         # Record the same integer take used for coverage, size and fees.
         taken_here[take.level_price] = _assert_safe_micro_shares(
@@ -770,10 +879,20 @@ def _order_fee_for(
     answered with a constant.
     """
     filled = prior_fills.size + filled_here
-    due = disposition != "open" and _micro_shares(filled) > 0
-    provenance = fill_fee_model(venue, order.price, order.side)
     # Missing evidence for real prior fills cannot support any stronger claim.
     prior_evidence: FeeEvidence = prior_fills.evidence if prior_fills.size > 0 else "verified"
+    # A resting order is a maker's only when no earlier fill took liquidity. A $0 fee does not
+    # prove that (a taker fill at a $0 ask pays nothing), so unreported prior fills count as
+    # taker fills.
+    had_taker_fill = prior_fills.had_taker_fill
+    if had_taker_fill is None:
+        had_taker_fill = prior_fills.size > 0 or prior_fills.fees > 0
+    maker = order.resting and not had_taker_fill
+    provenance = fill_fee_model(venue, order.price, order.side, "maker" if maker else "taker")
+    # Both venues with an order-level charge bill takers only, so a maker's order never
+    # owes it.
+    exempt = maker and per_order_fee(venue) is not None
+    due = disposition != "open" and _micro_shares(filled) > 0 and not exempt
     # Only an order that never filled may use the limit-price probe as evidence.
     evidence = (
         _weakest_evidence(prior_evidence, evidence_here) if filled > 0 else provenance.evidence
@@ -805,15 +924,24 @@ def _no_fill(
     skip_reason: SkipReason,
     duplicate_levels_dropped: int = 0,
 ) -> FillModelResult:
-    # Rule 5's skip is the one case where time in force does NOT apply: the book could
-    # not be evaluated at all, so this was never a chance to fill that the order
-    # declined, and even an IOC waits for a fresher book. Every other skip IS a completed
+    # An unreadable book (rule 5, or crossed) is the one case where time in force does NOT
+    # apply: the book could not be evaluated at all, so this was never a chance to fill that
+    # the order declined, and even an IOC waits for a fresher book. Every other skip IS a completed
     # evaluation that produced nothing, so the whole unfilled order becomes the
     # "remainder" that time in force governs.
     remaining_micro = _order_micro_shares(order.remaining)
-    disposition: Disposition = (
-        "open" if skip_reason == "stale_book" else _disposition_for(order, remaining_micro)
-    )
+    disposition: Disposition
+    if skip_reason == "crossed_book":
+        # An order with nothing left to fill is complete, so a bad book must not reopen it.
+        disposition = "filled" if remaining_micro <= 0 else "open"
+    elif skip_reason in ("stale_book", "future_book"):
+        disposition = "open"
+    elif skip_reason == "unmodeled_fee":
+        # No later book can price this fee either, so the order ends whatever its time in
+        # force.
+        disposition = "rejected"
+    else:
+        disposition = _disposition_for(order, remaining_micro)
     return FillModelResult(
         fills=[],
         filled_size=0.0,

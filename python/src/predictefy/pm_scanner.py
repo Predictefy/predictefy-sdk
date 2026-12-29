@@ -119,11 +119,14 @@ _CurveFields = TypedDict("_CurveFields", {
     "effectiveHold": float, "doubleWinProfit": float | None,
     "middleRange": PmScannerMiddleRange | None, "legs": list[PmScannerLeg], "asOf": str, "expiresAtMs": int,
 })
-class PmScannerCurveRow(_CurveFields):
+class _CurveRow(_CurveFields, total=False):
+    # Why the row is not a guarantee, e.g. "guarantee_prohibited_cancellation_unmodeled". Older servers omit it.
+    reasons: list[str]
+class PmScannerCurveRow(_CurveRow):
     classification: PmScannerMiddleClass | PmScannerLowHoldClass
-class PmScannerMiddleRow(_CurveFields):
+class PmScannerMiddleRow(_CurveRow):
     classification: PmScannerMiddleClass
-class PmScannerLowHoldRow(_CurveFields):
+class PmScannerLowHoldRow(_CurveRow):
     classification: PmScannerLowHoldClass
 PmScannerPlusEvRow = TypedDict("PmScannerPlusEvRow", {
     "ladderKey": str, "fixtureId": str, "marketType": str, "period": str,

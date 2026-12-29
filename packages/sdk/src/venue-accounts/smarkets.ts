@@ -8,7 +8,7 @@ import {
   ValidationError,
 } from '../errors.js';
 import { INTENT_DECIMAL_SCALE, parseIntentDecimal } from './lossless-decimal.js';
-import { resolveFetch } from './shared.js';
+import { orderWrite, resolveFetch } from './shared.js';
 import { VenueVolumeSink, type VenueVolumeOptions } from './volume-sink.js';
 import { sdkVolumeAmount } from '../volume-observations.js';
 import type {
@@ -164,9 +164,9 @@ function orderType(type: string): SmarketsOrder['type'] {
 export class SmarketsAccountClient {
   private readonly fetchImpl: typeof fetch;
   private readonly volume: VenueVolumeSink;
-  private readonly credentials?: SmarketsVenueCredentials;
+  readonly #credentials?: SmarketsVenueCredentials;
   private readonly clock: () => number;
-  private sessionToken: string | null = null;
+  #sessionToken: string | null = null;
   private sessionExpiry = 0;
   private loginPromise: Promise<void> | null = null;
 
@@ -181,13 +181,13 @@ export class SmarketsAccountClient {
   ) {
     this.fetchImpl = resolveFetch(opts.fetchImpl);
     this.volume = new VenueVolumeSink('smarkets', opts);
-    this.credentials = opts.credentials;
+    this.#credentials = opts.credentials;
     this.clock = opts.clock ?? Date.now;
   }
 
   /** Whether this SDK instance can establish a local owner session. */
   isConfigured(): boolean {
-    return Boolean(this.credentials?.email && this.credentials.password);
+    return Boolean(this.#credentials?.email && this.#credentials.password);
   }
 
   /** Retrieve the evidenced account balance object without changing its venue shape. */
@@ -261,10 +261,23 @@ export class SmarketsAccountClient {
       type: params.type === 'market' ? 'immediate_or_cancel' : 'good_til_halted',
     };
 
-    const raw = await this.authedRequest<SmarketsCreateOrderResponse>('/v3/orders/', {
+    // The request carries no client order id, so a repeated call is always a second order.
+    const write = this.authedRequest<SmarketsCreateOrderResponse | undefined>('/v3/orders/', {
       method: 'POST',
       body: JSON.stringify(body),
     });
+    const raw = await orderWrite(write, 'check your open orders and activity');
+    if (!raw?.order_id) {
+      throw new NetworkError({
+        status: 0,
+        code: 'INVALID_RESPONSE',
+        message:
+          'Smarkets returned no order id. The order may have reached the venue: check your open ' +
+          'orders and activity before sending it again.',
+        retryable: false,
+        exchange: 'smarkets',
+      });
+    }
     const filled = raw.total_executed_quantity ?? 0;
     const remaining = raw.available_quantity ?? 0;
     const quantity = raw.quantity ?? filled + remaining;
@@ -357,7 +370,7 @@ export class SmarketsAccountClient {
   }
 
   private async ensureSession(): Promise<void> {
-    if (this.sessionToken && this.clock() < this.sessionExpiry) return;
+    if (this.#sessionToken && this.clock() < this.sessionExpiry) return;
     if (this.loginPromise) return this.loginPromise;
     this.loginPromise = this.login();
     try {
@@ -394,13 +407,13 @@ export class SmarketsAccountClient {
     }
 
     const reportedExpiry = response.stop ? new Date(response.stop).getTime() : NaN;
-    this.sessionToken = response.token;
+    this.#sessionToken = response.token;
     this.sessionExpiry = Number.isFinite(reportedExpiry)
       ? reportedExpiry - SESSION_EXPIRY_MARGIN_MS
       : this.clock() + SESSION_TTL_MS - SESSION_EXPIRY_MARGIN_MS;
   }
 
-  private authHeaders(token: string | null = this.sessionToken): Record<string, string> {
+  private authHeaders(token: string | null = this.#sessionToken): Record<string, string> {
     if (!token) {
       throw new UnauthorizedError({
         status: 401,
@@ -417,7 +430,7 @@ export class SmarketsAccountClient {
   }
 
   private authedRequest<T>(path: string, init: Omit<RequestInit, 'headers'>): Promise<T> {
-    const token = this.sessionToken;
+    const token = this.#sessionToken;
     return this.request<T>(path, { ...init, headers: this.authHeaders(token) }, token);
   }
 
@@ -435,7 +448,7 @@ export class SmarketsAccountClient {
   }
 
   private requireCredentials(): SmarketsVenueCredentials {
-    if (this.credentials?.email && this.credentials.password) return this.credentials;
+    if (this.#credentials?.email && this.#credentials.password) return this.#credentials;
     throw new PredictefyError({
       status: 0,
       code: 'VENUE_CREDENTIALS_REQUIRED',
@@ -476,8 +489,8 @@ export class SmarketsAccountClient {
     if (response.ok) return body as T;
     // The venue no longer accepts this session, so the next call signs in again.
     // Only clear the cache when this 401 belongs to the currently active token.
-    if (response.status === 401 && sessionToken !== null && this.sessionToken === sessionToken) {
-      this.sessionToken = null;
+    if (response.status === 401 && sessionToken !== null && this.#sessionToken === sessionToken) {
+      this.#sessionToken = null;
       this.sessionExpiry = 0;
     }
 

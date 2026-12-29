@@ -34,7 +34,8 @@ from predictefy.direct.sxbet_adapter import (
     _sxbet_digest,
 )
 
-# Golden EIP-712 vectors from crates/exec-core-py/ci/sxbet_ctf_smoke.py.
+# Inputs from crates/exec-core-py/ci/sxbet_ctf_smoke.py, signed with ethers 6 for SX Bet's OBv3 domain.
+LIVE_ESCROW = "0x890482680C3a0116aBB003B17e7D694D13a6c1eB"
 KEY_42 = "0x" + "42" * 32
 MAKER_42 = "0x17c5185167401eD00cF5F5b2fc97D9BBfDb7D025"
 MARKET_HASH = "0x" + "ab" * 32
@@ -45,19 +46,19 @@ SX_API_KEY = "sx-secret-api-key-12345"
 TS_MS = 1_800_000_000_000
 
 GOLDEN_TRUE = (
-    "0xec8aa44f8f17bb269996735bea33d01fe590025f610a2135fd46d2b674886935",
-    "0x166425c906293faaaa64c61eba419c498091f31b7e71a7205d587d196cc56566"
-    "041462658972b49f8e3a88618e7c7c9fbd1f0952cfabbcf778ab57a9da5047011b",
+    "0xb6440b4eb15ab78686b180cce1495e1aa69d5dfacc8643f1d6223ed9b416eacd",
+    "0xa49cf02e278bf1ae5f4f9ea231b7b5e8fed10c095c7c046c0efa7583151a6a2d"
+    "5d28e66ca0144cbcbc45c1a59e2c30a4575cec697c9a4a464b9b67f0be599de61c",
 )
 GOLDEN_FALSE = (
-    "0x8985ff8a3314bc38ff78608a9a97487d669dc16c755fac4cc40bc3a47156fd0c",
-    "0x39985b31cabdeffc6dc1ebf8711fcf6db92ca941113ef7b842d67588682e6212"
-    "39e8c30afa7b8a617d9268a15d8cb32e8d967f10ec62d8e08f6afa13a387eab01c",
+    "0x8959106b919bd06ef7abb258dbf33dae86676a3dd81359f242c474b2d72439a1",
+    "0x0ff207435b802b7734311dba373d81230c19707614cfd5bb439370145821897f"
+    "20db9b0d1e36d3716400710d409a95ec0815145b0b0c9a646c8f9202fa05105a1c",
 )
 
 ORDER = DirectOrder("sx-c1", MARKET_HASH, f"{MARKET_HASH}#0", "buy", 0.625, 10)
 SPEC = MarketExecutionSpecPayload(
-    1, "sxbet", MARKET_HASH, f"{MARKET_HASH}#0", SXBET_V3_ESCROW,
+    1, "sxbet", MARKET_HASH, f"{MARKET_HASH}#0", LIVE_ESCROW,
     "0.00125", "5", 0, False, 8000, TS_MS, TS_MS + 60_000, 1,
     extra={"oddsLadderStepSize": 125, "orderSizeMinimumBaseUnits": "5000000"},
 )
@@ -112,7 +113,7 @@ class FakeSxbetSigner:
             self._key[i] = 0
 
 
-def test_eip712_golden_vectors_match_rust_exec_core() -> None:
+def test_eip712_golden_vectors_match_obv3_escrow() -> None:
     key = bytearray.fromhex(KEY_42[2:])
     for outcome_one, (want_digest, want_sig) in ((True, GOLDEN_TRUE), (False, GOLDEN_FALSE)):
         msg = {
@@ -142,7 +143,7 @@ def test_sign_order_buy_sell_parity_and_wire_shape() -> None:
     assert native_adapter._address == MAKER_42
 
     for order, spec, want_outcome_one, want_odds in (
-        (ORDER, SPEC, True, "62500000000000000000"),
+        (ORDER, replace(SPEC, exchange_contract=None), True, "62500000000000000000"),
         (replace(ORDER, side="sell"), SPEC, False, "37500000000000000000"),
         (
             replace(ORDER, outcome_id=f"{MARKET_HASH}#1", price=0.62125),
@@ -175,7 +176,7 @@ def test_sign_order_buy_sell_parity_and_wire_shape() -> None:
         assert wire_ord["isMakerBettingOutcomeOne"] is want_outcome_one
         assert wire_ord["timeInForce"] == "GTC"
         assert wire_ord["clientOrderId"] == client_id_for(order.id)
-        hashed = _sxbet_digest(wire_ord, SXBET_V3_CHAIN_ID, SXBET_V3_ESCROW)
+        hashed = _sxbet_digest(wire_ord, 4162, LIVE_ESCROW)
         sig_bytes = bytes.fromhex(wire_ord["orderSignature"][2:])
         assert signing.verified_signature(hashed + sig_bytes, hashed, py_adapter._public) == sig_bytes  # type: ignore[arg-type]
 
@@ -183,7 +184,7 @@ def test_sign_order_buy_sell_parity_and_wire_shape() -> None:
     sent_order, sent_domain = native_adapter._native.calls[0]
     assert sent_domain == {
         "name": "OBv3 Escrow", "version": "1",
-        "chainId": SXBET_V3_CHAIN_ID, "verifyingContract": SXBET_V3_ESCROW,
+        "chainId": 4162, "verifyingContract": LIVE_ESCROW,
     }
     assert type(sent_order["expiry"]) is int
     assert type(sent_order["isMakerBettingOutcomeOne"]) is bool
@@ -191,6 +192,14 @@ def test_sign_order_buy_sell_parity_and_wire_shape() -> None:
     assert type(sent_order["percentageOdds"]) is str
     py_adapter.close()
     native_adapter.close()
+
+
+def test_default_adapter_rejects_retired_market_escrow() -> None:
+    adapter = make_adapter()
+    retired = replace(SPEC, exchange_contract="0xF946f2AE410bCeF6cFe53FB27D4F178A79B7863D")
+    with pytest.raises(ValueError):
+        adapter.sign_order(ORDER, retired, 42)
+    adapter.close()
 
 
 def test_integer_fixed_point_math_ignores_caller_decimal_context() -> None:
@@ -466,7 +475,7 @@ def test_key_zeroing_native_abi_close_races_and_wal_session(monkeypatch: pytest.
     assert closed == [True]
 
     # Native bad signature / exception redaction.
-    high_s = GOLDEN_TRUE[1][:66] + "fbeb9d9a768d4b6071c5779e7183835efd8fd393df9ce344472706e2f5e5fa401c"
+    high_s = GOLDEN_TRUE[1][:66] + "a2d719935febb34343ba3e5a61d3cf5a6351f07d32ae55f57436f69c11dca35b1b"
     bad_sig = make_adapter(native_signer=SimpleNamespace(sign_order=lambda *_: {"digest": GOLDEN_TRUE[0], "signature": high_s}))
     with pytest.raises(ValueError, match="signing failed") as exc:
         bad_sig.sign_order(ORDER, SPEC, 1)
@@ -734,4 +743,76 @@ def test_parse_order_r2_p1_fill_id_null_fallback_and_validation() -> None:
                     "outcome": {"state": "PARTIAL_FILL_RESTED", "fillAmount": "4000000", "fills": bad_fills},
                 }]},
             }))
+    adapter.close()
+
+
+# ---------------------------------------------------------------------------
+# DIRT-05: SX Bet TIMEOUT is outcome-unknown, never accepted without a fill
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("outcome_payload", [
+    {"state": "TIMEOUT"},
+    {"state": "TIMEOUT", "fillAmount": "0"},
+    {"state": "TIMEOUT", "fillAmount": "5000000", "avgPrice": "0.625"},
+    {"state": "TIMEOUT", "fills": [{"fillId": "f1", "fillAmount": "5000000", "price": "0.625"}]},
+])
+def test_sxbet_timeout_fails_closed_as_outcome_unknown(outcome_payload: dict[str, object]) -> None:
+    adapter = make_adapter()
+    adapter.sign_order(ORDER, SPEC, 99)
+    cid = client_id_for(ORDER.id)
+    with pytest.raises(ValueError, match="Invalid venue data") as exc:
+        adapter.parse_order(
+            response({
+                "status": "success",
+                "data": {"orders": [{
+                    "orderId": ORDER_ID_1,
+                    "status": "SUBMITTED",
+                    "commandId": "550e8400-e29b-41d4-a716-446655440000",
+                    "clientOrderId": cid,
+                    "outcome": outcome_payload,
+                }]},
+            }),
+            expected_client_order_id=ORDER.id,
+        )
+    assert exc.value.__context__ is None
+    # Pending tracking stays intact because the outcome is not settled.
+    assert cid in adapter._pending_orders
+    adapter.close()
+
+
+def test_sxbet_timeout_in_direct_session_keeps_pending_intent_for_reconciliation(tmp_path) -> None:
+    adapter = make_adapter()
+    path = tmp_path / "sxbet-timeout.wal"
+    lease = ActiveLease("33333333-3333-4333-8333-333333333333", 1, "sxbet", "acct", TS_MS + 5000, 100)
+    timeout_reply = response({
+        "status": "success",
+        "data": {"orders": [{
+            "orderId": ORDER_ID_1,
+            "status": "SUBMITTED",
+            "commandId": "550e8400-e29b-41d4-a716-446655440000",
+            "outcome": {"state": "TIMEOUT"},
+        }]},
+    })
+    transport = SimpleNamespace(send=lambda *_args: timeout_reply, close=lambda: None)
+
+    def report(_m: str, _u: str, _h: object, body: dict[str, object]) -> dict[str, object]:
+        return {"success": True, "data": {"accepted": len(body["events"]), "duplicates": 0, "rejected": 0, "serverTimeMs": TS_MS}}  # type: ignore[arg-type]
+
+    with DirectSession(
+        lease=lease,
+        wal=DirectWal(path),
+        adapter=adapter,
+        transport=transport,
+        market_specs=SimpleNamespace(get=lambda *_args: SPEC),
+        drop_copies=DropCopyBatcher(transport=report),
+        now_ms=lambda: TS_MS,
+    ) as session:
+        with pytest.raises(DirectSessionError, match="^Venue outcome unknown$"):
+            session.place_order(ORDER)
+        pending = session.recover_pending()
+        assert len(pending) == 1
+        assert pending[0].id == ORDER.id
+        assert pending[0].type == "intent"
+        assert pending[0].venue_order_id is None
     adapter.close()

@@ -6,6 +6,7 @@ import {
   Predictefy,
   createVenueAccountsClient,
 } from '../src/index.js';
+import { normalizePredictfunOrder } from '../src/account/normalize-predictfun.js';
 import { jsonResponse, parseUrl } from './helpers.js';
 
 const API = 'https://api.predict.fun';
@@ -80,7 +81,7 @@ describe('predict.fun owner-orders account path', () => {
       venueCredentials: { predictfun: { apiKey: API_KEY, privateKey: PRIVATE_KEY } },
     });
 
-    const rows = await accounts.predictfun.fetchOpenOrders('42');
+    const rows = await accounts.predictfun.fetchOpenOrders('42', 'LEGACY');
 
     expect(rows).toEqual([
       {
@@ -159,14 +160,14 @@ describe('predict.fun owner-orders account path', () => {
       venueCredentials: { predictfun: { apiKey: API_KEY, privateKey: PRIVATE_KEY } },
     });
 
-    await expect(accounts.predictfun.fetchOpenOrders()).resolves.toEqual([
+    await expect(accounts.predictfun.fetchOpenOrders(undefined, 'LEGACY')).resolves.toEqual([
       expect.objectContaining({ orderId: 'same-order' }),
     ]);
     expect(orderPages).toBe(10);
     expect(fetchImpl).toHaveBeenCalledTimes(12);
   });
 
-  it('keeps hosted positions and unavailable balance/fill resources off the local path', async () => {
+  it('keeps hosted positions and unavailable balance resources off the local path', async () => {
     const fetchImpl = jest.fn<typeof fetch>();
     const accounts = createVenueAccountsClient({
       fetchImpl,
@@ -176,7 +177,6 @@ describe('predict.fun owner-orders account path', () => {
     for (const request of [
       accounts.predictfun.fetchPositions(),
       accounts.predictfun.fetchBalance(),
-      accounts.predictfun.fetchMyTrades(),
     ]) {
       await expect(request).rejects.toBeInstanceOf(NotSupportedError);
     }
@@ -223,6 +223,7 @@ describe('predict.fun owner-orders account path', () => {
       jsonResponse({ success: true, data: { message: AUTH_MESSAGE } }),
       jsonResponse({ success: true, data: { token: JWT } }),
       jsonResponse({ success: true, cursor: null, data: [rawOrder('facade-order')] }),
+      jsonResponse({ success: true, cursor: null, data: [] }),
     ];
     const fetchImpl = jest.fn<typeof fetch>(async (input, init) => {
       calls.push({ url: String(input), wire: JSON.stringify(init) });
@@ -249,7 +250,8 @@ describe('predict.fun owner-orders account path', () => {
       visibility: 'owner',
       derived: false,
     });
-    expect(calls).toHaveLength(3);
+    expect(calls).toHaveLength(4);
+    expect(parseUrl(calls[3]!.url).path).toBe('/v2/orders');
     expect(calls.every((call) => parseUrl(call.url).origin === API)).toBe(true);
     expect(calls.some((call) => call.url.startsWith(READS))).toBe(false);
     expect(JSON.stringify(calls)).not.toContain(PRIVATE_KEY);
@@ -337,4 +339,12 @@ describe('predict.fun market token mapping cache', () => {
       expect(() => new PredictfunAccountClient({ maxMarketTokenMappings })).toThrow(RangeError);
     },
   );
+
+  it('subtracts wei amounts without float drift in the remaining size', () => {
+    const order = rawOrder('order-1', {
+      amount: '300000000000000000',
+      amountFilled: '100000000000000000',
+    });
+    expect(normalizePredictfunOrder(order as never)).toMatchObject({ remainingSize: 0.2 });
+  });
 });

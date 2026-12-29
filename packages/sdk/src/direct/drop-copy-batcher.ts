@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { PredictefyError, RateLimitedError } from '../errors.js';
+import { NetworkError, PredictefyError, RateLimitedError } from '../errors.js';
 import { HttpClient, sleepUntilAborted, type HttpClientOptions } from '../http.js';
 import { isFill, parseEvent, rejectedCount, type DropCopyEvent } from './drop-copy-wire.js';
 
@@ -249,8 +249,10 @@ export class DropCopyBatcher {
         return;
       } catch (error) {
         const status = error instanceof PredictefyError ? error.status : 0;
+        // A body timeout keeps the received status, even a 2xx, but the outcome is still unknown.
+        const timedOut = error instanceof NetworkError && error.code === 'REQUEST_TIMEOUT';
         const transient =
-          (status >= 500 || status === 429 || status === 0) &&
+          (status >= 500 || status === 429 || status === 0 || timedOut) &&
           (!(error instanceof PredictefyError) || error.retryable);
         if (!transient) return this.reject(items, status);
         if (attempt >= this.maxRetries) {

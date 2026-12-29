@@ -52,6 +52,8 @@ class ActiveLease:
     expires_at_ms: int
     exposure_slice: float
     active: bool = True
+    # Optional USD limit on the collateral of each single order. None leaves only exposure_slice.
+    max_per_order_usd: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,6 +187,7 @@ class DirectSession:
             and type(lease.venue) is str and _VENUE_RE.fullmatch(lease.venue) and lease.venue == adapter.venue
             and _is_uint(lease.lease_tag) and lease.lease_tag < 1 << 21
             and _is_uint(lease.expires_at_ms) and _positive(lease.exposure_slice)
+            and (lease.max_per_order_usd is None or _positive(lease.max_per_order_usd))
         ):
             raise DirectSessionError("Invalid or mismatched lease")
         self._lease = replace(lease, lease_id=_parse_lease_id(lease.lease_id))
@@ -228,10 +231,14 @@ class DirectSession:
     def _guard(self, order: DirectOrder) -> int:
         lease = self._lease
         if self._can_place is not None:
+            guard_failed = False
+            allowed: Any = False
             try:
                 allowed = self._can_place(order)
             except Exception:  # noqa: BLE001
-                raise DirectSessionError("Placement guard unavailable") from None
+                guard_failed = True
+            if guard_failed:
+                raise DirectSessionError("Placement guard unavailable")
             if allowed is not True:
                 raise DirectSessionError("Placement halted")
         now = self._time()
@@ -268,13 +275,18 @@ class DirectSession:
             return True
 
     def recover_pending(self) -> tuple[WalRecord, ...]:
+        """Return all unknown-outcome intents and cancels for this venue and account across lease restarts."""
         with self._lock:
             self._ready()
             pending = self._wal.recover().pending_intents
-            return tuple(r for r in pending.values() if r.lease_id == self._lease.lease_id)
+            return tuple(
+                r for r in pending.values()
+                if r.lease_id == self._lease.lease_id
+                or (r.venue == self._lease.venue and r.account_ref == self._lease.account_ref)
+            )
 
     def place_order(self, order: DirectOrder) -> OrderResult:
-        with self._lock:
+        with self._lock, ExitStack() as unsent:
             self._ready()
             if not _valid_order(order):
                 raise DirectSessionError("Invalid order")
@@ -286,12 +298,15 @@ class DirectSession:
             state = self._wal.snapshot()
             if _id_used(state, (lease.lease_id, order.id)):
                 raise DirectSessionError("Duplicate order: client order ID already used")
+            collateral = _collateral(order, lease.venue)
+            if lease.max_per_order_usd is not None and collateral > Fraction(str(lease.max_per_order_usd)):
+                raise DirectSessionError("Per-order cap exceeded")
             reserved = sum(
                 _collateral(r.order, r.venue) for r in state.reservations.values()
                 if r.lease_id == lease.lease_id and r.order is not None
             )
             spent = state.closed_notional_by_lease.get(lease.lease_id, Fraction(0))
-            if spent + reserved + _collateral(order, lease.venue) > Fraction(str(lease.exposure_slice)):
+            if spent + reserved + collateral > Fraction(str(lease.exposure_slice)):
                 raise DirectSessionError("Lease cap exceeded")
             last = state.last_salt_by_lease.get(lease.lease_id)
             salt = lease.lease_tag << 32 if last is None else last + 1
@@ -300,10 +315,17 @@ class DirectSession:
             ref = lease.lease_id, order.id
             self._wal.append(WalRecord("reserve", *ref, now, order, lease.venue, lease.account_ref, salt))
             try:
+                sign_failed = False
+                wire: VenueRequest | None = None
                 try:
                     wire = self._adapter.sign_order(order, spec, salt)
                 except Exception:  # noqa: BLE001
-                    raise DirectSessionError("Venue signing failed") from None
+                    sign_failed = True
+                if sign_failed or wire is None:
+                    raise DirectSessionError("Venue signing failed")
+                release = getattr(self._adapter, "_release_unsent_order", None)
+                if callable(release):
+                    unsent.callback(release, order, salt)
                 now = self._guard(order)
                 _check_spec(spec, lease.venue, order, now)
             except BaseException:
@@ -312,31 +334,48 @@ class DirectSession:
                 raise
             self._wal.append(WalRecord("intent", *ref, now))
             self._enqueue()
+            # Once send starts, even a transport error can leave a live order.
+            unsent.pop_all()
+            result: OrderResult | None = None
+            max_pusd_refused = False
+            send_failed = False
             try:
                 response = self._transport.send(self._adapter.origin, wire)
                 ids = _own_ids(self._adapter, expected_client_order_id=order.id)
                 result = _result(self._adapter.parse_order(response, **ids), order)
             except PolymarketMaxPusdApprovalRequiredError:
+                max_pusd_refused = True
+            except Exception:  # noqa: BLE001
+                send_failed = True
+            if max_pusd_refused:
                 # The venue definitively refused the order, so release its reservation like any reject.
                 self._wal.append(WalRecord("reject", *ref, self._time()))
                 self._enqueue()
                 # Sessions can share an adapter, so the spenders come from this order's own spec.
                 raise PolymarketMaxPusdApprovalRequiredError(
-                    spenders=POLYMARKET_PUSD_SPENDERS[spec.neg_risk]) from None
-            except Exception:  # noqa: BLE001
-                raise DirectSessionError("Venue outcome unknown") from None
+                    spenders=POLYMARKET_PUSD_SPENDERS[spec.neg_risk])
+            if send_failed or result is None:
+                raise DirectSessionError("Venue outcome unknown")
             now = self._time()
             kind: Literal["ack", "reject"] = "ack" if result.accepted else "reject"
             self._wal.append(WalRecord(kind, *ref, now, venue_order_id=result.venue_order_id))
             for fill in result.fills:
-                self._wal.append(WalRecord("fill", *ref, now, fill=fill))
+                self._wal.append(WalRecord("fill", *ref, now, venue_order_id=result.venue_order_id, fill=fill))
             self._enqueue()
             return result
 
-    def record_fill(self, order_id: str, fill: Fill) -> None:
-        """Journal a later venue fill, even while placement is halted or after a cancel."""
+    def record_fill(self, order_id: str, fill: Fill, *, venue_order_id: str | None = None) -> None:
+        """Journal a later venue fill, even while placement is halted or after a cancel.
+
+        Pass the venue_order_id that the venue reported with the fill. It is required if an older
+        journal reused order_id, in this lease or another one. Recording an identical fill again is a
+        safe no-op. This includes a fill already journaled for an earlier venue order that used the
+        same order_id in this lease. Any other fill for a different venue order raises WalError and
+        changes nothing.
+        """
         with self._lock:
-            self._wal.append(WalRecord("fill", self._lease.lease_id, order_id, self._time(), fill=fill))
+            self._wal.append(WalRecord("fill", self._lease.lease_id, order_id, self._time(),
+                                       venue_order_id=venue_order_id, fill=fill))
             self._enqueue()
 
     def cancel_order(self, venue_order_id: str) -> bool:
@@ -356,31 +395,44 @@ class DirectSession:
             if len(matches) != 1 or matches[0].type != "ack":
                 raise DirectSessionError("Missing or ambiguous acknowledged order")
             ref = self._lease.lease_id, matches[0].id
+            cancel_sign_failed = False
+            wire_cancel: VenueRequest | None = None
             try:
-                wire = self._adapter.sign_cancel(venue_order_id)
+                wire_cancel = self._adapter.sign_cancel(venue_order_id)
             except Exception:  # noqa: BLE001
-                raise DirectSessionError("Cancellation signing failed") from None
+                cancel_sign_failed = True
+            if cancel_sign_failed or wire_cancel is None:
+                raise DirectSessionError("Cancellation signing failed")
             self._wal.append(WalRecord("cancel", *ref, self._time()))
             self._enqueue()
+            cancel_send_failed = False
+            canceled: Any = None
             try:
-                response = self._transport.send(self._adapter.origin, wire)
+                response = self._transport.send(self._adapter.origin, wire_cancel)
                 ids = _own_ids(self._adapter, expected_order_id=venue_order_id)
                 canceled = self._adapter.parse_cancel(response, **ids)
                 if type(canceled) is not bool:
                     raise ValueError
             except Exception:  # noqa: BLE001
-                raise DirectSessionError("Cancellation outcome unknown") from None
+                cancel_send_failed = True
+            if cancel_send_failed or type(canceled) is not bool:
+                raise DirectSessionError("Cancellation outcome unknown")
             kind: Literal["terminal", "cancel_reject"] = "terminal" if canceled else "cancel_reject"
             self._wal.append(WalRecord(kind, *ref, self._time()))
             self._enqueue()
             return canceled
 
-    def reconcile_order(self, order_id: str, final_filled_size: float) -> None:
+    def reconcile_order(
+        self, order_id: str, final_filled_size: float, *, venue_order_id: str | None = None,
+    ) -> None:
         """Free the unfilled part of an ended order's hold.
 
         Call it only after the venue reports the order as canceled, expired or filled, with the total
         filled size from that report. It raises and keeps the hold until record_fill has journaled
         exactly that size.
+
+        Pass the venue_order_id from that report. A report for any other venue order raises and keeps
+        the hold. It is required if an older journal reused order_id, in this lease or another one.
         """
         with self._lock:
             self._ready()
@@ -389,6 +441,11 @@ class DirectSession:
             held = state.reservations.get(ref) or state.closed.get(ref)
             if held is None or held.order is None or held.type in ("reserve", "intent"):
                 raise DirectSessionError("Missing acknowledged order")
+            if venue_order_id is None:
+                if order_id in state.ambiguous_order_ids:
+                    raise DirectSessionError("Reconciling a reused order ID needs its venue order ID")
+            elif venue_order_id != held.venue_order_id:
+                raise DirectSessionError("Report belongs to a different venue order")
             zero = type(final_filled_size) in (int, float) and final_filled_size == 0
             if not (zero or _positive(final_filled_size)) or final_filled_size > held.order.size:
                 raise DirectSessionError("Invalid final filled size")

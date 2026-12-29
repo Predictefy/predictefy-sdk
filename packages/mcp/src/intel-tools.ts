@@ -31,6 +31,7 @@ import {
   pagePayload,
   rejectUnsupported,
   requireAnchor,
+  requirePathSegment,
 } from './tool-shared.js';
 
 export interface IntelToolDeps {
@@ -93,15 +94,31 @@ const MATCH_QUALITY_DESCRIPTION =
   'Event pairs always return `not_judged`; market judgments never transfer to events or whole clusters. ';
 
 // 2026-10-05: scope this metadata text to tool modes whose routes attach market judgments.
-const MATCH_QUALITY_TRUNCATION_DESCRIPTION =
+const MATCH_QUALITY_META_DESCRIPTION =
   '`meta.matchQualityTruncated` is present and true only when the page contains more than 1,000 pairs to label. ' +
-  'Pairs beyond the cap receive `unavailable`; the field is absent otherwise.';
+  'Pairs beyond the cap receive `unavailable`; the field is absent otherwise. ' +
+  // 2026-12-24: tell agents a partial page can fill in later instead of reading it as complete.
+  '`meta.matchQualityDegraded` is true when verdicts could not be loaded for some pairs: they receive ' +
+  '`unavailable`, or are withheld from discrepancies that require a verdict, and a later request can fill them. ' +
+  'It is absent otherwise.';
+
+function hasBlankOrInvalidAsOf(row: { asOf?: string | null }): boolean {
+  if (typeof row.asOf !== 'string') return false;
+  const trimmed = row.asOf.trim();
+  return trimmed.length === 0 || !Number.isFinite(Date.parse(trimmed));
+}
 
 function oldestArbitrageAsOf(rows: Array<{ asOf?: string | null }>): string | null {
   let oldest: string | null = null;
   for (const row of rows) {
-    if (typeof row.asOf === 'string' && (oldest === null || row.asOf < oldest)) {
-      oldest = row.asOf;
+    if (typeof row.asOf !== 'string') continue;
+    const asOf = row.asOf.trim();
+    if (
+      asOf.length > 0 &&
+      Number.isFinite(Date.parse(asOf)) &&
+      (oldest === null || asOf < oldest)
+    ) {
+      oldest = asOf;
     }
   }
   return oldest;
@@ -128,7 +145,7 @@ export function registerIntelTools(server: McpServer, deps: IntelToolDeps): void
         'For market/event pairs, ' +
         MATCH_QUALITY_DESCRIPTION +
         'For scope=market (including the legacy alias), ' +
-        MATCH_QUALITY_TRUNCATION_DESCRIPTION +
+        MATCH_QUALITY_META_DESCRIPTION +
         OFFSET_SENTENCE,
       inputSchema: {
         scope: z
@@ -282,7 +299,7 @@ export function registerIntelTools(server: McpServer, deps: IntelToolDeps): void
         'outcome proposition under an enabled serving switch. Other pairs omit it. ' +
         'The marker proves only the two legs. ' +
         MATCH_QUALITY_DESCRIPTION +
-        MATCH_QUALITY_TRUNCATION_DESCRIPTION +
+        MATCH_QUALITY_META_DESCRIPTION +
         OFFSET_SENTENCE,
       inputSchema: {
         category: categoryArg,
@@ -375,7 +392,7 @@ export function registerIntelTools(server: McpServer, deps: IntelToolDeps): void
         '(the opposite No side on matched venues). Requires marketId or slug. Indicative only — ' +
         'not executable quotes. ' +
         MATCH_QUALITY_DESCRIPTION +
-        MATCH_QUALITY_TRUNCATION_DESCRIPTION +
+        MATCH_QUALITY_META_DESCRIPTION +
         OFFSET_SENTENCE,
       inputSchema: {
         kind: z
@@ -433,7 +450,7 @@ export function registerIntelTools(server: McpServer, deps: IntelToolDeps): void
         'Raw pairs carry the following label. ' +
         MATCH_QUALITY_DESCRIPTION +
         'For kind=market with includeRawMatches, counting rawMatches across the page, ' +
-        MATCH_QUALITY_TRUNCATION_DESCRIPTION +
+        MATCH_QUALITY_META_DESCRIPTION +
         OFFSET_SENTENCE,
       inputSchema: {
         kind: z
@@ -589,6 +606,7 @@ export function registerIntelTools(server: McpServer, deps: IntelToolDeps): void
           includeRawMatches: args.includeRawMatches,
         });
         if (args.clusterId !== undefined) {
+          const clusterId = requirePathSegment(args.clusterId, 'clusterId');
           // The single-cluster read takes the id alone — list filters and paging would be
           // dropped, so refuse them rather than return one cluster as if they had applied.
           rejectUnsupported('get_clusters', 'canonical + clusterId', 'the clusterId-free list', {
@@ -598,7 +616,7 @@ export function registerIntelTools(server: McpServer, deps: IntelToolDeps): void
             limit: args.limit,
             offset: args.offset,
           });
-          return capPayload(await deps.api.fetchCluster(args.clusterId));
+          return capPayload(await deps.api.fetchCluster(clusterId));
         }
         // 2026-10-19 (cluster volume): The canonical list has no stored USD volume ranking.
         if (args.sort === 'volume') {
@@ -637,7 +655,7 @@ export function registerIntelTools(server: McpServer, deps: IntelToolDeps): void
         'List pairs carry the following label. ' +
         MATCH_QUALITY_DESCRIPTION +
         'For stored and live lists, ' +
-        MATCH_QUALITY_TRUNCATION_DESCRIPTION +
+        MATCH_QUALITY_META_DESCRIPTION +
         OFFSET_SENTENCE,
       inputSchema: {
         clusterId: z
@@ -703,7 +721,8 @@ export function registerIntelTools(server: McpServer, deps: IntelToolDeps): void
         // unfiltered page. category is the alternative the route can honor.
         rejectUnsupported('get_discrepancies', 'list', 'category', { tags: args.tags });
         if (args.clusterId !== undefined) {
-          if (args.size === undefined || !(args.size > 0)) {
+          const clusterId = requirePathSegment(args.clusterId, 'clusterId');
+          if (args.size === undefined || !(Number.isFinite(args.size) && args.size > 0)) {
             throw new Error(
               'qualification needs a positive `size` (USDC) alongside `clusterId`; omit clusterId to list.',
             );
@@ -718,7 +737,7 @@ export function registerIntelTools(server: McpServer, deps: IntelToolDeps): void
           });
           return capPayload(
             await deps.api.qualifyDiscrepancy({
-              clusterId: args.clusterId,
+              clusterId,
               size: args.size,
               venues: csvList(args.venues),
             }),
@@ -765,21 +784,22 @@ export function registerIntelTools(server: McpServer, deps: IntelToolDeps): void
       // rollback; from then on the Task 7 record in docs/DEPLOYMENT.md is the rollout state. If
       // Step 10 ran, the markers stay and a dated rollback sentence joins that paragraph. Keep
       // the whole description under 1,024 characters, the OpenAI function-description limit.
-      // 2026-10-15 (ARB-4): netEdge has no gas, deposit, withdrawal or bridge term, so the gate
-      // list names fees only and says network costs are excluded.
+      // 2026-12-24 (brief 1910): totalCost and netEdge include the verified networkFee
+      // (packages/arbitrage/src/executable.ts), so agents must not deduct it again. Deposit,
+      // withdrawal and bridge costs stay outside netEdge (packages/arbitrage/src/network-costs.ts).
       // WHY (2026-10-17): book observations can predate the assessment and response.
       description:
         'Assess discrepancy clusters from book observations at a given size, the snapshot ' +
         'equivalent of the WebSocket arbitrage stream (MCP does not stream). ' +
-        'Rows are assessed using observed asks, open markets, depth, fees, and resolution ' +
-        'equivalence; network costs are excluded. ' +
+        'Rows are assessed using observed asks, open markets, depth, venue and settlement fees, ' +
+        'verified network costs (`networkFee`, already in `totalCost` and `netEdge`), and resolution ' +
+        'equivalence; unverified network costs keep a row indicative (`network_cost_unverified`). ' +
         'Set `executableOnly` to return only executable rows; rows that ' +
         'did not pass remain INDICATIVE price discrepancies, not arbitrage. ' +
         '`legs.*.selection` names the real-world outcome the leg buys (for example "home", ' +
         '"away", "over", "under") and does not imply executability. Catalog-mapped legs carry it ' +
         'where sports is enabled; leg-paired ones only where leg pairing is enabled; ' +
-        'absent otherwise. A mapping alone never makes a row executable: all execution requirements still ' +
-        'apply. Optional `stake` projects a USD budget, when available; rows gain `stake` with no added credits.' +
+        'absent otherwise. Optional `stake` projects a USD budget, when available; rows gain `stake` with no added credits.' +
         TOP_CURSOR_SENTENCE,
       inputSchema: {
         contracts: z
@@ -817,6 +837,12 @@ export function registerIntelTools(server: McpServer, deps: IntelToolDeps): void
     async (args) =>
       deps.run(async () => {
         if (args.venue !== undefined) assertVenue(args.venue);
+        if (
+          args.contracts !== undefined &&
+          (!Number.isFinite(args.contracts) || args.contracts <= 0)
+        ) {
+          throw new Error('contracts must be a positive finite number.');
+        }
         // WHY (2026-09-29, SPORTS-3.1): Round-trip cents so valid floats such as 0.29 pass.
         if (
           args.stake !== undefined &&
@@ -835,7 +861,7 @@ export function registerIntelTools(server: McpServer, deps: IntelToolDeps): void
         // same request with only `limit` changed (Rev 2, 01 (a)).
         const collect = async (walkLimit: number): Promise<PageResult> => {
           const rows: Awaited<ReturnType<ReturnType<typeof router>['fetchArbitrage']>> = [];
-          const seenCursors = new Set<string>();
+          const seenCursors = new Set<string>(args.cursor === undefined ? [] : [args.cursor]);
           let cursor: string | undefined = args.cursor;
           let nextCursor: string | undefined;
           let pagesScanned = 0;
@@ -859,7 +885,8 @@ export function registerIntelTools(server: McpServer, deps: IntelToolDeps): void
               snapshotTTL: 0,
             });
             pagesScanned += 1;
-            rows.push(...page.slice(0, walkLimit - rows.length));
+            const validRows = page.filter((row) => !hasBlankOrInvalidAsOf(row));
+            rows.push(...validRows.slice(0, walkLimit - rows.length));
             nextCursor = page.nextCursor;
             if (nextCursor === undefined || rows.length >= walkLimit) break;
             if (seenCursors.has(nextCursor)) {

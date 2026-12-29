@@ -3,6 +3,7 @@
 import { PredictefyError, ValidationError } from '../errors.js';
 import {
   MAX_BATCH_ORDERS,
+  openingCollateral,
   validateOrderBatch,
   type BatchCheck,
   type BatchOrderBounds,
@@ -49,10 +50,12 @@ export type DirectEngineOptions = {
   heartbeatIntervalMs?: number;
   quarantineBufferMs?: number;
   initialSeq32?: number;
+  /** Local per-order USD cap. The lower of this and the lease's own cap applies. */
+  maxPerOrderUsd?: number;
   onQuarantine?: (reason: QuarantineReason, lease: ActiveLease) => void;
   onHeartbeatError?: (error: unknown) => void;
 };
-export type EngineReconcileParams = Omit<ReconcileLeaseParams, 'leaseId'>;
+export type EngineReconcileParams = Omit<ReconcileLeaseParams, 'leaseId' | 'epoch' | 'leaseTag'>;
 export type DirectEngineSnapshot = {
   status: 'idle' | 'active' | 'quarantined' | 'reconciled' | 'disposed';
   lease: ActiveLease | null;
@@ -63,7 +66,10 @@ export type DirectEngineSnapshot = {
   nextSeq32: number;
   disposed: boolean;
 };
-export type SignedBatchCheck = BatchCheck | { ok: false; code: 'lease_quarantined' };
+export type SignedBatchCheck =
+  | BatchCheck
+  | { ok: false; code: 'lease_quarantined' }
+  | { ok: false; code: 'max_per_order_exceeded'; index: number };
 export type FailedCancelChunk = {
   chunkIndex: number;
   ids: string[];
@@ -116,6 +122,14 @@ export function computeOrderSalt(leaseTag: number, seq32: number): number {
   return salt > MAX_SAFE ? badArg('salt exceeds MAX_SAFE_INTEGER') : Number(salt);
 }
 
+type ReplyWindow = { expiresAtMs: number; serverNowMs: number };
+
+/** Each renewal extends the expiry until the one-hour limit, where server time breaks the tie. */
+const isOlderReply = (reply: ReplyWindow, held: ReplyWindow): boolean =>
+  reply.expiresAtMs === held.expiresAtMs
+    ? reply.serverNowMs < held.serverNowMs
+    : reply.expiresAtMs < held.expiresAtMs;
+
 export class DirectEngine {
   private readonly opts: DirectEngineOptions & {
     heartbeatIntervalMs: number;
@@ -123,6 +137,11 @@ export class DirectEngine {
     initialSeq32: number;
   };
   private lease: ActiveLease | null = null;
+  /** Server time of the reply that set the current lease window. Orders overlapping renewals. */
+  private leaseServerNowMs = 0;
+  /** Expiry of the reply that set the current per-order cap. It can be earlier than the lease expiry,
+   *  because a renewal may extend the lease without reporting a cap. */
+  private capExpiresAtMs = 0;
   private quarantined = false;
   private reason: QuarantineReason | null = null;
   private reserved: ScaledDecimal = ZERO;
@@ -146,6 +165,9 @@ export class DirectEngine {
     }
     if (!Number.isInteger(initialSeq32) || initialSeq32 < 0 || initialSeq32 > MAX_SEQ32 + 1) {
       badArg('bad initialSeq32');
+    }
+    if (opts.maxPerOrderUsd !== undefined && !posNum(opts.maxPerOrderUsd)) {
+      badArg('bad maxPerOrderUsd');
     }
     this.opts = { ...opts, accountId, heartbeatIntervalMs, quarantineBufferMs, initialSeq32 };
   }
@@ -175,7 +197,7 @@ export class DirectEngine {
     if (this.acquiring) conflict('lease_acquire_in_progress', 'lease acquire already in progress');
     this.acquiring = true;
     try {
-      const { serverNowMs: _now, ...grant } = await this.opts.leaseClient.acquire(params);
+      const { serverNowMs, ...grant } = await this.opts.leaseClient.acquire(params);
       if (this.disposed) badArg('engine disposed during acquire');
       this.lease = {
         ...grant,
@@ -184,6 +206,8 @@ export class DirectEngine {
         exposureSlice: params.exposureSlice,
         filledSlice: params.filledSlice,
       };
+      this.leaseServerNowMs = serverNowMs;
+      this.capExpiresAtMs = grant.expiresAtMs;
       this.quarantined = false;
       this.reason = null;
       this.reconciled = false;
@@ -198,6 +222,8 @@ export class DirectEngine {
     }
   }
 
+  /** Resolves with the server's own reply, which may be older than the lease the engine holds when
+   *  renewals overlap. Read `getSnapshot().lease` for the expiry and cap in force. */
   async renewNow(idempotencyKey?: string, signal?: AbortSignal): Promise<RenewLeaseResult> {
     const lease = this.requireLease();
     this.checkExpiryGuard();
@@ -212,8 +238,7 @@ export class DirectEngine {
       });
       if (this.disposed || this.quarantined || this.lease?.leaseId !== lease.leaseId)
         conflict('lease_quarantined', 'lease inactive');
-      this.lease.expiresAt = res.expiresAt;
-      this.lease.expiresAtMs = res.expiresAtMs;
+      this.applyRenewal(this.lease, res);
       this.checkExpiryGuard();
       return res;
     } catch (err) {
@@ -309,10 +334,32 @@ export class DirectEngine {
         maxGrossNotional = requestedCap;
       }
       // The lease decides the venue. Caller bounds cannot relax its collateral rule.
-      return validateOrderBatch(orders, { maxBatch, maxGrossNotional, venue: this.lease.venue });
+      const { venue } = this.lease;
+      const check = validateOrderBatch(orders, { maxBatch, maxGrossNotional, venue });
+      const caps = [this.opts.maxPerOrderUsd, this.lease.maxPerOrderUsd].filter(posNum);
+      if (!check.ok || caps.length === 0) return check;
+      // The slice bounds the batch total, so each order also needs its own check.
+      const cap = toScaledDecimal(Math.min(...caps));
+      const index = (orders as { side?: unknown; size: number; price: number }[]).findIndex(
+        (order) => compareScaled(openingCollateral(order, venue), cap) > 0,
+      );
+      return index < 0 ? check : { ok: false, code: 'max_per_order_exceeded', index };
     } catch {
       return { ok: false, code: 'bad_bounds' };
     }
+  }
+
+  /** Throws a non-retryable ValidationError when `validateSignedBatch` refuses the whole batch. */
+  assertBatchWithinLease(orders: unknown): void {
+    const check = this.validateSignedBatch(orders);
+    if (check.ok) return;
+    const at = 'index' in check && check.index !== undefined ? ` at order ${check.index}` : '';
+    throw new ValidationError({
+      status: 400,
+      code: check.code,
+      message: `order batch refused: ${check.code}${at}`,
+      retryable: false,
+    });
   }
 
   async cancelScoped(
@@ -387,7 +434,10 @@ export class DirectEngine {
     if (!isRec(params)) badArg('reconcile params must be an object');
     // Immediately quarantine and stop heartbeat before dispatching release HTTP.
     this.enterQuarantine('reconciling');
-    const res = await this.opts.leaseClient.reconcile({ ...params, leaseId: lease.leaseId });
+    // The held identity comes last, so params cannot override it. A reply for another epoch or tag
+    // throws here, which keeps the reservation.
+    const { leaseId, epoch, leaseTag } = lease;
+    const res = await this.opts.leaseClient.reconcile({ ...params, leaseId, epoch, leaseTag });
     const terminal = res.status === 'closed' || res.status === 'released';
     if (res.restingOrders !== 0 || !terminal || res.reconciledAt === null) {
       if (this.reason === 'reconciling') this.reason = 'reconcile_incomplete';
@@ -428,6 +478,39 @@ export class DirectEngine {
 
   private requireLease(): ActiveLease {
     return this.disposed || !this.lease ? badArg('engine disposed or no lease held') : this.lease;
+  }
+
+  /** Applies a renewal. Replies can arrive out of order when a manual renewal overlaps the heartbeat,
+   *  or when a retry replays a stored reply. The lease window and the cap are ordered separately, so
+   *  a late reply cannot shorten the lease but can still deliver the latest reported cap. */
+  private applyRenewal(lease: ActiveLease, res: RenewLeaseResult): void {
+    // Checked before any change: a reply for another lease must not move the expiry or the cap.
+    // A renewal may omit the tag, so only a tag that is present can mismatch.
+    if (res.leaseTag !== undefined && res.leaseTag !== lease.leaseTag)
+      conflict('lease_tag_mismatch', 'renewal reply carries another leaseTag');
+    if (res.epoch < lease.epoch) return;
+    const held = { expiresAtMs: lease.expiresAtMs, serverNowMs: this.leaseServerNowMs };
+    if (res.epoch > lease.epoch || !isOlderReply(res, held)) {
+      lease.epoch = res.epoch;
+      lease.expiresAt = res.expiresAt;
+      lease.expiresAtMs = res.expiresAtMs;
+      this.leaseServerNowMs = res.serverNowMs;
+    }
+    this.applyRenewedCap(lease, res);
+  }
+
+  /** Only a later expiry proves that a cap is newer. Request order and server time do not, because a
+   *  replay is a new request that carries an old cap and expiry with a fresh server time. */
+  private applyRenewedCap(lease: ActiveLease, res: RenewLeaseResult): void {
+    // A reply without a usable cap keeps the earlier one, so a renewal cannot erase it.
+    if (!posNum(res.maxPerOrderUsd) || res.expiresAtMs < this.capExpiresAtMs) return;
+    // Replies with an equal expiry have no provable order, so the lower cap always wins.
+    const sameExpiry = res.expiresAtMs === this.capExpiresAtMs;
+    lease.maxPerOrderUsd =
+      sameExpiry && posNum(lease.maxPerOrderUsd)
+        ? Math.min(lease.maxPerOrderUsd, res.maxPerOrderUsd)
+        : res.maxPerOrderUsd;
+    this.capExpiresAtMs = res.expiresAtMs;
   }
 
   private enterQuarantine(reason: QuarantineReason): void {

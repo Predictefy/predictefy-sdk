@@ -10,6 +10,7 @@ export interface PredictefyErrorInit {
   retryable: boolean;
   requestId?: string | null;
   exchange?: string | null;
+  details?: Record<string, unknown>;
 }
 
 /** Base class for every SDK error. `instanceof PredictefyError` catches them all. */
@@ -24,6 +25,9 @@ export class PredictefyError extends Error {
   readonly requestId: string | null;
   /** The venue the error came from, when the server attributed one. */
   readonly exchange: string | null;
+  /** Structured context the server sent with this `code`, for example `headRevision` on
+   *  REVISION_CONFLICT or `issues` on STRATEGY_INVALID. Undefined when it sent none. */
+  readonly details?: Record<string, unknown>;
 
   constructor(init: PredictefyErrorInit) {
     super(init.message);
@@ -33,6 +37,7 @@ export class PredictefyError extends Error {
     this.retryable = init.retryable;
     this.requestId = init.requestId ?? null;
     this.exchange = init.exchange ?? null;
+    if (init.details !== undefined) this.details = init.details;
   }
 }
 
@@ -47,6 +52,15 @@ export class InsufficientCreditsError extends PredictefyError {
   /** How to top up — surfaced so agents/CLIs can print an actionable next step. */
   readonly topUpHint =
     'Top up credits: client.billing.checkout({ packId }) (POST /v1/billing/checkout) ' +
+    'or visit the Predictefy portal.';
+}
+
+/** PLAN_REQUIRED (402 or 403): the account's plan does not include this feature. It is not an
+ *  InsufficientCreditsError, because buying credits cannot fix it. */
+export class PlanRequiredError extends PredictefyError {
+  /** How to upgrade, so agents and CLIs can print an actionable next step. */
+  readonly upgradeHint =
+    'Upgrade your plan: client.billing.subscribe({ planId }) (POST /v1/billing/subscribe) ' +
     'or visit the Predictefy portal.';
 }
 
@@ -74,6 +88,31 @@ export class PlatformUnavailableError extends PredictefyError {}
 
 /** Transport-level failure (fetch threw) or an unparseable response body. */
 export class NetworkError extends PredictefyError {}
+
+export interface ExecutionOutcomeUnknownErrorInit extends PredictefyErrorInit {
+  executionId: string | null;
+  idempotencyKey: string;
+}
+
+/** A hosted order write lost its response, so the service may or may not have acted on it.
+ *  It extends NetworkError, so code that already catches transport failures still catches it. */
+export class ExecutionOutcomeUnknownError extends NetworkError {
+  /** The execution to look up with `fetchOrder`. For a cancel or modify build this is the target
+   *  order. Null when the lost response was the one that would have named it. */
+  readonly executionId: string | null;
+  /** The key this write was sent with, including one the SDK generated. Repeating the same call
+   *  with this key addresses the same execution instead of creating another. After a cancel sweep
+   *  such as `cancelOpenOrders` it is the key of one batch, so do not pass it to a new sweep. */
+  readonly idempotencyKey: string;
+  /** Always true: reconcile, or repeat with the same key, before placing the order again. */
+  readonly outcomeUnknown = true as const;
+
+  constructor(init: ExecutionOutcomeUnknownErrorInit) {
+    super(init);
+    this.executionId = init.executionId;
+    this.idempotencyKey = init.idempotencyKey;
+  }
+}
 
 export interface DirectExecutionOutcomeUnknownErrorInit extends PredictefyErrorInit {
   /** Persisted build that callers must reconcile before considering another venue write. */
@@ -180,19 +219,134 @@ export class WalletApprovalRequiredError extends PredictefyError {
 }
 
 /** Replace every occurrence of the API key in a message — keys never leak into
- *  error strings (and the SDK never logs). */
+ *  error strings (and the SDK never logs). The trimmed key is matched as well, because fetch trims
+ *  a header value: a key pasted with a newline is echoed back without it. */
 export function redactSecret(text: string, secret: string | undefined): string {
-  if (!secret) return text;
-  return text.split(secret).join('[redacted]');
+  const trimmed = secret?.trim();
+  if (!secret || !trimmed) return text;
+  const redacted = text.split(secret).join('[redacted]');
+  return trimmed === secret ? redacted : redacted.split(trimmed).join('[redacted]');
+}
+
+const REDACTED = '[REDACTED]';
+const SECRET_NAME =
+  /(?:proxy-)?authorization|x-api-key|(?:api|private)[_ -]?key|(?:relay(?:[_ -]?link)?|link|pairing)[_ -]?code|(?:(?:relay|link|pairing|api|client)[_ -]?)?secret|(?:(?:access|refresh|session)[_ -]?)?token|password|passphrase|signature/;
+const SECRET_FIELD = new RegExp('^(?:' + SECRET_NAME.source + ')$', 'i');
+// Diagnostics can contain quoted JSON fields or plain key=value pairs.
+const SECRET_ASSIGNMENT = new RegExp(
+  String.raw`(\b(?:${SECRET_NAME.source})["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,;&"']+)`,
+  'gi',
+);
+
+/** Scrub recognizable credentials even when the client has no API key. */
+function redactErrorText(text: string, secret: string | undefined): string {
+  // Match the whole configured key before a prefix pattern can leave a suffix behind.
+  return (
+    redactSecret(text, secret)
+      // Preserve the existing configured-key marker in transport diagnostics.
+      .replace(
+        /\b(Bearer\s+)([^\s,;&"')]+)/gi,
+        (_, prefix: string, token: string) => prefix + (token === '[redacted]' ? token : REDACTED),
+      )
+      .replace(/(\bauthorization["']?\s*[:=]\s*)[a-z][\w.-]*[ \t]+[^\s,;&"']+/gi, '$1' + REDACTED)
+      .replace(SECRET_ASSIGNMENT, '$1' + REDACTED)
+      // A transaction hash looks just like a private key. Require a key or secret label.
+      .replace(
+        /(\b(?:private[_ -]?key|key|secret)\b["']?(?:\s*[:=]\s*|\s+(?:is\s+)?)["']?)0x[a-f\d]{64}\b/gi,
+        '$1' + REDACTED,
+      )
+      .replace(
+        /(?<![A-Za-z0-9_])(?:(?:pfy_|sk_)[a-zA-Z0-9_-]{8,}|(?:relay_link_|pfy_relay_)[a-zA-Z0-9_-]+)/g,
+        REDACTED,
+      )
+  );
+}
+
+/** Redact a fetch or driver error message. It can quote the whole request URL, so a
+ *  `user:password@` in the caller's base URL is removed along with the key. */
+export function redactTransportText(text: string, secret: string | undefined): string {
+  return redactErrorText(text.replace(/\/\/[^\s/?#]*@/g, '//[redacted]@'), secret);
+}
+
+/** A server message as text. A JSON object can carry a null `toString`, which makes String() throw
+ *  and would replace the typed error, so that falls back to the status. */
+function messageText(message: unknown, status: number): string {
+  try {
+    return String(message ?? `HTTP ${status}`);
+  } catch {
+    return `HTTP ${status}`;
+  }
+}
+
+// Far deeper than any real payload. It stops a hostile body from overflowing the stack, which
+// would replace the typed server error with a RangeError.
+const MAX_DETAILS_DEPTH = 32;
+
+/** Injected responses can contain cycles even though JSON cannot. */
+function redactJson(value: unknown, secret: string | undefined, ancestors: Set<object>): unknown {
+  if (typeof value === 'string') return redactErrorText(value, secret);
+  if (typeof value !== 'object' || value === null) return value;
+  if (ancestors.size >= MAX_DETAILS_DEPTH || ancestors.has(value)) return '[truncated]';
+  ancestors.add(value);
+  const result = Array.isArray(value)
+    ? value.map((item) => redactJson(item, secret, ancestors))
+    : redactRecord(value, secret, ancestors);
+  ancestors.delete(value);
+  return result;
+}
+
+function redactRecord(
+  value: object,
+  secret: string | undefined,
+  ancestors = new Set([value]),
+): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(value).map(([name, item]) => [
+      redactErrorText(name, secret),
+      SECRET_FIELD.test(name) ||
+      (/^key$/i.test(name) && typeof item === 'string' && /^0x[a-f\d]{64}$/i.test(item))
+        ? REDACTED
+        : redactJson(item, secret, ancestors),
+    ]),
+  );
+}
+
+const HALT_MESSAGE = 'trading is halted';
+
+/** Normalize flat execution failures before sanitizing. Only copy known fields from the body. */
+export function flatResponseError(
+  body: Record<string, unknown> | undefined,
+  status: number,
+): Record<string, unknown> | undefined {
+  if (!body || body.success !== undefined) return undefined;
+  const { error: code, reason, since, message, retryable, requestId, exchange } = body;
+  if (typeof code !== 'string' || !/^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*$/.test(code)) return undefined;
+  const halted = code === 'TRADING_HALTED';
+  if (!halted && status !== 503) return undefined;
+
+  const details: Record<string, unknown> = {};
+  if (typeof reason === 'string' || reason === null) details.reason = reason;
+  if (typeof since === 'string' || since === null) details.since = since;
+  const explanation = typeof reason === 'string' ? reason.trim() : '';
+  const serverMessage = typeof message === 'string' ? message.trim() : '';
+  const haltMessage = explanation ? `${HALT_MESSAGE}: ${explanation}` : HALT_MESSAGE;
+  return {
+    code,
+    message: halted ? haltMessage : serverMessage || explanation || code,
+    retryable: halted && typeof retryable !== 'boolean' ? false : retryable,
+    requestId,
+    exchange,
+    details: Object.keys(details).length ? details : undefined,
+  };
 }
 
 /**
- * Narrow an envelope's `error` down to the five fields the funnel maps, keeping the key out
+ * Narrow an envelope's `error` down to the six fields the funnel maps, keeping the key out
  * of every one. Redacting only `message` was not enough: `code`, `requestId` and `exchange`
  * are enumerable on the thrown error, so `JSON.stringify(err)` (or an agent logging the
  * object whole) would still ship a key a server ever echoed back.
  *
- * `message`, `requestId` and `exchange` are redacted in place. `code` is different: it is
+ * `message`, `requestId`, `exchange` and `details` are redacted. `code` is different: it is
  * the discriminant `mapApiError` switches on FIRST, so rewriting it could change the class
  * a caller catches (a key that is a substring of a machine code would turn
  * `MARKET_NOT_FOUND` into `[redacted]_NOT_FOUND` and lose `NotFoundError`). A code carrying
@@ -207,22 +361,48 @@ export function sanitizeErrorDetail(
   secret: string | undefined,
   status: number,
 ): Partial<ErrorDetail> | undefined {
+  // The legacy string envelope keeps the status default for retryability.
+  if (error === 'TRADING_HALTED') error = { code: error, message: HALT_MESSAGE };
   if (typeof error !== 'object' || error === null) return undefined;
   const raw = error as Record<string, unknown>;
   // The message keeps its historical coercion (any shape becomes a string) so a server
   // message is never silently lost; the rest are type-gated.
   const detail: Partial<ErrorDetail> = {
-    message: redactSecret(String(raw.message ?? `HTTP ${status}`), secret),
+    message: redactErrorText(messageText(raw.message, status), secret),
   };
   // Kept only when the key is nowhere in it (see above: a rewritten code is a changed
-  // discriminant). `!secret` mirrors redactSecret's own no-op guard.
-  if (typeof raw.code === 'string' && (!secret || !raw.code.includes(secret))) {
+  // discriminant).
+  if (typeof raw.code === 'string' && redactErrorText(raw.code, secret) === raw.code) {
     detail.code = raw.code;
   }
   if (typeof raw.retryable === 'boolean') detail.retryable = raw.retryable;
-  if (typeof raw.requestId === 'string') detail.requestId = redactSecret(raw.requestId, secret);
-  if (typeof raw.exchange === 'string') detail.exchange = redactSecret(raw.exchange, secret);
+  if (typeof raw.requestId === 'string') detail.requestId = redactErrorText(raw.requestId, secret);
+  if (typeof raw.exchange === 'string') detail.exchange = redactErrorText(raw.exchange, secret);
+  if (typeof raw.details === 'object' && raw.details !== null && !Array.isArray(raw.details)) {
+    detail.details = redactRecord(raw.details, secret);
+  }
   return detail;
+}
+
+/** The error detail of one response. A proxy page or a stripped body has no `requestId`, so the
+ *  `x-request-id` header supplies it. */
+export function responseErrorDetail(
+  error: unknown,
+  secret: string | undefined,
+  res: Pick<Response, 'status' | 'headers'>,
+): Partial<ErrorDetail> | undefined {
+  const detail = sanitizeErrorDetail(error, secret, res.status);
+  if (detail?.requestId) return detail;
+  const requestId = headerRequestId(res, secret);
+  return requestId ? { ...detail, requestId } : detail;
+}
+
+export function headerRequestId(
+  res: Pick<Response, 'headers'>,
+  secret: string | undefined,
+): string | null {
+  const value = res.headers.get('x-request-id');
+  return value ? redactErrorText(value, secret) : null;
 }
 
 // 404-family codes the reads funnel emits (plus venue-propagated NOT_FOUND).
@@ -239,6 +419,7 @@ const NOT_FOUND_CODES = new Set([
 
 // Venue codes asking for an explicit wallet approval (for example <VENUE>_MAX_PUSD_APPROVAL_REQUIRED).
 const WALLET_APPROVAL_REQUIRED_CODE_RE = /^[A-Z0-9]+(?:_[A-Z0-9]+)*_APPROVAL_REQUIRED$/;
+const PLAN_REQUIRED_MESSAGE = 'This feature requires a higher plan. Upgrade your plan to use it.';
 const TOO_EARLY_MESSAGE =
   'HTTP 425 Too Early: the venue is paused or close-only (maintenance window). Retry after the window.';
 const HOSTED_WALLET_APPROVAL_MESSAGE =
@@ -259,7 +440,7 @@ export function mapApiError(
   const code = detail?.code ?? `HTTP_${status}`;
   const message = detail?.message ?? (status === 425 ? TOO_EARLY_MESSAGE : `HTTP ${status}`);
   // Server-declared retryable wins; otherwise 429/503 (the platform funnel), bare 502/504
-  // (transient gateway blips, e.g. Railway edge restart pages) and 425 Too Early (venue
+  // (transient gateway or load balancer errors) and 425 Too Early (venue
   // matching paused or close-only) default to true.
   const retryable =
     typeof detail?.retryable === 'boolean'
@@ -272,8 +453,15 @@ export function mapApiError(
     retryable,
     requestId: detail?.requestId ?? null,
     exchange: detail?.exchange ?? null,
+    details: detail?.details,
   };
 
+  // Before the 402 fallback: a plan refusal can arrive as 402, and credits do not fix it.
+  if (code === 'PLAN_REQUIRED') {
+    // `HTTP <status>` is the placeholder for a missing server message.
+    const missing = message === `HTTP ${status}`;
+    return new PlanRequiredError({ ...init, message: missing ? PLAN_REQUIRED_MESSAGE : message });
+  }
   if (code === 'INSUFFICIENT_CREDITS' || status === 402) return new InsufficientCreditsError(init);
   if (code === 'UNAUTHORIZED' || code === 'AUTHENTICATION_ERROR' || status === 401) {
     return new UnauthorizedError(init);
@@ -294,8 +482,13 @@ export function mapApiError(
   }
   if (WALLET_APPROVAL_REQUIRED_CODE_RE.test(code)) {
     // The hosted envelope carries no verified spender, and its message may name spender addresses
-    // the SDK cannot check, so a neutral message replaces it.
-    return new WalletApprovalRequiredError({ ...init, message: HOSTED_WALLET_APPROVAL_MESSAGE });
+    // the SDK cannot check, so a neutral message replaces it. `details` is dropped for the same
+    // reason.
+    return new WalletApprovalRequiredError({
+      ...init,
+      message: HOSTED_WALLET_APPROVAL_MESSAGE,
+      details: undefined,
+    });
   }
   if (status === 404 || NOT_FOUND_CODES.has(code)) return new NotFoundError(init);
   if (status === 400) return new ValidationError(init);
@@ -309,4 +502,103 @@ export function mapApiError(
     return new PlatformUnavailableError({ ...init, retryable: upstreamRetryable });
   }
   return new PredictefyError(init);
+}
+
+/** The Idempotency-Key of one order write. `callerSupplied` decides whether a retry is safe: only
+ *  a key the caller holds is sent again when the caller repeats the call. */
+export interface ExecWriteKey {
+  value: string;
+  callerSupplied: boolean;
+  /** One batch of a cancel sweep. Repeating the sweep reads the open orders again, so no key makes
+   *  that safe, and `callerSupplied` is always false. */
+  sweep?: true;
+}
+
+const REPEAT_SWEEP_WARNING =
+  'Do not repeat this sweep as a retry: it reads your open orders again and could cancel orders ' +
+  'placed since. List your open orders first.';
+
+/** The 503 codes that prove the service refused an order before the venue could accept it. The pool
+ *  safety code carries a venue prefix. */
+const PRE_EXECUTION_REFUSAL_RE =
+  /^(?:TRADING_HALTED|VENUE_REGION_BLOCKED|CALLER_VERIFICATION_BUSY|[A-Z0-9]+_POOL_SAFETY_CHECK_FAILED)$/;
+
+/**
+ * Classify a failed hosted order write (build, submit, cancel, modify).
+ *
+ * - A lost or unreadable response becomes ExecutionOutcomeUnknownError. That includes a bare 5xx
+ *   from a gateway, which says nothing about whether the service acted. A bare 501 is excluded,
+ *   because the request was not taken. A 503 is excluded only when its code proves a refusal:
+ *   PRE_EXECUTION_REFUSAL_RE, or EXEC_UNAVAILABLE on a build, which never reaches the venue. On a
+ *   submit, EXEC_UNAVAILABLE can also mean that saving the venue's answer failed.
+ * - Any other retryable error (425, 429, 5xx, or any status the server marks retryable) keeps its
+ *   class and code, but loses `retryable` when the SDK generated the key: repeating that call
+ *   mints a new key and could place a second order. A cancel sweep loses it too, because repeating
+ *   it could cancel orders placed since.
+ * - Everything else passes through unchanged.
+ *
+ * `relays` marks a submit, the only write that reaches the venue. `sent: false` marks a failure
+ * while preparing the write, so its outcome is never unknown.
+ */
+export function execWriteError(
+  error: unknown,
+  write: {
+    venue: string;
+    executionId: string | null;
+    key: ExecWriteKey;
+    relays?: boolean;
+    sent?: boolean;
+  },
+): unknown {
+  if (!(error instanceof PredictefyError)) return error;
+  const { venue, executionId, key, relays = false, sent = true } = write;
+  const refused =
+    PRE_EXECUTION_REFUSAL_RE.test(error.code) || (!relays && error.code === 'EXEC_UNAVAILABLE');
+  const lostResponse =
+    sent &&
+    (error instanceof NetworkError ||
+      (error.status === 503 && !refused) ||
+      (/^HTTP_5\d\d$/.test(error.code) && error.status !== 501));
+  if (!lostResponse && (key.callerSupplied || !error.retryable)) return error;
+
+  // A 4xx or a proven refusal is definite, so only the other answers leave the effect in doubt.
+  const mayHaveActed =
+    sent &&
+    !PRE_EXECUTION_REFUSAL_RE.test(error.code) &&
+    !(error.status >= 400 && error.status < 500);
+
+  // Only the SDK's own timeout is a NetworkError. A server error with this code keeps the server's
+  // `retryable`.
+  const localTimeout = error instanceof NetworkError && error.code === 'REQUEST_TIMEOUT';
+  const init = {
+    status: error.status,
+    code: error.code,
+    message:
+      `${error.message}. ` +
+      (mayHaveActed ? 'The request may still have taken effect. ' : '') +
+      (executionId === null ? '' : `Check execution ${executionId} first. `) +
+      (key.sweep
+        ? REPEAT_SWEEP_WARNING
+        : `To retry safely, repeat the call with idempotencyKey "${key.value}".`),
+    // Outside this path a timed-out POST is never retryable. With the caller's key, repeating it
+    // resumes the same execution, exactly like any other lost connection.
+    retryable: key.callerSupplied && (error.retryable || localTimeout),
+    requestId: error.requestId,
+    exchange: error.exchange ?? venue,
+    details: error.details,
+  };
+  if (lostResponse) {
+    return new ExecutionOutcomeUnknownError({
+      ...init,
+      code: 'EXECUTION_OUTCOME_UNKNOWN',
+      executionId,
+      idempotencyKey: key.value,
+    });
+  }
+  if (error instanceof NetworkError) return new NetworkError(init);
+  return mapApiError(
+    error.status,
+    { ...init, requestId: error.requestId ?? undefined },
+    error instanceof RateLimitedError ? { retryAfterMs: error.retryAfterMs } : {},
+  );
 }

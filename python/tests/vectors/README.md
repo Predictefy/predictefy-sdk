@@ -44,6 +44,13 @@ then these, then both ports.
 | 029 | 3 | A level deeper than the model domain clamps to the bound |
 | 030 | 1 | An off-grid order size floors onto the grid, so a FOK is judged on what it can actually fill |
 | 031 | 1 | Exactly covered decimal participation fills all 249 micro-shares of a FOK |
+| 032 | 4 | A Gemini maker pays the published maker rate, not the taker rate |
+| 033 | 4 | An Opinion maker owes neither the fee nor the taker order minimum |
+| 034 | 4 | A Kalshi maker pays the listed-series rate, labelled estimated |
+| 035 | 4 | A fill without a verified fee model is rejected by default and consumes no liquidity. |
+| 036 | 5 | A book stamped past the 5000 ms clock-skew tolerance never fills |
+| 037 | 5 | A book exactly at that tolerance still fills |
+| 038 | 1 | An out-of-order ladder is walked best price first |
 
 2026-10-18: PRED now charges takers, so matching fixtures use sxbet.
 
@@ -106,7 +113,8 @@ They are the same kind of contract in a different shape — see `fees/README.md`
    arithmetic differently. Prices, sizes, and labels have no such excuse.
 7. **Fees come from the venue's verified model, per fill** — never recomputed
    from the order in aggregate, and never defaulted to zero. A venue with no
-   proven model yields fee 0 labelled `unverified`; `sxbet`'s zero is labelled
+   proven model rejects the order with `unmodeled_fee`, or yields fee 0 labelled
+   `unverified` when `config.allowUnmodeledFees` is true (018); `sxbet`'s zero is labelled
    `verified` because its schedule really is free. The label carries the claim.
 8. **Order evidence is the weakest evidence among its actual fills**, including
    earlier fills carried by `priorFills.evidence`: any `unverified` wins, else any
@@ -281,7 +289,8 @@ it here, and the vector that catches it.
 | Give each copy of a repeated price its own allowance | 012, 024 |
 | Sum the copies of a repeated price instead of dropping them | 012, 024 |
 | Keep the largest copy of a repeated price instead of the first | 012, 024 |
-| Drop the venue's per-ORDER minimum and flat charge | 015, 016 |
+| Apply opinion's minimum once per order instead of to each taker fill | 015 |
+| Drop the venue's per-ORDER minimum and flat charge | 016, 023 |
 | Charge the order-level parts on every evaluation | 002, 003, 005, 006, 007, 022 |
 | Measure the minimum against one evaluation instead of the order | 023 |
 | Charge the minimum on an order that never filled | 005, 017 |

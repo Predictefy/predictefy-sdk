@@ -59,6 +59,7 @@ def test_the_report_carries_every_documented_metric() -> None:
         "rejected_orders",
         "degraded_bars",
         "stale_skips",
+        "crossed_books",
         "no_book_events",
         "no_liquidity_bars",
         "replayed_rows",

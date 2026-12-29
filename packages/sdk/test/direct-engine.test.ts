@@ -857,4 +857,399 @@ describe('DirectEngine', () => {
     });
     engine.dispose();
   });
+
+  describe('maxPerOrderUsd', () => {
+    const capClient = () => new DirectLeaseClient({ baseUrl: BASE_URL, monotonicNow: () => 0 });
+    // The caps are set on the lease client's results, so these cases test only the engine.
+    async function capped(
+      opts: {
+        acquire?: number;
+        renew?: (number | undefined)[];
+        configured?: number;
+        venue?: string;
+        client?: DirectLeaseClient;
+      } = {},
+    ) {
+      const window = {
+        leaseId: 'lease-cap',
+        epoch: 1,
+        expiresAt: ISO(T0 + 60_000),
+        expiresAtMs: T0 + 60_000,
+        serverNowMs: T0,
+      };
+      const client = opts.client ?? capClient();
+      const withCap = (cap?: number) => (cap === undefined ? {} : { maxPerOrderUsd: cap });
+      jest.spyOn(client, 'estimateServerNowMs').mockReturnValue(T0);
+      jest
+        .spyOn(client, 'acquire')
+        .mockResolvedValue({ ...window, leaseTag: 1, ...withCap(opts.acquire) });
+      const renew = jest.spyOn(client, 'renew');
+      // Each renewal extends the window, as the server does.
+      (opts.renew ?? []).forEach((cap, i) => {
+        const serverNowMs = T0 + i + 1;
+        const expiresAtMs = serverNowMs + 60_000;
+        const next = { ...window, serverNowMs, expiresAtMs, expiresAt: ISO(expiresAtMs) };
+        renew.mockResolvedValueOnce({ ...next, ...withCap(cap) });
+      });
+      const engine = new DirectEngine({
+        leaseClient: client,
+        accountId: 'acct-1',
+        maxPerOrderUsd: opts.configured,
+      });
+      await engine.acquire({
+        venue: opts.venue ?? 'venue-1',
+        exposureSlice: 500,
+        filledSlice: 500,
+        ttlSec: 60,
+        idempotencyKey: 'cap-acq',
+      });
+      engines.push(engine);
+      return engine;
+    }
+    const engines: DirectEngine[] = [];
+    afterEach(() => engines.splice(0).forEach((engine) => engine.dispose()));
+    const usd = (size: number, id = `o-${size}`) => ({ id, side: 'buy', size, price: 1 });
+    const over = (index: number) => ({ ok: false, code: 'max_per_order_exceeded', index });
+
+    it('admits a $100 order and refuses a $101 order or a $150 order inside a $500 batch', async () => {
+      const engine = await capped({ acquire: 100 });
+      expect(engine.validateSignedBatch([usd(100)]).ok).toBe(true);
+      expect(engine.validateSignedBatch([usd(100, 'a'), usd(100, 'b')]).ok).toBe(true);
+      expect(engine.validateSignedBatch([usd(101)])).toEqual(over(0));
+      expect(
+        engine.validateSignedBatch([
+          usd(100, 'a'),
+          usd(150, 'b'),
+          usd(100, 'c'),
+          usd(100, 'd'),
+          usd(50, 'e'),
+        ]),
+      ).toEqual(over(1));
+      expect(engine.validateSignedBatch([usd(101)], { maxGrossNotional: 500 })).toEqual(over(0));
+
+      const before = engine.getSnapshot();
+      let error: unknown;
+      try {
+        engine.assertBatchWithinLease([usd(101)]);
+      } catch (err) {
+        error = err;
+      }
+      expect(error).toBeInstanceOf(ValidationError);
+      expect(error).toMatchObject({ code: 'max_per_order_exceeded', retryable: false });
+      expect(engine.getSnapshot()).toEqual(before);
+      expect(() => engine.assertBatchWithinLease([usd(100)])).not.toThrow();
+    });
+
+    it('checks a Kalshi sell at size * (1 - price)', async () => {
+      const engine = await capped({ acquire: 100, venue: 'kalshi' });
+      const sell = { id: 's', side: 'sell', size: 200, price: 0.01 };
+      expect(engine.validateSignedBatch([sell])).toEqual(over(0)); // $198
+      expect(engine.validateSignedBatch([{ ...sell, size: 101 }]).ok).toBe(true); // $99.99
+      expect(engine.validateSignedBatch([{ ...sell, side: 'buy' }]).ok).toBe(true); // $2
+    });
+
+    it('updates the cap on renew and keeps it when renew omits or malforms it', async () => {
+      const engine = await capped({
+        acquire: 100,
+        renew: [50, undefined, 0, NaN, -1, Infinity, 200],
+      });
+      const cap = () => engine.getSnapshot().lease?.maxPerOrderUsd;
+      await engine.renewNow();
+      expect(cap()).toBe(50);
+      expect(engine.validateSignedBatch([usd(51)])).toEqual(over(0));
+      for (let i = 0; i < 5; i += 1) {
+        await engine.renewNow();
+        expect(cap()).toBe(50);
+      }
+      await engine.renewNow();
+      expect(cap()).toBe(200);
+      expect(engine.validateSignedBatch([usd(200)]).ok).toBe(true);
+    });
+
+    it('starts enforcing a cap that first arrives on renew', async () => {
+      const engine = await capped({ renew: [100] });
+      expect(engine.validateSignedBatch([usd(500)]).ok).toBe(true);
+      await engine.renewNow();
+      expect(engine.validateSignedBatch([usd(500)])).toEqual(over(0));
+    });
+
+    describe('over HTTP', () => {
+      type Reply = { at: number; cap?: unknown; ttl?: number };
+      const reply = ({ at, cap, ttl = 60_000 }: Reply) =>
+        jsonResponse(200, {
+          success: true,
+          data: {
+            leaseId: 'lease-http',
+            leaseTag: 7,
+            epoch: 1,
+            expiresAt: ISO(T0 + at + ttl),
+            serverNowMs: T0 + at,
+            maxPerOrderUsd: cap,
+          },
+        });
+
+      // Runs a real DirectLeaseClient. Each renewal waits until the test answers it.
+      async function overHttp(cap?: number) {
+        const pending: ((res: Response) => void)[] = [];
+        const fetchFn = (async (input: string | URL | Request) =>
+          String(input).endsWith('/renew')
+            ? new Promise<Response>((resolve) => pending.push(resolve))
+            : reply({ at: 0, cap })) as typeof fetch;
+        const leaseClient = new DirectLeaseClient({
+          baseUrl: BASE_URL,
+          fetchFn,
+          monotonicNow: () => 0,
+        });
+        const engine = new DirectEngine({ leaseClient, accountId: 'acct-1' });
+        engines.push(engine);
+        await engine.acquire({
+          venue: 'venue-1',
+          exposureSlice: 500,
+          filledSlice: 500,
+          ttlSec: 60,
+          idempotencyKey: 'http-acq',
+        });
+        const renew = async () => {
+          const index = pending.length;
+          const done = engine.renewNow();
+          while (pending.length === index) await new Promise((resolve) => setImmediate(resolve));
+          return (res: Reply) => (pending[index]!(reply(res)), done);
+        };
+        return { engine, leaseClient, renew, lease: () => engine.getSnapshot().lease! };
+      }
+
+      it('refuses a $150 order and admits a $100 order when acquire returns a $100 cap', async () => {
+        const { engine } = await overHttp(100);
+        expect(engine.validateSignedBatch([usd(150)])).toEqual(over(0));
+        expect(engine.validateSignedBatch([usd(100)]).ok).toBe(true);
+      });
+
+      it('applies a cap from renew and rejects a malformed one without changing the lease', async () => {
+        const { engine, renew, lease } = await overHttp();
+        expect(engine.validateSignedBatch([usd(150)]).ok).toBe(true);
+        await (
+          await renew()
+        )({ at: 1_000, cap: 100 });
+        expect(engine.validateSignedBatch([usd(150)])).toEqual(over(0));
+        expect(engine.validateSignedBatch([usd(100)]).ok).toBe(true);
+        const before = lease();
+        for (const cap of [null, 0, -1, '100']) {
+          await expect((await renew())({ at: 2_000, cap })).rejects.toMatchObject({
+            code: 'INVALID_RESPONSE',
+          });
+        }
+        expect(lease()).toEqual(before);
+      });
+
+      it('keeps a newer $50 renewal when an older $100 reply arrives after it', async () => {
+        const { engine, renew, lease } = await overHttp(100);
+        const older = await renew();
+        const newer = await renew();
+        await newer({ at: 2_000, cap: 50 });
+        await older({ at: 1_000, cap: 100 });
+        expect(lease()).toMatchObject({ expiresAtMs: T0 + 62_000, maxPerOrderUsd: 50 });
+        expect(engine.validateSignedBatch([usd(75)])).toEqual(over(0));
+        expect(engine.validateSignedBatch([usd(50)]).ok).toBe(true);
+        // A later renewal that extends the window can still raise the cap.
+        await (
+          await renew()
+        )({ at: 3_000, cap: 100 });
+        expect(engine.validateSignedBatch([usd(75)]).ok).toBe(true);
+      });
+
+      it('applies a late $50 cap when the newer renewal extended the lease without a cap', async () => {
+        const { engine, renew, lease } = await overHttp(100);
+        const a = await renew();
+        const b = await renew();
+        await b({ at: 2_000 });
+        expect(lease()).toMatchObject({ expiresAtMs: T0 + 62_000, maxPerOrderUsd: 100 });
+        await a({ at: 1_000, cap: 50 });
+        expect(lease()).toMatchObject({
+          expiresAt: ISO(T0 + 62_000),
+          expiresAtMs: T0 + 62_000,
+          maxPerOrderUsd: 50,
+        });
+        expect(engine.validateSignedBatch([usd(75)])).toEqual(over(0));
+        expect(engine.validateSignedBatch([usd(50)]).ok).toBe(true);
+      });
+
+      it('keeps a newer $75 cap over a late $50 cap, then starts fresh on a new lease', async () => {
+        const { engine, leaseClient, renew, lease } = await overHttp(100);
+        const a = await renew();
+        const b = await renew();
+        await b({ at: 2_000, cap: 75 });
+        await a({ at: 1_000, cap: 50 });
+        expect(lease()).toMatchObject({ expiresAtMs: T0 + 62_000, maxPerOrderUsd: 75 });
+        expect(engine.validateSignedBatch([usd(75)]).ok).toBe(true);
+
+        jest.spyOn(leaseClient, 'reconcile').mockResolvedValue({
+          leaseId: 'lease-http',
+          status: 'closed',
+          restingOrders: 0,
+          realizedNotional: 0,
+          reconciledAt: ISO(T0),
+          reconciledAtMs: T0,
+        });
+        await engine.reconcile({
+          restingOrders: 0,
+          realizedNotional: 0,
+          evidence: {},
+          idempotencyKey: 'http-rec',
+        });
+        // The new lease has an earlier expiry than the old cap, so a leftover cap window would show.
+        const window = { leaseId: 'lease-2', epoch: 1, serverNowMs: T0 };
+        const until = (ms: number) => ({ expiresAt: ISO(T0 + ms), expiresAtMs: T0 + ms });
+        jest
+          .spyOn(leaseClient, 'acquire')
+          .mockResolvedValue({ ...window, ...until(30_000), leaseTag: 8, maxPerOrderUsd: 100 });
+        jest
+          .spyOn(leaseClient, 'renew')
+          .mockResolvedValue({ ...window, ...until(40_000), maxPerOrderUsd: 60 });
+        await engine.acquire({
+          venue: 'venue-1',
+          exposureSlice: 500,
+          filledSlice: 500,
+          ttlSec: 60,
+          idempotencyKey: 'http-acq-2',
+        });
+        expect(lease()).toMatchObject({ leaseId: 'lease-2', maxPerOrderUsd: 100 });
+        await engine.renewNow();
+        expect(lease().maxPerOrderUsd).toBe(60);
+      });
+
+      it('ignores the old cap in a replayed renewal that carries a fresh server time', async () => {
+        const { renew, lease } = await overHttp(100);
+        await (
+          await renew()
+        )({ at: 1_000, cap: 100 });
+        await (
+          await renew()
+        )({ at: 2_000, cap: 50 });
+        // The server replays the stored cap and expiry (61s) with the current time.
+        await (
+          await renew()
+        )({ at: 3_000, cap: 100, ttl: 58_000 });
+        expect(lease()).toMatchObject({ expiresAtMs: T0 + 62_000, maxPerOrderUsd: 50 });
+      });
+
+      it('applies a $50 renewal after an equal-expiry $100 replay with a newer server time', async () => {
+        const { engine, renew, lease } = await overHttp(100);
+        const end = 90_000;
+        const send = async (at: number, cap: number) => (await renew())({ at, cap, ttl: end - at });
+        await send(1_000, 100);
+        await send(3_000, 100); // The replay: stored cap and expiry, fresh server time.
+        await send(2_000, 50);
+        expect(lease()).toMatchObject({ expiresAtMs: T0 + end, maxPerOrderUsd: 50 });
+        expect(engine.validateSignedBatch([usd(75)])).toEqual(over(0));
+        // Another replay cannot loosen the cap again.
+        await send(4_000, 100);
+        expect(lease().maxPerOrderUsd).toBe(50);
+      });
+
+      // Near the one-hour lease limit, every renewal returns the same expiry.
+      it.each([
+        ['a later looser reply', { at: 3_000, cap: 100 }, 50],
+        ['a later tighter reply', { at: 3_000, cap: 40 }, 40],
+        ['a simultaneous looser reply', { at: 2_000, cap: 100 }, 50],
+        ['a simultaneous tighter reply', { at: 2_000, cap: 40 }, 40],
+        ['an older looser reply', { at: 1_000, cap: 100 }, 50],
+        ['an older tighter reply', { at: 1_000, cap: 40 }, 40],
+      ])('with an equal expiry, handles %s', async (_label, second, expected) => {
+        const { renew, lease } = await overHttp(100);
+        const end = 90_000;
+        await (
+          await renew()
+        )({ at: 2_000, cap: 50, ttl: end - 2_000 });
+        await (
+          await renew()
+        )({ ...second, ttl: end - second.at });
+        expect(lease()).toMatchObject({ expiresAtMs: T0 + end, maxPerOrderUsd: expected });
+      });
+    });
+
+    // The higher epoch would otherwise replace the lease window without comparing expiries.
+    it.each([1, 2])('rejects a renewal for another leaseTag at epoch %i', async (epoch) => {
+      const leaseClient = capClient();
+      const engine = await capped({ acquire: 10, client: leaseClient });
+      const before = engine.getSnapshot();
+      const reply = {
+        leaseId: 'lease-cap',
+        epoch,
+        expiresAt: ISO(T0 + 90_000),
+        expiresAtMs: T0 + 90_000,
+        serverNowMs: T0 + 30_000,
+        maxPerOrderUsd: 100,
+      };
+      const renew = jest.spyOn(leaseClient, 'renew');
+      renew.mockResolvedValueOnce({ ...reply, leaseTag: 2 });
+      await expect(engine.renewNow()).rejects.toMatchObject({
+        code: 'lease_tag_mismatch',
+        retryable: false,
+      });
+      expect(engine.getSnapshot()).toEqual(before);
+      expect(before.lease).toMatchObject({ expiresAtMs: T0 + 60_000, maxPerOrderUsd: 10 });
+      expect(engine.validateSignedBatch([usd(11)])).toEqual(over(0));
+
+      // The same reply with the held tag is applied.
+      renew.mockResolvedValueOnce({ ...reply, leaseTag: 1 });
+      await engine.renewNow();
+      expect(engine.getSnapshot().lease).toMatchObject({
+        expiresAtMs: T0 + 90_000,
+        maxPerOrderUsd: 100,
+      });
+    });
+
+    it('ignores a renewal from an older epoch', async () => {
+      const leaseClient = capClient();
+      const engine = await capped({ acquire: 50, client: leaseClient });
+      const before = engine.getSnapshot();
+      jest.spyOn(leaseClient, 'renew').mockResolvedValue({
+        leaseId: 'lease-cap',
+        epoch: 0,
+        expiresAt: ISO(T0 + 90_000),
+        expiresAtMs: T0 + 90_000,
+        serverNowMs: T0 + 30_000,
+        maxPerOrderUsd: 100,
+      });
+      await engine.renewNow();
+      expect(engine.getSnapshot()).toEqual(before);
+    });
+
+    it('applies the lower of the configured and server caps', async () => {
+      const configured = await capped({ configured: 40 });
+      expect(configured.validateSignedBatch([usd(41)])).toEqual(over(0));
+      const lowerServer = await capped({ configured: 40, acquire: 30 });
+      expect(lowerServer.validateSignedBatch([usd(31)])).toEqual(over(0));
+      const lowerConfig = await capped({ configured: 40, acquire: 100 });
+      expect(lowerConfig.validateSignedBatch([usd(41)])).toEqual(over(0));
+      // Reflect.construct takes untyped arguments, as a plain JavaScript caller would pass them.
+      for (const maxPerOrderUsd of [0, -1, NaN, Infinity, '40', null]) {
+        const args = [{ leaseClient: capClient(), accountId: 'acct-1', maxPerOrderUsd }];
+        expect(() => Reflect.construct(DirectEngine, args)).toThrow(ValidationError);
+      }
+    });
+
+    it.each([
+      ['null', null],
+      ['a sparse array', new Array(1)],
+      ['a string size', [{ ...usd(1), size: '1' }]],
+      ['a negative size', [usd(-1)]],
+      ['an extreme size', [usd(Number.MAX_VALUE)]],
+      ['a blank id', [usd(1, ' ')]],
+    ])('fails closed on %s', async (_label, orders) => {
+      const engine = await capped({ acquire: 100 });
+      expect(() => engine.assertBatchWithinLease(orders)).toThrow(ValidationError);
+    });
+
+    it('never blocks cancels', async () => {
+      const engine = await capped({ acquire: 0.01 });
+      const scope = { accountId: 'acct-1', venue: 'venue-1' };
+      const rows = [{ executionId: uuid(1), ...scope, marketId: 'm1', size: 500, price: 1 }];
+      const dispatch = jest.fn<() => void>();
+      expect(engine.evaluateIntent({ intent: 'cancel', ...scope }).allow).toBe(true);
+      expect((await engine.cancelScoped(rows, scope, dispatch)).ok).toBe(true);
+      expect((await engine.quarantineAndCancelAll(rows, scope, dispatch)).ok).toBe(true);
+      expect(dispatch).toHaveBeenCalledTimes(2);
+    });
+  });
 });

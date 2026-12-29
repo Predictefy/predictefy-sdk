@@ -1256,9 +1256,16 @@ describe('list tool paging sentences match their routes', () => {
     { tool: 'search_markets', sentence: PAGE_CURSOR_SENTENCE, continuation: true },
     { tool: 'screen_markets', sentence: PAGE_CURSOR_SENTENCE, continuation: true },
     { tool: 'get_catalog_metadata', sentence: PAGE_CURSOR_SENTENCE, continuation: true },
+    // page.nextCursor: the Trading Agent Studio lists.
+    { tool: 'agents_list_templates', sentence: PAGE_CURSOR_SENTENCE, continuation: true },
+    { tool: 'agents_list_strategies', sentence: PAGE_CURSOR_SENTENCE, continuation: true },
+    { tool: 'agents_list_backtests', sentence: PAGE_CURSOR_SENTENCE, continuation: true },
+    { tool: 'agents_list_runs', sentence: PAGE_CURSOR_SENTENCE, continuation: true },
     // top-level nextCursor: trader list envelopes, accounts, paper, the arbitrage walk.
     { tool: 'get_market_traders', sentence: TOP_CURSOR_SENTENCE, continuation: true },
     { tool: 'get_smart_money', sentence: TOP_CURSOR_SENTENCE, continuation: true },
+    // The tool lifts the archive's meta.nextCursor to the top level.
+    { tool: 'get_trades', sentence: TOP_CURSOR_SENTENCE, continuation: true },
     { tool: 'get_wallet_trades', sentence: TOP_CURSOR_SENTENCE, continuation: true },
     { tool: 'get_account', sentence: TOP_CURSOR_SENTENCE, continuation: true },
     { tool: 'get_arbitrage', sentence: TOP_CURSOR_SENTENCE, continuation: true },
@@ -1273,8 +1280,7 @@ describe('list tool paging sentences match their routes', () => {
     { tool: 'compare_market_prices', sentence: OFFSET_SENTENCE, continuation: true },
     { tool: 'get_clusters', sentence: OFFSET_SENTENCE, continuation: true },
     { tool: 'get_discrepancies', sentence: OFFSET_SENTENCE, continuation: true },
-    // no cursor at all: fetchTrades, holders, leaderboards.
-    { tool: 'get_trades', sentence: NO_CURSOR_SENTENCE, continuation: false },
+    // no cursor at all: holders, leaderboards.
     { tool: 'get_market_holders', sentence: NO_CURSOR_SENTENCE, continuation: false },
     { tool: 'get_leaderboard', sentence: NO_CURSOR_SENTENCE, continuation: false },
   ];

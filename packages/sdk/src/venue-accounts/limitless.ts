@@ -56,6 +56,26 @@ import { sdkVolumeAmount } from '../volume-observations.js';
 export const LIMITLESS_BASE_CHAIN_ID = 8453;
 /** On-chain-verified v3 SIMPLE-market CTF Exchange (EIP-5267-confirmed domain verifyingContract). */
 export const LIMITLESS_V3_SIMPLE_EXCHANGE = '0x05c748E2f4DcDe0ec9Fa8DDc40DE6b867f923fa5';
+/**
+ * Verified Base (chain 8453) USDC approval contracts for Limitless:
+ * standard and NegRisk CTF exchanges (venue.exchange) plus standard and NegRisk
+ * collateral fee modules (venue.feeModule for non-postOnly orders on fee-enabled markets).
+ */
+export const LIMITLESS_APPROVAL_CONTRACTS = {
+  chainId: LIMITLESS_BASE_CHAIN_ID,
+  usdc: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913',
+  exchange: LIMITLESS_V3_SIMPLE_EXCHANGE,
+  negRiskExchange: '0xe3E00BA3a9888d1DE4834269f62ac008b4BB5C47',
+  feeModule: '0x7B6ffe5bA8B5ec7afB0AaBaE629D12dA5bC62565',
+  negRiskFeeModule: '0x01b7dF643247B377D5c39FcC40b9c28B4A827524',
+} as const;
+/** Verified Base USDC spenders accepted by buildApprovalTx for Limitless. */
+export const LIMITLESS_KNOWN_SPENDERS = [
+  LIMITLESS_APPROVAL_CONTRACTS.exchange,
+  LIMITLESS_APPROVAL_CONTRACTS.negRiskExchange,
+  LIMITLESS_APPROVAL_CONTRACTS.feeModule,
+  LIMITLESS_APPROVAL_CONTRACTS.negRiskFeeModule,
+] as const;
 
 const DEFAULT_LIMITLESS_BASE_URL = 'https://api.limitless.exchange';
 const DEFAULT_FEE_RATE_BPS = 100; // vendored client default when the profile omits a rank fee.
@@ -355,13 +375,13 @@ export async function signLimitlessOrder(
 /** Client-side signer and venue-direct REST client for Limitless's Base CTF order book. */
 export class LimitlessAccountClient {
   private readonly volume: VenueVolumeSink;
-  private readonly credentials?: LimitlessVenueCredentials;
+  readonly #credentials?: LimitlessVenueCredentials;
   private readonly fetchImpl: typeof fetch;
-  private readonly baseUrl: string;
+  readonly #baseUrl: string;
   private readonly clock: () => number;
   private readonly salt: () => number;
   private readonly profileByAddress = new Map<string, { id: number; feeRateBps: number }>();
-  private wallet?: Wallet;
+  #wallet?: Wallet;
 
   constructor(
     opts: {
@@ -375,9 +395,9 @@ export class LimitlessAccountClient {
     } = {},
   ) {
     this.volume = new VenueVolumeSink('limitless', opts);
-    this.credentials = opts.credentials;
+    this.#credentials = opts.credentials;
     this.fetchImpl = resolveFetch(opts.fetchImpl);
-    this.baseUrl = (opts.baseUrl ?? DEFAULT_LIMITLESS_BASE_URL).replace(/\/+$/, '');
+    this.#baseUrl = (opts.baseUrl ?? DEFAULT_LIMITLESS_BASE_URL).replace(/\/+$/, '');
     this.clock = opts.clock ?? Date.now;
     // Salt only needs uniqueness, not secrecy; ported from the vendored delegated flow's formula.
     this.salt = opts.salt ?? (() => Date.now() * 1000 + Math.floor(Math.random() * 1000));
@@ -423,13 +443,17 @@ export class LimitlessAccountClient {
       marketSlug: slug,
       ownerId: profile.id,
     };
-    const write = fetchVenueJson<LimitlessPlaceResponse>(this.fetchImpl, `${this.baseUrl}/orders`, {
-      method: 'POST',
-      headers: this.tradingHeaders(credentials),
-      body: JSON.stringify(body),
-      // Never replay a signed order to another origin.
-      redirect: 'error',
-    });
+    const write = fetchVenueJson<LimitlessPlaceResponse>(
+      this.fetchImpl,
+      `${this.#baseUrl}/orders`,
+      {
+        method: 'POST',
+        headers: this.tradingHeaders(credentials),
+        body: JSON.stringify(body),
+        // Never replay a signed order to another origin.
+        redirect: 'error',
+      },
+    );
     const raw = await orderWrite(write, `check your orders on market ${slug}`);
     const confirmed = this.confirmPlaced(raw, order, signed.signature);
     // 2026-12-02: one placed observation after the venue accepts; never changes this result.
@@ -468,7 +492,7 @@ export class LimitlessAccountClient {
     if (!id) throw validation('Limitless cancelOrder requires an order id');
     const raw = await fetchVenueJson<LimitlessPlaceResponse | undefined>(
       this.fetchImpl,
-      `${this.baseUrl}/orders/${encodeURIComponent(id)}`,
+      `${this.#baseUrl}/orders/${encodeURIComponent(id)}`,
       { method: 'DELETE', headers: this.tradingHeaders(credentials), redirect: 'error' },
     );
     // Confirm the venue acted on the id we asked to cancel before reporting success.
@@ -553,7 +577,7 @@ export class LimitlessAccountClient {
 
   /** Whether this SDK instance can use the scoped-token owner-read path. */
   isConfigured(): boolean {
-    return Boolean(this.credentials?.scopedApiKey && this.credentials.scopedApiSecret);
+    return Boolean(this.#credentials?.scopedApiKey && this.#credentials.scopedApiSecret);
   }
 
   private tradingHeaders(credentials: LimitlessTradingCredentials): Record<string, string> {
@@ -565,8 +589,8 @@ export class LimitlessAccountClient {
   }
 
   private requireCredentials(): LimitlessTradingCredentials {
-    if (this.credentials?.privateKey && this.credentials.apiKey) {
-      return this.credentials as LimitlessTradingCredentials;
+    if (this.#credentials?.privateKey && this.#credentials.apiKey) {
+      return this.#credentials as LimitlessTradingCredentials;
     }
     throw new PredictefyError({
       status: 0,
@@ -578,8 +602,8 @@ export class LimitlessAccountClient {
   }
 
   private requireReadCredentials(): LimitlessScopedCredentials {
-    if (this.credentials?.scopedApiKey && this.credentials.scopedApiSecret) {
-      return this.credentials as LimitlessScopedCredentials;
+    if (this.#credentials?.scopedApiKey && this.#credentials.scopedApiSecret) {
+      return this.#credentials as LimitlessScopedCredentials;
     }
     throw new PredictefyError({
       status: 0,
@@ -592,7 +616,7 @@ export class LimitlessAccountClient {
   }
 
   private requireWallet(credentials: LimitlessTradingCredentials): Wallet {
-    if (this.wallet) return this.wallet;
+    if (this.#wallet) return this.#wallet;
     let wallet: Wallet;
     try {
       wallet = new Wallet(normalizePrivateKey(credentials.privateKey));
@@ -608,7 +632,7 @@ export class LimitlessAccountClient {
         'this path signs EOA orders only (maker == signer); a differing walletAddress implies a smart wallet',
       );
     }
-    this.wallet = wallet;
+    this.#wallet = wallet;
     return wallet;
   }
 
@@ -648,7 +672,7 @@ export class LimitlessAccountClient {
 
   private read<T>(path: string): Promise<T> {
     const credentials = this.requireReadCredentials();
-    return fetchVenueJson<T>(this.fetchImpl, `${this.baseUrl}${path}`, {
+    return fetchVenueJson<T>(this.fetchImpl, `${this.#baseUrl}${path}`, {
       method: 'GET',
       headers: {
         accept: 'application/json',
@@ -671,7 +695,7 @@ export class LimitlessAccountClient {
   ): Promise<{ tokens: { yes: string; no: string } }> {
     const market = await fetchVenueJson<LimitlessMarketResponse>(
       this.fetchImpl,
-      `${this.baseUrl}/markets/${encodeURIComponent(slug)}`,
+      `${this.#baseUrl}/markets/${encodeURIComponent(slug)}`,
       { method: 'GET', headers: this.tradingHeaders(credentials), redirect: 'error' },
     );
     if (String(market?.tradeType ?? '').toLowerCase() !== 'clob') {
@@ -721,7 +745,7 @@ export class LimitlessAccountClient {
     if (cached) return cached;
     const profile = await fetchVenueJson<LimitlessProfileResponse>(
       this.fetchImpl,
-      `${this.baseUrl}/profiles/public/${address}`,
+      `${this.#baseUrl}/profiles/public/${address}`,
       { method: 'GET', headers: this.tradingHeaders(credentials), redirect: 'error' },
     );
     const id = profile?.id;

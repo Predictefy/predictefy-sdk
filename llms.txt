@@ -4,6 +4,12 @@
 > TypeScript/Python SDKs, and an MCP server across 16 prediction-market venues: integrate once,
 > then change the venue parameter to reach a different venue.
 
+**Quick facts (read these first):**
+
+- **Install (beta):** `pip install --pre predictefy`, `uv pip install --pre predictefy`, or `npm install @predictefy/sdk`. Python must be 3.10 or newer: on an older Python, pip reports `No matching distribution found`. The npm package has no `beta` tag, so do not add `@beta`.
+- **Base URLs:** `https://data.predictefy.com` serves reads and paper trading (`/v1/markets`, `/v1/paper/*`). `https://exec.predictefy.com` serves live execution (`/v1/exec/*`). Never send `/v1/exec/*` to `data.predictefy.com`: with a valid API key it answers `404 ROUTE_NOT_FOUND` and names the execution address; without one it answers `401 UNAUTHORIZED` first.
+- **Idempotency:** send an `Idempotency-Key: <uuid>` header on `POST /v1/paper/orders` and on every live build, submit, cancel and modify. Use a new key for each new order, cancel or modify, and reuse it only to retry. One order's build and submit can share a key. The SDKs create a key for those live calls when you omit it, with one exception: in TypeScript, `buildOrder`, `createOrder` and `buildSignSubmit` first use your `clientOrderId` as the key when you pass one. Reusing a `clientOrderId` can return the earlier order instead of placing a new one, so pass a fresh `clientOrderId` or an explicit new `idempotencyKey` for each new order. Kalshi and many other venues reject an order that contains `clientOrderId`, so use `idempotencyKey` there. The SDKs never create one for paper orders or for arming a conditional order, so pass your own.
+
 This file is self-contained and written to be pasted into an AI agent. Everything needed to make a
 first successful call is below, in order. The full documentation corpus is at
 https://docs.predictefy.com/llms-full.txt and the human docs at https://docs.predictefy.com.
@@ -354,8 +360,14 @@ SDK is a `1.0.0-beta` pre-release.
   https://portal.predictefy.com/keys and select **Allow this key to place trades**. Paper trading
   also works with a personal `read` key.
 - **`Idempotency-Key` header:** every build, submit and cancel needs one. Use a new UUID for each
-  operation, and reuse the same UUID only to retry that operation. The SDKs create one when you omit
-  it, so pass your own (`idempotencyKey` or `idempotency_key`) if you may retry.
+  new order or cancel, and reuse it only to retry. One order's build and submit can share a key.
+  The SDKs create one when you omit it on these live calls, so pass your own (`idempotencyKey` or
+  `idempotency_key`) if you may retry. Exception: in TypeScript, `buildOrder`, `createOrder` and
+  `buildSignSubmit` first use your `clientOrderId` as the key when you pass one. Reusing a
+  `clientOrderId` can return the earlier order instead of placing a new one, so pass a fresh
+  `clientOrderId` or an explicit new `idempotencyKey` for each new order. Kalshi and many other
+  venues reject an order that contains `clientOrderId`, so use `idempotencyKey` there. Paper orders
+  always need your own key.
 
 | Step | Route on `https://exec.predictefy.com` | TypeScript | Python |
 | --- | --- | --- | --- |
@@ -540,13 +552,14 @@ self-serve plan grants. It is available on request.
 | `@predictefy/cli` | [npm](https://www.npmjs.com/package/@predictefy/cli) | `1.0.0-beta` line |
 | `predictefy` | [PyPI](https://pypi.org/project/predictefy/) | Beta |
 
-Because these are beta lines the versions move; pin an exact one rather than tracking `latest`.
+The [agent skill](https://docs.predictefy.com/.well-known/agent-skills/predictefy/skill.md)
+lists the exact beta versions for all four packages. Pin the matching versions instead of tracking `latest`.
 
 The TypeScript client is ESM with bundled types on Node `>=20.19 <21 || >=22.12` (`npm install @predictefy/sdk`), exposes the same verb family per venue (`client.polymarket.fetchMarkets(…)`,
 `client.router.fetchMarkets(…)`, `client.exchange('hyperliquid').fetchTrades(…)`), throws typed
 errors (`UnauthorizedError`, `InsufficientCreditsError`, `NotSupportedError`,
 `RateLimitedError`, `PlatformUnavailableError`), and sends
-execution to `https://exec.predictefy.com` by default on the hosted API. The Python client (`pip install --pre predictefy`) needs Python 3.10+. Its REST client is synchronous,
+execution to a separate `execBaseUrl`, which is `https://exec.predictefy.com` by default on the hosted API. The Python client (`pip install --pre predictefy`) needs Python 3.10+. Its REST client is synchronous,
 `AsyncPredictefyStream` adds async WebSocket streams, and it has three runtime dependencies (`httpx`, `websockets`, `orjson`),
 with snake_case method names (`client.polymarket.fetch_markets(…)`). The MCP server (`npx -y @predictefy/mcp`) exposes 61 tools by default: 52 read/intelligence/platform tools plus 9 paper tools for simulated orders. The 10 execution/collateral tools are off by default; set `MCP_ENABLE_TRADE=true` or `1` to enable them (71 tools in total). Unset or `MCP_ENABLE_TRADE=false` disables those tools. No tool both builds and submits an order.
 

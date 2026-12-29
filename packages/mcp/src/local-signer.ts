@@ -10,9 +10,9 @@ import {
 } from '@predictefy/sdk';
 import { assertToolDeadline, capPayload } from './guardrails.js';
 import type { ExecClient } from './exec-client.js';
+import { secretRedactor, secretValues, venueCredentials } from './venue-credentials.js';
 import { createL1EvmSigner, L1_EVM_SIGNER_VENUE } from './venues.js';
 
-const CRED_PREFIX = 'PREDICTEFY_VENUE_CRED_';
 const NOTHING_SENT = 'Nothing was signed or sent.';
 type Run = (work: () => Promise<string>) => Promise<CallToolResult>;
 
@@ -31,7 +31,8 @@ export interface LocalSubmitInput {
   funder?: string;
   /** Smart-account or Safe owner; defaults to the key's EOA (see resolveOwner). */
   owner?: string;
-  credentials?: Record<string, unknown>;
+  /** Safe maker address, for venues that need it beside the owner. Not a secret. */
+  safeAddress?: string;
 }
 
 const record = (value: unknown): Record<string, unknown> | undefined =>
@@ -41,25 +42,6 @@ const record = (value: unknown): Record<string, unknown> | undefined =>
 
 function refuse(message: string): never {
   throw new Error(`REFUSED: ${message} ${NOTHING_SENT}`);
-}
-
-/** Collect the non-blank PREDICTEFY_VENUE_CRED_* entries from the given env. */
-export function venueCredentialEnv(env: NodeJS.ProcessEnv): Record<string, string> {
-  const entries = Object.entries(env).filter(([k, v]) => k.startsWith(CRED_PREFIX) && v?.trim());
-  return Object.fromEntries(entries.map(([k, v]) => [k, (v as string).trim()]));
-}
-
-/** PREDICTEFY_VENUE_CRED_<VENUE>_<FIELD> -> { field } (strips non-alphanumerics from venue,
- *  and converts SCREAMING_SNAKE field names to camelCase, e.g. API_KEY -> apiKey). */
-function venueCredentials(venueEnv: Record<string, string>, venue: string) {
-  const prefix = `${CRED_PREFIX}${venue.toUpperCase().replace(/[^A-Z0-9]/g, '')}_`;
-  const camel = (s: string) =>
-    s.toLowerCase().replace(/_([a-z0-9])/g, (_m, c: string) => c.toUpperCase());
-  return Object.fromEntries(
-    Object.entries(venueEnv)
-      .filter(([k]) => k.startsWith(prefix) && k.length > prefix.length)
-      .map(([k, v]) => [camel(k.slice(prefix.length)), v]),
-  );
 }
 
 /** Venues PREDICTEFY_EVM_PRIVATE_KEY can sign: L1 EVM venue plus the pinned CLOB envelopes. */
@@ -151,16 +133,7 @@ export function createLocalSigning(
   venueEnv: Record<string, string> = {},
 ): LocalSigning {
   const signer = createL1EvmSigner({ privateKey });
-  // Case-insensitive, 0x-agnostic for secrets of 8+ chars; exact match for shorter ones.
-  // Deduped and longest first, so a shorter secret that prefixes a longer one cannot leave
-  // the longer secret's suffix unredacted.
-  const secrets = [privateKey, ...Object.values(venueEnv)]
-    .map((s) => s.trim().replace(/^0x/i, ''))
-    .filter((s) => s.length >= 4);
-  const patterns = [...new Set(secrets)]
-    .sort((a, b) => b.length - a.length)
-    .map((s) => new RegExp(s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), s.length >= 8 ? 'gi' : 'g'));
-  const redact = (text: string) => patterns.reduce((out, p) => out.replace(p, '[redacted]'), text);
+  const redact = secretRedactor([privateKey, ...secretValues(venueEnv)]);
 
   async function signPersisted(exec: ExecClient, input: LocalSubmitInput) {
     const { venue, executionId } = input;
@@ -207,21 +180,17 @@ export function createLocalSigning(
     }
     const envCreds = venueCredentials(venueEnv, venue);
     // Mirrors the CLI: a smart-account or Safe owner must not become the EOA.
-    const owner =
-      trimmed(input.owner) ??
-      trimmed(envCreds.owner) ??
-      trimmed(input.credentials?.owner) ??
-      signer.owner;
+    const owner = trimmed(input.owner) ?? trimmed(envCreds.owner) ?? signer.owner;
     const { signature } = await signClobOrder(built.unsigned, signer, {
       venue,
       owner,
       isBuy: input.side === 'buy',
       ...(input.funder ? { funder: input.funder } : {}),
     });
-    // Validated fields last, so env or tool credentials cannot shadow them.
+    // Validated fields last, so env credentials cannot shadow them.
     return {
       ...envCreds,
-      ...(input.credentials ?? {}),
+      ...(input.safeAddress === undefined ? {} : { safeAddress: input.safeAddress }),
       executionId: built.executionId,
       signature,
       owner,

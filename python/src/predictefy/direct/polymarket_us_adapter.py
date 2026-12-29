@@ -10,7 +10,7 @@ from typing import Any, Literal
 from urllib.parse import quote
 
 from ..native_signer import ABI_VERSION, RECORD_LEN, _STANDARD_B64_RE, _wipe
-from ._adapter import CachedSigner, check, price_units, protected, quantity, receipt, required_id, wire
+from ._adapter import CachedSigner, check, check_min_order_size, price_units, protected, quantity, receipt, required_id, wire
 from .market_spec import MarketExecutionSpecPayload
 from .session import OrderResult, VenueRequest, VenueResponse
 from .wal import DirectOrder, Fill, _valid_id
@@ -201,7 +201,7 @@ class PolymarketUsDirectAdapter(CachedSigner):
     def _initialize(self, key_id: str, secret_b64: str, signer: Any) -> None:
         try:
             check(type(key_id) is str and _valid_id(key_id, 512))
-            check(not any(c.isspace() for c in key_id))
+            check(all(0x21 <= ord(c) <= 0x7E for c in key_id))
             seed, expected_pub = _decode_ed25519_key(secret_b64)
             self._key_id = key_id
             self._seed = seed
@@ -273,7 +273,7 @@ class PolymarketUsDirectAdapter(CachedSigner):
         check(price % 10 == 0)
         tick_units = Fraction(spec.tick_size) * 10000
         check(tick_units.denominator == 1 and tick_units % 10 == 0)
-        check(Fraction(str(order.size)) >= Fraction(spec.min_order_size))
+        check_min_order_size(order, spec)
         market_slug = spec.extra.get("marketSlug") if spec.extra else None
         slug = order.market_id if market_slug is None else market_slug
         check(type(slug) is str and _valid_id(slug, 512))
@@ -297,6 +297,11 @@ class PolymarketUsDirectAdapter(CachedSigner):
             del self._pending_slugs[next(iter(self._pending_slugs))]
             self._pending_overflow = True
         return request
+
+    def _release_unsent_order(self, order: DirectOrder, salt: int) -> bool:
+        if type(order) is not DirectOrder or not _valid_id(order.id, 512):
+            return False
+        return self._pending_slugs.pop(order.id, None) is not None
 
     def sign_cancel(self, venue_order_id: str, market_slug: str | None = None) -> VenueRequest:
         self._ready()

@@ -94,6 +94,8 @@ const MARKET_SEARCH_FIELDS = new Set<MarketSearchField>([
 const EVENT_SEARCH_FIELDS = new Set<EventSearchField>(['title', 'description', 'category', 'tags']);
 const PRICE_OUTCOMES = new Set<PriceOutcome>(['yes', 'no', 'up', 'down']);
 const PRICE_FILTER_KEYS = new Set(['outcome', 'min', 'max']);
+const RANGE_KEYS = new Set(['min', 'max']);
+const DATE_RANGE_KEYS = new Set(['before', 'after']);
 
 // ── validation ─────────────────────────────────────────────────────────────────
 // Every parse* helper rejects malformed input LOUDLY (FilterCriteriaError; the hosted reads
@@ -104,8 +106,20 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
+function rejectUnknownKeys(
+  v: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+  name: string,
+): void {
+  for (const key of Object.keys(v)) {
+    if (!allowed.has(key)) throw new FilterCriteriaError(`unknown ${name} filter field: ${key}`);
+  }
+}
+
 function parseRange(v: unknown, name: string): RangeFilter {
   if (!isPlainObject(v)) throw new FilterCriteriaError(`${name} must be an object { min?, max? }`);
+  // A misspelled bound would leave the range open and match every item.
+  rejectUnknownKeys(v, RANGE_KEYS, name);
   const out: RangeFilter = {};
   if (v.min !== undefined) {
     if (typeof v.min !== 'number' || !Number.isFinite(v.min)) {
@@ -131,11 +145,7 @@ function parseStringArray(v: unknown, name: string): string[] {
 
 function parsePriceFilter(v: unknown, name: string): PriceFilter {
   if (!isPlainObject(v)) throw new FilterCriteriaError(`${name} must be an object`);
-  for (const key of Object.keys(v)) {
-    if (!PRICE_FILTER_KEYS.has(key)) {
-      throw new FilterCriteriaError(`unknown ${name} filter field: ${key}`);
-    }
-  }
+  rejectUnknownKeys(v, PRICE_FILTER_KEYS, name);
   if (typeof v.outcome !== 'string' || !PRICE_OUTCOMES.has(v.outcome as PriceOutcome)) {
     throw new FilterCriteriaError(`${name}.outcome must be one of yes|no|up|down`);
   }
@@ -187,6 +197,7 @@ export function parseMarketCriteria(raw: unknown): string | MarketFilterCriteria
     if (!isPlainObject(obj.resolutionDate)) {
       throw new FilterCriteriaError('resolutionDate must be an object { before?, after? }');
     }
+    rejectUnknownKeys(obj.resolutionDate, DATE_RANGE_KEYS, 'resolutionDate');
     const rd: { before?: string | number; after?: string | number } = {};
     for (const bound of ['before', 'after'] as const) {
       const val = obj.resolutionDate[bound];
@@ -309,29 +320,127 @@ function outcomePriceChange(
 
 // ── in-place scans (no per-item intermediate arrays; non-string entries are skipped) ──
 
-/** True when `v` is a string whose lowercase form contains `q` (already lowercased). */
-function lowerIncludes(v: unknown, q: string): boolean {
-  return typeof v === 'string' && v.toLowerCase().includes(q);
+/** A lowercased text query, with the ASCII check done once per filter call. */
+interface TextQuery {
+  q: string;
+  /** Scan without allocating: `q` is non-empty, pure ASCII and at most MAX_SCAN_QUERY long. */
+  scan: boolean;
 }
-/** True when any string in the array `v` contains `q` (lowercased compare). */
-function someStringLowerIncludes(v: unknown, q: string): boolean {
-  if (!Array.isArray(v)) return false;
-  for (const s of v) if (lowerIncludes(s, q)) return true;
+
+/** The scan below costs query length times text length at worst. Longer queries use the native
+ *  search, so a hosted caller cannot send a query that makes the scan quadratic. */
+const MAX_SCAN_QUERY = 64;
+
+function compileText(text: string): TextQuery {
+  const q = text.toLowerCase();
+  let scan = q.length > 0 && q.length <= MAX_SCAN_QUERY;
+  for (let i = 0; scan && i < q.length; i++) scan = q.charCodeAt(i) < 128;
+  return { q, scan };
+}
+
+/** Lowercase an ASCII char code; every other code is returned unchanged. */
+function foldAscii(code: number): number {
+  return code >= 65 && code <= 90 ? code + 32 : code;
+}
+
+/** True when `v` is a string whose lowercase form contains the query. */
+function lowerIncludes(v: unknown, text: TextQuery): boolean {
+  if (typeof v !== 'string') return false;
+  const { q } = text;
+  if (q === '') return true;
+  if (!text.scan) return v.toLowerCase().includes(q);
+  const first = q.charCodeAt(0);
+  for (let i = 0; i < v.length; i++) {
+    const code = v.charCodeAt(i);
+    // Unicode lowercasing can produce ASCII (the Kelvin sign becomes "k"), so defer to it.
+    if (code >= 128) return v.toLowerCase().includes(q);
+    if (foldAscii(code) !== first) continue;
+    let j = 1;
+    // Past the end of `v`, charCodeAt is NaN, which never equals a query code.
+    while (j < q.length && foldAscii(v.charCodeAt(i + j)) === q.charCodeAt(j)) j++;
+    if (j === q.length) return true;
+  }
   return false;
 }
-/** True when any outcome object's string `label` contains `q` (lowercased compare). */
-function someLabelLowerIncludes(v: unknown, q: string): boolean {
+/** True when any string in the array `v` contains the query (lowercased compare). */
+function someStringLowerIncludes(v: unknown, text: TextQuery): boolean {
   if (!Array.isArray(v)) return false;
-  for (const o of v) if (isPlainObject(o) && lowerIncludes(o.label, q)) return true;
+  for (let i = 0; i < v.length; i++) if (lowerIncludes(v[i], text)) return true;
+  return false;
+}
+/** True when any outcome object's string `label` contains the query (lowercased compare). */
+function someLabelLowerIncludes(v: unknown, text: TextQuery): boolean {
+  if (!Array.isArray(v)) return false;
+  for (let i = 0; i < v.length; i++) {
+    const o: unknown = v[i];
+    if (isPlainObject(o) && lowerIncludes(o.label, text)) return true;
+  }
   return false;
 }
 /** True when any string in the array `v` (lowercased when `lower`) is in `wanted`. */
 function someStringIn(v: unknown, wanted: ReadonlySet<string>, lower: boolean): boolean {
   if (!Array.isArray(v)) return false;
-  for (const s of v) {
+  for (let i = 0; i < v.length; i++) {
+    const s: unknown = v[i];
     if (typeof s === 'string' && wanted.has(lower ? s.toLowerCase() : s)) return true;
   }
   return false;
+}
+
+// ── resolution dates ──────────────────────────────────────────────────────────────
+
+/** The digits of s[from, to) as a number, or NaN when any char is not 0-9. */
+function digits(s: string, from: number, to: number): number {
+  let n = 0;
+  for (let i = from; i < to; i++) {
+    const d = s.charCodeAt(i) - 48;
+    if (!(d >= 0 && d <= 9)) return NaN;
+    n = n * 10 + d;
+  }
+  return n;
+}
+
+function daysInUtcMonth(year: number, month: number): number {
+  if (month === 2) return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0) ? 29 : 28;
+  return month === 4 || month === 6 || month === 9 || month === 11 ? 30 : 31;
+}
+
+/** Date.parse(s), with an arithmetic path for a real `YYYY-MM-DDTHH:mm:ss(.sss)?Z` instant.
+ *  Anything else (other formats, rollover days, hour 24, "TBD") goes to Date.parse itself. */
+function parseEpoch(s: string): number {
+  const hasMs = s.length === 24;
+  if (
+    (hasMs ? s[19] === '.' : s.length === 20) &&
+    s[4] === '-' &&
+    s[7] === '-' &&
+    s[10] === 'T' &&
+    s[13] === ':' &&
+    s[16] === ':' &&
+    s[s.length - 1] === 'Z'
+  ) {
+    const year = digits(s, 0, 4);
+    const month = digits(s, 5, 7);
+    const day = digits(s, 8, 10);
+    const hour = digits(s, 11, 13);
+    const minute = digits(s, 14, 16);
+    const second = digits(s, 17, 19);
+    const ms = hasMs ? digits(s, 20, 23) : 0;
+    // NaN fails every check here. Date.UTC maps years 0-99 to 1900-1999, so those fall back.
+    if (
+      year >= 100 &&
+      month >= 1 &&
+      month <= 12 &&
+      day >= 1 &&
+      day <= daysInUtcMonth(year, month) &&
+      hour <= 23 &&
+      minute <= 59 &&
+      second <= 59 &&
+      ms <= 999
+    ) {
+      return Date.UTC(year, month - 1, day, hour, minute, second, ms);
+    }
+  }
+  return Date.parse(s);
 }
 
 // ── compiled criteria ─────────────────────────────────────────────────────────────
@@ -341,8 +450,8 @@ function someStringIn(v: unknown, wanted: ReadonlySet<string>, lower: boolean): 
 
 /** The criteria fields markets and events share, precomputed. */
 interface CompiledCommon {
-  /** Lowercased text query, or null when there is no (truthy) text filter. */
-  text: string | null;
+  /** Compiled text query, or null when there is no (truthy) text filter. */
+  text: TextQuery | null;
   inTitle: boolean;
   inDescription: boolean;
   inCategory: boolean;
@@ -362,7 +471,7 @@ function compileCommon(
 ): CompiledCommon {
   const fields = new Set(searchIn);
   return {
-    text: criteria.text ? criteria.text.toLowerCase() : null,
+    text: criteria.text ? compileText(criteria.text) : null,
     inTitle: fields.has('title'),
     inDescription: fields.has('description'),
     inCategory: fields.has('category'),
@@ -382,13 +491,13 @@ function compileCommon(
 }
 
 /** The reference text search: any searched field contains the query (case-insensitive). */
-function matchesText(item: Record<string, unknown>, c: CompiledCommon, q: string): boolean {
+function matchesText(item: Record<string, unknown>, c: CompiledCommon, text: TextQuery): boolean {
   return (
-    (c.inTitle && lowerIncludes(item.title, q)) ||
-    (c.inDescription && lowerIncludes(item.description, q)) ||
-    (c.inCategory && lowerIncludes(item.category, q)) ||
-    (c.inTags && someStringLowerIncludes(item.tags, q)) ||
-    (c.inOutcomes && someLabelLowerIncludes(item.outcomes, q))
+    (c.inTitle && lowerIncludes(item.title, text)) ||
+    (c.inDescription && lowerIncludes(item.description, text)) ||
+    (c.inCategory && lowerIncludes(item.category, text)) ||
+    (c.inTags && someStringLowerIncludes(item.tags, text)) ||
+    (c.inOutcomes && someLabelLowerIncludes(item.outcomes, text))
   );
 }
 
@@ -458,7 +567,7 @@ function marketMatches(item: unknown, c: CompiledMarket): boolean {
   if (c.resolution) {
     const resDate = str(item.resolutionDate);
     if (!resDate) return false; // the reference: a missing resolutionDate never matches a date filter
-    const res = Date.parse(resDate);
+    const res = parseEpoch(resDate);
     // An unparseable date (e.g. "TBD") is unknown: NaN fails every comparison, so without
     // this guard it would slip through both bounds and match any date filter.
     if (Number.isNaN(res)) return false;
@@ -488,12 +597,14 @@ interface CompiledEvent {
 function eventMatches(item: unknown, c: CompiledEvent): boolean {
   if (!isPlainObject(item)) return false;
   if (!matchesCommon(item, c.common)) return false;
-  const markets = Array.isArray(item.markets) ? item.markets : [];
-  if (c.marketCount && !withinRange(markets.length, c.marketCount)) return false;
+  const markets: unknown[] | null = Array.isArray(item.markets) ? item.markets : null;
+  if (c.marketCount && !withinRange(markets?.length ?? 0, c.marketCount)) return false;
   if (c.totalVolume) {
+    if (markets === null) return false; // no members, so no known total
     // Sum published member values; an all-unknown event has no numeric total to filter.
     let total: number | null = null;
-    for (const market of markets) {
+    for (let i = 0; i < markets.length; i++) {
+      const market = markets[i];
       const volume24h = isPlainObject(market) ? knownNum(market.volume24h) : null;
       if (volume24h !== null) total = (total ?? 0) + volume24h;
     }
@@ -502,10 +613,26 @@ function eventMatches(item: unknown, c: CompiledEvent): boolean {
   return true;
 }
 
+/** The items `matches` accepts, in input order. */
+function select<C>(
+  items: unknown[],
+  matches: (item: unknown, compiled: C) => boolean,
+  compiled: C,
+): unknown[] {
+  // Untyped callers: a non-array still throws the native "filter is not a function" TypeError.
+  if (!Array.isArray(items)) return (items as unknown[]).filter((item) => matches(item, compiled));
+  const out: unknown[] = [];
+  for (let i = 0; i < items.length; i++) if (matches(items[i], compiled)) out.push(items[i]);
+  return out;
+}
+
+function titleMatches(item: unknown, text: TextQuery): boolean {
+  return isPlainObject(item) && lowerIncludes(item.title, text);
+}
+
 /** The plain-string criteria form: a case-insensitive title substring match. */
 function filterByTitle(items: unknown[], query: string): unknown[] {
-  const q = query.toLowerCase();
-  return items.filter((item) => isPlainObject(item) && lowerIncludes(item.title, q));
+  return select(items, titleMatches, compileText(query));
 }
 
 /** Filter the CALLER-supplied markets by criteria (reference filterMarkets parity). Echoes the
@@ -515,8 +642,7 @@ export function filterMarkets(
   criteria: string | MarketFilterCriteria,
 ): unknown[] {
   if (typeof criteria === 'string') return filterByTitle(items, criteria);
-  const compiled = compileMarket(criteria);
-  return items.filter((m) => marketMatches(m, compiled));
+  return select(items, marketMatches, compileMarket(criteria));
 }
 
 /** Filter the CALLER-supplied events by criteria (reference filterEvents parity). */
@@ -528,5 +654,5 @@ export function filterEvents(items: unknown[], criteria: string | EventFilterCri
     marketCount: criteria.marketCount,
     totalVolume: criteria.totalVolume,
   };
-  return items.filter((e) => eventMatches(e, compiled));
+  return select(items, eventMatches, compiled);
 }

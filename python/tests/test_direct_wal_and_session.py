@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import os
 import stat
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 import pytest
 from predictefy.direct import (
@@ -537,3 +537,365 @@ def test_failed_enqueue_cannot_mask_ack_or_skip_a_copy(runtime, monkeypatch):
         assert not runtime.session.recover_pending()
     assert runtime.session.flush_drop_copies()
     assert [event["sequence"] for event in runtime.bodies[0]["events"]] == [2, 3]
+
+
+@pytest.mark.parametrize("bad", [
+    0, -1, float("nan"), float("inf"), float("-inf"), True, False, "100", [], {}, 5e-324, 1e308,
+    pytest.param(10 ** 400, id="huge-int"),
+])
+def test_invalid_per_order_cap_fails_closed(tmp_path, bad):
+    with pytest.raises(DirectSessionError, match="Invalid or mismatched lease"):
+        Runtime(tmp_path / "orders", lease=replace(LEASE, max_per_order_usd=bad))
+    assert not (tmp_path / "orders").read_bytes()
+
+
+@pytest.mark.parametrize("cap", [100, 100.0])
+def test_per_order_cap_precedes_reservation_and_never_blocks_cancels(tmp_path, monkeypatch, cap):
+    lease = replace(LEASE, exposure_slice=500, max_per_order_usd=cap)
+    rt = Runtime(tmp_path / "orders", lease=lease)
+    with rt.session as session:
+        before = rt.wal.snapshot()
+        for size in (404, 400.01):
+            with pytest.raises(DirectSessionError, match="^Per-order cap exceeded$"):
+                session.place_order(replace(ORDER, size=size))
+        assert rt.wal.snapshot() == before
+        assert not rt.venue.salts and not rt.venue.requests
+        # The cap applies to each order alone, so a second $100 order also fits the $500 lease.
+        assert session.place_order(replace(ORDER, size=400)).accepted
+        rt.venue.result = OrderResult(True, "v2")
+        assert session.place_order(replace(ORDER, id="two", size=400)).accepted
+        # Tighten the cap below the open orders: they must stay cancelable.
+        monkeypatch.setattr(session, "_lease", replace(session._lease, max_per_order_usd=1))
+        assert session.cancel_order("v1") and session.cancel_order("v2")
+
+
+def test_per_order_cap_counts_kalshi_sell_collateral(tmp_path, monkeypatch):
+    monkeypatch.setattr(Venue, "venue", "kalshi")
+    lease = replace(LEASE, venue="kalshi", exposure_slice=500, max_per_order_usd=100.0)
+    rt = Runtime(tmp_path / "orders", lease=lease)
+    rt.payload.update(venue="kalshi")
+    sell = replace(ORDER, side="sell", price=0.01, size=200)  # Locks $198, although price * size is $2.
+    with rt.session as session:
+        with pytest.raises(DirectSessionError, match="^Per-order cap exceeded$"):
+            session.place_order(sell)
+        assert rt.wal.snapshot().last_seq == 0
+        assert not rt.venue.salts and not rt.venue.requests
+        assert session.place_order(replace(sell, side="buy")).accepted
+
+
+def test_omitted_per_order_cap_leaves_only_the_lease_budget(tmp_path):
+    assert LEASE.max_per_order_usd is None
+    rt = Runtime(tmp_path / "orders", lease=replace(LEASE, exposure_slice=500))
+    with rt.session as session:
+        assert session.place_order(replace(ORDER, size=2000)).accepted
+        with pytest.raises(DirectSessionError, match="^Lease cap exceeded$"):
+            session.place_order(replace(ORDER, id="two", size=1))
+        assert session.cancel_order("v1")
+
+
+def test_closed_order_id_is_refused_in_memory_and_after_recovery(tmp_path):
+    path = tmp_path / "orders"
+    order = replace(ORDER, id="ord-1", size=1)
+    fill = Fill("f1", 1, 0.25)
+    rt = Runtime(path)
+    with rt.session as session:
+        session.place_order(order)
+        session.record_fill(order.id, fill, venue_order_id="v1")
+        with pytest.raises(DirectSessionError, match="already used"):
+            session.place_order(order)
+        assert len(rt.venue.requests) == 1
+    resumed = Runtime(path)
+    with resumed.session as session:
+        before = resumed.wal.recover()
+        with pytest.raises(DirectSessionError, match="already used"):
+            session.place_order(order)
+        session.record_fill(order.id, fill, venue_order_id="v1")
+        assert resumed.wal.snapshot() == before and not resumed.venue.requests
+
+
+def test_fill_for_another_venue_order_cannot_touch_an_open_or_closed_order(tmp_path):
+    path = tmp_path / "orders"
+    rt = Runtime(path)
+    first, second = replace(ORDER, id="ord-1", size=1), replace(ORDER, id="ord-2", size=1)
+    old = Fill("f1", 1, 0.25)
+    with rt.session as session:
+        session.place_order(first)
+        session.record_fill(first.id, old, venue_order_id="v1")
+        rt.venue.result = OrderResult(True, "v2")
+        session.place_order(second)
+        before = rt.wal.recover()
+        session.record_fill(first.id, old, venue_order_id="v1")
+        for order_id, venue_order_id in ((second.id, "v1"), (first.id, "v2")):
+            with pytest.raises(WalError, match="different venue order"):
+                session.record_fill(order_id, old, venue_order_id=venue_order_id)
+        for bad in ("", " ", "v\n2", 2, "x" * 129):
+            with pytest.raises(WalError, match="Invalid venue order"):
+                session.record_fill(second.id, old, venue_order_id=bad)
+        assert rt.wal.snapshot() == before == rt.wal.recover()
+        assert before.reservations[LEASE.lease_id, second.id].type == "ack"
+        session.record_fill(second.id, old, venue_order_id="v2")
+        assert not rt.wal.recover().reservations
+    line = json.loads(path.read_bytes().splitlines()[-2])
+    assert line["record"]["type"] == "fill" and line["record"]["venue_order_id"] == "v2"
+
+
+@pytest.mark.parametrize("end", ["filled", "canceled"])
+def test_older_journal_with_a_reused_id_keeps_old_fills_away_from_the_new_order(tmp_path, end):
+    path = tmp_path / "orders"
+    old = Fill("old", 3 if end == "filled" else 1, 0.25)
+    records = [RESERVE, INTENT, ACK, WalRecord("fill", *KEY, NOW, fill=old)]
+    if end == "canceled":
+        records += [replace(INTENT, type="cancel"), replace(INTENT, type="terminal")]
+    records += [replace(RESERVE, salt=RESERVE.salt + 1), INTENT, replace(ACK, venue_order_id="v2")]
+    path.write_bytes(b"".join(
+        _line(seq, {k: v for k, v in asdict(r).items() if v is not None}) for seq, r in enumerate(records, 1)
+    ))
+    rt = Runtime(path)
+    with rt.session as session:
+        before = rt.wal.recover()
+        session.record_fill(ORDER.id, old, venue_order_id="v1")  # A known redelivery is a no-op.
+        with pytest.raises(WalError, match="Conflicting"):
+            session.record_fill(ORDER.id, replace(old, price=0.24), venue_order_id="v1")
+        with pytest.raises(WalError, match="different venue order"):
+            session.record_fill(ORDER.id, Fill("unseen", 1, 0.25), venue_order_id="v1")
+        with pytest.raises(WalError, match="needs its venue order ID"):
+            session.record_fill(ORDER.id, old)
+        assert rt.wal.snapshot() == before == rt.wal.recover()
+        assert before.reservations[KEY].venue_order_id == "v2"
+        session.record_fill(ORDER.id, Fill("new", 3, 0.25), venue_order_id="v2")
+        assert not rt.wal.recover().reservations
+
+
+def test_only_a_failure_before_dispatch_gives_the_order_id_back(tmp_path):
+    path = tmp_path / "orders"
+
+    def fail():
+        raise ValueError("signing failed")
+
+    rt = Runtime(path)
+    with rt.session as session:
+        with pytest.raises(DirectSessionError, match="cap"):
+            session.place_order(replace(ORDER, size=5))
+        assert rt.wal.recover().last_seq == 0
+        rt.venue.after_sign = fail
+        with pytest.raises(DirectSessionError, match="signing"):
+            session.place_order(ORDER)
+        assert not rt.wal.recover().closed and not rt.venue.requests
+    resumed = Runtime(path)
+    with resumed.session as session:
+        assert session.place_order(ORDER).accepted
+        assert session.cancel_order("v1")
+        session.reconcile_order(ORDER.id, 0)
+        with pytest.raises(DirectSessionError, match="already used"):
+            session.place_order(ORDER)
+
+
+LEASE_B = replace(LEASE, lease_id="22222222-2222-4222-8222-222222222222", lease_tag=4)
+
+
+def write_older_journal(path, *records):
+    """Write records without append, because append now refuses a reused order ID."""
+    path.write_bytes(b"".join(
+        _line(seq, {k: v for k, v in asdict(r).items() if v is not None}) for seq, r in enumerate(records, 1)
+    ))
+
+
+@pytest.mark.parametrize("end", ["filled", "canceled", "rejected"])
+@pytest.mark.parametrize("lease", [LEASE, LEASE_B])
+def test_failed_signing_of_a_reused_id_does_not_give_the_id_back(tmp_path, end, lease):
+    path = tmp_path / "orders"
+    terminal = replace(INTENT, type="terminal")
+    first = {
+        "filled": [ACK, WalRecord("fill", *KEY, NOW, fill=Fill("old", 3, 0.25))],
+        "canceled": [ACK, replace(INTENT, type="cancel"), terminal, replace(INTENT, type="reconciled")],
+        "rejected": [replace(INTENT, type="reject")],
+    }[end]
+    write_older_journal(path, RESERVE, INTENT, *first, replace(RESERVE, salt=RESERVE.salt + 1), terminal)
+    rt = Runtime(path, lease=lease)
+    with rt.session as session:
+        before = rt.wal.recover()
+        assert not before.reservations and not before.closed
+        assert before.consumed_order_ids == {ORDER.id} and not before.ambiguous_order_ids
+        with pytest.raises(DirectSessionError, match="already used"):
+            session.place_order(ORDER)
+        salt = lease.lease_tag << 32 | 9
+        with pytest.raises(WalError, match="already used"):
+            rt.wal.append(replace(RESERVE, lease_id=lease.lease_id, salt=salt))
+        assert rt.wal.snapshot() == before == rt.wal.recover() and not rt.venue.requests
+
+
+def test_id_reused_across_leases_needs_the_exact_venue_order(tmp_path):
+    path = tmp_path / "orders"
+    old = Fill("old", 3, 0.25)
+    other = LEASE_B.lease_id
+    write_older_journal(
+        path, RESERVE, INTENT, ACK, WalRecord("fill", *KEY, NOW, fill=old),
+        replace(RESERVE, lease_id=other, salt=LEASE_B.lease_tag << 32),
+        replace(INTENT, lease_id=other), replace(ACK, lease_id=other, venue_order_id="v2"),
+    )
+    rt = Runtime(path, lease=LEASE_B)
+    with rt.session as session:
+        before = rt.wal.recover()
+        for fill in (old, Fill("late", 3, 0.25)):
+            with pytest.raises(WalError, match="needs its venue order ID"):
+                session.record_fill(ORDER.id, fill)
+            with pytest.raises(WalError, match="different venue order"):
+                session.record_fill(ORDER.id, fill, venue_order_id="v1")
+        with pytest.raises(DirectSessionError, match="needs its venue order ID"):
+            session.reconcile_order(ORDER.id, 0)
+        with pytest.raises(DirectSessionError, match="different venue order"):
+            session.reconcile_order(ORDER.id, 0, venue_order_id="v1")
+        assert rt.wal.snapshot() == before == rt.wal.recover()
+        assert before.reservations[other, ORDER.id].type == "ack"
+        session.record_fill(ORDER.id, Fill("new", 3, 0.25), venue_order_id="v2")
+        assert not rt.wal.recover().reservations
+
+
+def test_delayed_cancel_report_cannot_release_a_reused_ids_live_hold(tmp_path):
+    path = tmp_path / "orders"
+    write_older_journal(
+        path, RESERVE, INTENT, ACK, replace(INTENT, type="cancel"), replace(INTENT, type="terminal"),
+        replace(INTENT, type="reconciled"),
+        replace(RESERVE, salt=RESERVE.salt + 1), INTENT, replace(ACK, venue_order_id="v2"),
+    )
+    rt = Runtime(path)
+    with rt.session as session:
+        before = rt.wal.recover()
+        with pytest.raises(DirectSessionError, match="needs its venue order ID"):
+            session.reconcile_order(ORDER.id, 0)
+        for bad in ("v1", "", " v2", 2):
+            with pytest.raises(DirectSessionError, match="different venue order"):
+                session.reconcile_order(ORDER.id, 0, venue_order_id=bad)
+        assert rt.wal.snapshot() == before == rt.wal.recover()
+        with pytest.raises(DirectSessionError, match="cap"):
+            session.place_order(replace(ORDER, id="next"))
+        session.reconcile_order(ORDER.id, 0, venue_order_id="v2")
+        assert not rt.wal.recover().reservations
+        assert session.place_order(replace(ORDER, id="next")).accepted
+
+
+def test_reconcile_checks_a_supplied_venue_order_even_when_the_id_is_unique(tmp_path):
+    rt = Runtime(tmp_path / "orders")
+    with rt.session as session:
+        session.place_order(ORDER)
+        for _ in range(2):  # The second pass covers an order that is already closed.
+            before = rt.wal.snapshot()
+            with pytest.raises(DirectSessionError, match="different venue order"):
+                session.reconcile_order(ORDER.id, 0, venue_order_id="v2")
+            assert rt.wal.snapshot() == before
+            session.reconcile_order(ORDER.id, 0, venue_order_id="v1")
+        assert not rt.wal.recover().reservations
+
+
+def test_concurrent_reservation_across_leases_is_rejected(tmp_path):
+    path = tmp_path / "orders"
+    reserve_b = replace(RESERVE, lease_id=LEASE_B.lease_id, salt=LEASE_B.lease_tag << 32)
+    intent_b = replace(INTENT, lease_id=LEASE_B.lease_id)
+    with DirectWal(path) as wal:
+        assert wal.append(RESERVE) == 1
+        before = wal.snapshot()
+        with pytest.raises(WalError, match="already used"):
+            wal.append(reserve_b)
+        assert wal.snapshot() == before == wal.recover()
+        # Aborting lease A before dispatch releases the ID so lease B can use it.
+        assert wal.append(replace(INTENT, type="terminal")) == 2
+        assert wal.append(reserve_b) == 3
+        assert wal.append(intent_b) == 4
+        with pytest.raises(WalError, match="already used"):
+            wal.append(replace(RESERVE, salt=RESERVE.salt + 1))
+
+    # Even if an older journal recorded concurrent reservations, only one intent may append.
+    legacy = tmp_path / "legacy"
+    write_older_journal(legacy, RESERVE, reserve_b)
+    with DirectWal(legacy) as wal:
+        assert wal.append(INTENT) == 3
+        before = wal.snapshot()
+        with pytest.raises(WalError, match="already used"):
+            wal.append(intent_b)
+        assert wal.snapshot() == before == wal.recover()
+
+    # DirectSession also refuses to reserve an ID currently reserved by another lease.
+    session_path = tmp_path / "session-orders"
+    with DirectWal(session_path) as wal:
+        wal.append(RESERVE)
+    rt = Runtime(session_path, lease=LEASE_B)
+    with rt.session as session:
+        with pytest.raises(DirectSessionError, match="already used"):
+            session.place_order(ORDER)
+        assert not rt.venue.salts and not rt.venue.requests
+
+
+# ---------------------------------------------------------------------------
+# JRNL-01: recover_pending() preserves unknown-outcome orders across new leases
+# ---------------------------------------------------------------------------
+
+
+def test_recover_pending_preserves_unknown_intent_and_cancel_across_new_lease_restarts(tmp_path):
+    path = tmp_path / "restart-leases"
+    lease_c = replace(LEASE, lease_id="33333333-3333-4333-8333-333333333333", lease_tag=5)
+    order_intent = replace(ORDER, id="ord-intent-a", size=1)
+    order_cancel = replace(ORDER, id="ord-cancel-a", size=1)
+    order_acked = replace(ORDER, id="ord-acked-a", size=1)
+    order_intent_b = replace(ORDER, id="ord-intent-b", size=1)
+
+    # First process (LEASE): one unknown placement intent, one unknown cancel, one settled ack.
+    rt_a = Runtime(path, lease=replace(LEASE, exposure_slice=10))
+    with rt_a.session as session_a:
+        rt_a.venue.result = OrderResult(True, "v-cancel")
+        assert session_a.place_order(order_cancel).accepted
+        rt_a.venue.result = OrderResult(True, "v-acked")
+        assert session_a.place_order(order_acked).accepted
+        rt_a.venue.fail = True
+        with pytest.raises(DirectSessionError, match="^Venue outcome unknown$"):
+            session_a.place_order(order_intent)
+        with pytest.raises(DirectSessionError, match="^Cancellation outcome unknown$"):
+            session_a.cancel_order("v-cancel")
+
+    # Restart 1 with a new lease ID (LEASE_B): must recover LEASE's unknown intent and cancel.
+    rt_b = Runtime(path, lease=replace(LEASE_B, exposure_slice=10))
+    with rt_b.session as session_b:
+        recovered = session_b.recover_pending()
+        assert [(r.lease_id, r.id, r.type, r.venue_order_id) for r in recovered] == [
+            (LEASE.lease_id, order_cancel.id, "cancel", "v-cancel"),
+            (LEASE.lease_id, order_intent.id, "intent", None),
+        ]
+        # Adding another unknown intent on LEASE_B preserves both LEASE and LEASE_B records.
+        rt_b.venue.fail = True
+        with pytest.raises(DirectSessionError, match="^Venue outcome unknown$"):
+            session_b.place_order(order_intent_b)
+        recovered_both = session_b.recover_pending()
+        assert [(r.lease_id, r.id, r.type) for r in recovered_both] == [
+            (LEASE.lease_id, order_cancel.id, "cancel"),
+            (LEASE.lease_id, order_intent.id, "intent"),
+            (LEASE_B.lease_id, order_intent_b.id, "intent"),
+        ]
+
+    # Restart 2 with a third lease ID (lease_c): all prior unknown outcomes stay visible.
+    rt_c = Runtime(path, lease=replace(lease_c, exposure_slice=10))
+    with rt_c.session as session_c:
+        recovered_c = session_c.recover_pending()
+        assert [(r.lease_id, r.id, r.type) for r in recovered_c] == [
+            (LEASE.lease_id, order_cancel.id, "cancel"),
+            (LEASE.lease_id, order_intent.id, "intent"),
+            (LEASE_B.lease_id, order_intent_b.id, "intent"),
+        ]
+
+
+def test_recover_pending_does_not_leak_other_account_or_venue_records(tmp_path):
+    path = tmp_path / "shared-wal"
+    other_acct_lease = replace(LEASE_B, account_ref="other-acct")
+    with DirectWal(path) as wal:
+        wal.append(RESERVE)
+        wal.append(INTENT)
+        other_order = replace(ORDER, id="other-acct-ord")
+        wal.append(WalRecord(
+            "reserve", other_acct_lease.lease_id, other_order.id, NOW,
+            other_order, other_acct_lease.venue, other_acct_lease.account_ref,
+            other_acct_lease.lease_tag << 32,
+        ))
+        wal.append(WalRecord("intent", other_acct_lease.lease_id, other_order.id, NOW))
+
+    rt = Runtime(path, lease=other_acct_lease)
+    with rt.session as session:
+        pending = session.recover_pending()
+        assert [(r.lease_id, r.id) for r in pending] == [(other_acct_lease.lease_id, "other-acct-ord")]

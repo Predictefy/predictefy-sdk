@@ -41,3 +41,21 @@ export {
   type ExecCallInput,
   type HttpExecClientOptions,
 } from './exec-client.js';
+export { registerAgentsLiveTools } from './agents-live-tools.js';
+export { registerAgentsV2Tools } from './agents-v2-tools.js';
+export {
+  registerAgentsAssistantTools,
+  AGENT_PARAM_UNITS,
+  AGENT_STRATEGY_TYPES,
+  SERIES_OUTCOME_ROLES,
+  seriesTargetSchema,
+  agentTargetSchema,
+  assistantMessageBodySchema,
+  assistantProposeToolSchema,
+  assistantProposalApplySchema,
+  validateSeriesTarget,
+  validateAgentTarget,
+  validateDefinitionTargets,
+  verifyReviewedProposalForApply,
+} from './agents-ta1b.js';
+export type { AgentToolDeps } from './agents-contract.js';

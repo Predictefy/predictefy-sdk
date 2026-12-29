@@ -27,11 +27,14 @@ import threading
 import time
 import weakref
 from collections import deque
+from datetime import timezone
 from email.utils import parsedate_to_datetime
 from types import MappingProxyType
 from typing import Any, Callable, Deque, Dict, Optional, Tuple, TypedDict
 
 import httpx
+
+from .errors import _MaskedSecret, _has_forbidden_api_key_chars
 
 from .volume_observations import SDK_VOLUME_LIMITS, build_sdk_volume_observation
 
@@ -242,10 +245,12 @@ def _retry_after_seconds(header: Optional[str]) -> float:
     try:
         parsed = parsedate_to_datetime(header)
         if parsed is not None:
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
             delay = parsed.timestamp() - time.time()
             if math.isfinite(delay):
                 return max(0.0, delay)
-    except (TypeError, ValueError, OverflowError):
+    except (TypeError, ValueError, OverflowError, OSError):
         pass
     return _INTERVAL_S
 
@@ -300,8 +305,12 @@ class SdkVolumeReporter:
         transport: Optional[httpx.BaseTransport] = None,
         clock: Optional[Callable[[], float]] = None,
     ) -> None:
-        key = api_key.strip() if isinstance(api_key, str) else None
-        self._api_key: Optional[str] = key or None
+        key = (
+            api_key
+            if isinstance(api_key, str) and api_key and not _has_forbidden_api_key_chars(api_key)
+            else None
+        )
+        self._api_key: Optional[_MaskedSecret] = _MaskedSecret(key) if key else None
         self._url = base_url.rstrip("/") + _PATH
         self._transport = transport
         self._clock = clock or time.monotonic
@@ -683,8 +692,9 @@ class SdkVolumeReporter:
         if client is None:
             # Treat a client-construction failure like a network failure: bounded retry.
             return None
+        raw_key = self._api_key.reveal() if self._api_key is not None else ""
         headers = {
-            "authorization": "Bearer " + (self._api_key or ""),
+            "authorization": "Bearer " + raw_key,
             "content-type": "application/json",
             "accept": "application/json",
         }

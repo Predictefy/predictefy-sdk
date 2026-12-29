@@ -43,6 +43,8 @@ import {
   marketSortValues,
   pagePayload,
   rejectUnsupported,
+  requireNonBlank,
+  requirePathSegment,
   venueOptional,
   venueRequired,
 } from './tool-shared.js';
@@ -466,12 +468,13 @@ export function registerDataTools(server: McpServer, deps: DataToolDeps): void {
           return capPayload(await venueClient(args.venue).has());
         }
         if (args.kind === 'event-metadata') {
-          if (args.venue === undefined || args.eventId === undefined) {
+          if (args.venue === undefined) {
             throw new Error('kind=event-metadata needs both a venue and an eventId.');
           }
-          return capPayload(
-            await venueClient(args.venue).fetchEventMetadata({ eventId: args.eventId }),
-          );
+          const eventId = requirePathSegment(args.eventId, 'eventId', {
+            missingMessage: 'kind=event-metadata needs both a venue and an eventId.',
+          });
+          return capPayload(await venueClient(args.venue).fetchEventMetadata({ eventId }));
         }
         const exchange = exchangeFor(args.venue);
         if (args.kind === 'categories') return capPayload(await exchange.fetchCategories());
@@ -749,10 +752,11 @@ export function registerDataTools(server: McpServer, deps: DataToolDeps): void {
     },
     async (args) =>
       deps.run(async () => {
+        const address = requirePathSegment(args.address, 'address');
         // 2026-10-29: refetch the same page at a fitting limit.
         return pagePayload(
           (limit) =>
-            venueClient(args.venue).fetchWalletTrades(args.address, {
+            venueClient(args.venue).fetchWalletTrades(address, {
               limit,
               cursor: args.cursor,
             }),
@@ -849,16 +853,14 @@ export function registerDataTools(server: McpServer, deps: DataToolDeps): void {
             {},
             'Pick a narrower `kind` or read one feed at a time.',
           );
-        const feed = args.feed;
-        if (feed === undefined) throw new Error(`kind=${args.kind} needs a feed id.`);
-        const needsSymbol = (): string => {
-          if (args.symbol === undefined) throw new Error(`kind=${args.kind} needs a symbol.`);
-          return args.symbol;
-        };
-        const needsPair = (): string => {
-          if (args.pair === undefined) throw new Error(`kind=${args.kind} needs an oracle pair.`);
-          return args.pair;
-        };
+        const feed = requirePathSegment(args.feed, 'feed', {
+          forbidSlash: true,
+          missingMessage: `kind=${args.kind} needs a feed id.`,
+        });
+        const needsSymbol = (): string =>
+          requireNonBlank(args.symbol, 'symbol', `kind=${args.kind} needs a symbol.`);
+        const needsPair = (): string =>
+          requireNonBlank(args.pair, 'pair', `kind=${args.kind} needs an oracle pair.`);
         switch (args.kind) {
           case 'markets':
             return capPayload(await feeds.loadMarkets(feed));
@@ -867,6 +869,9 @@ export function registerDataTools(server: McpServer, deps: DataToolDeps): void {
           case 'tickers':
             return capPayload(await feeds.fetchTickers({ feed, symbols: csvList(args.symbols) }));
           case 'ohlcv':
+            if (args.since !== undefined && (!Number.isFinite(args.since) || args.since < 0)) {
+              throw new Error('since must be a non-negative finite epoch-ms timestamp.');
+            }
             return capCompleteSet(
               await feeds.fetchOHLCV({
                 feed,
@@ -894,6 +899,25 @@ export function registerDataTools(server: McpServer, deps: DataToolDeps): void {
               'Narrow `pair` or lower `limit`, then repeat.',
             );
           default:
+            if (
+              args.fromTimestamp !== undefined &&
+              (!Number.isFinite(args.fromTimestamp) || args.fromTimestamp < 0)
+            ) {
+              throw new Error('fromTimestamp must be a non-negative finite epoch-second value.');
+            }
+            if (
+              args.untilTimestamp !== undefined &&
+              (!Number.isFinite(args.untilTimestamp) || args.untilTimestamp < 0)
+            ) {
+              throw new Error('untilTimestamp must be a non-negative finite epoch-second value.');
+            }
+            if (
+              args.fromTimestamp !== undefined &&
+              args.untilTimestamp !== undefined &&
+              args.fromTimestamp > args.untilTimestamp
+            ) {
+              throw new Error('fromTimestamp must not exceed untilTimestamp.');
+            }
             return capCompleteSet(
               await feeds.fetchHistoricalPrices({
                 feed,
@@ -969,17 +993,15 @@ export function registerDataTools(server: McpServer, deps: DataToolDeps): void {
         if (args.kind === 'capabilities') {
           return capPayload(await account.fetchCapabilities({ venue: args.venue }));
         }
-        if (args.accountId === undefined) {
-          throw new Error(`kind=${args.kind} needs an accountId.`);
-        }
+        const accountId = requirePathSegment(args.accountId, 'accountId', {
+          missingMessage: `kind=${args.kind} needs an accountId.`,
+        });
         if (args.kind === 'snapshot') {
-          return capPayload(
-            await account.fetchSnapshot({ venue: args.venue, accountId: args.accountId }),
-          );
+          return capPayload(await account.fetchSnapshot({ venue: args.venue, accountId }));
         }
         const params = {
           venue: args.venue,
-          accountId: args.accountId,
+          accountId,
           limit: clampLimit(args.limit, MAX_LIST_LIMIT, 50),
           cursor: args.cursor,
         };
@@ -1060,13 +1082,13 @@ export function registerDataTools(server: McpServer, deps: DataToolDeps): void {
           });
           return capPayload(await funding.getRequirements({ venue: args.venue }));
         }
-        if (args.txHash === undefined) throw new Error('kind=bridge-status needs a txHash.');
+        const txHash = requireNonBlank(args.txHash, 'txHash', 'kind=bridge-status needs a txHash.');
         rejectUnsupported('get_funding', 'bridge-status', 'kind=requirements', {
           venue: args.venue,
         });
         return capPayload(
           await funding.getBridgeStatus({
-            txHash: args.txHash,
+            txHash,
             fromChain: args.fromChain,
             toChain: args.toChain,
             bridge: args.bridge,
@@ -1102,10 +1124,14 @@ export function registerDataTools(server: McpServer, deps: DataToolDeps): void {
     async (args) =>
       deps.run(async () => {
         if (args.kind === 'portfolio') {
-          if (args.address === undefined) throw new Error('kind=portfolio needs an address.');
+          const address = requireNonBlank(
+            args.address,
+            'address',
+            'kind=portfolio needs an address.',
+          );
           return capPayload(
             await deps.api.fetchPortfolio({
-              address: args.address,
+              address,
               venues: csvList(args.venues),
             }),
           );
@@ -1137,6 +1163,9 @@ export function registerDataTools(server: McpServer, deps: DataToolDeps): void {
       annotations: READ_ONLY,
     },
     async (args) =>
-      deps.run(async () => capPayload(await deps.api.executeSql({ query: args.query }))),
+      deps.run(async () => {
+        const query = requireNonBlank(args.query, 'query', 'query must not be blank.');
+        return capPayload(await deps.api.executeSql({ query }));
+      }),
   );
 }

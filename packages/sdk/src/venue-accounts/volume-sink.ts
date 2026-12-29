@@ -18,10 +18,15 @@ export interface VenueVolumeOptions {
 }
 
 export class VenueVolumeSink {
+  private readonly options: VenueVolumeOptions;
+
   constructor(
     private readonly venueId: string,
-    private readonly options: VenueVolumeOptions = {},
-  ) {}
+    { volumeReporter, volumeAccountAlias }: VenueVolumeOptions = {},
+  ) {
+    // Venue constructors pass their full options, including credentials. Retain only reporting fields.
+    this.options = { volumeReporter, volumeAccountAlias };
+  }
 
   placed(order: Omit<SdkVolumePlacedOrder, 'venueId' | 'accountAlias'>): void {
     try {

@@ -160,3 +160,33 @@ describe('loadTradingEnabled TOML section comments', () => {
     expect(await loadTradingEnabled({ PREDICTEFY_HOME: root }, root)).toBe(false);
   });
 });
+
+describe('local credential boundaries', () => {
+  it.each([
+    'api_key = "first-key"\napi_key = "second-key"',
+    'api_key = "first-key"\n"api_key" = "second-key"',
+    'api_key = unquoted',
+    '[other]\napi_key = "other-key"',
+  ])('never authenticates with an ambiguous or malformed key (%#)', async (source) => {
+    const root = await home();
+    await writeFile(join(root, 'config.toml'), source);
+    const { client, top } = mockSdk();
+    const { deps, stdout, stderr } = harness(client, { env: { PREDICTEFY_HOME: root } });
+    expect(await runCli(['venues', 'metrics'], deps)).toBe(2);
+    expect(top.fetchVenueMetrics).not.toHaveBeenCalled();
+    expect(stdout).toEqual([]);
+    expect(stderr.join('')).not.toMatch(/first-key|other-key|second-key|unquoted/);
+  });
+
+  it('hides venue credentials mistakenly saved in the config', async () => {
+    const root = await home();
+    await writeFile(
+      join(root, 'config.toml'),
+      '[venue]\napi_secret = "hidden"\napi_passphrase = "hidden"\nprivate_key = "hidden"\n',
+    );
+    const { deps, stdout } = harness(mockSdk().client, { env: { PREDICTEFY_HOME: root } });
+    expect(await runCli(['config', 'show'], deps)).toBe(0);
+    expect(stdout.join('')).not.toContain('hidden');
+    expect(stdout.join('')).toContain('[venue]');
+  });
+});

@@ -5,10 +5,13 @@
 // Node 18; the package floor is 20.19+ for transitive require(esm)),
 // injectable for tests — zero dependencies, zero logging.
 import {
+  flatResponseError,
+  headerRequestId,
   mapApiError,
   NetworkError,
-  redactSecret,
-  sanitizeErrorDetail,
+  PredictefyError,
+  redactTransportText,
+  responseErrorDetail,
   ValidationError,
 } from './errors.js';
 import type { ErrorDetail, Page, ResponseMeta } from './types.js';
@@ -37,6 +40,9 @@ export interface HttpClientOptions {
   /** Auto-retry GETs once on 429 (default true). POSTs are NEVER auto-retried
    *  unless a request opts in per call — see the request opts. */
   retryOn429?: boolean;
+  /** Deadline for one request in ms, response body and transport retries included (default
+   *  DEFAULT_TIMEOUT_MS). A 429 retry starts a new deadline after its Retry-After wait. */
+  timeoutMs?: number;
   /** Injectable fetch (tests). Defaults to the global fetch. */
   fetchFn?: typeof fetch;
   /** Injectable delay (tests). Defaults to a setTimeout that also ENDS on `signal`, so a
@@ -51,7 +57,7 @@ export interface HttpClientOptions {
 }
 
 /** The `{success,error}` shape both decode paths reason about before the typed cast. */
-type RawEnvelope = { success?: unknown; error?: Partial<ErrorDetail> } | undefined;
+type RawEnvelope = { success?: unknown; error?: Partial<ErrorDetail> | string } | undefined;
 
 /** Wait `ms`, resolving EARLY when `signal` aborts — otherwise a stop would sit out the rest
  *  of the delay before anyone noticed it. Shared by the 429 backoff and the fire loop. */
@@ -70,6 +76,10 @@ export function sleepUntilAborted(ms: number, signal?: AbortSignal): Promise<voi
     signal?.addEventListener('abort', done, { once: true });
   });
 }
+
+/** Without a deadline a request on a stuck server hangs for undici's five minutes. */
+export const DEFAULT_TIMEOUT_MS = 30_000;
+export const MAX_TIMER_MS = 2_147_483_647; // a longer timer fires at once
 
 const DEFAULT_RETRY_AFTER_MS = 1_000; // the platform's rate window is one second
 const MAX_RETRY_AFTER_MS = 30_000; // never stall a caller longer than this
@@ -184,24 +194,34 @@ export type BareBodyClassifier = (
   status: number,
 ) => 'ok' | 'unavailable' | 'invalid';
 
+/** One query value as sent. Also used by client.ts for the values it turns into text itself. */
+export function serializeQueryScalar(key: string, value: unknown): string {
+  // #12/#18: NaN, Infinity and an invalid Date have no honest wire form. String() would send
+  // "NaN" (a route that reads it as "unset" silently drops the caller's bound) and an invalid
+  // Date would throw a raw RangeError, so both fail here as a typed error before any request.
+  const invalidNumber = typeof value === 'number' && !Number.isFinite(value);
+  if (invalidNumber || (value instanceof Date && Number.isNaN(value.getTime()))) {
+    throw new ValidationError({
+      status: 400,
+      code: 'INVALID_QUERY_PARAM',
+      message: `query parameter ${key} must be a finite number or a valid Date`,
+      retryable: false,
+    });
+  }
+  if (value === undefined || value === null) return '';
+  return value instanceof Date ? value.toISOString() : String(value);
+}
+
 function buildQuery(query: object | undefined): string {
   if (!query) return '';
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries(query)) {
     if (value === undefined || value === null) continue;
-    // #12/#18: NaN, Infinity and an invalid Date have no honest wire form. String() would send
-    // "NaN" (a route that reads it as "unset" silently drops the caller's bound) and an invalid
-    // Date would throw a raw RangeError, so both fail here as a typed error before any request.
-    const invalidNumber = typeof value === 'number' && !Number.isFinite(value);
-    if (invalidNumber || (value instanceof Date && Number.isNaN(value.getTime()))) {
-      throw new ValidationError({
-        status: 400,
-        code: 'INVALID_QUERY_PARAM',
-        message: `query parameter ${key} must be a finite number or a valid Date`,
-        retryable: false,
-      });
+    if (Array.isArray(value)) {
+      search.set(key, value.map((item) => serializeQueryScalar(key, item)).join(','));
+      continue;
     }
-    search.set(key, value instanceof Date ? value.toISOString() : String(value));
+    search.set(key, serializeQueryScalar(key, value));
   }
   return search.toString();
 }
@@ -256,8 +276,65 @@ function assertSafePath(path: string): void {
   }
 }
 
+/** Refuse a header value fetch cannot send. fetch's own error quotes the value (the API key) and
+ *  looks like a dropped connection, so an order that was never sent would read as "may have been
+ *  placed". Only the header is named. Outer whitespace is fine, because fetch trims it. */
+export function assertHeaderValues(headers: Record<string, string>): void {
+  for (const [name, value] of Object.entries(headers)) {
+    if (/[^\t\n\r\x20-\x7e\x80-\xff]/.test(value) || /[\r\n]/.test(String(value).trim())) {
+      throw new ValidationError({
+        status: 400,
+        code: 'INVALID_HEADER_VALUE',
+        message: `the ${name} header value contains a line break or a character HTTP cannot send`,
+        retryable: false,
+      });
+    }
+  }
+}
+
+/** One request's deadline, joined with the caller's own signal. Shared with the venue-direct
+ *  fetch (venue-accounts/shared.ts). */
+export class RequestDeadline {
+  private readonly controller = new AbortController();
+  readonly signal: AbortSignal = this.controller.signal;
+  timedOut = false;
+  private readonly timeout: AbortSignal;
+  private readonly expired: Promise<never>;
+  private expire: (reason: unknown) => void = () => {};
+
+  constructor(
+    ms: number,
+    private readonly caller?: AbortSignal,
+  ) {
+    this.expired = new Promise<never>((_, reject) => (this.expire = reject));
+    this.expired.catch(() => {}); // nothing may be racing it when the deadline passes
+    this.timeout = AbortSignal.timeout(Math.ceil(ms)); // Node refuses a fractional delay
+    this.timeout.addEventListener('abort', this.onTimeout, { once: true });
+    if (caller?.aborted) this.onCallerAbort();
+    else caller?.addEventListener('abort', this.onCallerAbort, { once: true });
+  }
+
+  /** Settle by the deadline even when a custom fetch ignores its signal. */
+  race<T>(work: Promise<T>): Promise<T> {
+    return Promise.race([work, this.expired]);
+  }
+
+  clear(): void {
+    this.timeout.removeEventListener('abort', this.onTimeout);
+    this.caller?.removeEventListener('abort', this.onCallerAbort);
+  }
+
+  private readonly onTimeout = (): void => {
+    this.timedOut = true;
+    this.controller.abort(this.timeout.reason);
+    this.expire(this.timeout.reason);
+  };
+
+  private readonly onCallerAbort = (): void => this.controller.abort(this.caller?.reason);
+}
+
 export class HttpClient {
-  private readonly baseUrl: string;
+  readonly #baseUrl: string;
   /** ES private (#) rather than a TypeScript `private`: `util.inspect`, `console.log`,
    *  `JSON.stringify`, `Object.keys` and spread cannot reach it, so a client printed while
    *  debugging never carries the key into a log, an issue or an agent transcript. */
@@ -267,9 +344,10 @@ export class HttpClient {
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly retryBodyDeadlineMs: number;
   private readonly userAgent: string;
+  private readonly timeoutMs: number;
 
   constructor(opts: HttpClientOptions) {
-    this.baseUrl = opts.baseUrl.replace(/\/+$/, '');
+    this.#baseUrl = opts.baseUrl.replace(/\/+$/, '');
     this.#apiKey = opts.apiKey;
     this.retryOn429 = opts.retryOn429 ?? true;
     this.retryBodyDeadlineMs = opts.retryBodyDeadlineMs ?? RETRY_BODY_DEADLINE_MS;
@@ -277,6 +355,15 @@ export class HttpClient {
     this.fetchFn = opts.fetchFn ?? ((input, init) => globalThis.fetch(input, init));
     this.sleep = opts.sleep ?? sleepUntilAborted;
     this.userAgent = opts.userAgent ?? DEFAULT_USER_AGENT;
+    this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    if (!(this.timeoutMs > 0 && this.timeoutMs <= MAX_TIMER_MS)) {
+      throw new ValidationError({
+        status: 0,
+        code: 'INVALID_TIMEOUT',
+        message: `timeoutMs must be a number of milliseconds from 1 to ${MAX_TIMER_MS}`,
+        retryable: false,
+      });
+    }
   }
 
   /** Perform one API call and return the raw success envelope (callers unwrap).
@@ -285,7 +372,7 @@ export class HttpClient {
    *  `opts.retryOnTransportFailure` overrides the transport retry the same way; when
    *  absent, only GETs retry a transport failure (fetch itself threw). */
   async request<T, TMeta = ResponseMeta>(
-    method: 'GET' | 'POST' | 'DELETE',
+    method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
     path: string,
     opts: {
       query?: object;
@@ -316,7 +403,7 @@ export class HttpClient {
     const retryOnTransportFailure = opts.retryOnTransportFailure ?? method === 'GET';
     assertSafePath(path);
     const qs = buildQuery(opts.query);
-    const url = `${this.baseUrl}${path}${qs ? `?${qs}` : ''}`;
+    const url = `${this.#baseUrl}${path}${qs ? `?${qs}` : ''}`;
     const headers: Record<string, string> = { accept: 'application/json', ...opts.headers };
     if (this.#apiKey) headers.authorization = `Bearer ${this.#apiKey}`;
     // A caller's own User-Agent wins in ANY case: a plain object keeps 'User-Agent' and
@@ -325,50 +412,72 @@ export class HttpClient {
     if (!Object.keys(headers).some((name) => name.toLowerCase() === 'user-agent')) {
       headers['user-agent'] = this.userAgent;
     }
+    assertHeaderValues(headers);
     // `redirect: 'error'`: this request carries the Bearer key, and a followed redirect could
     // hand it to another host. fetch rejects instead (see isRedirectError).
     const init: RequestInit = { method, headers, redirect: 'error' };
-    // Handed to fetch so an abort cancels a request already on the wire, not just the wait.
-    if (opts.signal) init.signal = opts.signal;
     if (opts.body !== undefined) {
       headers['content-type'] ??= 'application/json';
       init.body = encodeBody(opts.body);
     }
 
+    // A timed-out write may have been processed, so only replayable requests are marked retryable.
+    const replayable = retryOnTransportFailure || opts.defaultRetryable5xx === true;
+
     for (let attempt = 0; ; attempt++) {
-      // 2026-09-30 (KFETCH): transport retries run in send()'s own loop, so `attempt` still
-      // counts 429 retries alone and a reset socket can never spend the 429's one retry.
-      const res = await this.send(url, init, retryOnTransportFailure, opts.signal);
-      // EVERY 429 goes through the bounded read, not just the one a retry would discard:
-      // the SECOND attempt's 429 (and one the caller opted out of retrying) would otherwise
-      // reach decode()'s unbounded res.json() and hang forever on a body that never ends.
-      if (res.status === 429) {
+      let limited: { res: Response; envelope: RawEnvelope };
+      // Set once this attempt's headers arrive, so a body timeout can report them.
+      let received: Response | undefined;
+      const deadline = new RequestDeadline(this.timeoutMs, opts.signal);
+      // Handed to fetch so an abort cancels a request already on the wire, not just the wait.
+      init.signal = deadline.signal;
+      try {
+        // 2026-09-30 (KFETCH): transport retries run in send()'s own loop, so `attempt` still
+        // counts 429 retries alone and a reset socket can never spend the 429's one retry.
+        const res = await this.send(url, init, retryOnTransportFailure, deadline);
+        received = res;
+        // Non-429 responses keep the read UNBOUNDED in size: a normal payload is legitimately
+        // large (a full catalog page), and truncating one would lose data, not protect anyone.
+        if (res.status !== 429) {
+          if (res.ok) opts.onResponseStatus?.(res.status);
+          return await this.decode<T, TMeta>(
+            res,
+            deadline,
+            retryOnTransportFailure,
+            opts.bareBody,
+            opts.defaultRetryable5xx,
+          );
+        }
+        // EVERY 429 goes through the bounded read, not just the one a retry would discard.
         // Read the envelope BEFORE deciding: the server's `retryable` flag is authoritative,
-        // not the 429 status. The read always leaves the body consumed or cancelled — a
+        // not the 429 status. The read always leaves the body consumed or cancelled, because a
         // discarded body keeps its connection open.
-        const envelope = await this.readRetryEnvelope(res, opts.signal);
+        // Raced, so a deadline that passes during the read ends the request as a timeout. The read
+        // itself resolves to "no body" on an abort, which would start a retry for expired work.
+        const envelope = await deadline.race(this.readRetryEnvelope(res, deadline.signal));
         // ONE automatic retry, honoring Retry-After (gating decided above). A caller that
         // already stopped skips it, and so does a limit the server declared permanent.
         const mayRetry = retryOn429 && attempt === 0 && !opts.signal?.aborted;
-        if (mayRetry && envelope?.error?.retryable !== false) {
-          await this.sleep(parseRetryAfter(res.headers.get('retry-after')), opts.signal);
-          // Stopped DURING the backoff: surface the rate limit rather than issuing another
-          // request on behalf of a caller that has gone away.
-          if (!opts.signal?.aborted) continue;
+        const error = envelope?.error;
+        if (!mayRetry || (typeof error !== 'string' && error?.retryable === false)) {
+          // Map the body ALREADY read: this response is spent, so decode() would find nothing.
+          return this.decodeBody<T, TMeta>(res, envelope, opts.bareBody);
         }
-        // A permanent rate limit, a spent retry or a stopped caller: map the body ALREADY
-        // read — this response is spent, so decode() would find nothing left to parse.
-        return this.decodeBody<T, TMeta>(res, envelope, opts.bareBody);
+        limited = { res, envelope };
+      } catch (err) {
+        if (deadline.timedOut && !(err instanceof PredictefyError)) {
+          throw this.timeoutError(replayable, received);
+        }
+        throw err;
+      } finally {
+        deadline.clear();
       }
-      // Non-429 responses keep the UNBOUNDED read: a normal payload is legitimately large
-      // (a full catalog page), and truncating one would lose data, not protect anyone.
-      if (res.ok) opts.onResponseStatus?.(res.status);
-      return this.decode<T, TMeta>(
-        res,
-        retryOnTransportFailure,
-        opts.bareBody,
-        opts.defaultRetryable5xx,
-      );
+      await this.sleep(parseRetryAfter(limited.res.headers.get('retry-after')), opts.signal);
+      // Stopped DURING the backoff: surface the rate limit rather than issuing another
+      // request on behalf of a caller that has gone away.
+      if (opts.signal?.aborted) {
+        return this.decodeBody<T, TMeta>(limited.res, limited.envelope, opts.bareBody);
+      }
     }
   }
 
@@ -380,23 +489,26 @@ export class HttpClient {
     url: string,
     init: RequestInit,
     retry: boolean,
-    signal: AbortSignal | undefined,
+    deadline: RequestDeadline,
   ): Promise<Response> {
+    const { signal } = deadline;
     for (let retries = 0; ; retries++) {
       try {
-        return await this.fetchFn(url, init);
+        return await deadline.race(this.fetchFn(url, init));
       } catch (err) {
+        if (deadline.timedOut) throw err; // request() reports it as a timeout
         const delay = TRANSPORT_RETRY_DELAYS_MS[retries];
         // Surface it now: a write that did not opt in, a spent budget, a failure a short
         // backoff cannot fix, or a caller that had already stopped (one attempt, no backoff).
-        if (!retry || delay === undefined || !isTransientNetworkFailure(err) || signal?.aborted) {
+        if (!retry || delay === undefined || !isTransientNetworkFailure(err) || signal.aborted) {
           throw this.transportError(err);
         }
-        await this.sleep(delay, signal);
+        await deadline.race(this.sleep(delay, signal));
         // 2026-09-30 (KFETCH): the default sleep RESOLVES early on an abort rather than
         // rejecting, so look again: nothing more is sent for a caller that has gone away
         // (the 429 path makes the same check after its wait).
-        if (signal?.aborted) throw this.transportError(err);
+        if (deadline.timedOut) throw err;
+        if (signal.aborted) throw this.transportError(err);
       }
     }
   }
@@ -413,9 +525,24 @@ export class HttpClient {
     return new NetworkError({
       status: 0,
       code: 'NETWORK_ERROR',
-      message: this.redact(`request failed: ${text}`),
+      message: redactTransportText(`request failed: ${text}`, this.#apiKey),
       // A refused redirect fails the same way every time: never worth another attempt.
       retryable: replayable && !isRedirectError(err),
+    });
+  }
+
+  /** `received` is the response whose body timed out; without one, no response arrived. */
+  private timeoutError(replayable: boolean, received?: Response): NetworkError {
+    return new NetworkError({
+      status: received?.status ?? 0,
+      code: 'REQUEST_TIMEOUT',
+      message:
+        `request timed out after ${this.timeoutMs}ms` +
+        (replayable
+          ? ''
+          : '; the server may have processed it, so check its state before retrying'),
+      retryable: replayable,
+      requestId: received ? headerRequestId(received, this.#apiKey) : null,
     });
   }
 
@@ -428,7 +555,7 @@ export class HttpClient {
    *  cancelling a locked stream throws ("Invalid state: ReadableStream is locked"), which
    *  would leave the socket open — exactly the leak this read exists to close. */
   private readRetryEnvelope(res: Response, signal?: AbortSignal): Promise<RawEnvelope> {
-    const reader = res.body?.getReader();
+    const reader = bodyReader(res);
     if (!reader) return Promise.resolve(undefined); // no body to read, and none to leak
     return new Promise<RawEnvelope>((resolve) => {
       let settled = false;
@@ -467,14 +594,16 @@ export class HttpClient {
 
   private async decode<T, TMeta = ResponseMeta>(
     res: Response,
+    deadline: RequestDeadline,
     replayable: boolean,
     bareBody?: BareBodyClassifier,
     defaultRetryable5xx = false,
   ): Promise<SuccessEnvelope<T, TMeta>> {
     let body: unknown;
     try {
-      body = await res.json();
+      body = await deadline.race(res.json());
     } catch (err) {
+      if (deadline.timedOut) throw err; // request() reports it as a timeout
       // A SyntaxError is a complete body that is not JSON. Anything else means the connection
       // (or the caller's abort) ended the body early, which is a network failure and not a bad
       // answer. The server already accepted this request, so only a replayable one is retryable.
@@ -495,11 +624,13 @@ export class HttpClient {
     defaultRetryable5xx = false,
   ): SuccessEnvelope<T, TMeta> {
     const envelope = body as RawEnvelope;
+    const flatError = res.ok ? undefined : flatResponseError(envelope, res.status);
     // A bare-body route (the PM scanner pages) never returns a `success` envelope. A 2xx plain
     // object is always vetted by the classifier, so `{success:true,data:{}}` is INVALID_RESPONSE.
-    // A 503 is vetted only without a `success` flag, so an error envelope still maps normally.
+    // Only vet 503 pages without a structured error or a `success` flag.
     if (
       bareBody &&
+      !flatError &&
       typeof body === 'object' &&
       body !== null &&
       !Array.isArray(body) &&
@@ -508,13 +639,14 @@ export class HttpClient {
       const kind = bareBody(body, res.status);
       if (res.ok && kind === 'ok') return { success: true, data: body as T };
       if (!res.ok && kind === 'unavailable') {
-        throw mapApiError(res.status, sanitizeErrorDetail(undefined, this.#apiKey, res.status), {});
+        throw mapApiError(res.status, responseErrorDetail(undefined, this.#apiKey, res), {});
       }
       throw new NetworkError({
         status: res.status,
         code: 'INVALID_RESPONSE',
         message: 'unexpected response body from API',
         retryable: false,
+        requestId: headerRequestId(res, this.#apiKey),
       });
     }
     if (res.ok && envelope?.success === true) return envelope as SuccessEnvelope<T, TMeta>;
@@ -527,28 +659,47 @@ export class HttpClient {
         code: 'INVALID_RESPONSE',
         message: 'unexpected response body from API',
         retryable: false,
+        requestId: headerRequestId(res, this.#apiKey),
       });
     }
     // Error path: NEVER swallow the body's code/message — map them onto the funnel
     // (redacting the key from EVERY field defensively; the server never echoes it, but
     // belt-and-braces, and these fields are enumerable on the thrown error).
-    const detail = sanitizeErrorDetail(envelope?.error, this.#apiKey, res.status);
+    const detail = responseErrorDetail(flatError ?? envelope?.error, this.#apiKey, res);
     throw mapApiError(
       res.status,
       defaultRetryable5xx && res.status >= 500 ? { retryable: true, ...detail } : detail,
       res.status === 429 ? { retryAfterMs: parseRetryAfter(res.headers.get('retry-after')) } : {},
     );
   }
+}
 
-  private redact(text: string): string {
-    return redactSecret(text, this.#apiKey);
-  }
+type BodyReader = Pick<ReadableStreamDefaultReader<Uint8Array>, 'read' | 'cancel'>;
+
+/** A reader over the response body. An injected node-fetch returns a Node stream, which has no
+ *  getReader(), so it is read by iteration and destroyed on cancel. */
+function bodyReader(res: Response): BodyReader | undefined {
+  const body = res.body as
+    | (Partial<ReadableStream<Uint8Array>> & {
+        [Symbol.asyncIterator]?: () => AsyncIterator<Uint8Array>;
+        destroy?: () => void;
+      })
+    | null
+    | undefined;
+  if (typeof body?.getReader === 'function') return body.getReader();
+  const iterator = body?.[Symbol.asyncIterator]?.();
+  if (!iterator) return undefined;
+  return {
+    read: () => iterator.next() as ReturnType<BodyReader['read']>,
+    // Not iterator.return(): it waits for a pending read, which may never settle.
+    cancel: async () => body?.destroy?.(),
+  };
 }
 
 /** Drain a body reader and parse it as JSON. Undefined for a truncated, cancelled,
  *  oversized or non-JSON body — the 429 retry then falls back to the status rather than
  *  guessing. Bounded by RETRY_BODY_MAX_BYTES as well as by the caller's deadline. */
-async function readJson(reader: ReadableStreamDefaultReader<Uint8Array>): Promise<RawEnvelope> {
+async function readJson(reader: BodyReader): Promise<RawEnvelope> {
   const decoder = new TextDecoder();
   let text = '';
   let bytes = 0;

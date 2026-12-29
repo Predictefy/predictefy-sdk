@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { inspect } from 'node:util';
 import { describe, it, expect } from '@jest/globals';
 import { Predictefy } from '../src/client.js';
+import { fakeFetch, jsonResponse } from './helpers.js';
 import { HttpClient } from '../src/http.js';
 import type { FeedTicker, StreamErrorFrame, WebSocketCtor } from '../src/types.js';
 
@@ -190,6 +191,72 @@ describe('watchFeedTicker', () => {
 
 describe('API key confinement', () => {
   const KEY = 'pk_secret_never_printed';
+
+  it('keeps venue credentials and live session tokens out of client and account logs', async () => {
+    const privateKey = '0x' + 'ab'.repeat(32);
+    const rpcUrl = 'https://rpc.example.test/sdk-canary-provider';
+    const { fn } = fakeFetch(
+      jsonResponse(
+        { factor: 'complete', token: 'sdk-canary-session', stop: null },
+        { status: 201 },
+      ),
+      jsonResponse({ balance: 1 }),
+    );
+    const client = new Predictefy({
+      apiKey: KEY,
+      venueFetch: fn,
+      venueCredentials: {
+        kalshi: { apiKeyId: 'sdk-canary-id', privateKeyPem: 'sdk-canary-pem' },
+        polymarket: {
+          apiKey: 'sdk-canary-key',
+          secret: 'sdk-canary-secret',
+          passphrase: 'sdk-canary-passphrase',
+        },
+        smarkets: { email: 'sdk-canary@example.test', password: 'sdk-canary-password' },
+        gemini: { apiKey: 'sdk-canary-gemini', apiSecret: 'sdk-canary-hmac' },
+        myriad: { privateKey, accessToken: 'sdk-canary-token', rpcUrl },
+        rain: { privateKey, rpcUrl },
+        sxbet: { privateKey, apiKey: 'sdk-canary-sxbet' },
+        limitless: {
+          privateKey,
+          scopedApiKey: 'sdk-canary-scoped',
+          scopedApiSecret: 'sdk-canary-scoped-secret',
+        },
+        predictfun: { privateKey, apiKey: 'sdk-canary-predictfun' },
+        opinion: { apiKey: 'sdk-canary-opinion' },
+        polymarketUs: { keyId: 'sdk-canary-us', secretKey: 'sdk-canary-us-secret' },
+      },
+    });
+    await client.accounts.smarkets.fetchBalance();
+    for (const target of [
+      client,
+      client.account,
+      client.accounts,
+      ...Object.values(client.accounts),
+    ]) {
+      for (const output of [
+        JSON.stringify(target),
+        inspect(target, { depth: null, showHidden: true }),
+      ]) {
+        expect([KEY, privateKey, 'sdk-canary'].some((secret) => output.includes(secret))).toBe(
+          false,
+        );
+      }
+    }
+  });
+
+  it('keeps credentials in configured URLs out of client logs', () => {
+    const baseUrl = 'https://api.example.test/?key=sdk-canary';
+    const client = new Predictefy({
+      baseUrl,
+      execBaseUrl: baseUrl,
+      streamUrl: 'wss://stream.example.test/?key=sdk-canary',
+      hyperliquidBaseUrl: baseUrl,
+      rainApiUrl: baseUrl,
+    });
+    expect(JSON.stringify(client).includes('sdk-canary')).toBe(false);
+    expect(inspect(client, { depth: null }).includes('sdk-canary')).toBe(false);
+  });
 
   it('keeps the key out of util.inspect and JSON.stringify on both clients', () => {
     // console.log(client) / inspect(client) are the first thing anyone does when a call

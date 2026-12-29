@@ -13,6 +13,7 @@ import type {
   VenueDirectAdapter,
 } from '../direct-transport/direct-session.js';
 import type { MarketExecutionSpec } from '../direct-transport/market-spec.js';
+import { originOf } from '../direct-transport/venue-origin.js';
 import type { VenueResponse } from '../direct-transport/warm-pool.js';
 import { validId as directValidId } from '../direct-transport/wal-state.js';
 import {
@@ -73,8 +74,10 @@ import {
   parseIntentDecimal,
   respectsLimit,
   type IntentDecimal,
+  subtractDecimal,
 } from './lossless-decimal.js';
 import {
+  accountBaseUrl,
   buildQuery,
   fetchVenueJson,
   finiteNumber,
@@ -2297,17 +2300,17 @@ function observedOrderState(
  */
 export class PolymarketAccountClient {
   private readonly fetchImpl: typeof fetch;
-  private readonly baseUrl: string;
+  readonly #baseUrl: string;
   private readonly configuredAddress?: string;
-  private readonly credentials: PolymarketVenueCredentials;
+  readonly #credentials: PolymarketVenueCredentials;
   private readonly clock: () => number;
   private readonly buildOrder?: PolymarketBuildOrder;
   private readonly reserveOrder?: (params: ExecReserveOrderParams) => Promise<ExecReservationDTO>;
   private readonly ackOrder?: (params: ExecAckOrderParams) => Promise<ExecutionDTO>;
   private readonly volumeReporter?: SdkVolumeReporter;
   private readonly volumeAccountAlias?: string;
-  private readonly credentialCache: LruCache<string, CachedPolymarketCredentials>;
-  private readonly credentialRequests = new Map<string, Promise<CachedPolymarketCredentials>>();
+  readonly #credentialCache: LruCache<string, CachedPolymarketCredentials>;
+  readonly #credentialRequests = new Map<string, Promise<CachedPolymarketCredentials>>();
   constructor(
     opts: {
       address?: string;
@@ -2326,15 +2329,15 @@ export class PolymarketAccountClient {
       credentialCacheMaxEntries?: number;
     } = {},
   ) {
-    this.credentialCache = new LruCache(
+    this.#credentialCache = new LruCache(
       opts.credentialCacheMaxEntries === undefined
         ? DEFAULT_CREDENTIAL_CACHE_MAX_ENTRIES
         : opts.credentialCacheMaxEntries,
     );
     this.fetchImpl = resolveFetch(opts.fetchImpl);
-    this.baseUrl = (opts.dataApiUrl ?? DEFAULT_POLYMARKET_DATA_API_URL).replace(/\/+$/, '');
+    this.#baseUrl = accountBaseUrl(opts.dataApiUrl ?? DEFAULT_POLYMARKET_DATA_API_URL);
     this.configuredAddress = opts.address;
-    this.credentials = {
+    this.#credentials = {
       address: opts.address,
       apiKey: opts.apiKey,
       secret: opts.secret,
@@ -2350,7 +2353,7 @@ export class PolymarketAccountClient {
 
   /** Whether this SDK instance can authenticate CLOB owner requests locally. */
   isConfigured(): boolean {
-    const { address, apiKey, secret, passphrase } = this.credentials;
+    const { address, apiKey, secret, passphrase } = this.#credentials;
     return Boolean(address && apiKey && secret && passphrase);
   }
 
@@ -2377,9 +2380,9 @@ export class PolymarketAccountClient {
     const signature = await signPolymarketL1Auth(owner, timestamp, nonce, signer);
     const verifiedSignerAddress = owner;
     const cacheKey = this.credentialCacheKey(owner, verifiedSignerAddress, nonce);
-    const cached = this.credentialCache.get(cacheKey);
+    const cached = this.#credentialCache.get(cacheKey);
     if (cached) return this.verifiedCredentials(cached, owner, verifiedSignerAddress);
-    const pending = this.credentialRequests.get(cacheKey);
+    const pending = this.#credentialRequests.get(cacheKey);
     if (pending) {
       return this.verifiedCredentials(await pending, owner, verifiedSignerAddress);
     }
@@ -2391,13 +2394,13 @@ export class PolymarketAccountClient {
           signerAddress: verifiedSignerAddress,
           credentials: derived,
         };
-        this.credentialCache.set(cacheKey, entry);
+        this.#credentialCache.set(cacheKey, entry);
         return entry;
       })
       .finally(() => {
-        this.credentialRequests.delete(cacheKey);
+        this.#credentialRequests.delete(cacheKey);
       });
-    this.credentialRequests.set(cacheKey, request);
+    this.#credentialRequests.set(cacheKey, request);
     return this.verifiedCredentials(await request, owner, verifiedSignerAddress);
   }
 
@@ -2611,7 +2614,7 @@ export class PolymarketAccountClient {
       orderId: id,
       status: observed,
       filled,
-      remaining: Math.max(0, originalSize - filled),
+      remaining: Math.max(0, subtractDecimal(originalSize, filled)),
       raw,
     };
   }
@@ -2871,7 +2874,7 @@ export class PolymarketAccountClient {
   }
 
   private configuredCredentials(address: string): RequiredPolymarketL2Credentials | null {
-    const { address: configuredAddress, apiKey, secret, passphrase } = this.credentials;
+    const { address: configuredAddress, apiKey, secret, passphrase } = this.#credentials;
     if (!configuredAddress || !apiKey || !secret || !passphrase) return null;
     const normalized = requireAddress(configuredAddress, 'polymarket');
     if (normalized.toLowerCase() !== address.toLowerCase()) return null;
@@ -3027,7 +3030,7 @@ export class PolymarketAccountClient {
 
   private async get<T>(path: string, query: Record<string, unknown>): Promise<T> {
     const qs = buildQuery(query);
-    return fetchVenueJson<T>(this.fetchImpl, `${this.baseUrl}${path}${qs ? `?${qs}` : ''}`, {
+    return fetchVenueJson<T>(this.fetchImpl, `${this.#baseUrl}${path}${qs ? `?${qs}` : ''}`, {
       method: 'GET',
       // 2026-11-07: no User-Agent on purpose. Browsers forbid setting it, and the runtime default passes Cloudflare.
       headers: { accept: 'application/json' },
@@ -3086,7 +3089,7 @@ export class PolymarketAccountClient {
       remainingSize:
         originalSize === null || filledSize === null
           ? null
-          : Math.max(0, originalSize - filledSize),
+          : Math.max(0, subtractDecimal(originalSize, filledSize)),
       status: stringValue(raw.status)?.toLowerCase() ?? 'unknown',
       createdAt: isoTimestamp(raw.created_at),
       updatedAt: null,
@@ -3172,6 +3175,173 @@ function packed(
   return buf;
 }
 
+// Strict JSON parser for direct max-pUSD refusal checks: rejects duplicate object keys
+// (e.g. {"orderID":"v","orderID":null}) so a trailing null can never hide placement evidence.
+function parseStrictJson(text: string): { ok: true; value: unknown } | { ok: false } {
+  let pos = 0;
+  const len = text.length;
+  const skipWs = () => {
+    while (pos < len) {
+      const code = text.charCodeAt(pos);
+      if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d) pos += 1;
+      else break;
+    }
+  };
+  const readString = (): string | null => {
+    if (text.charCodeAt(pos) !== 0x22) return null;
+    const start = pos;
+    pos += 1;
+    while (pos < len) {
+      const ch = text.charCodeAt(pos);
+      if (ch === 0x22) {
+        pos += 1;
+        try {
+          return JSON.parse(text.slice(start, pos)) as string;
+        } catch {
+          return null;
+        }
+      }
+      if (ch === 0x5c) pos += 2;
+      else if (ch < 0x20) return null;
+      else pos += 1;
+    }
+    return null;
+  };
+  const parseValue = (depth: number): { ok: true; value: unknown } | { ok: false } => {
+    if (depth > 32) return { ok: false };
+    skipWs();
+    if (pos >= len) return { ok: false };
+    const ch = text.charCodeAt(pos);
+    if (ch === 0x7b) {
+      pos += 1;
+      const obj: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+      const keys = new Set<string>();
+      skipWs();
+      if (pos < len && text.charCodeAt(pos) === 0x7d) {
+        pos += 1;
+        return { ok: true, value: { ...obj } };
+      }
+      while (pos < len) {
+        skipWs();
+        const key = readString();
+        if (key === null || keys.has(key)) return { ok: false };
+        keys.add(key);
+        skipWs();
+        if (pos >= len || text.charCodeAt(pos) !== 0x3a) return { ok: false };
+        pos += 1;
+        const val = parseValue(depth + 1);
+        if (!val.ok) return { ok: false };
+        obj[key] = val.value;
+        skipWs();
+        if (pos >= len) return { ok: false };
+        const sep = text.charCodeAt(pos);
+        if (sep === 0x7d) {
+          pos += 1;
+          return { ok: true, value: { ...obj } };
+        }
+        if (sep !== 0x2c) return { ok: false };
+        pos += 1;
+      }
+      return { ok: false };
+    }
+    if (ch === 0x5b) {
+      pos += 1;
+      const arr: unknown[] = [];
+      skipWs();
+      if (pos < len && text.charCodeAt(pos) === 0x5d) {
+        pos += 1;
+        return { ok: true, value: arr };
+      }
+      while (pos < len) {
+        const item = parseValue(depth + 1);
+        if (!item.ok) return { ok: false };
+        arr.push(item.value);
+        skipWs();
+        if (pos >= len) return { ok: false };
+        const sep = text.charCodeAt(pos);
+        if (sep === 0x5d) {
+          pos += 1;
+          return { ok: true, value: arr };
+        }
+        if (sep !== 0x2c) return { ok: false };
+        pos += 1;
+      }
+      return { ok: false };
+    }
+    if (ch === 0x22) {
+      const str = readString();
+      return str === null ? { ok: false } : { ok: true, value: str };
+    }
+    const start = pos;
+    while (pos < len) {
+      const c = text.charCodeAt(pos);
+      if (
+        c === 0x2c ||
+        c === 0x5d ||
+        c === 0x7d ||
+        c === 0x20 ||
+        c === 0x09 ||
+        c === 0x0a ||
+        c === 0x0d
+      )
+        break;
+      pos += 1;
+    }
+    try {
+      const parsed: unknown = JSON.parse(text.slice(start, pos));
+      if (typeof parsed === 'number' && !Number.isFinite(parsed)) return { ok: false };
+      return { ok: true, value: parsed };
+    } catch {
+      return { ok: false };
+    }
+  };
+  const parsed = parseValue(0);
+  if (!parsed.ok) return { ok: false };
+  skipWs();
+  return pos === len ? parsed : { ok: false };
+}
+
+const DIRECT_MAX_PUSD_TEXT_LIMIT = 4096;
+const UTF8_STRICT_DECODER = new TextDecoder('utf-8', { fatal: true });
+
+function isDirectMaxPusdRefusal(response: VenueResponse): boolean {
+  if (!Number.isInteger(response.status) || !Buffer.isBuffer(response.body)) return false;
+  const ok = response.status >= 200 && response.status < 300;
+  if (
+    !ok &&
+    (response.status < 400 ||
+      response.status >= 500 ||
+      response.status === 408 ||
+      response.status === 425 ||
+      response.status === 429)
+  ) {
+    return false;
+  }
+  let text: string;
+  try {
+    text = UTF8_STRICT_DECODER.decode(response.body);
+  } catch {
+    return false;
+  }
+  if (text.length === 0 || text.length > DIRECT_MAX_PUSD_TEXT_LIMIT) return false;
+  let payload: unknown;
+  const parsed = parseStrictJson(text);
+  if (parsed.ok) {
+    payload = parsed.value;
+  } else {
+    // Broken or duplicate-key JSON may hide an order ID, so leave the outcome unknown.
+    if (/[{["]/.test(text)) return false;
+    payload = text;
+  }
+  if (ok) {
+    const rec = asRecord(payload);
+    if (!rec || rec.success !== false) return false;
+  }
+  if (!detectPolymarketMaxPusdApprovalRequirement(payload)) return false;
+  if (showsPlacementOrFill(payload, true)) return false;
+  return true;
+}
+
 export class PolymarketDirectAdapter implements VenueDirectAdapter {
   readonly venue = 'polymarket';
   readonly origin: string;
@@ -3188,6 +3358,7 @@ export class PolymarketDirectAdapter implements VenueDirectAdapter {
   #closed = false;
 
   constructor(options: PolymarketDirectAdapterOptions) {
+    this.origin = originOf(options?.origin ?? POLYMARKET_CLOB_URL);
     try {
       const {
         address,
@@ -3200,7 +3371,6 @@ export class PolymarketDirectAdapter implements VenueDirectAdapter {
         chainId = 137,
         nativeSigner,
       } = options;
-      this.origin = options.origin ?? 'https://clob.polymarket.com';
       directCheck(directValidId(privateKeyHex) && /^(?:0x)?[\da-fA-F]{64}$/.test(privateKeyHex));
       this.#key.write(privateKeyHex.slice(-64), 'hex');
       this.#address = directGetAddress(address);
@@ -3324,7 +3494,20 @@ export class PolymarketDirectAdapter implements VenueDirectAdapter {
     return this.#request('DELETE', JSON.stringify({ orderID: venueOrderId }), Date.now());
   }
 
-  parseOrder(response: VenueResponse): OrderResult {
+  parseOrder(
+    response: VenueResponse,
+    _order?: Readonly<DirectOrder>,
+    spec?: MarketExecutionSpec,
+  ): OrderResult {
+    // The pUSD contracts are verified on Polygon only. Spenders come strictly from this order's
+    // signed spec (never shared mutable adapter state); standalone calls with no spec list none.
+    if (
+      this.#chainId === POLYMARKET_APPROVAL_CONTRACTS.chainId &&
+      isDirectMaxPusdRefusal(response)
+    ) {
+      const exchange = spec === undefined ? undefined : spec.negRisk ? 'neg_risk' : 'ctf';
+      throw maxPusdApprovalError(409, buildPolymarketMaxPusdApprovalPrompt({ exchange }));
+    }
     const {
       success,
       orderID,

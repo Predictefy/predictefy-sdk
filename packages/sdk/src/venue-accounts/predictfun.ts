@@ -32,7 +32,30 @@ import {
   PredictefyError,
   ValidationError,
 } from '../errors.js';
-import { normalizePredictfunOrder } from '../account/normalize-predictfun.js';
+import {
+  EXCHANGE,
+  estimateFee,
+  type FeeQuery,
+  isPredictOrderId,
+  migrationApproval,
+  predictApproval,
+  predictReceipt,
+  preparePredictOrder,
+  readMarket,
+  removal,
+  removalResult,
+  resolvePosition,
+  validOrderId,
+  type VenueRead,
+  type ApprovalAction,
+  type Prevention,
+  type Protocol,
+} from './predictfun-protocol.js';
+import {
+  normalizePredictfunOrder,
+  normalizePredictfunActivity,
+  type PredictfunActivity,
+} from '../account/normalize-predictfun.js';
 import type { AccountOpenOrderRow } from '../account/types.js';
 import type {
   ClobOrderSignature,
@@ -63,7 +86,6 @@ const PREDICTFUN_DOMAIN_VERSION = '1';
 const PREDICTFUN_PRIMARY_TYPE = 'Order';
 const PREDICTFUN_AUTH_MESSAGE_PATH = '/v1/auth/message';
 const PREDICTFUN_AUTH_PATH = '/v1/auth';
-const PREDICTFUN_MARKET_PATH = '/v1/markets';
 const PREDICTFUN_ORDER_PATH = '/v1/orders';
 const PREDICTFUN_DEFAULT_EXPIRATION = 4_102_444_800;
 const ORDER_PAGE_SIZE = 100;
@@ -107,6 +129,9 @@ export const PREDICTFUN_KNOWN_EXCHANGES = [
 export const PREDICTFUN_USDT_BSC = getAddress('0x55d398326f99059fF775485246999027B3197955');
 
 const PREDICTFUN_BUILD_KEYS = new Set([
+  'builder',
+  'selfTradePrevention',
+  'availableCollateralWei',
   'idempotencyKey',
   'intent',
   'outcome',
@@ -223,8 +248,13 @@ export interface PredictfunOrderData extends Record<string, unknown> {
   status?: string;
 }
 
-/** Exact plain fields accepted by the hosted predict.fun server builder. */
+/** Only the available collateral balance stays local to this client. */
 export interface PredictfunDirectCreateOrderParams {
+  /** Optional 32-byte integration tag on Predict markets. */
+  builder?: string;
+  selfTradePrevention?: Prevention;
+  /** Spendable USDT in wei after other reservations, capped by the Exchange allowance. */
+  availableCollateralWei?: string;
   idempotencyKey?: string;
   intent?: 'order';
   asset?: string | number;
@@ -262,6 +292,8 @@ export interface PredictfunDirectOrderSubmission {
   raw: unknown;
   acknowledged: boolean;
   acknowledgmentError?: string;
+  /** Fee-inclusive USDT needed by a Predict bid in wei. Zero for asks. */
+  requiredCollateral?: string;
 }
 
 export interface PredictfunMarketOutcomeMapping {
@@ -637,6 +669,10 @@ function predictfunHostedBuildRequest(
   if (unexpected !== undefined) throw invalidHostedBuildField(unexpected);
   return {
     venue: 'predictfun',
+    ...(params.builder === undefined ? {} : { builder: params.builder }),
+    ...(params.selfTradePrevention === undefined
+      ? {}
+      : { selfTradePrevention: params.selfTradePrevention }),
     ...(params.idempotencyKey === undefined ? {} : { idempotencyKey: params.idempotencyKey }),
     ...(params.intent === undefined ? {} : { intent: params.intent }),
     ...(params.asset === undefined ? {} : { asset: params.asset }),
@@ -827,11 +863,10 @@ function predictfunIntentAmounts(
 }
 
 /** Bind every locally derivable artifact field to the caller's original plain-order intent. */
-async function assertPredictfunOrderIntent(
+function assertPredictfunOrderTerms(
   parsed: ParsedPredictfunServerOrder,
   params: PredictfunDirectCreateOrderParams,
-  marketMapping: PredictfunMarketTokenMapping | PredictfunMarketTokenMappingResolver,
-): Promise<void> {
+) {
   if (params.intent !== undefined && params.intent !== 'order') {
     throw invalidServerOrder('does not match original order intent');
   }
@@ -908,6 +943,15 @@ async function assertPredictfunOrderIntent(
     }
   }
 
+  return requestedOutcomeSide;
+}
+
+async function assertPredictfunOrderIntent(
+  parsed: ParsedPredictfunServerOrder,
+  params: PredictfunDirectCreateOrderParams,
+  marketMapping: PredictfunMarketTokenMapping | PredictfunMarketTokenMappingResolver,
+): Promise<void> {
+  const requestedOutcomeSide = assertPredictfunOrderTerms(parsed, params);
   const mapping = await resolvePredictfunMarketTokenMapping(marketMapping, parsed.marketId);
   const expectedExchange = predictfunExchangeAddress(mapping.isNegRisk, mapping.isYieldBearing);
   if (parsed.domain.verifyingContract.toLowerCase() !== expectedExchange.toLowerCase()) {
@@ -1011,6 +1055,139 @@ function assertPredictfunMarketIntent(
   }
 }
 
+// Validate the complete version 3 envelope before exposing any order to the signer.
+function verifyHostedPredictOrder(
+  unsigned: unknown,
+  params: PredictfunDirectCreateOrderParams,
+  market: Record<string, unknown>,
+  wallet: string,
+) {
+  const artifact = asRecord(unsigned);
+  const order = asRecord(artifact?.order);
+  if (
+    !artifact ||
+    !order ||
+    typeof order.expiration !== 'number' ||
+    (params.intent !== undefined && params.intent !== 'order') ||
+    typeof params.isBuy !== 'boolean' ||
+    (params.signatureType ?? 0) !== 0 ||
+    intentAddress(params.owner, 'owner') !== wallet ||
+    intentAddress(params.taker ?? ZERO_ADDRESS, 'taker') !== ZERO_ADDRESS
+  ) {
+    throw invalidServerOrder('has an invalid Predict order or trading wallet');
+  }
+  const { asset, outcome, outcomeSide, isBuy } = params;
+  if (
+    asset === undefined
+      ? outcome === undefined ||
+        (outcomeSide !== 'YES' && outcomeSide !== 'NO') ||
+        intentMarketId(outcome) !== String(artifact.marketId)
+      : outcome !== undefined || outcomeSide !== undefined
+  ) {
+    throw invalidServerOrder('does not match original Predict market selection');
+  }
+  const positionId = resolvePosition(
+    market,
+    asset === undefined ? undefined : intentUint(asset, 'asset'),
+    outcomeSide,
+  );
+  const makerAmount = requiredUint(order.makerAmount, 'makerAmount');
+  const takerAmount = requiredUint(order.takerAmount, 'takerAmount');
+  const shares = BigInt(isBuy ? takerAmount : makerAmount);
+  const collateral = BigInt(isBuy ? makerAmount : takerAmount);
+  const price = requiredUint(artifact.price, 'price');
+  const now = Math.floor(Date.now() / 1000);
+  const taking = params.strategy === 'MARKET';
+  const slippageBps = taking ? Number(intentUint(params.slippageBps, 'slippageBps')) : 0;
+  if (taking) {
+    const value = params.value !== undefined;
+    const requested = parseIntentDecimal(value ? params.value : params.size)?.units;
+    if (
+      params.price !== undefined ||
+      params.expiresAt !== undefined ||
+      params.isPostOnly !== undefined ||
+      (params.isFillOrKill !== undefined && typeof params.isFillOrKill !== 'boolean') ||
+      (value && (!isBuy || params.size !== undefined)) ||
+      !requested ||
+      (value
+        ? collateral > requested
+        : shares > requested || (params.isFillOrKill && shares !== requested)) ||
+      order.expiration > now + 600 ||
+      slippageBps > PREDICTFUN_MAX_SLIPPAGE_BPS
+    ) {
+      throw invalidServerOrder('does not match original Predict MARKET intent');
+    }
+    if (value) {
+      const priceWei = BigInt(price);
+      if (priceWei === 0n) throw invalidServerOrder('has invalid price');
+      // The server floors cost, so round up to the least shares that could cost this much.
+      const minQuotedShares = (collateral * ONE_ETHER + priceWei - 1n) / priceWei;
+      const minShares = (minQuotedShares * BigInt(10000 - slippageBps)) / 10000n;
+      if (shares < minShares) throw invalidServerOrder('does not match Predict MARKET slippage');
+    } else {
+      const cost = (BigInt(price) * shares) / ONE_ETHER;
+      const factor = BigInt(10000 + (isBuy ? slippageBps : -slippageBps));
+      if (collateral !== (cost * factor) / 10000n)
+        throw invalidServerOrder('does not match Predict MARKET slippage');
+    }
+  } else if (
+    (params.strategy !== undefined && params.strategy !== 'LIMIT') ||
+    params.value !== undefined ||
+    params.slippageBps !== undefined ||
+    params.isFillOrKill !== undefined ||
+    (params.isPostOnly !== undefined && typeof params.isPostOnly !== 'boolean') ||
+    (params.expiresAt !== undefined &&
+      intentUint(params.expiresAt, 'expiration') !== String(order.expiration)) ||
+    parseIntentDecimal(params.price)?.units !== BigInt(price) ||
+    parseIntentDecimal(params.size)?.units !== shares
+  ) {
+    throw invalidServerOrder('does not match original Predict LIMIT intent');
+  }
+  const prepared = preparePredictOrder(
+    {
+      maker: wallet,
+      positionId,
+      salt: requiredUint(order.salt, 'salt'),
+      makerAmount,
+      takerAmount,
+      isBuy,
+      expiration: order.expiration,
+      price,
+      timeInForce: taking ? (params.isFillOrKill ? 'FOK' : 'IOC') : 'GTD',
+      isPostOnly: params.isPostOnly,
+      slippageBps,
+      valueBid: params.value !== undefined,
+      builder: params.builder,
+      selfTradePrevention: params.selfTradePrevention,
+    },
+    market,
+    now,
+  );
+  const typedData = {
+    ...prepared.typedData,
+    types: {
+      EIP712Domain: PREDICTFUN_EIP712_TYPES.EIP712Domain.map((field) => ({ ...field })),
+      ...prepared.typedData.types,
+    },
+  };
+  const canonical = {
+    venue: 'predictfun',
+    protocol: 'PREDICT',
+    buildVersion: 3,
+    marketId: Number(market.id),
+    ...typedData,
+    order: typedData.message,
+    structHash: prepared.hash,
+    exchangeAddress: EXCHANGE,
+    currencyAddress: PREDICTFUN_USDT_BSC,
+    currencyDecimal: 18,
+    ...prepared.controls,
+  };
+  if (!equalCanonicalJson(unsigned, canonical))
+    throw invalidServerOrder('does not match the canonical Predict order, controls or digest');
+  return { ...prepared, typedData };
+}
+
 /** Sign only after reconstructing the complete artifact and binding it to caller intent. */
 export async function signPredictfunServerOrder(
   unsigned: unknown,
@@ -1088,15 +1265,15 @@ function stringValue(value: unknown): string | null {
  */
 export class PredictfunAccountClient {
   private readonly volume: VenueVolumeSink;
-  private readonly credentials?: PredictfunVenueCredentials;
+  readonly #credentials?: PredictfunVenueCredentials;
   private readonly fetchImpl: typeof fetch;
   private readonly buildOrder?: PredictfunBuildOrder;
   private readonly reserveOrder?: (params: ExecReserveOrderParams) => Promise<ExecReservationDTO>;
   private readonly ackOrder?: (params: ExecAckOrderParams) => Promise<ExecutionDTO>;
-  /** predict.fun outcome-token assignments are immutable once published. */
+  /** Only pre-category legacy mappings are immutable. */
   private readonly marketTokenMappings = new Map<number, PredictfunMarketTokenMapping>();
   private readonly maxMarketTokenMappings: number;
-  private wallet?: Wallet;
+  #wallet?: Wallet;
 
   constructor(
     opts: {
@@ -1120,7 +1297,7 @@ export class PredictfunAccountClient {
     }
     this.maxMarketTokenMappings = maxMappings;
     this.volume = new VenueVolumeSink('predictfun', opts);
-    this.credentials = opts.credentials;
+    this.#credentials = opts.credentials;
     this.fetchImpl = resolveFetch(opts.fetchImpl);
     this.buildOrder = opts.buildOrder;
     this.reserveOrder = opts.reserveOrder;
@@ -1129,7 +1306,7 @@ export class PredictfunAccountClient {
 
   /** Whether this SDK instance can authenticate owner requests entirely in-process. */
   isConfigured(): boolean {
-    return Boolean(this.credentials?.apiKey && this.credentials.privateKey);
+    return Boolean(this.#credentials?.apiKey && this.#credentials.privateKey);
   }
 
   /** Build at Predictefy, verify and sign locally, then submit under the caller's own JWT. */
@@ -1162,43 +1339,91 @@ export class PredictfunAccountClient {
     if (built.venue !== 'predictfun' || built.intent !== 'order') {
       throw invalidServerOrder('build response has the wrong venue or intent');
     }
-    const signed = await signPredictfunServerOrder(built.unsigned, signer, params, (marketId) =>
-      this.marketTokenMapping(marketId),
-    );
+    const artifact = asRecord(built.unsigned);
+    const marketId = artifact?.marketId;
+    if (typeof marketId !== 'number' || !Number.isSafeInteger(marketId) || marketId <= 0)
+      throw invalidServerOrder('has invalid marketId');
+    const mapping = await this.marketTokenMapping(marketId);
     const credentials = this.requireCredentials();
-    const token = await this.exchangeJwt(credentials);
-    const payload = buildPredictfunOrderPayload(built.unsigned, signed.signature);
-    // The signed salt is fixed before the write and survives an unknown venue outcome.
-    const sentClientOrderId = String(asRecord(asRecord(payload.data)?.order)?.salt ?? '');
-    // Reserve after signing so the 120 s token is not spent on the signer.
+    let signPayload: () => Promise<Record<string, unknown>>;
+    let token: string;
+    let sentClientOrderId: string;
+    let predictHash: string | undefined;
+    let requiredCollateral: string | undefined;
+    let collateral: bigint;
+    if ('protocol' in mapping) {
+      const prepared = verifyHostedPredictOrder(
+        built.unsigned,
+        params,
+        mapping.market,
+        this.requireWallet(credentials.privateKey).address,
+      );
+      token = await this.exchangeJwt(credentials);
+      requiredCollateral = await prepared.requiredCollateral(
+        (path) => this.venueJson('GET', path, credentials.apiKey, token),
+        params.availableCollateralWei,
+      );
+      const { side, takerAmount } = prepared.typedData.message;
+      collateral = BigInt(side === 0 ? requiredCollateral : takerAmount);
+      signPayload = async () => prepared.payload(await signer.signTypedData(prepared.typedData));
+      predictHash = prepared.hash;
+      sentClientOrderId = prepared.salt;
+    } else {
+      if (
+        artifact?.protocol === 'PREDICT' ||
+        params.builder !== undefined ||
+        params.selfTradePrevention !== undefined
+      )
+        throw invalidServerOrder('Predict order controls require a Predict market');
+      const parsed = parsePredictfunServerOrder(built.unsigned);
+      collateral = BigInt(
+        parsed.order.side === '0' ? parsed.order.makerAmount : parsed.order.takerAmount,
+      );
+      // Refuse an altered artifact before it takes a reservation. Signing checks it again.
+      await assertPredictfunOrderIntent(parsed, params, mapping);
+      token = await this.exchangeJwt(credentials);
+      signPayload = async () => {
+        const signed = await signPredictfunServerOrder(built.unsigned, signer, params, mapping);
+        return buildPredictfunOrderPayload(built.unsigned, signed.signature);
+      };
+      sentClientOrderId = parsed.order.salt;
+    }
+    // Reserve before signing, so a refused reservation never leaves a signed order behind. A signer
+    // slower than the token's lifetime only loses the ack: the server keeps the expired hold.
+    // The server requires the exact artifact for every Predict order and every MARKET order.
     const reservation = await reserveOrder({
       venue: 'predictfun',
       executionId: built.executionId,
-      ...(params.strategy === 'MARKET' ? { unsigned: built.unsigned } : {}),
+      ...(predictHash !== undefined || params.strategy === 'MARKET'
+        ? { unsigned: built.unsigned }
+        : {}),
     });
-    // The server compares the artifact with stored truth. Independently bind the signed spend
-    // to its returned budget before any venue order POST, even if the build response was altered.
-    const parsed = parsePredictfunServerOrder(built.unsigned);
-    const collateral = BigInt(
-      parsed.order.side === '0' ? parsed.order.makerAmount : parsed.order.takerAmount,
-    );
-    // Match server notional accounting: converting the floating reservation back to atoms can
-    // round below a valid signed amount. MARKET artifact equality is enforced by the server.
-    const reservedNotional = reservation.reservedNotional;
-    const signedNotional = Number(collateral) / 1e18;
-    if (
-      !Number.isFinite(reservedNotional) ||
-      reservedNotional < 0 ||
-      !Number.isFinite(signedNotional)
-    ) {
+    // The server compares the artifact with stored truth. Independently bind the order's
+    // spend to its returned budget before signing, even if the build response was altered.
+    const { reservedNotional } = reservation;
+    if (!Number.isFinite(reservedNotional) || reservedNotional < 0)
       throw invalidServerOrder('has an invalid spend reservation');
-    }
-    if (signedNotional > reservedNotional) {
+    // Comparing a Predict bid as a float can round away the entire fee. Keep legacy
+    // notional rounding for existing reservations and non-spending asks.
+    if (requiredCollateral !== undefined && requiredCollateral !== '0') {
+      const budget = parseIntentDecimal(plainDecimal(reservedNotional))?.units;
+      if (budget == null || collateral > budget)
+        throw invalidServerOrder(
+          'required collateral including fees exceeds the spend reservation',
+        );
+    } else if (Number(collateral) / 1e18 > reservedNotional) {
       throw invalidServerOrder('signed collateral exceeds the spend reservation');
     }
+    const payload = await signPayload();
     let raw: unknown;
     try {
-      raw = await this.venueJson('POST', PREDICTFUN_ORDER_PATH, credentials.apiKey, token, payload);
+      raw = await this.venueJson(
+        'POST',
+        predictHash ? '/v2/orders' : PREDICTFUN_ORDER_PATH,
+        credentials.apiKey,
+        token,
+        payload,
+      );
     } catch (error) {
       throw outcomeUnknown(error, built.executionId, sentClientOrderId) ?? error;
     }
@@ -1220,7 +1445,9 @@ export class PredictfunAccountClient {
         throw invalidResponse('predict.fun order response omitted a success confirmation');
       }
       const data = asRecord(response.data);
-      const parsedOrderId = stringValue(data?.orderId);
+      const parsedOrderId = predictHash
+        ? predictReceipt(response, predictHash)
+        : stringValue(data?.orderId);
       const parsedOrderHash = stringValue(data?.orderHash);
       if (!parsedOrderId || !parsedOrderHash) {
         throw invalidResponse('predict.fun order response omitted orderId or orderHash');
@@ -1257,6 +1484,7 @@ export class PredictfunAccountClient {
       orderHash,
       status,
       raw,
+      ...(requiredCollateral === undefined ? {} : { requiredCollateral }),
       ...acknowledgement,
     };
   }
@@ -1289,42 +1517,118 @@ export class PredictfunAccountClient {
   }
 
   /** Fetch a bounded, deduplicated snapshot of OPEN orders, optionally filtered locally. */
-  fetchOpenOrders(marketId?: string | number): Promise<AccountOpenOrderRow[]> {
-    return this.fetchOrders('OPEN', marketId);
+  async fetchOpenOrders(
+    marketId?: string | number,
+    protocol?: Protocol,
+  ): Promise<AccountOpenOrderRow[]> {
+    const credentials = this.requireCredentials();
+    const token = await this.exchangeJwt(credentials);
+    const get: VenueRead = (path) => this.venueJson('GET', path, credentials.apiKey, token);
+    const rows: AccountOpenOrderRow[] = [];
+    // Ids and cursors are scoped to one book. Reuse only the authentication.
+    for (const book of protocol ? [protocol] : (['LEGACY', 'PREDICT'] as const)) {
+      rows.push(...(await this.fetchOrders(get, book)));
+    }
+    return marketId === undefined ? rows : rows.filter((row) => row.marketId === String(marketId));
   }
 
   /** Fetch one owner order by the distinct order hash returned from order creation. */
-  async fetchOrder(orderHash: string): Promise<AccountOpenOrderRow> {
+  async fetchOrder(orderHash: string, protocol?: Protocol): Promise<AccountOpenOrderRow> {
     const hash = this.requireOrderHash(orderHash);
     const credentials = this.requireCredentials();
     const token = await this.exchangeJwt(credentials);
-    const raw = await this.venueJson(
-      'GET',
-      `${PREDICTFUN_ORDER_PATH}/${encodeURIComponent(hash)}`,
-      credentials.apiKey,
-      token,
-    );
-    const envelope = asRecord(raw);
-    const data = asRecord(envelope?.data);
-    const order = asRecord(data?.order);
-    if (
-      envelope?.success !== true ||
-      !data ||
-      typeof order?.hash !== 'string' ||
-      order.hash.toLowerCase() !== hash.toLowerCase()
-    ) {
-      throw invalidResponse(
-        'predict.fun order response was incomplete or returned a mismatched hash',
-      );
-    }
-    const normalized = normalizePredictfunOrder(data as PredictfunOrderData);
-    if (!normalized)
-      throw invalidResponse('predict.fun order response omitted required order fields');
-    return normalized;
+    const get: VenueRead = (path) => this.venueJson('GET', path, credentials.apiKey, token);
+    return (await this.lookupOrder(get, hash, protocol)).row;
   }
 
-  /** A complete cancel requires caller-built gas policy plus a signed and broadcast BSC tx. */
-  async cancelOrder(_orderId: string): Promise<never> {
+  private async lookupOrder(get: VenueRead, hash: string, protocol?: Protocol) {
+    for (const book of protocol ? [protocol] : (['LEGACY', 'PREDICT'] as const)) {
+      const path = book === 'PREDICT' ? '/v2/orders' : PREDICTFUN_ORDER_PATH;
+      let raw: unknown;
+      try {
+        raw = await get(path + '/' + encodeURIComponent(hash));
+      } catch (error) {
+        if (!protocol && book === 'LEGACY' && error instanceof NetworkError && error.status === 404)
+          continue;
+        throw error;
+      }
+      const envelope = asRecord(raw);
+      if (
+        !protocol &&
+        book === 'LEGACY' &&
+        (envelope?.success === false || envelope?.data === null)
+      )
+        continue;
+      const data = asRecord(envelope?.data);
+      const order = book === 'PREDICT' ? data : asRecord(data?.order);
+      if (
+        envelope?.success !== true ||
+        !data ||
+        typeof order?.hash !== 'string' ||
+        order.hash.toLowerCase() !== hash.toLowerCase()
+      ) {
+        throw invalidResponse(
+          'predict.fun order response was incomplete or returned a mismatched hash',
+        );
+      }
+      const row = normalizePredictfunOrder(data);
+      if (!row) throw invalidResponse('predict.fun order response omitted required order fields');
+      return { book, row };
+    }
+    throw invalidResponse('predict.fun order was not found');
+  }
+
+  /** Query the venue's discounted fee estimate with price and shares in wei. */
+  async estimatePredictFee(query: FeeQuery) {
+    const credentials = this.requireCredentials();
+    return estimateFee(
+      async (path) =>
+        this.venueJson('GET', path, credentials.apiKey, await this.exchangeJwt(credentials)),
+      query,
+    );
+  }
+
+  /** Build unsigned BNB Mainnet calldata. A sell never needs operator approval. */
+  predictApproval(action: ApprovalAction, allowance?: bigint) {
+    return predictApproval(PREDICTFUN_USDT_BSC, action, allowance);
+  }
+
+  /** Explicit opt-in only. This grants the migrator access to all positions on this legacy contract. */
+  migrationApproval(legacyConditionalTokens: string) {
+    return migrationApproval(legacyConditionalTokens);
+  }
+
+  /** Predict book removal does not invalidate the signed order on-chain. */
+  async cancelOrder(orderId: string, protocol?: Protocol) {
+    const byHash = typeof orderId === 'string' && DIGEST_RE.test(orderId);
+    if (protocol === 'PREDICT' || (protocol === undefined && (byHash || validOrderId(orderId)))) {
+      const { path, body } = removal(orderId);
+      const credentials = this.requireCredentials();
+      const token = await this.exchangeJwt(credentials);
+      if (!protocol) {
+        const get: VenueRead = (path) => this.venueJson('GET', path, credentials.apiKey, token);
+        if (byHash) {
+          protocol = (await this.lookupOrder(get, orderId)).book;
+        } else {
+          // Decimal ids can collide. Never send a removal to both books or guess on a partial read.
+          const legacy = await this.fetchOrders(get, 'LEGACY', true);
+          const predict = await this.fetchOrders(get, 'PREDICT', true);
+          const inLegacy = legacy.some((row) => row.orderId === orderId);
+          const inPredict = predict.some((row) => row.orderId === orderId);
+          if (inLegacy === inPredict)
+            throw invalidResponse(
+              'predict.fun cannot identify a unique open order. Specify the protocol',
+            );
+          protocol = inPredict ? 'PREDICT' : 'LEGACY';
+        }
+      }
+      if (protocol === 'PREDICT') {
+        return removalResult(
+          await this.venueJson('POST', path, credentials.apiKey, token, body),
+          orderId,
+        );
+      }
+    }
     throw unsupported(
       'cancelOrder',
       'full cancellation requires an on-chain CTFExchange.cancelOrders transaction signed and broadcast by the caller; /v1/orders/remove is only an orderbook removal',
@@ -1339,28 +1643,64 @@ export class PredictfunAccountClient {
     throw unsupported('balances', 'the venue documents no balance endpoint');
   }
 
-  async fetchMyTrades(): Promise<never> {
-    throw unsupported('fills', 'fills require CTFExchange event derivation, which is not built');
+  /** Return both protocol histories, newest first. Fail explicitly on incomplete pagination. */
+  async fetchActivity(): Promise<PredictfunActivity[]> {
+    const credentials = this.requireCredentials();
+    const token = await this.exchangeJwt(credentials);
+    const events: PredictfunActivity[] = [];
+    for (const protocol of ['LEGACY', 'PREDICT'] as const) {
+      const cursors = new Set<string>();
+      const seen = new Set<string>();
+      const occurrences = new Map<string, number>();
+      let after: string | undefined;
+      do {
+        const path = protocol === 'LEGACY' ? '/v1/account/activity' : '/v2/account/activity';
+        const query = buildQuery({ first: ORDER_PAGE_SIZE, after });
+        const page = asRecord(
+          await this.venueJson('GET', path + '?' + query, credentials.apiKey, token),
+        );
+        if (page?.success !== true || !Array.isArray(page.data))
+          throw invalidResponse('Invalid predict.fun activity page');
+        for (const value of page.data) {
+          const row = normalizePredictfunActivity(value, protocol, occurrences);
+          if (row === undefined) continue;
+          if (!row) throw invalidResponse('Invalid predict.fun activity event');
+          if (!seen.has(row.eventId)) events.push(row);
+          seen.add(row.eventId);
+        }
+        if (page.cursor == null) break;
+        if (
+          typeof page.cursor !== 'string' ||
+          !page.cursor.trim() ||
+          page.cursor.length > 1024 ||
+          cursors.has(page.cursor)
+        )
+          throw invalidResponse('Incomplete predict.fun activity pagination');
+        after = page.cursor;
+        cursors.add(after);
+      } while (after);
+    }
+    return events.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+  }
+
+  async fetchMyTrades() {
+    return (await this.fetchActivity()).flatMap((row) => (row.fill ? [row.fill] : []));
   }
 
   private async fetchOrders(
-    status: 'OPEN',
-    marketId?: string | number,
+    get: VenueRead,
+    protocol: Protocol,
+    requireComplete = false,
   ): Promise<AccountOpenOrderRow[]> {
-    const credentials = this.requireCredentials();
-    const token = await this.exchangeJwt(credentials);
     const rows: AccountOpenOrderRow[] = [];
     const seenOrderIds = new Set<string>();
     const seenCursors = new Set<string>();
     let after: string | undefined;
 
     for (let page = 0; page < ORDER_MAX_PAGES && rows.length < ORDER_MAX_ROWS; page++) {
-      const query = buildQuery({ first: ORDER_PAGE_SIZE, after, status });
-      const raw = await this.venueJson(
-        'GET',
-        `${PREDICTFUN_ORDER_PATH}?${query}`,
-        credentials.apiKey,
-        token,
+      const query = buildQuery({ first: ORDER_PAGE_SIZE, after, status: 'OPEN' });
+      const raw = await get(
+        `${protocol === 'PREDICT' ? '/v2/orders' : PREDICTFUN_ORDER_PATH}?${query}`,
       );
       const envelope = asRecord(raw) as PredictfunEnvelope<unknown> | null;
       if (envelope?.success !== true || !Array.isArray(envelope.data)) {
@@ -1375,8 +1715,12 @@ export class PredictfunAccountClient {
       }
 
       for (const value of envelope.data) {
-        if (value === null || typeof value !== 'object' || Array.isArray(value)) continue;
         const normalized = normalizePredictfunOrder(value as PredictfunOrderData);
+        if (
+          requireComplete &&
+          (!normalized || (protocol === 'PREDICT' ? !value.positionId : !asRecord(value.order)))
+        )
+          throw invalidResponse('Invalid predict.fun open order during cancellation');
         if (!normalized || seenOrderIds.has(normalized.orderId)) continue;
         seenOrderIds.add(normalized.orderId);
         rows.push(normalized);
@@ -1384,6 +1728,16 @@ export class PredictfunAccountClient {
       }
 
       const nextCursor = typeof envelope.cursor === 'string' ? envelope.cursor : undefined;
+      if (
+        requireComplete &&
+        (envelope.data.length > ORDER_PAGE_SIZE ||
+          (nextCursor &&
+            (page + 1 === ORDER_MAX_PAGES ||
+              seenCursors.has(nextCursor) ||
+              !envelope.data.length ||
+              rows.length >= ORDER_MAX_ROWS)))
+      )
+        throw invalidResponse('Incomplete predict.fun order pagination during cancellation');
       if (
         envelope.data.length === 0 ||
         !nextCursor ||
@@ -1396,12 +1750,14 @@ export class PredictfunAccountClient {
       after = nextCursor;
     }
 
-    if (marketId === undefined) return rows;
-    const selectedMarket = String(marketId);
-    return rows.filter((row) => row.marketId === selectedMarket);
+    return rows;
   }
 
-  private async marketTokenMapping(marketId: number): Promise<PredictfunMarketTokenMapping> {
+  private async marketTokenMapping(
+    marketId: number,
+  ): Promise<
+    PredictfunMarketTokenMapping | { protocol: 'PREDICT'; market: Record<string, unknown> }
+  > {
     const cached = this.marketTokenMappings.get(marketId);
     if (cached) {
       // Re-insert so the Map's insertion order tracks recency (true LRU).
@@ -1410,16 +1766,10 @@ export class PredictfunAccountClient {
       return cached;
     }
     const credentials = this.requireCredentials();
-    const raw = await this.venueJson(
-      'GET',
-      `${PREDICTFUN_MARKET_PATH}/${encodeURIComponent(String(marketId))}`,
-      credentials.apiKey,
+    const { market, protocol } = await readMarket(marketId, (path) =>
+      this.venueJson('GET', path, credentials.apiKey),
     );
-    const envelope = asRecord(raw);
-    const market = asRecord(envelope?.data);
-    if (envelope?.success !== true || !market) {
-      throw invalidResponse('predict.fun market response omitted success=true or data');
-    }
+    if (protocol === 'PREDICT') return { protocol, market };
     const mapping = parsePredictfunMarketTokenMapping({
       marketId: market.id,
       isNegRisk: market.isNegRisk,
@@ -1433,7 +1783,7 @@ export class PredictfunAccountClient {
     if (mapping.marketId !== marketId) {
       throw invalidResponse('predict.fun market response returned a mismatched market id');
     }
-    this.rememberMarketTokenMapping(marketId, mapping);
+    if (market.categorySlug === undefined) this.rememberMarketTokenMapping(marketId, mapping);
     return mapping;
   }
 
@@ -1486,7 +1836,7 @@ export class PredictfunAccountClient {
   }
 
   private requireCredentials(): PredictfunVenueCredentials {
-    if (this.credentials?.apiKey && this.credentials.privateKey) return this.credentials;
+    if (this.#credentials?.apiKey && this.#credentials.privateKey) return this.#credentials;
     throw new PredictefyError({
       status: 0,
       code: 'VENUE_CREDENTIALS_REQUIRED',
@@ -1497,10 +1847,10 @@ export class PredictfunAccountClient {
   }
 
   private requireWallet(privateKey: string): Wallet {
-    if (this.wallet) return this.wallet;
+    if (this.#wallet) return this.#wallet;
     try {
-      this.wallet = new Wallet(privateKey.startsWith('0x') ? privateKey : `0x${privateKey}`);
-      return this.wallet;
+      this.#wallet = new Wallet(privateKey.startsWith('0x') ? privateKey : `0x${privateKey}`);
+      return this.#wallet;
     } catch {
       throw new ValidationError({
         status: 400,
@@ -1706,10 +2056,16 @@ export interface PredictfunDirectAdapterOptions {
   privateKeyHex?: string;
   /** Must equal PREDICTFUN_CHAIN_ID (56). */
   chainId?: number;
+  builder?: string;
+  selfTradePrevention?: Prevention;
+  /** Routed Predict orders use the caller's price bound, with no additional slippage. */
+  timeInForce?: 'GTD' | 'IOC' | 'FOK';
   /** Default order expiration in unix seconds (defaults to PREDICTFUN_DEFAULT_EXPIRATION). */
   expirationSec?: number;
   /** Default post-only flag for LIMIT orders (default false). */
   isPostOnly?: boolean;
+  /** Default yield-bearing flag for LEGACY orders when spec.extra omits it (default false). */
+  isYieldBearing?: boolean;
   /** Taker address (defaults to ZERO_ADDRESS). */
   taker?: string;
   /** Clock override for deterministic tests. */
@@ -2012,6 +2368,7 @@ function parseDirectPredictfunOrderParams(
   expiration: number,
   chainId: number,
   isPostOnly: boolean,
+  defaultIsYieldBearing = false,
 ): {
   domain: PredictfunCtfOrderDomain;
   ctfOrder: PredictfunCtfOrderInput;
@@ -2046,11 +2403,12 @@ function parseDirectPredictfunOrderParams(
       chainId === PREDICTFUN_CHAIN_ID,
   );
 
-  let isYieldBearing = false;
-  if (spec.extra?.isYieldBearing !== undefined) {
-    directCheck(typeof spec.extra.isYieldBearing === 'boolean');
-    isYieldBearing = spec.extra.isYieldBearing;
-  }
+  const rawYb = spec.extra?.isYieldBearing;
+  const rawYbs = spec.extra?.is_yield_bearing;
+  if (rawYb !== undefined) directCheck(typeof rawYb === 'boolean');
+  if (rawYbs !== undefined) directCheck(typeof rawYbs === 'boolean');
+  if (rawYb !== undefined && rawYbs !== undefined) directCheck(rawYb === rawYbs);
+  const isYieldBearing = rawYb ?? rawYbs ?? defaultIsYieldBearing;
   const verifyingContract = predictfunExchangeAddress(spec.negRisk, isYieldBearing);
   directCheck(isKnownPredictfunExchange(verifyingContract));
   if (spec.exchangeContract !== null) {
@@ -2059,7 +2417,12 @@ function parseDirectPredictfunOrderParams(
     directCheck(isKnownPredictfunExchange(specExchange) && specExchange === verifyingContract);
   }
 
-  const rawTokenId = spec.extra?.tokenId ?? order.outcomeId;
+  const rawTokCamel = spec.extra?.tokenId;
+  const rawTokSnake = spec.extra?.token_id;
+  if (rawTokCamel !== undefined && rawTokSnake !== undefined) {
+    directCheck(rawTokCamel === rawTokSnake);
+  }
+  const rawTokenId = rawTokCamel ?? rawTokSnake ?? order.outcomeId;
   directCheck(typeof rawTokenId === 'string' && UINT_RE.test(rawTokenId));
   const tokenIdBig = BigInt(rawTokenId);
   directCheck(tokenIdBig > 0n && tokenIdBig < UINT256_LIMIT);
@@ -2770,8 +3133,19 @@ export class PredictfunDirectAdapter implements VenueDirectAdapter {
   readonly #chainId: number;
   readonly #expirationSec: number;
   readonly #isPostOnly: boolean;
+  readonly #isYieldBearing: boolean;
   readonly #now: () => number;
   readonly #submitted = new Map<string, SubmittedPredictfunBinding>();
+  readonly #predictSubmitted = new Map<
+    string,
+    { hash: string; salt: string; order: DirectOrder }
+  >();
+  readonly #predictIds = new Set<string>();
+  #routed = false;
+  readonly #builder?: string;
+  readonly #prevention?: Prevention;
+  readonly #timeInForce: 'GTD' | 'IOC' | 'FOK';
+  readonly #predictExpiration?: number;
   #apiKey = '';
   #authToken = '';
   #key = Buffer.alloc(32);
@@ -2790,6 +3164,7 @@ export class PredictfunDirectAdapter implements VenueDirectAdapter {
         chainId = PREDICTFUN_CHAIN_ID,
         expirationSec = PREDICTFUN_DEFAULT_EXPIRATION,
         isPostOnly = false,
+        isYieldBearing = false,
         taker = ZERO_ADDRESS,
         nativeSigner,
         nowMs = Date.now,
@@ -2809,8 +3184,14 @@ export class PredictfunDirectAdapter implements VenueDirectAdapter {
       this.#chainId = chainId;
       directCheck(Number.isSafeInteger(expirationSec) && expirationSec > 0);
       this.#expirationSec = expirationSec;
+      this.#timeInForce = options.timeInForce ?? 'GTD';
+      this.#predictExpiration = options.expirationSec;
+      this.#builder = options.builder;
+      this.#prevention = options.selfTradePrevention;
       directCheck(typeof isPostOnly === 'boolean');
       this.#isPostOnly = isPostOnly;
+      directCheck(typeof isYieldBearing === 'boolean');
+      this.#isYieldBearing = isYieldBearing;
 
       const borrowedInstance =
         nativeSigner !== undefined && nativeSigner !== false && typeof nativeSigner !== 'function';
@@ -2882,9 +3263,132 @@ export class PredictfunDirectAdapter implements VenueDirectAdapter {
     this.#submitted.set(binding.orderId, binding);
   }
 
+  /** Use this adapter in a mixed-protocol DirectSession. Predict needs the ethers
+   * signer (nativeSigner: false) because the native CTF type has different fields. */
+  withMarketRouting(venueFetch?: typeof fetch): VenueDirectAdapter {
+    this.#routed = true;
+    const fetchImpl = resolveFetch(venueFetch);
+    const get = async (path: string) => {
+      if (this.#closed) throw Error('Predict.fun adapter closed');
+      const headers = path.startsWith('/v2/') ? this.#headers() : { 'x-api-key': this.#apiKey };
+      try {
+        const response = await fetchImpl(this.origin + path, {
+          method: 'GET',
+          headers,
+          redirect: 'error',
+        });
+        directCheck(response.ok);
+        return (await response.json()) as unknown;
+      } catch {
+        throw invalidResponse('predict.fun routing request failed');
+      }
+    };
+    return {
+      venue: this.venue,
+      origin: this.origin,
+      signOrder: async (order, spec, salt) => {
+        const marketId = Number(order.marketId);
+        directCheck(String(marketId) === order.marketId);
+        const { market, protocol } = await readMarket(marketId, get);
+        if (protocol === 'LEGACY') {
+          directCheck(this.#timeInForce === 'GTD');
+          return this.signOrder(order, spec, salt);
+        }
+        directCheck(
+          !this.#native &&
+            !this.#closed &&
+            this.#taker === ZERO_ADDRESS &&
+            spec.version === 1 &&
+            spec.venue === this.venue &&
+            spec.marketId === order.marketId &&
+            spec.outcomeId === order.outcomeId &&
+            isPredictfunDirectId(order.id) &&
+            isPredictfunDirectId(order.outcomeId) &&
+            (spec.exchangeContract === null || getAddress(spec.exchangeContract) === EXCHANGE) &&
+            (order.side === 'buy' || order.side === 'sell') &&
+            Number.isSafeInteger(salt) &&
+            salt >= 0 &&
+            Number.isFinite(order.price) &&
+            Number.isFinite(order.size),
+        );
+        const rawTokCamel = spec.extra?.tokenId;
+        const rawTokSnake = spec.extra?.token_id;
+        if (rawTokCamel !== undefined && rawTokSnake !== undefined) {
+          directCheck(rawTokCamel === rawTokSnake);
+        }
+        const tokenId = rawTokCamel ?? rawTokSnake ?? order.outcomeId;
+        directCheck(typeof tokenId === 'string' && positiveTokenId(tokenId));
+        const price = exactDecimalToWei(parseNonNegExactDecimal(order.price));
+        const size = exactDecimalToWei(parseNonNegExactDecimal(order.size));
+        const tick = exactDecimalToWei(parseNonNegExactDecimal(spec.tickSize));
+        const minimum = exactDecimalToWei(parseNonNegExactDecimal(spec.minOrderSize));
+        directCheck(tick > 0n && price % tick === 0n && minimum > 0n && size >= minimum);
+        const collateral = (price * size) / ONE_ETHER;
+        const isBuy = order.side === 'buy';
+        const now = Math.floor(this.#now() / 1000);
+        const prepared = preparePredictOrder(
+          {
+            maker: this.#address,
+            positionId: resolvePosition(market, tokenId),
+            salt: String(salt),
+            makerAmount: String(isBuy ? collateral : size),
+            takerAmount: String(isBuy ? size : collateral),
+            isBuy,
+            price: String(price),
+            timeInForce: this.#timeInForce,
+            expiration:
+              this.#predictExpiration ?? now + (this.#timeInForce === 'GTD' ? 30 * 86400 : 300),
+            isPostOnly: this.#isPostOnly,
+            builder: this.#builder,
+            selfTradePrevention: this.#prevention,
+          },
+          market,
+          now,
+        );
+        await prepared.requiredCollateral(get);
+        directCheck(
+          !this.#closed &&
+            this.#predictSubmitted.size + this.#submitted.size < MAX_SUBMITTED_BINDINGS &&
+            !this.#submitted.has(order.id) &&
+            !this.#predictSubmitted.has(order.id),
+        );
+        const signature = new SigningKey(this.#key).sign(prepared.hash).serialized;
+        const body = JSON.stringify(prepared.payload(signature));
+        this.#predictSubmitted.set(order.id, {
+          hash: prepared.hash,
+          salt: prepared.salt,
+          order: { ...order },
+        });
+        return { path: '/v2/orders', method: 'POST', headers: this.#headers(), body };
+      },
+      parseOrder: (response, order) => this.parseOrder(response, order),
+      signCancel: (id) => this.signCancel(id),
+      parseCancel: (response, id) => this.parseCancel(response, id),
+      releaseUnsentOrder: (order, salt) => this.releaseUnsentOrder(order, salt),
+    };
+  }
+
+  /** Release an unsent binding when DirectSession aborts before dispatching the request. */
+  releaseUnsentOrder(order: Readonly<DirectOrder>, salt: number): void {
+    if (!order || typeof order.id !== 'string' || !Number.isSafeInteger(salt) || salt < 0) return;
+    const saltText = String(salt);
+    const legacy = this.#submitted.get(order.id);
+    if (legacy && legacy.salt === saltText) {
+      this.#submitted.delete(order.id);
+    }
+    const predict = this.#predictSubmitted.get(order.id);
+    if (predict && predict.salt === saltText) {
+      this.#predictSubmitted.delete(order.id);
+    }
+  }
+
   signOrder(order: Readonly<DirectOrder>, spec: MarketExecutionSpec, salt: number) {
     if (this.#closed) throw Error('Predict.fun adapter closed');
     try {
+      directCheck(
+        !this.#predictSubmitted.has(order.id) &&
+          (spec.extra?.protocol === undefined || spec.extra.protocol === 'LEGACY'),
+      );
       const prepared = parseDirectPredictfunOrderParams(
         order,
         spec,
@@ -2894,6 +3398,7 @@ export class PredictfunDirectAdapter implements VenueDirectAdapter {
         this.#expirationSec,
         this.#chainId,
         this.#isPostOnly,
+        this.#isYieldBearing,
       );
       if (!this.#submitted.has(order.id) && this.#submitted.size >= MAX_SUBMITTED_BINDINGS) {
         throw Error('Predict.fun order binding capacity reached');
@@ -2993,23 +3498,69 @@ export class PredictfunDirectAdapter implements VenueDirectAdapter {
     const { body, refused } = directRefusableReceipt(response);
     const binding =
       order && typeof order.id === 'string' ? this.#submitted.get(order.id) : undefined;
+    const predict = order && this.#predictSubmitted.get(order.id);
     try {
+      if (predict) {
+        directCheck(equalCanonicalJson(order, predict.order));
+        if (body.success === false) {
+          directCheck(
+            typeof body.error === 'string' &&
+              !PREDICTFUN_UNCLEAR_ERRORS.has(body.error) &&
+              body.data == null,
+          );
+          this.#predictSubmitted.delete(predict.order.id);
+          return { accepted: false };
+        }
+        directCheck(!refused);
+        const venueOrderId = predictReceipt(body, predict.hash);
+        this.#predictSubmitted.delete(predict.order.id);
+        if (this.#predictIds.size >= MAX_SUBMITTED_BINDINGS)
+          this.#predictIds.delete(this.#predictIds.values().next().value!);
+        this.#predictIds.add(venueOrderId);
+        return { accepted: true, venueOrderId };
+      }
       directCheck(binding !== undefined);
       const result = parseDirectPredictfunOrderReceipt(body, refused, order, binding);
       if (this.#closed) throw Error('Predict.fun adapter closed');
       this.#submitted.delete(binding.orderId);
       return result;
-    } catch {
+    } catch (error) {
       if (this.#closed) throw Error('Predict.fun adapter closed');
+      if (predict) {
+        // Direct orders have no hosted execution id. Reconcile using the signed salt.
+        const unknown = outcomeUnknown(error, '', predict.salt);
+        if (unknown) throw unknown;
+      }
       throw Error('Invalid venue response');
     }
   }
 
-  /** A complete cancel requires caller-built gas policy plus a signed and broadcast BSC tx. */
-  signCancel(venueOrderId: string): never {
+  /** Only remove orders known to have been placed on the Predict book (or recovered 64-bit
+   *  Predict order IDs on a routed adapter, or an explicit protocol override). */
+  signCancel(venueOrderId: string, protocol?: Protocol) {
     if (this.#closed) throw Error('Predict.fun adapter closed');
     try {
       directCheck(isPredictfunDirectId(venueOrderId));
+      directCheck(protocol === undefined || protocol === 'LEGACY' || protocol === 'PREDICT');
+      const isPredict =
+        protocol === 'PREDICT' ||
+        (protocol === undefined &&
+          (this.#predictIds.has(venueOrderId) || (this.#routed && isPredictOrderId(venueOrderId))));
+      if (isPredict) {
+        const { path, body } = removal(venueOrderId);
+        if (!this.#predictIds.has(venueOrderId)) {
+          if (this.#predictIds.size >= MAX_SUBMITTED_BINDINGS) {
+            this.#predictIds.delete(this.#predictIds.values().next().value!);
+          }
+          this.#predictIds.add(venueOrderId);
+        }
+        return {
+          method: 'POST' as const,
+          path,
+          body: JSON.stringify(body),
+          headers: this.#headers(),
+        };
+      }
       const now = this.#now();
       directCheck(Number.isSafeInteger(now) && now >= 0);
     } catch (error) {
@@ -3026,6 +3577,30 @@ export class PredictfunDirectAdapter implements VenueDirectAdapter {
 
   parseCancel(response: VenueResponse, venueOrderId?: string): boolean {
     if (this.#closed) throw Error('Predict.fun adapter closed');
+    const isPredict = Boolean(
+      venueOrderId &&
+      (this.#predictIds.has(venueOrderId) || (this.#routed && isPredictOrderId(venueOrderId))),
+    );
+    if (isPredict) {
+      const { body, refused } = directRefusableReceipt(response);
+      try {
+        if (body.success === false) {
+          directCheck(typeof body.error === 'string' && !PREDICTFUN_UNCLEAR_ERRORS.has(body.error));
+          return false;
+        }
+        directCheck(!refused);
+        const status = removalResult(body, venueOrderId!);
+        if (this.#closed) throw Error('Predict.fun adapter closed');
+        if (status === 'removed') {
+          this.#predictIds.delete(venueOrderId!);
+          return true;
+        }
+        return false;
+      } catch {
+        if (this.#closed) throw Error('Predict.fun adapter closed');
+        throw Error('Invalid venue response');
+      }
+    }
     const body = directReceipt(response);
     try {
       const result = parseDirectPredictfunCancelReceipt(body, venueOrderId);
@@ -3044,6 +3619,8 @@ export class PredictfunDirectAdapter implements VenueDirectAdapter {
     this.#apiKey = '';
     this.#authToken = '';
     this.#submitted.clear();
+    this.#predictSubmitted.clear();
+    this.#predictIds.clear();
     const signer = this.#native;
     this.#native = undefined;
     const owned = this.#owned;

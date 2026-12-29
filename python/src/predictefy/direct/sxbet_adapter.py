@@ -20,7 +20,7 @@ from .wal import DirectOrder, Fill, _valid_id
 
 SXBET_V3_CHAIN_ID = 4162
 SXBET_V3_DOMAIN_NAME, SXBET_V3_DOMAIN_VERSION = "OBv3 Escrow", "1"
-SXBET_V3_ESCROW = "0xF946f2AE410bCeF6cFe53FB27D4F178A79B7863D"
+SXBET_V3_ESCROW = "0x890482680C3a0116aBB003B17e7D694D13a6c1eB"
 SXBET_V3_BASE_TOKEN = "0x6629Ce1Cf35Cc1329ebB4F63202F3f197b3F050B"
 SXBET_V3_ENDPOINT = "/orders-v3"
 SXBET_V3_DECIMALS, SXBET_V3_USDC_SCALE = 6, 10**6
@@ -44,7 +44,9 @@ _ROW_FAIL, _ROW_CANCEL = frozenset(("FAILED", "REJECTED")), frozenset(("CANCELLE
 _ROW_ALL = _ROW_FAIL | _ROW_CANCEL | frozenset(("SUBMITTED", "SUCCESS", "ACCEPTED", "PENDING", "RESTED", "FILLED"))
 _OUTCOME_FILLED = frozenset(("FULLY_FILLED", "PARTIAL_FILL_DONE"))
 _OUTCOME_FILL_REQ = _OUTCOME_FILLED | frozenset(("PARTIAL_FILL_RESTED",))
-_OUTCOME_ALL = _OUTCOME_FILL_REQ | _ROW_CANCEL | frozenset(("RESTED", "PENDING", "OPEN", "ACTIVE", "TIMEOUT"))
+# TIMEOUT means SX Bet timed out waiting for the matching outcome; it stays excluded so
+# parse_order fails closed and DirectSession keeps the WAL intent pending for reconciliation.
+_OUTCOME_ALL = _OUTCOME_FILL_REQ | _ROW_CANCEL | frozenset(("RESTED", "PENDING", "OPEN", "ACTIVE"))
 _PENDING_CANCEL_REASONS = frozenset(("CANCEL_PENDING", "CANCEL_AFTER_MATCH"))
 _ERROR_KEYS, _FILL_PRICE_KEYS = ("error", "errors", "reason", "message"), ("avgPrice", "avgExecutionPrice", "fillPrice")
 _CANCEL_BUCKETS = ("cancelled", "notCancelled", "unconfirmed")
@@ -90,7 +92,10 @@ def _parse_scaled_uint(value: Any, decimals: int) -> int:
         check(0 <= value <= MAX_SAFE_INTEGER)
         return value * (10**decimals)
     if type(value) is Decimal:
-        check(value.is_finite() and value >= 0)
+        check(value.is_finite() and 0 <= value <= MAX_SAFE_INTEGER)
+        if value == 0:
+            return 0
+        check(value.adjusted() >= -decimals and len(value.as_tuple().digits) <= 512)
         value = format(value, "f")
     check(type(value) is str and len(value) <= 512 and bool(_DECIMAL_RE.fullmatch(value)))
     whole, _, frac = value.partition(".")
@@ -232,7 +237,11 @@ class SxbetDirectAdapter(CachedSigner):
         try:
             check(type(private_key_hex) is str and bool(_KEY_HEX_RE.fullmatch(private_key_hex)))
             self._key = bytearray.fromhex(private_key_hex[-64:])
-            check(type(api_key) is str and _valid_id(api_key, 512) and not any(c.isspace() for c in api_key))
+            check(
+                type(api_key) is str
+                and _valid_id(api_key, 512)
+                and all(0x21 <= ord(c) <= 0x7E for c in api_key)
+            )
             self._api_key = bytearray(api_key.encode("utf-8"))
             self._address, self._public = _derive_keypair(self._key, address)
             check(type(chain_id) is int and 0 < chain_id <= _MAX_U64)
@@ -295,6 +304,8 @@ class SxbetDirectAdapter(CachedSigner):
         check(type(order) is DirectOrder and type(spec) is MarketExecutionSpecPayload)
         check(all(_valid_id(v, 512) for v in (order.id, order.market_id, order.outcome_id)))
         check(order.side in ("buy", "sell") and _is_uint(salt) and type(spec.version) is int and spec.version == 1 and spec.venue == self.venue)
+        check(type(order.price) in (int, float) and math.isfinite(order.price) and 0 < order.price < 1)
+        check(type(order.size) in (int, float) and math.isfinite(order.size) and 0 < order.size <= MAX_SAFE_INTEGER)
         check((spec.extra is None or isinstance(spec.extra, Mapping)) and spec.market_id == order.market_id and spec.outcome_id == order.outcome_id)
         match = _OUTCOME_ID_RE.fullmatch(order.outcome_id)
         check(_bytes32(order.market_id) and match is not None and match.group(1).lower() == order.market_id.lower())
@@ -338,6 +349,16 @@ class SxbetDirectAdapter(CachedSigner):
         if len(self._pending_orders) > _MAX_PENDING:
             self._pending_orders.popitem(last=False)
         return VenueRequest("POST", SXBET_V3_ENDPOINT, headers, body)
+
+    def _release_unsent_order(self, order: DirectOrder, salt: int) -> bool:
+        if type(order) is not DirectOrder or not _valid_id(order.id, 512) or not _is_uint(salt):
+            return False
+        digest = hashlib.sha256(b"predictefy:sxbet:v3\0" + order.id.encode("utf-8")).hexdigest()
+        cid = f"predictefy_{digest[:48]}"
+        if self._pending_orders.get(cid) != order:
+            return False
+        del self._pending_orders[cid]
+        return True
 
     def sign_cancel(self, venue_order_id: str) -> VenueRequest:
         self._ready()

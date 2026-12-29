@@ -15,6 +15,7 @@ import {
   csvList,
   cursorArg,
   rejectUnsupported,
+  requirePathSegment,
 } from './tool-shared.js';
 
 export interface SportsToolDeps {
@@ -54,7 +55,7 @@ async function withSportsHints<T>(work: () => Promise<T>, hints = SPORTS_ERROR_H
     return await work();
   } catch (err) {
     if (!(err instanceof PredictefyError)) throw err;
-    const hint = hints[err.code];
+    const hint = Object.hasOwn(hints, err.code) ? hints[err.code] : undefined;
     if (hint === undefined) throw err;
     throw new PredictefyError({
       status: err.status,
@@ -117,9 +118,9 @@ function statusList(value: string | undefined): Array<z.infer<typeof fixtureStat
 
 /** WHY (2026-09-23, L12): An empty id hits an unmatched route and falsely looks dark. */
 function requireFixtureId(value: string): string {
-  const id = value.trim();
-  if (!id) throw new Error('fixtureId is required; find ids with get_fixtures.');
-  return id;
+  return requirePathSegment(value, 'fixtureId', {
+    missingMessage: 'fixtureId is required; find ids with get_fixtures.',
+  }).trim();
 }
 
 const identityArgs = {
@@ -232,7 +233,13 @@ export function registerSportsTools(server: McpServer, deps: SportsToolDeps): vo
       inputSchema: {},
       annotations: READ_ONLY,
     },
-    () => run(async () => JSON.stringify(await deps.api.fetchSportsLaunches())),
+    () =>
+      run(async () => {
+        const launches = await deps.api.fetchSportsLaunches();
+        const raw = JSON.stringify(launches);
+        if (Buffer.byteLength(raw, 'utf8') <= MAX_RESPONSE_BYTES) return raw;
+        return capPayload(launches);
+      }),
   );
 
   server.registerTool(

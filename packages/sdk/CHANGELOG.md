@@ -5,6 +5,147 @@ Changes and Deprecations first, with a sunset date when one is set, or says None
 
 ## Unreleased
 
+## 1.0.0-beta.24 (2026-12-29)
+
+Matches `@predictefy/cli` and `@predictefy/mcp` 1.0.0-beta.24 and Python `predictefy` 1.0.0b24.
+
+### Breaking Changes
+
+- `watchTrades` with `status: 'pending'` now throws `NotSupportedError` for every venue except
+  Polymarket, the only venue that reports pending trades.
+- `AgentKillFence` no longer includes `'redis_and_postgres'`. Its only value is `'postgres_only'`, which
+  is what `killRun` and `engageKillSwitch` return in `fence`. If you built against an earlier unreleased
+  version, remove comparisons with `'redis_and_postgres'`, because TypeScript now reports them as errors.
+  No published version had this type.
+
+### Deprecations
+
+None.
+
+### Added
+
+- `UnifiedMarket.priceChange24h` now matches OpenAPI. This optional field gives the 24-hour
+  probability change for the representative outcome, or `null` for closed markets or missing data.
+- `PredictfunDirectAdapter.withMarketRouting()` checks each Predict.fun market before signing
+  and routes orders to `LEGACY` or `PREDICT`. Set `nativeSigner: false` for `PREDICT` markets.
+- `client.agents` adds typed methods for Trading Agent Studio (`/v1/agents/*`): templates, strategies,
+  revisions, backtests, readiness checks, runs in `alerts` and `paper` modes, and the kill switch. Live
+  execution is not available. Methods that need an `idempotencyKey` never generate one. Until the
+  server enables these routes, calls throw `NotFoundError` (404) with the code `NOT_ENABLED`.
+- `DirectEngine` enforces a per-order USD cap when the lease carries `maxPerOrderUsd` or you set that
+  option. `validateSignedBatch` returns `max_per_order_exceeded`, and `DirectSession` refuses the whole
+  batch before signing. Cancels are never blocked. `assertBatchWithinLease` is the throwing form.
+  A late or repeated renewal reply cannot loosen a newer cap or shorten the lease. When two replies
+  have the same expiry, the lower cap applies. A renewal reply with a different `leaseTag` throws
+  `lease_tag_mismatch` and changes nothing.
+- `ResponseMeta` types `matchQualityDegraded` as `true` or absent. It is `true` when match verdicts
+  could not be loaded for some pairs, so a discrepancies page can be missing rows. Older servers omit it.
+- `PmScannerCurveRow` (`PmScannerMiddleRow` and `PmScannerLowHoldRow`) types the optional `reasons`
+  array, which says why a row is not a guarantee (for example,
+  `guarantee_prohibited_cancellation_unmodeled`). Older servers omit it.
+- Archived `fetchOrderBook` reads accept `marketId`, for an `outcomeId` that is only an index inside
+  one market.
+- `err.details` keeps the structured context the server sends with an error, for example `headRevision`
+  on `REVISION_CONFLICT` and `issues` on `STRATEGY_INVALID`. It is undefined when there is none.
+- `PlanRequiredError`, with an `upgradeHint`, for a feature your plan does not include.
+
+### Changed
+
+- A hosted order write (build, submit, cancel or modify) that loses its response now throws
+  `ExecutionOutcomeUnknownError` (`EXECUTION_OUTCOME_UNKNOWN`) with `idempotencyKey` and `executionId`.
+  Before, it threw `NETWORK_ERROR`, `INVALID_RESPONSE` or a bare `HTTP_5xx` code. The new class extends
+  `NetworkError`, so an existing `instanceof NetworkError` check still matches.
+- A 503 on an order write is also reported this way unless its code proves the order was refused.
+  `EXEC_UNAVAILABLE` on a submit does not prove that. For a trading halt, `PlatformUnavailableError`
+  now sets `code` to `TRADING_HALTED` and preserves `details.reason` and `details.since` when supplied.
+- Hosted order writes reject a blank `idempotencyKey` before sending a request. When it is omitted,
+  `buildOrder`, `createOrder` and `buildSignSubmit` use a string `clientOrderId` as the key.
+- The order book, trade, price, and feed ticker streams now reconnect and resubscribe after a drop.
+  Configure this with `reconnect`, and use `onResync` to learn about a gap. If you pass `onClose`
+  without `reconnect`, you keep control of reconnecting, as before.
+- Each Predictefy API and execution request now has a 30-second deadline. Change it with `timeoutMs`.
+  The one automatic retry after a 429 gets a new deadline, and the wait before it is not counted. A
+  timeout throws `NetworkError` with code `REQUEST_TIMEOUT` and is never retried automatically. If
+  the response headers had arrived, the error keeps the HTTP status and `requestId`. A
+  timed-out order write throws `ExecutionOutcomeUnknownError` instead. For single-order writes
+  (`createOrder`, `cancelOrder`, `modifyOrder`), check the order before you send it again, or
+  repeat the call with the same `idempotencyKey`. Do not blindly repeat cancel sweeps
+  (`cancelOpenOrders`, `cancelAllOrders`, `cancelOrdersByMarket`), because they fetch open orders
+  again; inspect your open orders first. The deadline does not cover history
+  replay or the `watch*` streams.
+- Each request sent directly to a venue now has a fixed 30-second deadline, response included, and a
+  response over 32 MiB is refused. Before, a venue that stopped answering could hang the call. Your
+  `venueFetch` now receives a `signal`. `timeoutMs` does not change this deadline.
+
+### Fixed
+
+- `watchArbitrage` no longer retries a bad key (`4001`), no credits (`4002`) or the connection cap
+  (`4004`). It reports `STREAM_CLOSED` to `onError`, like the other streams. After too many failed sign-ins
+  (`4008`) it now waits 60 seconds. Before, it could use up every retry inside that window.
+- A Node process whose only work is `watchArbitrage` no longer exits while it waits to reconnect.
+- Stream `reconnect` and `staleness` times above 2,147,483,647 ms now mean that maximum. Before, the
+  timer fired at once, so a very large `heartbeatTimeoutMs` closed a healthy stream.
+- With an injected `fetch` that returns Node streams, such as node-fetch, a 429 is retried or thrown as
+  `RateLimitedError`. Before, it threw a raw `TypeError`.
+- A list reply whose `nextCursor` is not a string now throws `NetworkError` (`INVALID_RESPONSE`), as in the
+  Python SDK. Before, the cursor was dropped, so a walk could end early without an error.
+- Read parameters set to `null` now count as not set, as in the Python SDK. Before, a `null` `since` and
+  `until`, `stake`, `detailProfile` or native lookup field made a valid request throw, and
+  `iterateMarkets` with a `null` `snapshotTTL` could lose its cursor during a long walk.
+- `FetchArbitrageParams` types `venues`, which the server already accepts.
+- Hosted Predict.fun orders now use a positive 32-bit integer `salt` (1 to 2,147,483,647).
+  Predict.fun could reject orders with larger generated values.
+- Rain now reads order IDs from six-argument `PlaceBuyOrder` and `PlaceSellOrder` events in V2
+  receipts. It adds headroom to the Arbitrum gas limit and gas price and accepts market and outcome
+  IDs starting with `v2:` or `v1:` without the `rain:` prefix.
+- `accounts.predictfun.createOrder` now sends the built order with the spend reservation for every order
+  on a PREDICT market. Before, only MARKET orders did, so the server refused every LIMIT order there.
+- `accounts.predictfun.createOrder` now asks your signer only after the spend reservation is granted and
+  covers the order. Before, a refused reservation left a signed order behind.
+- Retrying a direct Smarkets, Myriad, Polymarket US, SX Bet or Rain `createOrder` after a lost response
+  could place a second order, because the error said `retryable: true`. It now says `retryable: false`
+  and tells you what to check first. A 429 refusal of the order itself is `retryable: true`.
+- A 429 from Rain or your Rain RPC provider is now `retryable: true`, as on the other direct venues. The
+  exception is a 429 while `createOrder` waits for its receipt, because the order is already sent.
+- If Rain `createOrder` sends the order but cannot read its receipt, the error now gives the cause and
+  the transaction hash to check. Before, a receipt that stalled was reported only as `HTTP 200`.
+- A direct Smarkets, Myriad or Polymarket US order answered with an empty 2xx body now throws
+  `NetworkError` (`INVALID_RESPONSE`) instead of a raw `TypeError`.
+- Direct venue errors no longer repeat a request URL or header value that the runtime put in its own
+  message. An RPC URL often contains its API key.
+- Retrying `client.exec.createOrder` without an `idempotencyKey` after a lost response could place a
+  second order, because the error said `retryable: true`. Order writes without your own key are no
+  longer marked retryable after any failure, including 425, 429 and 503 responses. Supply an `idempotencyKey` and
+  repeat the same call to resume the same order.
+- `buildSignSubmit`, `cancelOrder`, `modifyOrder` and the caller-signed Kalshi and Novig cancel methods
+  no longer sign and submit again when your key returns an execution that was already submitted. They
+  return that execution, as `createOrder` does.
+- Those cancel methods, `modifyOrder`, `cancelAllOrders`, `cancelOrdersByMarket` and `cancelOpenOrders`
+  throw `INVALID_EXECUTION_BUILD` when the service answers without a valid cancel or modify execution for
+  the venue you asked for. Such an answer is never signed, submitted or returned as a completed cancel.
+- `cancelAllOrders`, `cancelOrdersByMarket` and `cancelOpenOrders` are no longer marked `retryable` after
+  a failure once they start to cancel, even with your own `idempotencyKey`. Repeating one reads your open
+  orders again, so it could cancel orders you placed since. List your open orders first.
+- The caller-signed Kalshi and Novig cancel methods send your `idempotencyKey` with the submit as well
+  as the build. Before, the submit used a new generated key.
+- `DirectLeaseClient.reconcile` accepts the execution server's real reply. Before, it threw
+  `INVALID_RESPONSE` after the server had already closed the lease.
+- `DirectEngine.reconcile` keeps the lease budget reserved when the reply reports a different `epoch` or
+  `leaseTag` than the held lease. `DirectLeaseClient.reconcile` accepts both as optional parameters and
+  makes the same check.
+- `DirectLeaseClient.acquire` and `renew` keep an optional `maxPerOrderUsd` when the server returns one,
+  and reject a malformed one.
+- `watchTrades` delivers only trades that match the requested `status`. With `'pending'`, you still
+  receive the later confirmed or dropped update for each trade.
+- `watchTrades` ignores a trade whose `status` is not one the SDK knows. Before, it was delivered
+  without a status, so it looked like a confirmed trade.
+- A `402` response with code `PLAN_REQUIRED` now throws `PlanRequiredError`. Before, it threw
+  `InsufficientCreditsError`, which told you to buy credits although only a plan upgrade helps. A `403`
+  with this code throws the same class instead of the base `PredictefyError`. Other `402` responses
+  still throw `InsufficientCreditsError`.
+- `err.requestId` now falls back to the `x-request-id` response header when the error body has no
+  request id, for example on a proxy error page.
+
 ## 1.0.0-beta.23 (2026-12-25)
 
 Released in lockstep with `@predictefy/cli`, `@predictefy/mcp` and `predictefy` 1.0.0b23.

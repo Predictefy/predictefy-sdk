@@ -23,11 +23,13 @@ function isStreamBody(value: unknown): value is StreamBody {
 
 /** Read a response body as text, holding at most about `maxBytes` of it. A larger body is
  *  cancelled and throws RESPONSE_TOO_LARGE. Undefined when the body dies mid-read, so each
- *  caller keeps its own truncated-body error. A hand-built response with no stream falls
- *  back to text(), where the size can only be checked after the read. */
+ *  caller keeps its own truncated-body error; `rethrow` surfaces the read error instead. A
+ *  hand-built response with no stream falls back to text(), where the size can only be checked
+ *  after the read. */
 export async function readBoundedText(
   res: Response,
   maxBytes: number,
+  rethrow = false,
 ): Promise<string | undefined> {
   const tooLarge = (): NetworkError =>
     new NetworkError({
@@ -55,7 +57,10 @@ export async function readBoundedText(
       void iterator.return?.().catch(() => {});
     };
   } else {
-    const text = await res.text().catch(() => undefined);
+    const text = await res.text().catch((err: unknown) => {
+      if (rethrow) throw err;
+      return undefined;
+    });
     if (text !== undefined && new TextEncoder().encode(text).byteLength > maxBytes) {
       throw tooLarge();
     }
@@ -74,7 +79,8 @@ export async function readBoundedText(
       if (bytes > maxBytes) break;
       text += isText ? value : decoder.decode(value, { stream: true });
     }
-  } catch {
+  } catch (err) {
+    if (rethrow) throw err;
     return undefined;
   }
   stop();

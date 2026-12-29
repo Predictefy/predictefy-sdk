@@ -156,6 +156,16 @@ function validStatusCode(value: unknown): number | undefined {
   return value;
 }
 
+// A diagnostic can include a serialized header, query, or a full stack. Keep only
+// the safe prefix of that field so the other typed details remain available. A label can sit inside
+// a longer name (clientSecret, POLY_PASSPHRASE, privateKeyPem) or an escaped JSON string.
+export function safeDiagnostic(text: string): string {
+  const marker =
+    /[\r\n]|\bBearer\s+|(?:authorization|api[-_]?key|access[-_]?key|private[-_]?key|(?:access|refresh|session|auth)[-_]?token|secret|passphrase|password|mnemonic|signature)[\w-]{0,24}\\*["']?\s*[:=]/i;
+  const at = text.search(marker);
+  return at < 0 ? text : text.slice(0, at) + '[redacted]';
+}
+
 /** Format any thrown tool error into visible MCP error text, preserving typed code,
  *  HTTP status, retryable flag, reason, exchange, and requestId when present. */
 export function formatToolError(err: unknown): string {
@@ -196,10 +206,16 @@ export function formatToolError(err: unknown): string {
   const details: string[] = [];
   if (status !== undefined) details.push(`status: ${status}`);
   if (retryable !== undefined) details.push(`retryable: ${retryable}`);
-  if (reason !== undefined) details.push(`reason: ${reason}`);
-  if (exchange !== undefined) details.push(`exchange: ${exchange}`);
-  if (requestId !== undefined) details.push(`requestId: ${requestId}`);
+  if (reason !== undefined) details.push(`reason: ${safeDiagnostic(reason)}`);
+  if (exchange !== undefined) details.push(`exchange: ${safeDiagnostic(exchange)}`);
+  if (requestId !== undefined) details.push(`requestId: ${safeDiagnostic(requestId)}`);
 
+  // A code such as INVALID_API_KEY is not a label for the message that follows it.
+  const prefix =
+    code !== undefined && /^[A-Z][A-Z0-9_]*$/.test(code) && baseMessage.startsWith(`${code}: `)
+      ? `${code}: `
+      : '';
+  baseMessage = prefix + safeDiagnostic(baseMessage.slice(prefix.length));
   return details.length > 0 ? `${baseMessage} (${details.join(', ')})` : baseMessage;
 }
 

@@ -475,10 +475,11 @@ async def test_conflicting_trade_status_rejected_immediately(server: FakeServer)
                 await bounded(stream.watch_trades("polymarket", "tok").start())
             assert info.value.code == "BAD_MESSAGE"
             assert len(server.last.ops("subscribe")) == 1
-            # A non-Polymarket status filter is never sent, so it shares the default lane.
-            async with stream.watch_trades("kalshi", "K", status="pending"):
-                async with stream.watch_trades("kalshi", "K"):
-                    pass
+            # Refused before anything is sent: Kalshi would answer with confirmed trades.
+            with pytest.raises(PredictefyStreamError) as refused:
+                stream.watch_trades("kalshi", "K", status="pending")
+            assert refused.value.code == "NOT_SUPPORTED"
+            assert len(server.last.ops("subscribe")) == 1
 
 
 async def test_fifty_subscription_cap_is_connection_wide(server: FakeServer) -> None:
@@ -587,6 +588,39 @@ async def test_trades_bounded_queue_reports_dropped_count_and_disclosure(
             fifth = await nxt(trades)
             assert (fifth.dropped_count, fifth.price, fifth.drop_reason) == (0, None, "timeout")
             assert fifth.disclosure is not None and fifth.disclosure.provenance == "mempool"
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        (None, ["native", "confirmed"]),
+        ("confirmed", ["native", "confirmed"]),
+        ("pending", ["pending", "confirmed", "dropped"]),
+        ("all", ["native", "pending", "confirmed", "dropped"]),
+    ],
+)
+async def test_trades_match_the_requested_status(
+    server: FakeServer, status: Optional[str], expected: List[str]
+) -> None:
+    async with make(server) as stream:
+        async with stream.watch_trades("polymarket", "tok", status=status) as trades:
+            for name in ("native", "pending", "confirmed", "dropped"):
+                extra = {} if name == "native" else {"status": name}
+                server.last.push({**trade("tok", 1, **extra), "data": {"id": name}})
+            assert [(await nxt(trades)).trade["id"] for _ in expected] == expected
+            with pytest.raises(asyncio.TimeoutError):  # nothing else was delivered
+                await asyncio.wait_for(trades.__anext__(), 0.02)
+
+
+@pytest.mark.parametrize("requested", [None, "confirmed", "pending", "all"])
+async def test_trades_with_an_unknown_status_are_never_delivered(
+    server: FakeServer, requested: Optional[str]
+) -> None:
+    async with make(server) as stream:
+        async with stream.watch_trades("polymarket", "tok", status=requested) as trades:
+            for name in ("bogus", "pending_unknown", "confirmed"):
+                server.last.push({**trade("tok", 1, status=name), "data": {"id": name}})
+            assert (await nxt(trades)).trade["id"] == "confirmed"
 
 
 async def test_close_signal_is_never_dropped_under_backpressure(server: FakeServer) -> None:
@@ -747,6 +781,160 @@ async def test_arbitrage_silence_forces_reconnect(server: FakeServer, ft: FakeTi
                 lambda: len(server.conns) == 2 and bool(server.last.ops("subscribeArbitrage"))
             )
             assert server.conns[0].client_closed
+
+
+async def _go_silent(server: FakeServer, ft: FakeTime, conn: int) -> None:
+    """Wait for connection ``conn`` to subscribe, then let the arbitrage lane go quiet for 61s."""
+    await until(
+        lambda: len(server.conns) == conn and bool(server.last.ops("subscribeArbitrage"))
+    )
+    await asyncio.sleep(0.02)  # let the ack land, so the watchdog is watching this subscription
+    ft.now += 61.0
+
+
+@pytest.mark.parametrize("busy_book", [False, True])
+async def test_repeated_silence_backs_off_and_exhausts(
+    server: FakeServer, ft: FakeTime, busy_book: bool
+) -> None:
+    # Each connection outlives the 60s stability window only by waiting for the silence timeout.
+    async with make(server, max_retries=3, backoff_base=1.0, backoff_max=100.0) as stream:
+        if busy_book:  # a lively sibling must not vouch for the silent arbitrage lane
+            await bounded(stream.watch_order_book("polymarket", "M1").start())
+        surfaces = await bounded(stream.watch_arbitrage().start())
+        for conn in range(1, 5):
+            await _go_silent(server, ft, conn)
+            if busy_book:
+                server.last.push(book("polymarket", "M1", 0.5))
+        with pytest.raises(PredictefyStreamError) as info:
+            await nxt(surfaces)
+        assert info.value.code == "STREAM_RECONNECT_EXHAUSTED"
+    assert len(server.conns) == 4  # initial + 3 retries, not forever
+    backoffs = [s for s in ft.sleeps if s <= 4.0]
+    assert [1, 2, 4] == [
+        cap for cap, delay in zip((1, 2, 4), backoffs) if cap / 2 <= delay <= cap
+    ]
+
+
+@pytest.mark.parametrize("busy_book", [False, True])
+async def test_server_close_during_silent_arbitrage_does_not_reset_retry_budget(
+    server: FakeServer, ft: FakeTime, busy_book: bool
+) -> None:
+    # Server acks arbitrage at 0.1s, sends no arbitrage data, then closes 1001 at 60.2s before
+    # the next watchdog poll. The retry budget must not reset, even if another channel is busy.
+    async with make(
+        server,
+        max_retries=3,
+        backoff_base=1.0,
+        backoff_max=100.0,
+        watchdog_interval_s=10.0,
+    ) as stream:
+        if busy_book:
+            await bounded(stream.watch_order_book("polymarket", "M1").start())
+        ft.now += 0.1
+        surfaces = await bounded(stream.watch_arbitrage().start())
+        for conn in range(1, 5):
+            await until(
+                lambda c=conn: len(server.conns) == c
+                and bool(server.last.ops("subscribeArbitrage"))
+            )
+            await asyncio.sleep(0.01)
+            if conn > 1:
+                ft.now += 0.1
+            if busy_book:
+                server.last.push(book("polymarket", "M1", 0.5))
+                await asyncio.sleep(0.01)
+            ft.now += 60.1
+            server.last.shut(1001)
+        with pytest.raises(PredictefyStreamError) as info:
+            await nxt(surfaces)
+        assert info.value.code == "STREAM_RECONNECT_EXHAUSTED"
+        assert info.value.close_code == 1001
+    assert len(server.conns) == 4  # initial + 3 retries, not forever
+    backoffs = [s for s in ft.sleeps if s <= 4.0]
+    assert [1, 2, 4] == [
+        cap for cap, delay in zip((1, 2, 4), backoffs) if cap / 2 <= delay <= cap
+    ]
+
+
+async def test_server_close_after_healthy_arbitrage_resets_once_then_silent_exhausts(
+    server: FakeServer, ft: FakeTime
+) -> None:
+    # Healthy arbitrage data before a 1001 close resets the budget (allowing conn 1 -> 2 -> 3
+    # with max_retries=1), while a subsequent silent connection closing 1001 at 60.2s must not
+    # inherit the previous connection's data_at and must exhaust immediately.
+    async with make(
+        server,
+        max_retries=1,
+        backoff_base=1.0,
+        backoff_max=100.0,
+        watchdog_interval_s=10.0,
+    ) as stream:
+        surfaces = await bounded(stream.watch_arbitrage().start())
+        for conn in (1, 2):
+            await until(
+                lambda c=conn: len(server.conns) == c
+                and bool(server.last.ops("subscribeArbitrage"))
+            )
+            await asyncio.sleep(0.01)
+            ft.now += 65.0
+            server.last.push(
+                arb(1, "snapshot", f"2026-12-10T00:0{conn}:05Z", 1, {"i": 1, "n": 1}, rows=[r("a")])
+            )
+            await nxt(surfaces)
+            ft.now += 1.0
+            server.last.shut(1001)  # healthy 65s -> resets budget
+        await until(
+            lambda: len(server.conns) == 3 and bool(server.last.ops("subscribeArbitrage"))
+        )
+        await asyncio.sleep(0.01)
+        ft.now += 60.2
+        server.last.shut(1001)  # silent -> does not reset, exhausts max_retries=1
+        with pytest.raises(PredictefyStreamError) as info:
+            await nxt(surfaces)
+        assert info.value.code == "STREAM_RECONNECT_EXHAUSTED"
+        assert info.value.close_code == 1001
+    assert len(server.conns) == 3
+
+
+async def test_silence_after_a_healthy_run_of_data_still_resets_the_budget(
+    server: FakeServer, ft: FakeTime
+) -> None:
+    async with make(server, max_retries=1, backoff_base=1.0) as stream:
+        async with stream.watch_arbitrage() as surfaces:
+            for conn in range(1, 4):  # more silences than max_retries allows without a reset
+                await until(
+                    lambda: len(server.conns) == conn
+                    and bool(server.last.ops("subscribeArbitrage"))
+                )
+                await asyncio.sleep(0.02)
+                for n in (1, 2):
+                    ft.now += 35.0
+                    server.last.push(
+                        arb(n, "snapshot", f"2026-12-10T00:0{conn}:0{n}Z", 1, {"i": 1, "n": 1}, rows=[r("a")])
+                    )
+                    await nxt(surfaces)
+                ft.now += 61.0
+            await until(lambda: len(server.conns) == 4)
+
+
+@pytest.mark.parametrize(
+    ("ping_lag", "elapsed", "resets"),
+    [
+        (None, 500.0, False),  # no pings and no frames: elapsed time proves nothing
+        (40.0, 99.0, False),  # pings prove 59s
+        (40.0, 101.0, True),  # pings prove 61s
+    ],
+)
+async def test_abnormal_drop_needs_proof_of_liveness(
+    server: FakeServer, ft: FakeTime, ping_lag: Optional[float], elapsed: float, resets: bool
+) -> None:
+    stream = make(server)
+    stream._ping_lag = ping_lag
+    authed_at = stream._last_inbound = ft.now
+    ft.now += elapsed
+    assert (stream._healthy_for(authed_at, None) >= stream._stable_reset_s) is resets
+    assert stream._healthy_for(authed_at, 1001) == elapsed  # a close frame is proof
+    assert stream._healthy_for(None, 1001) == 0.0
 
 
 async def test_frozen_published_at_emits_stale_then_recovered(

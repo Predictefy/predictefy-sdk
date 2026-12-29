@@ -2,6 +2,7 @@
 // HTTP-date, absent → 1s default, clamped), retries exactly once, opt-out works.
 // It also honors the envelope's `retryable` flag (the server, not the status, decides)
 // and always finishes the discarded 429 body — an abandoned body holds the connection open.
+import { Readable } from 'node:stream';
 import { describe, it, expect } from '@jest/globals';
 import { Predictefy, RateLimitedError } from '../src/index.js';
 import { HttpClient } from '../src/http.js';
@@ -422,5 +423,49 @@ describe('EVERY 429 body is read under the deadline, not just the discarded one'
     expect(cancelled).toBe(1); // the cap released the body itself
     expect(chunks).toBeLessThan(8); // 256 KiB of 64 KiB chunks, not the full flood
     expect(calls).toHaveLength(2); // an oversized body decides nothing: still retried
+  });
+});
+
+/** A 429 as node-fetch returns it: the body is a Node stream, which has no getReader(). */
+function nodeStreamRateLimited(body: Readable): Response {
+  const res = new Response(null, { status: 429, headers: { 'retry-after': '3' } });
+  Object.defineProperty(res, 'body', { value: body });
+  return res;
+}
+const envelope = (retryable: boolean): Buffer =>
+  Buffer.from(JSON.stringify({ success: false, error: { code: 'RATE_LIMITED', retryable } }));
+
+describe('429 from an injected fetch with a Node stream body', () => {
+  it('waits Retry-After and retries once', async () => {
+    const body = Readable.from([envelope(true)]);
+    const { fn, calls } = fakeFetch(nodeStreamRateLimited(body), ok([]));
+    const { client, slept } = clientWithSleep(fn);
+    await expect(client.polymarket.fetchMarkets()).resolves.toHaveLength(0);
+    expect(slept).toEqual([3_000]);
+    expect(calls).toHaveLength(2);
+  });
+
+  it('throws RateLimitedError, and honors retryable: false', async () => {
+    const body = Readable.from([envelope(false)]);
+    const { fn, calls } = fakeFetch(nodeStreamRateLimited(body));
+    const err = await clientWithSleep(fn)
+      .client.polymarket.fetchMarkets()
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(RateLimitedError);
+    expect(err).toMatchObject({ code: 'RATE_LIMITED', retryable: false, retryAfterMs: 3_000 });
+    expect(calls).toHaveLength(1);
+  });
+
+  it('destroys a body that never arrives', async () => {
+    const body = new Readable({ read() {} });
+    const { fn } = fakeFetch(nodeStreamRateLimited(body));
+    const http = new HttpClient({
+      baseUrl: 'https://api.test',
+      fetchFn: fn,
+      retryOn429: false,
+      retryBodyDeadlineMs: 20,
+    });
+    await expect(http.request('GET', '/v1/x')).rejects.toBeInstanceOf(RateLimitedError);
+    expect(body.destroyed).toBe(true);
   });
 });

@@ -307,6 +307,7 @@ describe('exec client request shaping', () => {
     const built = {
       ...BUILT,
       executionId: '44444444-4444-4444-4444-444444444444',
+      venue: 'limitless',
       intent: 'cancel',
       status: 'built',
       unsigned: { kind: 'batch-cancel' },
@@ -349,6 +350,7 @@ describe('exec client request shaping', () => {
     const builtA = {
       ...BUILT,
       executionId: '44444444-4444-4444-4444-444444444444',
+      venue: 'limitless',
       intent: 'cancel',
       status: 'built',
       unsigned: { kind: 'batch-cancel' },
@@ -400,6 +402,7 @@ describe('exec client request shaping', () => {
     const built = {
       ...BUILT,
       executionId: '44444444-4444-4444-4444-444444444444',
+      venue: 'limitless',
       intent: 'cancel',
       status: 'built',
       unsigned: { kind: 'batch-cancel' },
@@ -628,6 +631,8 @@ describe('exec client open-order batch cancellation', () => {
     };
   }
 
+  /** A batch-cancel build as the service returns it. */
+  const BATCH = { ...BUILT, intent: 'cancel', status: 'built' as const };
   const SUBMIT = {
     owner: '0xowner',
     apiKey: 'key',
@@ -645,8 +650,8 @@ describe('exec client open-order batch cancellation', () => {
       openOrder('client-direct', 'pm-alias', '42', { source: 'client-direct', owner: '0xowner' }),
       openOrder('no-venue-ref', null, '42'),
     ];
-    const firstBuilt = { ...BUILT, executionId: 'b1', status: 'built' as const };
-    const secondBuilt = { ...BUILT, executionId: 'b2', status: 'built' as const };
+    const firstBuilt = { ...BATCH, executionId: 'b1' };
+    const secondBuilt = { ...BATCH, executionId: 'b2' };
     const { fn, calls } = fakeFetch(
       ok(page),
       ok(firstBuilt),
@@ -693,8 +698,8 @@ describe('exec client open-order batch cancellation', () => {
       const { fn, calls } = fakeFetch(
         ok([], { nextCursor: 'a' }),
         ok([order], { nextCursor: 'a' }),
-        ok(BUILT),
-        ok({ ...BUILT, status: 'canceled' }),
+        ok({ ...BATCH, venue }),
+        ok({ ...BATCH, venue, status: 'canceled' }),
       );
       const exec = client(fn).exec;
       const result =
@@ -711,7 +716,7 @@ describe('exec client open-order batch cancellation', () => {
   it('cancelOpenOrders follows every next cursor and covers every market', async () => {
     const firstPage = [openOrder('e1', 'pm-1', '42'), openOrder('e2', 'pm-2', '43')];
     const secondPage = [openOrder('e3', 'pm-3', '44')];
-    const built = { ...BUILT, executionId: 'b1', status: 'built' as const };
+    const built = { ...BATCH, executionId: 'b1' };
     const { fn, calls } = fakeFetch(
       ok(firstPage, { nextCursor: 'c2' }),
       ok(built),
@@ -745,7 +750,7 @@ describe('exec client open-order batch cancellation', () => {
       { ...openOrder('redeem-1', '0xredeemtx', '42'), intent: 'redeem' },
       { ...openOrder('modify-1', 'pm-mod', '42'), intent: 'modify' },
     ];
-    const built = { ...BUILT, executionId: 'b1', status: 'built' as const };
+    const built = { ...BATCH, executionId: 'b1' };
     const { fn, calls } = fakeFetch(ok(page), ok(built), ok({ ...built, status: 'canceled' }));
     const result = await client(fn).exec.cancelOpenOrders({
       venue: 'polymarket',
@@ -762,7 +767,7 @@ describe('exec client open-order batch cancellation', () => {
 
   it('pins the per-batch execution id and idempotency key over submit fields', async () => {
     const page = [openOrder('e1', 'pm-1', '42')];
-    const built = { ...BUILT, executionId: 'b1', status: 'built' as const };
+    const built = { ...BATCH, executionId: 'b1' };
     const { fn, calls } = fakeFetch(ok(page), ok(built), ok({ ...built, status: 'canceled' }));
     await client(fn).exec.cancelOpenOrders({
       venue: 'polymarket',
@@ -797,7 +802,7 @@ describe('exec client open-order batch cancellation', () => {
 
   // Audit #7: batches [A] and [A, B] shared `<base>:1:A`, so the server replayed [A] and left B open.
   it('derives distinct default keys from the complete ordered batch and its scope', async () => {
-    const built: ExecutionDTO = { ...BUILT, executionId: 'b1', status: 'built' };
+    const built = { ...BATCH, executionId: 'b1' };
     const sweep = async (ids: string[], marketId?: string) => {
       const page = ids.map((id) => openOrder(id, `pm-${id}`, '42'));
       const { fn, calls } = fakeFetch(ok(page), ok(built), ok({ ...built, status: 'canceled' }));

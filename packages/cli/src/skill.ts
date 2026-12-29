@@ -1,7 +1,13 @@
+import { constants } from 'node:fs';
 import { access, mkdir, writeFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { UsageError } from './args.js';
 import { skillManifest } from './skill-manifest.js';
+
+// Replace an older manifest, but never follow a symlink at SKILL.md: that would overwrite whatever
+// file it points to. Windows has no O_NOFOLLOW, where the missing constant counts as 0.
+const REPLACE_FILE =
+  constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW;
 
 export interface SkillInstallOptions {
   claude?: boolean;
@@ -33,7 +39,12 @@ export async function installSkill(
   if (!options.dryRun) {
     for (const target of targets) {
       await mkdir(join(target, '..'), { recursive: true });
-      await writeFile(target, manifest, { encoding: 'utf8', mode: 0o644 });
+      try {
+        await writeFile(target, manifest, { encoding: 'utf8', flag: REPLACE_FILE, mode: 0o644 });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ELOOP') throw error;
+        throw new Error(`${target} is a symbolic link; it was not changed`);
+      }
     }
   }
   return { targets, manifest, dryRun: options.dryRun ?? false };

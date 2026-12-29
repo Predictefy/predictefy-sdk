@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import decimal
+from email.utils import parsedate_to_datetime
 import hashlib
 import json
 import math
@@ -21,7 +22,17 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Literal, Optional
 
-from ..errors import PredictefyError, RateLimitError, ValidationError, map_api_error, sanitize_error_detail
+from .._http import _extract_url_body_secrets
+from ..errors import (
+    PredictefyError,
+    RateLimitError,
+    ValidationError,
+    _MaskedSecret,
+    map_api_error,
+    redact_url_userinfo,
+    sanitize_error_detail,
+    validate_api_key,
+)
 
 DROP_COPY_PATH = "/v1/exec/drop-copy/batch"
 DROP_COPY_MIN_BATCH_SIZE = 1
@@ -41,6 +52,9 @@ MAX_DECIMAL_SCALE = 18
 MAX_DECIMAL_VALUE = decimal.Decimal("1000000000000")
 MAX_EPOCH_MS = 8_640_000_000_000_000
 DEFAULT_TIMEOUT_S = 10.0
+MIN_TIMEOUT_S = 0.001
+MAX_TIMEOUT_S_LIMIT = 300.0
+DROP_COPY_MAX_RESPONSE_BYTES = 64 * 1024
 DEFAULT_MAX_BACKOFF_S = 5.0
 MAX_BACKOFF_S_LIMIT = 300.0
 _EPOCH_NAIVE = dt.datetime(1970, 1, 1)
@@ -238,7 +252,7 @@ def _parse_decimal(value: Any) -> Optional[tuple[str, decimal.Decimal]]:
     if type(value) in (int, float):
         if type(value) is float and (not math.isfinite(value) or value < 0.0):
             return None
-        if type(value) is int and value < 0:
+        if type(value) is int and (value < 0 or value > 1_000_000_000_000):
             return None
         if value == 0:
             return "0", decimal.Decimal(0)
@@ -311,7 +325,18 @@ def _parse_retry_after_ms(header: Optional[str]) -> Optional[int]:
     try:
         secs = float(header)
     except ValueError:
-        return None
+        try:
+            parsed = parsedate_to_datetime(header)
+        except (TypeError, ValueError, OverflowError, OSError):
+            return None
+        if parsed is None:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        try:
+            secs = parsed.timestamp() - time.time()
+        except (OverflowError, OSError, ValueError):
+            return None
     if not math.isfinite(secs) or secs <= 0.0:
         return 0
     ms = secs * 1000.0
@@ -510,13 +535,18 @@ def _malformed_response(status: int, message: str) -> PredictefyError:
 
 
 def _parse_drop_copy_response(
-    body: Any, expected_count: int, api_key: Optional[str], *, status: int = 200
+    body: Any,
+    expected_count: int,
+    api_key: Optional[str],
+    *,
+    status: int = 200,
+    extra_secrets: tuple[str, ...] = (),
 ) -> dict[str, int]:
     """Validate the server ``{success: true, data: {accepted, duplicates, rejected, serverTimeMs}}`` body."""
     if type(body) is not dict:
         raise _malformed_response(status, f"HTTP {status} response body must be a JSON object")
     if body.get("success") is False or body.get("ok") is False:
-        detail = sanitize_error_detail(body.get("error"), api_key, status)
+        detail = sanitize_error_detail(body.get("error"), api_key, status, extra_secrets=extra_secrets)
         code = str(detail["code"]) if detail and detail.get("code") is not None else "DROP_COPY_REJECTED"
         message = (
             str(detail["message"])
@@ -525,7 +555,10 @@ def _parse_drop_copy_response(
         )
         exchange_raw = detail.get("exchange") if detail else None
         exchange = str(exchange_raw) if exchange_raw is not None else None
-        raise PredictefyError(status=status, code=code, message=message, retryable=False, exchange=exchange)
+        details: Any = detail.get("details") if detail else None
+        raise PredictefyError(
+            status=status, code=code, message=message, retryable=False, exchange=exchange, details=details
+        )
     if body.get("success") is not True:
         raise _malformed_response(status, f"HTTP {status} response missing success=true")
     data = body.get("data")
@@ -555,33 +588,79 @@ def _parse_drop_copy_response(
     }
 
 
-def _raise_for_httpx(resp: Any, api_key: Optional[str], *, expected_count: Optional[int] = None) -> dict[str, int]:
+def _read_bounded_drop_copy_bytes(resp: Any, limit: Optional[int] = None) -> Optional[bytes]:
+    cap = DROP_COPY_MAX_RESPONSE_BYTES if limit is None else limit
+    body = bytearray()
+    for chunk in resp.iter_bytes():
+        remaining = cap + 1 - len(body)
+        body.extend(chunk[:remaining])
+        if len(body) > cap:
+            return None
+    return bytes(body)
+
+
+async def _aread_bounded_drop_copy_bytes(
+    resp: Any, limit: Optional[int] = None
+) -> Optional[bytes]:
+    cap = DROP_COPY_MAX_RESPONSE_BYTES if limit is None else limit
+    body = bytearray()
+    async for chunk in resp.aiter_bytes():
+        remaining = cap + 1 - len(body)
+        body.extend(chunk[:remaining])
+        if len(body) > cap:
+            return None
+    return bytes(body)
+
+
+def _raise_for_httpx(
+    resp: Any,
+    api_key: Optional[str],
+    *,
+    expected_count: Optional[int] = None,
+    raw_content: Optional[bytes] = None,
+    overflow: bool = False,
+    extra_secrets: tuple[str, ...] = (),
+) -> dict[str, int]:
     if 200 <= resp.status_code < 300:
-        content = getattr(resp, "content", None)
+        if overflow:
+            raise _malformed_response(
+                resp.status_code,
+                f"HTTP {resp.status_code} response body exceeded maximum size of {DROP_COPY_MAX_RESPONSE_BYTES} bytes",
+            )
+        content = raw_content if raw_content is not None else getattr(resp, "content", None)
         if content is not None and not content.strip():
             raise _malformed_response(resp.status_code, f"HTTP {resp.status_code} response body is empty")
         try:
-            body = resp.json()
+            body = json.loads(content) if raw_content is not None else resp.json()
         except Exception as exc:  # noqa: BLE001
             raise _malformed_response(resp.status_code, f"HTTP {resp.status_code} response is not valid JSON") from exc
         if expected_count is None:
             if type(body) is dict and (body.get("success") is False or body.get("ok") is False):
-                return _parse_drop_copy_response(body, 0, api_key, status=resp.status_code)
+                return _parse_drop_copy_response(
+                    body, 0, api_key, status=resp.status_code, extra_secrets=extra_secrets
+                )
             if type(body) is not dict or body.get("success") is not True or type(body.get("data")) is not dict:
                 raise _malformed_response(resp.status_code, f"HTTP {resp.status_code} response is malformed")
             data = body["data"]
             a, d, r = data.get("accepted"), data.get("duplicates"), data.get("rejected")
             if type(a) is not int or a < 0 or type(d) is not int or d < 0 or type(r) is not int or r < 0:
                 raise _malformed_response(resp.status_code, f"HTTP {resp.status_code} response data counts are invalid")
-            return _parse_drop_copy_response(body, a + d + r, api_key, status=resp.status_code)
-        return _parse_drop_copy_response(body, expected_count, api_key, status=resp.status_code)
+            return _parse_drop_copy_response(
+                body, a + d + r, api_key, status=resp.status_code, extra_secrets=extra_secrets
+            )
+        return _parse_drop_copy_response(
+            body, expected_count, api_key, status=resp.status_code, extra_secrets=extra_secrets
+        )
     detail = retry_ms = None
-    try:
-        body = resp.json()
-        if isinstance(body, dict):
-            detail = sanitize_error_detail(body.get("error"), api_key, resp.status_code)
-    except Exception:  # noqa: BLE001
-        pass
+    if not overflow:
+        try:
+            body = json.loads(raw_content) if raw_content is not None else resp.json()
+            if isinstance(body, dict):
+                detail = sanitize_error_detail(
+                    body.get("error"), api_key, resp.status_code, extra_secrets=extra_secrets
+                )
+        except Exception:  # noqa: BLE001
+            pass
     retry_ms = _parse_retry_after_ms(resp.headers.get("retry-after"))
     raise map_api_error(resp.status_code, detail, retry_after_ms=retry_ms)
 
@@ -604,8 +683,13 @@ class _BatcherCore:
         self._base_url = base_url.rstrip("/") if isinstance(base_url, str) and base_url.strip() else None
         if not has_transport and self._base_url is None:
             raise ValidationError(status=400, code="MISSING_BASE_URL", message="Missing drop-copy base_url")
+        self._url_secrets: tuple[_MaskedSecret, ...] = (
+            _extract_url_body_secrets(self._base_url) if self._base_url is not None else ()
+        )
         self._lease_id = _parse_lease_id(lease_id) if lease_id is not None else None
-        self._api_key, self._timeout_s = api_key, timeout_s
+        validated_key = validate_api_key(api_key)
+        self._api_key: Optional[_MaskedSecret] = _MaskedSecret(validated_key) if validated_key else None
+        self._timeout_s = _bounded_float(timeout_s, MIN_TIMEOUT_S, MAX_TIMEOUT_S_LIMIT, "timeout_s")
         self._batch_size = _bounded_int(max_batch_size, DROP_COPY_MIN_BATCH_SIZE, MAX_BATCH_SIZE_LIMIT, "max_batch_size")
         self._capacity = _bounded_int(max_queue_size, 1, MAX_SAFE_INTEGER, "max_queue_size")
         self._max_retries = _bounded_int(max_retries, 0, MAX_RETRIES_LIMIT, "max_retries")
@@ -681,10 +765,22 @@ class _BatcherCore:
             self._retries, self._rejected, self._dropped, self._duplicates,
         )
 
+    def _raw_api_key(self) -> Optional[str]:
+        return self._api_key.reveal() if self._api_key is not None else None
+
+    def _raw_url_secrets(self) -> tuple[str, ...]:
+        return tuple(secret.reveal() for secret in self._url_secrets)
+
+    def __repr__(self) -> str:
+        key_state = "'***'" if self._api_key is not None else "None"
+        safe_url = redact_url_userinfo(self._base_url) if self._base_url is not None else None
+        return f"{type(self).__name__}(base_url={safe_url!r}, api_key={key_state})"
+
     def _headers(self, idempotency_key: str) -> dict[str, str]:
         h = {"Idempotency-Key": idempotency_key}
-        if self._api_key:
-            h["Authorization"] = f"Bearer {self._api_key}"
+        raw_key = self._raw_api_key()
+        if raw_key:
+            h["Authorization"] = f"Bearer {raw_key}"
         return h
 
     def _record_result(self, events: list[dict[str, Any]], result: dict[str, int], status: int) -> Optional[_Note]:
@@ -759,17 +855,31 @@ class DropCopyBatcher(_BatcherCore):
                                 raw_resp = self._transport(
                                     "POST", DROP_COPY_PATH, dict(headers), _copy_body(lease_id, batch_id, events)
                                 )
-                                result = _parse_drop_copy_response(raw_resp, len(events), self._api_key, status=200)
+                                result = _parse_drop_copy_response(
+                                    raw_resp,
+                                    len(events),
+                                    self._raw_api_key(),
+                                    status=200,
+                                    extra_secrets=self._raw_url_secrets(),
+                                )
                                 status = 200
                             else:
                                 if self._client is None:
                                     import httpx
-                                    self._client = httpx.Client(timeout=self._timeout_s)
-                                resp = self._client.post(
-                                    f"{self._base_url}{DROP_COPY_PATH}", headers=headers, json=body
-                                )
-                                result = _raise_for_httpx(resp, self._api_key, expected_count=len(events))
-                                status = resp.status_code
+                                    self._client = httpx.Client(timeout=self._timeout_s, follow_redirects=False)
+                                with self._client.stream(
+                                    "POST", f"{self._base_url}{DROP_COPY_PATH}", headers=headers, json=body
+                                ) as resp:
+                                    raw_content = _read_bounded_drop_copy_bytes(resp)
+                                    result = _raise_for_httpx(
+                                        resp,
+                                        self._raw_api_key(),
+                                        expected_count=len(events),
+                                        raw_content=raw_content,
+                                        overflow=raw_content is None,
+                                        extra_secrets=self._raw_url_secrets(),
+                                    )
+                                    status = resp.status_code
                             with self._lock:
                                 note = self._record_result(events, result, status)
                             settled = True
@@ -797,11 +907,13 @@ class DropCopyBatcher(_BatcherCore):
     def close(self) -> None:
         with self._lock:
             self._closed = True
-        self.flush()
-        with self._lock:
-            client, self._client = self._client, None
-        if client is not None:
-            client.close()
+        try:
+            self.flush()
+        finally:
+            with self._lock:
+                client, self._client = self._client, None
+            if client is not None:
+                client.close()
 
 
 class AsyncDropCopyBatcher(_BatcherCore):
@@ -836,17 +948,31 @@ class AsyncDropCopyBatcher(_BatcherCore):
                                 raw_resp = await self._transport(
                                     "POST", DROP_COPY_PATH, dict(headers), _copy_body(lease_id, batch_id, events)
                                 )
-                                result = _parse_drop_copy_response(raw_resp, len(events), self._api_key, status=200)
+                                result = _parse_drop_copy_response(
+                                    raw_resp,
+                                    len(events),
+                                    self._raw_api_key(),
+                                    status=200,
+                                    extra_secrets=self._raw_url_secrets(),
+                                )
                                 status = 200
                             else:
                                 if self._client is None:
                                     import httpx
-                                    self._client = httpx.AsyncClient(timeout=self._timeout_s)
-                                resp = await self._client.post(
-                                    f"{self._base_url}{DROP_COPY_PATH}", headers=headers, json=body
-                                )
-                                result = _raise_for_httpx(resp, self._api_key, expected_count=len(events))
-                                status = resp.status_code
+                                    self._client = httpx.AsyncClient(timeout=self._timeout_s, follow_redirects=False)
+                                async with self._client.stream(
+                                    "POST", f"{self._base_url}{DROP_COPY_PATH}", headers=headers, json=body
+                                ) as resp:
+                                    raw_content = await _aread_bounded_drop_copy_bytes(resp)
+                                    result = _raise_for_httpx(
+                                        resp,
+                                        self._raw_api_key(),
+                                        expected_count=len(events),
+                                        raw_content=raw_content,
+                                        overflow=raw_content is None,
+                                        extra_secrets=self._raw_url_secrets(),
+                                    )
+                                    status = resp.status_code
                             note = self._record_result(events, result, status)
                             settled = True
                             break
@@ -869,7 +995,9 @@ class AsyncDropCopyBatcher(_BatcherCore):
 
     async def close(self) -> None:
         self._closed = True
-        await self.flush()
-        client, self._client = self._client, None
-        if client is not None:
-            await client.aclose()
+        try:
+            await self.flush()
+        finally:
+            client, self._client = self._client, None
+            if client is not None:
+                await client.aclose()

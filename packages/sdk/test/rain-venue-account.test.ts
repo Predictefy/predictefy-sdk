@@ -525,4 +525,21 @@ describe('Rain client-side trading', () => {
     expect(failure).not.toMatchObject({ code: 'VENUE_INVALID_RESPONSE' });
     expect(failure).toBe(interrupted);
   });
+
+  it('keeps the RPC key out of an RPC-authored error message', async () => {
+    const rpcUrl = `${RPC}/v2/rain-rpc-key`;
+    const fetchImpl = jest.fn<typeof fetch>(async () =>
+      Response.json({ error: { message: `quota exceeded for ${rpcUrl}` } }, { status: 429 }),
+    );
+    const accounts = createVenueAccountsClient({
+      fetchImpl,
+      venueCredentials: { rain: { privateKey: PRIVATE_KEY, rpcUrl } },
+    });
+    const orderId = `rain:${MARKET_CONTRACT}:buy:2:2:420000000000000000:99:0x${'22'.repeat(32)}`;
+
+    await expect(accounts.rain.cancelOrder(orderId)).rejects.toMatchObject({
+      code: 'VENUE_RPC_ERROR',
+      message: 'Rain RPC eth_chainId failed: quota exceeded for (redacted)',
+    });
+  });
 });

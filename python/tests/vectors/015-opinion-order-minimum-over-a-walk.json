@@ -1,8 +1,8 @@
 {
   "id": "015",
   "rule": 4,
-  "name": "opinion's published minimum floors the ORDER, not each fill",
-  "note": "Opinion publishes max(notional x rate, $0.25) per order. This walk pays 1 percent of trade value on each level — $0.05 at 0.50 and $0.055 at 0.55, $0.105 for the order — and the $0.25 minimum floors the SUM. A port that applies the floor per fill charges $0.50; one that ignores it charges $0.105 and still calls the fills verified, which is the bug this pins. The fills keep their own per-level fees: the order-level charge is reported separately in orderFee, never folded back into a fill.",
+  "name": "opinion's published minimum applies to EACH taker fill before summing",
+  "note": "Opinion bills max(notional x rate, $0.25) per matched fill. This walk makes two taker fills whose own curve fees are $0.05 at 0.50 and $0.05445 at 0.55, so each pays the $0.25 minimum and the order owes $0.50. A port that applies the minimum once per order charges $0.25; one that ignores it charges $0.10445. The order-level minimum stays reported in orderFee as a floor, and it adds nothing here.",
   "input": {
     "venue": "opinion",
     "nowMs": 1757000001000,
@@ -22,7 +22,7 @@
       {
         "price": 0.5,
         "size": 10,
-        "fee": 0.05,
+        "fee": 0.25,
         "feeModel": "verified",
         "liquidity": "taker",
         "rule": "marketable_walk",
@@ -31,7 +31,7 @@
       {
         "price": 0.55,
         "size": 10,
-        "fee": 0.055,
+        "fee": 0.25,
         "feeModel": "verified",
         "liquidity": "taker",
         "rule": "marketable_walk",
@@ -49,11 +49,11 @@
     },
     "duplicateLevelsDropped": 0,
     "orderFee": {
-      "perFillFee": 0.105,
+      "perFillFee": 0.5,
       "orderMinimum": 0.25,
       "fixedFee": 0,
       "orderLevelDue": true,
-      "total": 0.25,
+      "total": 0.5,
       "feeModel": "verified",
       "denomination": "cash",
       "evidence": "estimated"

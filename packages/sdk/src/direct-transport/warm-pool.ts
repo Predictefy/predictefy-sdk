@@ -4,6 +4,7 @@ import { connect as connectTls, type TLSSocket } from 'node:tls';
 import { isIP } from 'node:net';
 import { validateHeaderName, validateHeaderValue } from 'node:http';
 import type { Duplex, Readable } from 'node:stream';
+import { originOf } from './venue-origin.js';
 
 export interface VenueRequest {
   origin: string;
@@ -27,22 +28,6 @@ export interface PoolOptions {
   maxSockets?: number;
   keepAliveMsecs?: number;
   timeoutMs?: number;
-}
-
-function originOf(raw: string) {
-  let url: URL;
-  try {
-    url = new URL(raw);
-  } catch {
-    throw Error('Invalid venue origin');
-  }
-  if (
-    typeof raw !== 'string' ||
-    url.protocol !== 'https:' ||
-    (raw !== url.origin && raw !== url.origin + '/')
-  )
-    throw Error('Invalid venue origin');
-  return url.origin;
 }
 
 function normalize(input: VenueRequest, origin: string): VenueRequest {

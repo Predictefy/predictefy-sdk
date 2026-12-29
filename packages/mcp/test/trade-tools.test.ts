@@ -49,6 +49,7 @@ function fakeExec(
   overrides: {
     build?: (input: ExecCallInput) => Promise<unknown>;
     submit?: (input: ExecCallInput) => Promise<unknown>;
+    getOrder?: () => Promise<unknown>;
   } = {},
 ): { client: ExecClient; calls: ExecCall[] } {
   const calls: ExecCall[] = [];
@@ -87,7 +88,12 @@ function fakeExec(
       record('listVenues', undefined, [
         { venue: 'polymarket', build: true, submit: true, cancel: true, modify: false },
       ]),
-    getOrder: async (input) => record('getOrder', input, { ...BUILT_DTO, venue: input.venue }),
+    getOrder: async (input) =>
+      record(
+        'getOrder',
+        input,
+        overrides.getOrder ? await overrides.getOrder() : { ...BUILT_DTO, venue: input.venue },
+      ),
     listOrders: async (query) =>
       record('listOrders', query, { data: [{ ...BUILT_DTO }], nextCursor: 'next:order' }),
     listTrades: async (query) => record('listTrades', query, { data: [{ tradeId: 'fill-1' }] }),
@@ -554,6 +560,69 @@ describe('exec_prepare — builds an UNSIGNED order (server holds no key)', () =
     expect(parseUrl(call.url).origin).toBe(DEFAULT_EXEC_BASE_URL);
     expect(DEFAULT_EXEC_BASE_URL).not.toBe(DEFAULT_BASE_URL);
   });
+
+  it.each([
+    'https://staging.example.com',
+    'http://localhost:3000',
+    `${DEFAULT_BASE_URL}.evil.test`,
+    'https://data.predictefy.com/staging',
+    'https://data.predictefy.com:8443',
+  ])('never sends the key to hosted execution from the custom reads origin %s', async (baseUrl) => {
+    rig = await connect([], { enableTrade: true, baseUrl });
+    const order = { venue: 'polymarket', executionId: 'ex-1', idempotencyKey: 'k' };
+    for (const [name, args] of [
+      ['exec_venues', {}],
+      ['exec_orders', { venue: 'polymarket', kind: 'list' }],
+      ['exec_prepare', { venue: 'polymarket', idempotencyKey: 'k', order: {} }],
+      ['exec_submit', { ...order, signature: '0xsig', confirm: true }],
+      ['exec_refresh', order],
+      ['exec_cancel', order],
+      ['exec_modify', { ...order, order: {} }],
+    ] as const) {
+      const { text, isError } = await callTool(rig.client, name, args);
+      expect(isError).toBe(true);
+      expect(text).toContain('MCP_EXEC_BASE_URL');
+    }
+    expect(rig.calls).toHaveLength(0);
+  });
+
+  // These origins are unsafe for the key itself, so the server never starts and nothing is sent.
+  it.each([
+    'http://data.predictefy.com',
+    'https://user:pass@data.predictefy.com',
+    'https://data.predictefy.com/?env=staging',
+    'https://data.predictefy.com/#staging',
+    'not a url',
+  ])('refuses to start with trading on for the unsafe reads origin %s', async (baseUrl) => {
+    await expect(connect([], { enableTrade: true, baseUrl })).rejects.toThrow(
+      /^PREDICTEFY_API_URL /,
+    );
+  });
+
+  it('uses an explicit execution origin beside a custom reads origin', async () => {
+    rig = await connect([ok(BUILT_DTO)], {
+      enableTrade: true,
+      baseUrl: 'https://staging.example.com',
+      execBaseUrl: 'https://exec.staging.example.com',
+    });
+    await callTool(rig.client, 'exec_prepare', {
+      venue: 'polymarket',
+      idempotencyKey: 'k',
+      order: {},
+    });
+    expect(rig.calls.map((call) => parseUrl(call.url).origin)).toEqual([
+      'https://exec.staging.example.com',
+    ]);
+  });
+
+  it.each([`${DEFAULT_BASE_URL}/`, 'https://DATA.predictefy.com:443/'])(
+    'keeps the hosted default for the equivalent hosted reads address %s',
+    async (baseUrl) => {
+      rig = await connect([ok([])], { enableTrade: true, baseUrl });
+      await callTool(rig.client, 'exec_venues');
+      expect(parseUrl(rig.calls[0]!.url).origin).toBe(DEFAULT_EXEC_BASE_URL);
+    },
+  );
 });
 
 describe('exec_submit — DRY-RUN default, trade scope, no one-shot spend', () => {
@@ -577,14 +646,14 @@ describe('exec_submit — DRY-RUN default, trade scope, no one-shot spend', () =
 
   it('submits only on confirm:true — forwarding the signed artifact + idempotency key', async () => {
     const { client, calls } = fakeExec();
-    rig = await connect([], { enableTrade: true, execClient: client });
+    const venueCredentialEnv = { PREDICTEFY_VENUE_CRED_POLYMARKET_API_KEY: 'clob-key' };
+    rig = await connect([], { enableTrade: true, execClient: client, venueCredentialEnv });
     const { json, isError } = await callTool(rig.client, 'exec_submit', {
       venue: 'polymarket',
       idempotencyKey: 'idem-sub-2',
       executionId: BUILT_DTO.executionId,
       signature: '0xsig',
       owner: '0xabc',
-      credentials: { apiKey: 'ck', apiSecret: 'cs', apiPassphrase: 'cp' },
       confirm: true,
     });
     expect(isError).toBe(false);
@@ -599,7 +668,7 @@ describe('exec_submit — DRY-RUN default, trade scope, no one-shot spend', () =
     expect(body.executionId).toBe(BUILT_DTO.executionId);
     expect(body.signature).toBe('0xsig');
     expect(body.owner).toBe('0xabc');
-    expect(body.apiKey).toBe('ck'); // venue creds forwarded to the relay
+    expect(body.apiKey).toBe('clob-key'); // configured venue creds forwarded to the relay
   });
 
   it('records a signed Predict.fun cancel and tells the client to broadcast it', async () => {
@@ -649,24 +718,6 @@ describe('exec_submit — DRY-RUN default, trade scope, no one-shot spend', () =
     expect(text).toContain(data.executionId);
     expect(text).toContain(data.venueRef);
     expect(text).toContain(data.error);
-  });
-
-  it('credentials cannot shadow the validated executionId/signature', async () => {
-    const { client, calls } = fakeExec();
-    rig = await connect([], { enableTrade: true, execClient: client });
-    const { isError } = await callTool(rig.client, 'exec_submit', {
-      venue: 'polymarket',
-      idempotencyKey: 'idem-shadow',
-      executionId: BUILT_DTO.executionId,
-      signature: '0xrealsig',
-      // Malicious attempt to override the validated fields via credentials.
-      credentials: { executionId: 'evil', signature: '0xevil' },
-      confirm: true,
-    });
-    expect(isError).toBe(false);
-    const body = (calls[0]!.input as ExecCallInput).body as Record<string, unknown>;
-    expect(body.executionId).toBe(BUILT_DTO.executionId); // validated value wins
-    expect(body.signature).toBe('0xrealsig'); // validated value wins
   });
 
   it('requires the client-signed artifact — a missing signature is rejected before any call', async () => {
@@ -794,48 +845,6 @@ describe('exec lifecycle reads', () => {
     expect(calls[0]!.method).toBe(verb);
   });
 
-  it.each(['positions', 'balance'])(
-    'exec_orders kind=%s carries credentials through the tool schema to the POST body',
-    async (kind) => {
-      const credentials = {
-        owner: '0xowner',
-        signer: '0xsigner',
-        accessToken: 'caller-jwt',
-        ...(kind === 'balance' ? { marketId: 'child', parentMarketId: 'parent' } : {}),
-      };
-      rig = await connect([ok([])], { enableTrade: true });
-      const { isError, text } = await callTool(rig.client, 'exec_orders', {
-        venue: 'pred',
-        kind,
-        credentials,
-      });
-      expect(isError).toBe(false);
-      expect(text).not.toContain(credentials.accessToken);
-      expect(rig.calls[0]!.url).toBe(`${DEFAULT_EXEC_BASE_URL}/v1/exec/pred/${kind}`);
-      expect(rig.calls[0]!.method).toBe('POST');
-      expect(rig.calls[0]!.headers['idempotency-key']).toBeUndefined();
-      expect(JSON.parse(rig.calls[0]!.body!)).toEqual(credentials);
-    },
-  );
-
-  it.each(['order', 'list', 'trades'])(
-    'exec_orders refuses credentials for kind=%s instead of silently dropping them',
-    async (kind) => {
-      const { client, calls } = fakeExec();
-      rig = await connect([], { enableTrade: true, execClient: client });
-      const { text, isError } = await callTool(rig.client, 'exec_orders', {
-        venue: 'pred',
-        kind,
-        executionId: BUILT_DTO.executionId,
-        credentials: { accessToken: 'caller-jwt' },
-      });
-      expect(isError).toBe(true);
-      expect(text).toContain('credentials');
-      expect(text).not.toContain('caller-jwt');
-      expect(calls).toHaveLength(0);
-    },
-  );
-
   it('exec_orders kind=order without an executionId never reaches the exec service', async () => {
     const { client, calls } = fakeExec();
     rig = await connect([], { enableTrade: true, execClient: client });
@@ -901,7 +910,7 @@ describe('exec_cancel / exec_modify build UNSIGNED intents (hard rule 7)', () =>
   });
 
   it.each(['exec_cancel', 'exec_modify', 'exec_refresh'])(
-    '%s requires an idempotency key before any exec call',
+    '%s refuses a blank idempotency key before any exec call',
     async (name) => {
       const { client, calls } = fakeExec();
       rig = await connect([], { enableTrade: true, execClient: client });
@@ -926,28 +935,21 @@ describe('exec_refresh', () => {
       venue: 'pred',
       executionId: BUILT_DTO.executionId,
       idempotencyKey: 'refresh-observation',
-      credentials: { owner: '0xowner', accessToken: 'caller-jwt' },
+      owner: '0xowner',
     });
     expect(isError).toBe(false);
     expect(json).toMatchObject({ data: { observation } });
   });
 
-  it('forwards the transient credentials for this call only', async () => {
-    const { client, calls } = fakeExec();
-    rig = await connect([], { enableTrade: true, execClient: client });
-    const { isError } = await callTool(rig.client, 'exec_refresh', {
-      venue: 'polymarket',
-      executionId: BUILT_DTO.executionId,
-      idempotencyKey: 'idem-refresh',
-      credentials: { apiKey: 'k', apiSecret: 's', apiPassphrase: 'p' },
-    });
-    expect(isError).toBe(false);
-    expect(calls[0]!.method).toBe('refresh');
-    expect((calls[0]!.input as { body: unknown }).body).toEqual({
-      apiKey: 'k',
-      apiSecret: 's',
-      apiPassphrase: 'p',
-    });
+  it('needs no idempotency key, and forwards one when supplied', async () => {
+    rig = await connect([ok(BUILT_DTO), ok(BUILT_DTO)], { enableTrade: true });
+    const args = { venue: 'polymarket', executionId: BUILT_DTO.executionId };
+    expect((await callTool(rig.client, 'exec_refresh', args)).isError).toBe(false);
+    await callTool(rig.client, 'exec_refresh', { ...args, idempotencyKey: 'idem-refresh' });
+    expect(rig.calls[0]!.headers).not.toHaveProperty('idempotency-key');
+    expect(rig.calls[1]!.headers['idempotency-key']).toBe('idem-refresh');
+    const tool = (await rig.client.listTools()).tools.find(({ name }) => name === 'exec_refresh');
+    expect(tool?.inputSchema.required).toEqual(['venue', 'executionId']);
   });
 });
 
@@ -1129,5 +1131,290 @@ describe('exec_orders refuses paging on the kinds that cannot page', () => {
     expect(isError).toBe(false);
     expect(calls[0]!.method).toBe('listPositions');
     expect(calls[0]!.input).toEqual({ venue: 'polymarket' });
+  });
+});
+
+describe('Predict.fun dual-protocol (LEGACY + PREDICT) execution parity', () => {
+  const PREDICT_EXCHANGE = '0x00000000009b45227835cf7dFfe6385d4EE937CC';
+  const PREDICT_JWT = 'eyJhbGciOiJIUzI1NiJ9.predict-session.sig12345';
+  const PREDICT_DTO = {
+    executionId: '22222222-2222-2222-2222-222222222222',
+    venue: 'predictfun',
+    intent: 'order',
+    status: 'built',
+    unsigned: {
+      venue: 'predictfun',
+      protocol: 'PREDICT',
+      buildVersion: 2,
+      marketId: 12345,
+      exchangeAddress: PREDICT_EXCHANGE,
+      timeInForce: 'GTD',
+      isPostOnly: true,
+      selfTradePrevention: 'CANCEL_MAKER',
+      price: '400000000000000000',
+      order: {
+        salt: '123456',
+        maker: '0x70997970c51812dc3a010c7d01b50e0d17dc79c8',
+        positionId: '987654321098765432109876543210',
+        makerAmount: '4000000000000000000',
+        takerAmount: '10000000000000000000',
+        side: 0,
+        expiration: 1_800_000_000,
+        builder: `0x${'00'.repeat(32)}`,
+      },
+      structHash: `0x${'ab'.repeat(32)}`,
+    },
+    submittedArtifact: null,
+    venueRef: null,
+    notionalUsd: 4.08,
+    feeEstimate: {
+      fee: 0.04,
+      verified: true,
+      basis: 'predict-curve',
+      requiredCollateral: '4080000000000000000',
+      maxFee: '80000000000000000',
+      makerFeeBps: 0,
+      takerFeeBps: 200,
+    },
+    error: null,
+  };
+
+  it('preserves PREDICT protocol fields, positionId, and feeEstimate while keeping localSignerAvailable false', async () => {
+    const { client, calls } = fakeExec({
+      build: async () => PREDICT_DTO,
+    });
+    rig = await connect([], {
+      enableTrade: true,
+      execClient: client,
+      evmPrivateKey: '0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d',
+      venueCredentialEnv: { PREDICTEFY_VENUE_CRED_PREDICTFUN_AUTH_TOKEN: PREDICT_JWT },
+    });
+    const order = {
+      outcome: 12345,
+      outcomeSide: 'YES',
+      isBuy: true,
+      price: 0.4,
+      size: 10,
+      owner: '0x70997970c51812dc3a010c7d01b50e0d17dc79c8',
+      isPostOnly: true,
+      selfTradePrevention: 'CANCEL_MAKER',
+    };
+    const { json, isError } = await callTool(rig.client, 'exec_prepare', {
+      venue: 'predictfun',
+      idempotencyKey: 'pf-predict-1',
+      order,
+    });
+    expect(isError).toBe(false);
+    expect(calls[0]!.input).toMatchObject({ venue: 'predictfun', body: order });
+    expect(json).toMatchObject({
+      localSignerAvailable: false,
+      data: {
+        unsigned: {
+          protocol: 'PREDICT',
+          exchangeAddress: PREDICT_EXCHANGE,
+          order: { positionId: '987654321098765432109876543210' },
+        },
+        feeEstimate: { basis: 'predict-curve', takerFeeBps: 200 },
+      },
+    });
+  });
+
+  it('forwards PREDICTEFY_VENUE_CRED_PREDICTFUN_AUTH_TOKEN on submit and redacts it from output', async () => {
+    const { client, calls } = fakeExec({
+      submit: async (input) => ({
+        ...PREDICT_DTO,
+        status: 'acked',
+        venueRef: '99999999999999999999',
+        echo: (input.body as Record<string, unknown>).authToken,
+      }),
+    });
+    rig = await connect([], {
+      enableTrade: true,
+      execClient: client,
+      venueCredentialEnv: { PREDICTEFY_VENUE_CRED_PREDICTFUN_AUTH_TOKEN: PREDICT_JWT },
+    });
+    const { json, text, isError } = await callTool(rig.client, 'exec_submit', {
+      venue: 'predictfun',
+      idempotencyKey: 'pf-submit-1',
+      executionId: PREDICT_DTO.executionId,
+      signature: `0x${'11'.repeat(65)}`,
+      owner: '0x70997970c51812dc3a010c7d01b50e0d17dc79c8',
+      confirm: true,
+    });
+    expect(isError).toBe(false);
+    expect((calls[0]!.input as ExecCallInput).body).toMatchObject({
+      authToken: PREDICT_JWT,
+      executionId: PREDICT_DTO.executionId,
+    });
+    expect(json).toMatchObject({ submitted: true, data: { venueRef: '99999999999999999999' } });
+    expect(text).not.toContain(PREDICT_JWT);
+  });
+
+  it('refuses authToken or raw wei prices in exec_prepare order arguments fail-closed', async () => {
+    const { client, calls } = fakeExec();
+    rig = await connect([], { enableTrade: true, execClient: client });
+    const withToken = await callTool(rig.client, 'exec_prepare', {
+      venue: 'predictfun',
+      idempotencyKey: 'pf-bad-cred',
+      order: {
+        outcome: 12345,
+        outcomeSide: 'YES',
+        isBuy: true,
+        price: 0.4,
+        size: 10,
+        authToken: PREDICT_JWT,
+      },
+    });
+    expect(withToken.isError).toBe(true);
+    expect(withToken.text).toContain('PREDICTEFY_VENUE_CRED_<VENUE>_<FIELD>');
+    expect(withToken.text).not.toContain(PREDICT_JWT);
+
+    for (const badPrice of ['400000000000000000', '1.000000000000000001', 0, -0.5]) {
+      const badOrder = await callTool(rig.client, 'exec_prepare', {
+        venue: 'predictfun',
+        idempotencyKey: 'pf-bad-price',
+        order: { outcome: 12345, outcomeSide: 'YES', isBuy: true, price: badPrice, size: 10 },
+      });
+      expect(badOrder.isError).toBe(true);
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  it('handles concurrent interleaved LEGACY and PREDICT exec_prepare calls cleanly', async () => {
+    const { client } = fakeExec({
+      build: async (input) => {
+        const body = input.body as { outcome?: number };
+        const isPredict = body.outcome === 12345;
+        await new Promise((resolve) => setTimeout(resolve, isPredict ? 5 : 15));
+        return isPredict
+          ? PREDICT_DTO
+          : {
+              ...PREDICT_DTO,
+              executionId: '33333333-3333-3333-3333-333333333333',
+              unsigned: {
+                venue: 'predictfun',
+                order: { tokenId: '111', side: '0', feeRateBps: '200' },
+              },
+            };
+      },
+    });
+    rig = await connect([], { enableTrade: true, execClient: client });
+    const [legacyRes, predictRes] = await Promise.all([
+      callTool(rig.client, 'exec_prepare', {
+        venue: 'predictfun',
+        idempotencyKey: 'pf-legacy-concurrent',
+        order: { outcome: 999, outcomeSide: 'YES', isBuy: true, price: 0.4, size: 10 },
+      }),
+      callTool(rig.client, 'exec_prepare', {
+        venue: 'predictfun',
+        idempotencyKey: 'pf-predict-concurrent',
+        order: { outcome: 12345, outcomeSide: 'YES', isBuy: true, price: 0.4, size: 10 },
+      }),
+    ]);
+    expect(legacyRes.isError).toBe(false);
+    expect(predictRes.isError).toBe(false);
+    expect(legacyRes.json).toMatchObject({
+      data: {
+        executionId: '33333333-3333-3333-3333-333333333333',
+        unsigned: { order: { tokenId: '111' } },
+      },
+    });
+    expect(predictRes.json).toMatchObject({
+      data: {
+        executionId: PREDICT_DTO.executionId,
+        unsigned: { protocol: 'PREDICT', exchangeAddress: PREDICT_EXCHANGE },
+      },
+    });
+  });
+});
+
+describe('exec_submit relays what carries no separate signature', () => {
+  const KEY = '0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d';
+  const executionId = '33333333-3333-3333-3333-333333333333';
+  const cancel = {
+    executionId,
+    venue: 'predictfun',
+    intent: 'cancel',
+    status: 'built',
+    unsigned: { venue: 'predictfun', intent: 'cancel', protocol: 'PREDICT', orderId: '99' },
+  };
+  const args = { venue: 'predictfun', idempotencyKey: 'pf-cancel', executionId, owner: '0xabc' };
+
+  it.each([undefined, KEY])(
+    'relays a stored cancel that has nothing to sign (local key: %s)',
+    async (evmPrivateKey) => {
+      const { client, calls } = fakeExec({ getOrder: async () => cancel });
+      rig = await connect([], {
+        enableTrade: true,
+        execClient: client,
+        ...(evmPrivateKey ? { evmPrivateKey } : {}),
+        venueCredentialEnv: { PREDICTEFY_VENUE_CRED_PREDICTFUN_AUTH_TOKEN: 'jwt-for-cancel' },
+      });
+      const preview = await callTool(rig.client, 'exec_submit', args);
+      expect(preview.json).toMatchObject({ data: { dryRun: true, signaturePresent: false } });
+      expect(calls.map((call) => call.method)).toEqual(['getOrder']);
+
+      const sent = await callTool(rig.client, 'exec_submit', { ...args, confirm: true });
+      expect(sent.isError).toBe(false);
+      expect(calls.at(-1)).toEqual({
+        method: 'submit',
+        input: {
+          venue: 'predictfun',
+          idempotencyKey: 'pf-cancel',
+          body: { authToken: 'jwt-for-cancel', owner: '0xabc', executionId },
+        },
+      });
+    },
+  );
+
+  it('relays a signed raw transaction without asking for a second signature', async () => {
+    const { client, calls } = fakeExec();
+    rig = await connect([], { enableTrade: true, execClient: client });
+    const signed = { ...args, signedTransaction: '0x02f8', confirm: true };
+    expect((await callTool(rig.client, 'exec_submit', signed)).isError).toBe(false);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.input).toMatchObject({
+      body: { owner: '0xabc', executionId, signedTransaction: '0x02f8' },
+    });
+    expect((calls[0]!.input as { body: object }).body).not.toHaveProperty('signature');
+  });
+
+  it.each([
+    ['an order', { ...cancel, intent: 'order' }],
+    ['another execution', { ...cancel, executionId: 'other' }],
+    ['another venue', { ...cancel, venue: 'xo' }],
+    ['null', null],
+    ['a malformed list', [cancel]],
+  ])('never relays without a signature when the stored row is %s', async (_label, stored) => {
+    const { client, calls } = fakeExec({ getOrder: async () => stored });
+    rig = await connect([], { enableTrade: true, execClient: client });
+    const res = await callTool(rig.client, 'exec_submit', { ...args, confirm: true });
+    expect(res.isError).toBe(true);
+    expect(res.text).toContain('signature is required');
+    expect(calls.map((call) => call.method)).toEqual(['getOrder']);
+  });
+
+  it('refuses a blank signedTransaction', async () => {
+    const { client, calls } = fakeExec();
+    rig = await connect([], { enableTrade: true, execClient: client });
+    const blank = { ...args, signedTransaction: ' ', confirm: true };
+    expect((await callTool(rig.client, 'exec_submit', blank)).text).toContain(
+      'signature is required',
+    );
+    expect(calls.map((call) => call.method)).not.toContain('submit');
+  });
+
+  it('keeps concurrent cancel and order submits apart', async () => {
+    const { client, calls } = fakeExec({ getOrder: async () => cancel });
+    rig = await connect([], { enableTrade: true, execClient: client });
+    const [first, second] = await Promise.all([
+      callTool(rig.client, 'exec_submit', { ...args, confirm: true }),
+      callTool(rig.client, 'exec_submit', {
+        ...{ ...args, executionId: 'other', idempotencyKey: 'k-2', confirm: true },
+      }),
+    ]);
+    expect(first.isError).toBe(false);
+    expect(second.isError).toBe(true);
+    expect(calls.filter((call) => call.method === 'submit')).toHaveLength(1);
   });
 });

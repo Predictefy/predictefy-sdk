@@ -1,4 +1,11 @@
-"""Single-writer Direct order journal. Only closed, unsigned records reach disk."""
+"""Single-writer Direct order journal. Only closed, unsigned records reach disk.
+
+Downgrade restriction: fill records can carry venue_order_id. This field is forward-only. This SDK
+reads older journals, but an SDK from before the field was added rejects the whole journal as corrupt
+once one fill has it. place_order writes it for immediate fills, and record_fill writes it when the
+caller passes it. Do not roll the SDK back onto such a journal, and do not edit or delete the journal
+to force it: that loses holds and used order IDs. Fills without a venue order ID omit the field.
+"""
 from __future__ import annotations
 
 import json
@@ -83,8 +90,14 @@ class WalState:
     lease_bindings: dict[str, tuple[str, str]] = field(default_factory=dict)
     seen_fills: dict[_Key, dict[str, tuple[Fill, int]]] = field(default_factory=dict)
     closed_notional_by_lease: dict[str, Fraction] = field(default_factory=dict)
-    # Dispatched orders with no hold left. They are never removed, so an ID always means one order.
+    # Dispatched orders with no hold left. Only replay of an older journal that reused an ID removes one.
     closed: dict[_Key, WalRecord] = field(default_factory=dict)
+    # Older journals could reuse an ID. This keeps the earlier orders' fills, by venue order and fill ID.
+    retired_fills: dict[_Key, dict[tuple[str, str], tuple[Fill, int]]] = field(default_factory=dict)
+    # Order IDs that any lease ever dispatched. Nothing removes one, whatever happens to its hold.
+    consumed_order_ids: set[str] = field(default_factory=set)
+    # Order IDs dispatched more than once, in one lease or across leases. Only a venue order ID is exact.
+    ambiguous_order_ids: set[str] = field(default_factory=set)
 
     @property
     def pending_intents(self) -> dict[_Key, WalRecord]:
@@ -136,7 +149,7 @@ def _validate(r: WalRecord) -> None:
     elif any(v is not None for v in (r.order, r.venue, r.account_ref, r.salt)):
         raise WalError("Unexpected reservation fields")
     if (r.type == "ack" or r.venue_order_id is not None) and (
-        r.type not in ("ack", "reject") or not _valid_id(r.venue_order_id)
+        r.type not in ("ack", "reject", "fill") or not _valid_id(r.venue_order_id)
     ):
         raise WalError("Invalid venue order")
     if r.type == "fill":
@@ -183,10 +196,28 @@ def _close_order(state: WalState, key: _Key) -> None:
 
 def _id_used(state: WalState, key: _Key) -> bool:
     """Only an order that was never dispatched gives its ID back. The check covers every lease."""
-    return key in state.reservations or any(
-        k[1] == key[1] and r.type != "reserve"
-        for orders in (state.reservations, state.closed) for k, r in orders.items()
+    order_id = key[1]
+    return order_id in state.consumed_order_ids or any(
+        held_id == order_id for _, held_id in state.reservations
     )
+
+
+def _retired_fill(state: WalState, r: WalRecord) -> int | None:
+    """Return the original sequence of a fill that belongs to an earlier order with the same ID.
+
+    Only append calls this. Replay must apply an older journal exactly as it was written.
+    """
+    retired = state.retired_fills.get((r.lease_id, r.id))
+    if r.fill is None or (retired is None and r.id not in state.ambiguous_order_ids):
+        return None
+    if r.venue_order_id is None:
+        raise WalError("Fill for a reused order ID needs its venue order ID")
+    previous = (retired or {}).get((r.venue_order_id, r.fill.fill_id))
+    if previous is None:
+        return None
+    if previous[0] != r.fill:
+        raise WalError("Conflicting fill for order")
+    return previous[1]
 
 
 def _apply(state: WalState, seq: int, r: WalRecord) -> int | None:
@@ -210,18 +241,27 @@ def _apply(state: WalState, seq: int, r: WalRecord) -> int | None:
             # A late fill can no longer be matched to the first order, so its full hold stays spent.
             totals = state.closed_notional_by_lease
             totals[r.lease_id] = totals.get(r.lease_id, Fraction(0)) + _collateral(held.order, held.venue)
+        prior = held or state.closed.get(key)
+        if prior and prior.venue_order_id:
+            state.retired_fills.setdefault(key, {}).update(
+                ((prior.venue_order_id, fill_id), seen)
+                for fill_id, seen in state.seen_fills.get(key, {}).items()
+            )
         state.filled.pop(key, None)
         state.seen_fills.pop(key, None)
         state.closed.pop(key, None)
         state.reservations[key] = r
         return None
     if r.fill is not None:
+        held = held or state.closed.get(key)
+        if (held and held.venue_order_id and r.venue_order_id
+                and held.venue_order_id != r.venue_order_id):
+            raise WalError("Fill belongs to a different venue order")
         previous = state.seen_fills.get(key, {}).get(r.fill.fill_id)
         if previous is not None:
             if previous[0] != r.fill:
                 raise WalError("Conflicting fill for order")
             return previous[1]
-        held = held or state.closed.get(key)
     if held is None or held.type not in _PREVIOUS.get(r.type, ()):
         raise WalError("Invalid WAL transition")
     resolved = replace(
@@ -265,6 +305,10 @@ def _apply(state: WalState, seq: int, r: WalRecord) -> int | None:
     else:
         if r.type == "cancel" and not held.venue_order_id:
             raise WalError("Missing venue order")
+        if r.type == "intent":  # Every dispatch passes here first, so this sees each use of an ID.
+            if r.id in state.consumed_order_ids:
+                state.ambiguous_order_ids.add(r.id)
+            state.consumed_order_ids.add(r.id)
         # A terminal order keeps its full hold until its final fills are reconciled.
         state.reservations[key] = resolved
     state.unflushed_drop_copies.append(DropCopy(seq, resolved, filled))
@@ -354,6 +398,8 @@ class DirectWal:
                 dict(s.filled), list(s.unflushed_drop_copies), dict(s.lease_bindings),
                 {key: dict(fills) for key, fills in s.seen_fills.items()},
                 dict(s.closed_notional_by_lease), dict(s.closed),
+                {key: dict(fills) for key, fills in s.retired_fills.items()},
+                set(s.consumed_order_ids), set(s.ambiguous_order_ids),
             )
 
     def recover(self) -> WalState:
@@ -384,7 +430,10 @@ class DirectWal:
             _validate(record)
             if record.type == "reserve" and _id_used(self._state, (record.lease_id, record.id)):
                 raise WalError("Duplicate order: client order ID already used")
-            return self._commit(record)
+            if record.type == "intent" and record.id in self._state.consumed_order_ids:
+                raise WalError("Duplicate order: client order ID already used")
+            retired = _retired_fill(self._state, record)
+            return self._commit(record) if retired is None else retired
 
     def mark_flushed(self, through: int) -> int:
         with self._lock:

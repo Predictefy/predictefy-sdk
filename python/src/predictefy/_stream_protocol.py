@@ -12,6 +12,7 @@ import copy
 import importlib
 import json
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 from urllib.parse import parse_qsl, urlsplit
@@ -36,12 +37,16 @@ AUTH_HANDSHAKE_TIMEOUT_S = 10.0
 ARBITRAGE_SILENCE_RECONNECT_S = 60.0
 #: ``publishedAt`` frozen this long means stale content (socket stays open).
 ARBITRAGE_FROZEN_STALE_S = 90.0
-#: A connection must stay healthy this long before the reconnect backoff resets.
+#: A connection must prove itself alive for this long before the reconnect backoff resets.
+#: Time spent waiting for a silence timeout never counts (see ``stream._healthy_for``), so this
+#: may safely equal ``ARBITRAGE_SILENCE_RECONNECT_S``.
 STABLE_CONNECTION_RESET_S = 60.0
 MAX_RECONNECTS_PER_MINUTE = 6
 #: Server subscribe-operation budget per account window.
 SUB_RATE_MAX_OPS = 50
 SUB_RATE_WINDOW_S = 10.0
+#: Upper bound on chunked arbitrage parts per sequence to prevent unbounded pending-chunk growth.
+MAX_ARBITRAGE_PARTS = 1024
 
 #: Close codes that must never be retried (bad key, no credits, connection cap, policy).
 FATAL_CLOSE_CODES = {
@@ -64,7 +69,18 @@ def validate_stream_url(url: str) -> str:
     """Accept ``wss://`` (or ``ws://`` on loopback only); reject any URL carrying a key."""
     if not isinstance(url, str) or not url.strip():
         raise PredictefyStreamError("INVALID_STREAM_URL", "stream_url must be a non-empty string")
-    parts = urlsplit(url.strip())
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        raise PredictefyStreamError(
+            "INVALID_STREAM_URL", "stream_url must not contain control characters"
+        )
+    stripped = url.strip()
+    try:
+        parts = urlsplit(stripped)
+        port = parts.port
+    except ValueError:
+        raise PredictefyStreamError("INVALID_STREAM_URL", "stream_url has an invalid port") from None
+    if port == 0:
+        raise PredictefyStreamError("INVALID_STREAM_URL", "stream_url has an invalid port")
     scheme = parts.scheme.lower()
     host = (parts.hostname or "").lower()
     if not host:
@@ -83,7 +99,7 @@ def validate_stream_url(url: str) -> str:
         raise PredictefyStreamError(
             "INVALID_STREAM_URL", "stream_url must not carry an API key; auth uses the first frame"
         )
-    return url.strip()
+    return stripped
 
 
 def _required(value: Any, name: str) -> str:
@@ -106,10 +122,31 @@ def require_id(value: Any, name: str) -> str:
 
 
 def effective_trade_status(venue: str, status: Optional[str]) -> Optional[str]:
-    """The status filter actually sent: only Polymarket ``all``/``pending`` (TS parity)."""
+    """The status filter actually sent: only Polymarket ``all``/``pending``.
+
+    Only Polymarket has a pending lane. Dropping ``pending`` elsewhere would subscribe to the
+    server default and serve confirmed trades as if they were pending, so it is refused.
+    """
     if status is not None and status not in ("confirmed", "all", "pending"):
         raise PredictefyStreamError("BAD_MESSAGE", "status must be 'confirmed', 'all' or 'pending'")
+    if status == "pending" and venue != "polymarket":
+        raise PredictefyStreamError(
+            "NOT_SUPPORTED", f"status='pending' is available for polymarket only, not {venue!r}"
+        )
     return status if venue == "polymarket" and status in ("all", "pending") else None
+
+
+def matches_trade_status(status: Optional[str], requested: Optional[str]) -> bool:
+    """Whether a trade frame belongs to the requested status (same rule as the TypeScript SDK).
+
+    Only mempool frames carry a status. ``pending`` follows a mempool trade through its later
+    ``confirmed`` or ``dropped`` frame, so it keeps every frame that has one.
+    """
+    if requested == "all":
+        return True
+    if requested == "pending":
+        return status is not None
+    return status in (None, "confirmed")
 
 
 # ---------- client -> server frames ----------
@@ -168,15 +205,11 @@ def subscribe_arbitrage_frame(
             raise PredictefyStreamError("BAD_MESSAGE", "executable_only must be a bool")
         frame["executableOnly"] = executable_only
     if venues is not None:
-        if isinstance(venues, str):
+        if isinstance(venues, (str, bytes)) or not isinstance(venues, Iterable):
             raise PredictefyStreamError("BAD_MESSAGE", "venues must be a list of strings")
         frame["venues"] = list(dict.fromkeys(normalize_venue(v) for v in venues))
     if min_edge is not None:
-        if (
-            isinstance(min_edge, bool)
-            or not isinstance(min_edge, (int, float))
-            or not math.isfinite(min_edge)
-        ):
+        if not _num(min_edge):
             raise PredictefyStreamError("BAD_MESSAGE", "min_edge must be a finite number")
         frame["minEdge"] = min_edge
     return frame
@@ -272,7 +305,11 @@ def _levels(raw: Any) -> Optional[Tuple[StreamOrderBookLevel, ...]]:
             or not _num(level.get("size"))
         ):
             return None  # never yield a partially corrupt book
-        out.append(StreamOrderBookLevel(float(level["price"]), float(level["size"])))
+        price = float(level["price"])
+        size = float(level["size"])
+        if price < 0.0 or size < 0.0:
+            return None
+        out.append(StreamOrderBookLevel(price, size))
     return tuple(out)
 
 
@@ -353,6 +390,9 @@ def parse_server_frame(raw: Union[str, bytes]) -> Optional[ServerFrame]:
         venue, market_id, data = _s(m.get("venue")), _s(m.get("marketId")), m.get("data")
         if not venue or not market_id or not isinstance(data, dict):
             return None
+        # Native trades omit ``status`` and count as confirmed, so a bad status rejects the frame.
+        if "status" in m and m["status"] not in ("pending", "confirmed", "dropped"):
+            return None
         return StreamTradeEvent(
             venue=venue.lower(),
             market_id=market_id,
@@ -362,9 +402,7 @@ def parse_server_frame(raw: Union[str, bytes]) -> Optional[ServerFrame]:
             provenance=m.get("provenance")
             if m.get("provenance") in ("chain-scan", "mempool")
             else None,
-            status=m.get("status")
-            if m.get("status") in ("pending", "confirmed", "dropped")
-            else None,
+            status=m.get("status"),
             drop_reason=m.get("dropReason")
             if m.get("dropReason") in ("timeout", "reverted")
             else None,
@@ -464,7 +502,7 @@ def _validated(frame: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                 return None
             raw_i: Any = raw_part.get("i")
             raw_n: Any = raw_part.get("n")
-            if not _int(raw_i) or not _int(raw_n) or not 1 <= raw_i <= raw_n:
+            if not _int(raw_i) or not _int(raw_n) or not 1 <= raw_i <= raw_n <= MAX_ARBITRAGE_PARTS:
                 return None
             part_i, part_n = int(raw_i), int(raw_n)
             normalized_part = type(raw_i) is int and type(raw_n) is int and len(raw_part) == 2

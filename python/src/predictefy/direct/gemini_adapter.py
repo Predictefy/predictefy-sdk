@@ -12,7 +12,7 @@ from fractions import Fraction
 from typing import Any, Literal
 
 from ..native_signer import ABI_VERSION, RECORD_LEN, _wipe
-from ._adapter import CachedSigner, check, price_units, protected, quantity, receipt, wire
+from ._adapter import CachedSigner, check, check_min_order_size, price_units, protected, quantity, receipt, wire
 from .market_spec import MAX_SAFE_INTEGER, MarketExecutionSpecPayload
 from .session import OrderResult, VenueRequest, VenueResponse
 from .wal import DirectOrder, Fill
@@ -156,9 +156,9 @@ class GeminiDirectAdapter(CachedSigner):
     ) -> None:
         try:
             check(type(api_key) is str and 0 < len(api_key) <= 4096)
-            check(type(api_secret) is str and 0 < len(api_secret) <= 4096)
-            check(not any(ch in api_key for ch in ("\r", "\n", "\0")))
-            check(not any(ch in api_secret for ch in ("\r", "\n", "\0")))
+            check(type(api_secret) is str and 0 < len(api_secret) <= 4096 and bool(api_secret.strip()))
+            check(all(0x21 <= ord(ch) <= 0x7E for ch in api_key))
+            check(not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in api_secret))
             if account is not None:
                 check(type(account) is str and bool(_ACCOUNT_RE.fullmatch(account)))
             check(type(time_in_force) is str and time_in_force in _TIF_VALUES)
@@ -246,7 +246,7 @@ class GeminiDirectAdapter(CachedSigner):
     def sign_order(self, order: DirectOrder, spec: MarketExecutionSpecPayload, salt: int) -> VenueRequest:
         self._ready()
         price = price_units(order, spec, self.venue, salt)
-        check(Fraction(str(order.size)) >= Fraction(spec.min_order_size))
+        check_min_order_size(order, spec)
         symbol = _extract_symbol(order.market_id, spec.extra)
         outcome = _extract_outcome(order.outcome_id, spec.extra)
         fields: dict[str, Any] = {

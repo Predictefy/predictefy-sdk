@@ -7,6 +7,8 @@ import type { CallToolResult, ToolAnnotations } from '@modelcontextprotocol/sdk/
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { PageOf, UnifiedEvent } from '@predictefy/sdk';
+import { CREDENTIAL_ARGUMENT_HELP, isCredentialField } from './venue-credentials.js';
+import { formatToolError } from './screening-semantics.js';
 import { PRODUCT_VENUES } from './venues.js';
 import {
   MAX_LIST_LIMIT,
@@ -25,18 +27,18 @@ const VENUE_LIST = PRODUCT_VENUES.join(', ');
 function readSchemaShape(inputSchema: unknown): z.ZodRawShape {
   if (inputSchema === undefined) return {};
   if (typeof inputSchema !== 'object' || inputSchema === null) {
-    throw new Error('a read tool inputSchema must be a raw shape or a Zod object');
+    throw new Error('a tool inputSchema must be a raw shape or a Zod object');
   }
   const asSchema = inputSchema as { _zod?: unknown; shape?: z.ZodRawShape };
   if (asSchema._zod !== undefined) return asSchema.shape ?? {};
   return inputSchema as z.ZodRawShape;
 }
 
-/** 2026-10-29: one strict schema for a READ tool. An undeclared
+/** 2026-10-29: one strict schema for a tool. An undeclared
  *  argument becomes InvalidParams that names it and lists the arguments the tool accepts.
  *  z.strictObject is used instead of .strict(): only its error map can carry the accepted
  *  list, and it still advertises additionalProperties: false in the JSON schema. */
-function strictReadSchema(inputSchema: unknown): z.ZodObject<z.ZodRawShape> {
+function strictToolSchema(inputSchema: unknown): z.ZodObject<z.ZodRawShape> {
   const shape = readSchemaShape(inputSchema);
   const accepted = Object.keys(shape);
   const acceptedText = accepted.length === 0 ? 'none' : accepted.join(', ');
@@ -45,15 +47,158 @@ function strictReadSchema(inputSchema: unknown): z.ZodObject<z.ZodRawShape> {
       const unknownKeyIssue = issue as { code?: string; keys?: string[] };
       if (unknownKeyIssue.code !== 'unrecognized_keys') return undefined;
       const keys = Array.isArray(unknownKeyIssue.keys) ? unknownKeyIssue.keys : [];
-      return `Unrecognized argument(s): ${keys.join(', ')}; accepted arguments: ${acceptedText}`;
+      // MCP-07: tell a caller who sent a venue secret where it belongs. Values are never echoed.
+      const help = keys.some(isCredentialField) ? `. ${CREDENTIAL_ARGUMENT_HELP}` : '';
+      return `Unrecognized argument(s): ${keys.join(', ')}; accepted arguments: ${acceptedText}${help}`;
     },
   });
 }
 
-/** 2026-10-29: apply the strict read-tool schema in ONE place.
- *  It patches registerTool on the server instance before any tool registers, so every read
- *  module inherits the guard and no registration is edited. Write tools keep their schemas. */
-export function guardReadToolSchemas(server: McpServer): void {
+/** Maximum UTF-16 code-unit length for any single string argument passed to a tool. */
+export const MAX_TOOL_STRING_ARG_LENGTH = 65_536;
+const MAX_TOOL_ARG_DEPTH = 32;
+export const MAX_TOOL_ARG_NODES = 10_000;
+
+interface WalkFrame {
+  current: object;
+  parent: WalkFrame | null;
+  segment: string;
+  depth: number;
+}
+
+function formatWalkPath(parent: WalkFrame | null, segment?: string): string {
+  const parts: string[] = [];
+  if (segment !== undefined) parts.push(segment);
+  let cursor = parent;
+  while (cursor !== null) {
+    parts.push(cursor.segment);
+    cursor = cursor.parent;
+  }
+  parts.reverse();
+  if (parts.length > 1 && parts[0] === 'arguments' && !parts[1]!.startsWith('[')) {
+    return parts.slice(1).join('');
+  }
+  return parts.join('');
+}
+
+function hasLoneSurrogate(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 >= value.length) return true;
+      const next = value.charCodeAt(i + 1);
+      if (next < 0xdc00 || next > 0xdfff) return true;
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function checkSafeString(value: string, getPath: () => string): string | null {
+  if (value.length > MAX_TOOL_STRING_ARG_LENGTH) {
+    return `Invalid tool argument at ${getPath()}: exceeds maximum length of ${MAX_TOOL_STRING_ARG_LENGTH} characters.`;
+  }
+  if (value.includes('\0')) {
+    return `Invalid tool argument at ${getPath()}: NUL bytes are not allowed.`;
+  }
+  if (hasLoneSurrogate(value)) {
+    return `Invalid tool argument at ${getPath()}: lone UTF-16 surrogates are not allowed.`;
+  }
+  return null;
+}
+
+/** Walk parsed tool arguments iteratively to refuse NUL bytes, lone UTF-16 surrogates,
+ *  oversized strings, and pathological nesting before any handler runs. Never echoes values
+ *  or raw caller-controlled object keys, and enforces the node cap before queuing children. */
+export function findUnsafeToolArg(
+  value: unknown,
+  options?: { allowedTopLevelKeys?: ReadonlySet<string> },
+): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value === 'string') {
+    return checkSafeString(value, () => 'arguments');
+  }
+  if (typeof value !== 'object') return null;
+
+  const allowedTopLevelKeys = options?.allowedTopLevelKeys;
+  const seen = new WeakSet<object>();
+  const stack: WalkFrame[] = [{ current: value, parent: null, segment: 'arguments', depth: 0 }];
+  let totalNodes = 1;
+  const nodeLimitError = (): string =>
+    `Invalid tool arguments: exceeded maximum node count (${MAX_TOOL_ARG_NODES}).`;
+
+  while (stack.length > 0) {
+    const frame = stack.pop()!;
+    const { current, depth } = frame;
+    if (depth >= MAX_TOOL_ARG_DEPTH) {
+      return `Invalid tool argument at ${formatWalkPath(frame)}: exceeded maximum nesting depth (${MAX_TOOL_ARG_DEPTH}).`;
+    }
+    if (seen.has(current)) {
+      return `Invalid tool argument at ${formatWalkPath(frame)}: cyclic object references are not allowed.`;
+    }
+    seen.add(current);
+    if (Array.isArray(current)) {
+      if (totalNodes + current.length > MAX_TOOL_ARG_NODES) {
+        return nodeLimitError();
+      }
+      for (let i = current.length - 1; i >= 0; i -= 1) {
+        if (!Object.hasOwn(current, i)) continue;
+        totalNodes += 1;
+        if (totalNodes > MAX_TOOL_ARG_NODES) return nodeLimitError();
+        const child: unknown = current[i];
+        if (typeof child === 'string') {
+          const violation = checkSafeString(child, () => formatWalkPath(frame, `[${i}]`));
+          if (violation !== null) return violation;
+        } else if (typeof child === 'object' && child !== null) {
+          stack.push({
+            current: child,
+            parent: frame,
+            segment: `[${i}]`,
+            depth: depth + 1,
+          });
+        }
+      }
+      continue;
+    }
+    if (ArrayBuffer.isView(current)) continue;
+    let keyIndex = 0;
+    for (const key in current) {
+      if (!Object.prototype.hasOwnProperty.call(current, key)) continue;
+      totalNodes += 1;
+      if (totalNodes > MAX_TOOL_ARG_NODES) return nodeLimitError();
+      const currentKeyIndex = keyIndex;
+      keyIndex += 1;
+      const isAllowedTopLevel =
+        depth === 0 && allowedTopLevelKeys !== undefined && allowedTopLevelKeys.has(key);
+      const segmentFor = (): string => (isAllowedTopLevel ? key : `[key#${currentKeyIndex}]`);
+      const keyViolation = checkSafeString(key, () => `${formatWalkPath(frame, segmentFor())} key`);
+      if (keyViolation !== null) return keyViolation;
+      const child = (current as Record<string, unknown>)[key];
+      if (typeof child === 'string') {
+        const violation = checkSafeString(child, () => formatWalkPath(frame, segmentFor()));
+        if (violation !== null) return violation;
+      } else if (typeof child === 'object' && child !== null) {
+        stack.push({
+          current: child,
+          parent: frame,
+          segment: segmentFor(),
+          depth: depth + 1,
+        });
+      }
+    }
+  }
+  return null;
+}
+
+/** 2026-10-29: apply strict argument checking in one place.
+ *  It patches registerTool on the server instance before any tool registers.
+ *  Preserve explicit write schemas, which can have their own cross-field rules. */
+export function guardToolSchemas(
+  server: McpServer,
+  sanitizeError: (err: unknown) => string = formatToolError,
+): void {
   type Config = { annotations?: ToolAnnotations; inputSchema?: unknown };
   type Register = (
     name: string,
@@ -62,14 +207,25 @@ export function guardReadToolSchemas(server: McpServer): void {
   ) => unknown;
   const target = server as unknown as { registerTool: Register };
   const register = target.registerTool.bind(server);
-  target.registerTool = (name, config, callback) =>
-    register(
+  target.registerTool = (name, config, callback) => {
+    const allowedTopLevelKeys = new Set(Object.keys(readSchemaShape(config.inputSchema)));
+    return register(
       name,
-      config.annotations?.readOnlyHint === true
-        ? { ...config, inputSchema: strictReadSchema(config.inputSchema) }
+      config.annotations?.readOnlyHint === true || !(config.inputSchema instanceof z.ZodObject)
+        ? { ...config, inputSchema: strictToolSchema(config.inputSchema) }
         : config,
-      callback,
+      (...args: never[]) => {
+        const violation = findUnsafeToolArg(args[0], { allowedTopLevelKeys });
+        if (violation !== null) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: sanitizeError(new Error(violation)) }],
+          };
+        }
+        return callback(...args);
+      },
     );
+  };
 }
 
 function hasRegisterTool(
@@ -83,7 +239,7 @@ function hasRegisterTool(
 }
 
 /** 2026-12-15 (P2 #129 hosted remote): register only the tools the filter accepts. It patches
- *  registerTool on the server instance before any tool registers, like guardReadToolSchemas, so
+ *  registerTool on the server instance before any tool registers, like guardToolSchemas, so
  *  a rejected tool is never registered at all and no tool module is edited. */
 export function restrictToolRegistrations(
   server: McpServer,
@@ -388,14 +544,15 @@ export function eventsPayload(
     marketsTotal?: number;
     omittedMarketIds?: string[];
   } {
-    if (event.markets.length <= marketCap) return event;
+    const markets = Array.isArray(event.markets) ? event.markets : [];
+    if (markets.length <= marketCap) return event;
     return {
       ...event,
-      markets: event.markets.slice(0, marketCap),
+      markets: markets.slice(0, marketCap),
       marketsShown: marketCap,
-      marketsTotal: event.markets.length,
+      marketsTotal: markets.length,
       ...(includeMarketIds
-        ? { omittedMarketIds: event.markets.slice(marketCap).map((market) => market.marketId) }
+        ? { omittedMarketIds: markets.slice(marketCap).map((market) => market.marketId) }
         : {}),
     };
   }
@@ -417,8 +574,9 @@ export function eventsPayload(
     );
   }
   // 2026-10-09 (round 11): maximize the market cap with a fitting prefix, then reuse it for all rows.
+  const firstMarkets = Array.isArray(first.markets) ? first.markets : [];
   let lo = 0;
-  let hi = first.markets.length - 1;
+  let hi = Math.max(0, firstMarkets.length - 1);
   while (lo < hi) {
     const mid = Math.ceil((lo + hi) / 2);
     if (fitsMarketCap(mid)) lo = mid;
@@ -439,9 +597,83 @@ export function csvList(value: string | undefined): string[] | undefined {
   return items.length > 0 ? items : undefined;
 }
 
-/** Require exactly one of two mutually exclusive anchors, with an agent-readable error. */
+/** Require a non-blank string argument without silently rewriting its value. */
+export function requireNonBlank(
+  value: string | undefined,
+  field: string,
+  missingMessage?: string,
+): string {
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new Error(missingMessage ?? `${field} must be a non-blank string.`);
+  }
+  return value;
+}
+
+/** Validate a string interpolated into a URL path segment via encodeURIComponent.
+ *  Refuses blank strings, dot segments ('.' / '..'), and ASCII control characters. */
+export function requirePathSegment(
+  value: string | undefined,
+  field: string,
+  opts: { forbidSlash?: boolean; missingMessage?: string } = {},
+): string {
+  const text = requireNonBlank(value, field, opts.missingMessage);
+  const bare = text.trim();
+  if (bare === '.' || bare === '..' || /[\x00-\x1f\x7f]/.test(text)) {
+    throw new Error(
+      `${field} must be a single path segment (no dot segment or control characters).`,
+    );
+  }
+  if (opts.forbidSlash && /[/\\]/.test(text)) {
+    throw new Error(`${field} must not contain a slash.`);
+  }
+  return text;
+}
+
+/** Validate a positive finite decimal string (e.g. funding amount) without rewriting precision. */
+export function requirePositiveDecimalString(
+  value: string | undefined,
+  field: string,
+  missingMessage?: string,
+): string {
+  const text = requireNonBlank(value, field, missingMessage);
+  if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(text)) {
+    throw new Error(`${field} must be a positive finite decimal string.`);
+  }
+  const num = Number(text);
+  if (!Number.isFinite(num) || num <= 0) {
+    throw new Error(`${field} must be a positive finite decimal string.`);
+  }
+  return text;
+}
+
+/** Validate a non-negative finite decimal string (e.g. slippage). */
+export function requireNonNegativeDecimalString(value: string, field: string): string {
+  if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(value)) {
+    throw new Error(`${field} must be a non-negative finite decimal string.`);
+  }
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < 0) {
+    throw new Error(`${field} must be a non-negative finite decimal string.`);
+  }
+  return value;
+}
+
+/** Validate a positive integer base-unit string (e.g. bridge fromAmount). */
+export function requirePositiveBaseUnitString(
+  value: string | undefined,
+  field: string,
+  missingMessage?: string,
+): string {
+  const text = requireNonBlank(value, field, missingMessage);
+  if (!/^0*[1-9]\d*$/.test(text)) {
+    throw new Error(`${field} must be a positive integer base-unit string.`);
+  }
+  return text;
+}
+
+/** Require at least one non-blank anchor from a set of alternatives, with an agent-readable error. */
 export function requireAnchor(tool: string, fields: Record<string, string | undefined>): void {
-  if (Object.values(fields).every((value) => value === undefined)) {
+  if (Object.values(fields).every((value) => value === undefined || value.trim() === '')) {
     throw new Error(`${tool} needs one of: ${Object.keys(fields).join(' or ')}.`);
   }
 }

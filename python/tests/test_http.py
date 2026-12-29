@@ -472,3 +472,162 @@ def test_non_finite_query_values_fail_before_any_request(value: object, streamed
             http.request("GET", "/x", query={"minPrice": value})
     assert raised.value.code == "INVALID_QUERY_PARAM" and "minPrice" in raised.value.message
     assert sent == []
+
+
+# ---------------------------------------------------------------------------
+# SDK-01: API keys with trailing/embedded control chars or whitespace
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    ["\n", "\r\n", "\r", "\t", "\x00", " "],
+    ids=["lf", "crlf", "cr", "tab", "nul", "space"],
+)
+def test_api_key_with_control_chars_or_whitespace_is_rejected_without_leaking_key(
+    suffix: str,
+) -> None:
+    from predictefy import AsyncPredictefyClient, AsyncPredictefyStream, Predictefy, PredictefyStreamError
+    from predictefy.async_client import AsyncHttpClient
+    from predictefy.direct.drop_copy import AsyncDropCopyBatcher, DropCopyBatcher
+    from predictefy.volume_reporter import SdkVolumeReporter
+
+    core = "_".join(["pk", "live", "sdk01_secret_token_987654"])
+    poisoned_variants = [f"{core}{suffix}", f"{suffix}{core}", f"{core[:10]}{suffix}{core[10:]}"]
+
+    for poisoned in poisoned_variants:
+        for factory in (
+            lambda k=poisoned: HttpClient(base_url="https://api.test", api_key=k),
+            lambda k=poisoned: AsyncHttpClient(base_url="https://api.test", api_key=k),
+            lambda k=poisoned: Predictefy(api_key=k, base_url="https://api.test"),
+            lambda k=poisoned: AsyncPredictefyClient(api_key=k, base_url="https://api.test"),
+            lambda k=poisoned: DropCopyBatcher(base_url="https://api.test", api_key=k),
+            lambda k=poisoned: AsyncDropCopyBatcher(base_url="https://api.test", api_key=k),
+        ):
+            with pytest.raises(ValidationError) as excinfo:
+                factory()
+            exc = excinfo.value
+            assert exc.code == "INVALID_API_KEY"
+            rendered = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+            for surface in (str(exc), repr(exc), str(vars(exc)), rendered):
+                assert core not in surface
+                assert poisoned not in surface
+
+        with pytest.raises(PredictefyStreamError) as stream_exc:
+            AsyncPredictefyStream(api_key=poisoned)
+        assert stream_exc.value.code == "INVALID_API_KEY"
+        for surface in (str(stream_exc.value), repr(stream_exc.value)):
+            assert core not in surface
+            assert poisoned not in surface
+
+        # Best-effort volume reporter never raises, and disables reporting on poisoned keys.
+        reporter = SdkVolumeReporter(api_key=poisoned, base_url="https://api.test")
+        assert reporter._enabled is False
+        assert core not in repr(reporter) and core not in repr(vars(reporter))
+
+
+def test_client_repr_and_vars_never_expose_api_key() -> None:
+    from predictefy import AsyncPredictefyClient, Predictefy
+    from predictefy.direct.drop_copy import AsyncDropCopyBatcher, DropCopyBatcher
+
+    secret = "_".join(["pk", "live", "never_show_in_repr_555"])
+    transport = httpx.MockTransport(lambda _req: ok([]))
+    client = Predictefy(api_key=secret, base_url="https://api.test", transport=transport)
+    async_client = AsyncPredictefyClient(api_key=secret, base_url="https://api.test")
+    batcher = DropCopyBatcher(base_url="https://api.test", api_key=secret)
+    async_batcher = AsyncDropCopyBatcher(base_url="https://api.test", api_key=secret)
+    try:
+        for obj in (
+            client,
+            client._http,
+            client.volume_reporter,
+            async_client,
+            async_client._http,
+            batcher,
+            async_batcher,
+        ):
+            assert secret not in repr(obj)
+            assert secret not in str(obj)
+            assert secret not in repr(vars(obj))
+    finally:
+        client.close()
+        batcher.close()
+
+
+def test_repr_never_exposes_url_credentials_query_or_fragment() -> None:
+    import asyncio
+    from predictefy import AsyncPredictefyClient, AsyncPredictefyStream, Predictefy
+    from predictefy.async_client import AsyncHttpClient
+    from predictefy.direct.drop_copy import AsyncDropCopyBatcher, DropCopyBatcher
+    from predictefy.volume_reporter import SdkVolumeReporter
+
+    secret_user = "proxy_user_991"
+    secret_pass = "proxy_pass_882"
+    secret_query = "query_tok_773"
+    secret_frag = "frag_sec_664"
+    secret_key = "_".join(["pk", "live", "repr_url_key_555"])
+
+    cred_http_url = (
+        f"https://{secret_user}:{secret_pass}@proxy.example:8443/v1"
+        f"?token={secret_query}#{secret_frag}"
+    )
+    cred_ws_url = (
+        f"wss://{secret_user}:{secret_pass}@stream.example:8443/v1/stream"
+        f"?token={secret_query}#{secret_frag}"
+    )
+
+    transport = httpx.MockTransport(lambda _req: ok([]))
+    http_client = HttpClient(base_url=cred_http_url, api_key=secret_key, transport=transport)
+    async_http = AsyncHttpClient(base_url=cred_http_url, api_key=secret_key)
+    client = Predictefy(api_key=secret_key, base_url=cred_http_url, transport=transport)
+    async_client = AsyncPredictefyClient(api_key=secret_key, base_url=cred_http_url)
+    batcher = DropCopyBatcher(base_url=cred_http_url, api_key=secret_key)
+    async_batcher = AsyncDropCopyBatcher(base_url=cred_http_url, api_key=secret_key)
+    transport_only_batcher = DropCopyBatcher(
+        transport=lambda *_args: {"accepted": 0, "duplicates": 0, "rejected": 0},
+        api_key=secret_key,
+    )
+    stream = AsyncPredictefyStream(api_key=secret_key, stream_url=cred_ws_url)
+    reporter = SdkVolumeReporter(api_key=secret_key, base_url=cred_http_url)
+
+    try:
+        for obj in (
+            http_client,
+            async_http,
+            client,
+            async_client,
+            batcher,
+            async_batcher,
+            stream,
+            reporter,
+        ):
+            rendered_repr = repr(obj)
+            rendered_fmt = "%r" % (obj,)
+            for surface in (rendered_repr, rendered_fmt, str(obj)):
+                for leaked in (
+                    secret_user,
+                    secret_pass,
+                    secret_query,
+                    secret_frag,
+                    secret_key,
+                ):
+                    assert leaked not in surface, f"{leaked!r} leaked in {surface!r}"
+
+        assert "https://***@proxy.example:8443/v1" in repr(http_client)
+        assert "https://***@proxy.example:8443/v1" in repr(async_http)
+        assert "https://***@proxy.example:8443/v1" in repr(client)
+        assert "https://***@proxy.example:8443/v1" in repr(async_client)
+        assert "https://***@proxy.example:8443/v1" in repr(batcher)
+        assert "https://***@proxy.example:8443/v1" in repr(async_batcher)
+        assert "wss://***@stream.example:8443/v1/stream" in repr(stream)
+        assert "base_url=None" in repr(transport_only_batcher)
+    finally:
+        http_client.close()
+        client.close()
+        batcher.close()
+        transport_only_batcher.close()
+        reporter.stop()
+        asyncio.run(async_http.close())
+        asyncio.run(async_client.close())
+        asyncio.run(async_batcher.close())
+        asyncio.run(stream.close())

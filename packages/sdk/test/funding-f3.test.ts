@@ -62,6 +62,7 @@ describe('Polymarket relayer withdrawal wrapper', () => {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ ...params, toChainId: '1' }),
           redirect: 'error',
+          signal: expect.any(AbortSignal),
         },
       },
     ]);
@@ -101,7 +102,7 @@ describe('experimental SX Orbit fallback deposit builder', () => {
 
     expect(SX_ORBIT_DEPOSIT_EXPERIMENTAL).toBe(true);
     expect(txs.map(({ to }) => to)).toEqual([
-      '0xA0b86991c6218b36c1d19d4a2e9eb0ce3606eB48',
+      '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48',
       '0x5F00446D785421d65B50c192D7129e3C3906438A',
     ]);
     expect(erc20.parseTransaction({ data: txs[0]!.data })?.args).toEqual(

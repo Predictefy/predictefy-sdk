@@ -4,7 +4,14 @@
 // socket's message stream down to the wanted market's trades.
 import { describe, it, expect } from '@jest/globals';
 import { Predictefy } from '../src/client.js';
-import type { StreamErrorFrame, StreamTrade, TradeUpdate, WebSocketCtor } from '../src/types.js';
+import { NotSupportedError } from '../src/errors.js';
+import type {
+  StreamErrorFrame,
+  StreamTrade,
+  TradeUpdate,
+  WatchTradesParams,
+  WebSocketCtor,
+} from '../src/types.js';
 
 /** Fake WHATWG WebSocket: fires 'open' synchronously on listener registration so the
  *  helper's auth+subscribe frames are sent by the time the call returns. */
@@ -134,9 +141,8 @@ describe('watchTrades', () => {
   });
 
   it.each([
-    { status: 42, seenAt: 123, blockNumber: '78000000', dropReason: 42, provenance: 42 },
+    { seenAt: 123, blockNumber: '78000000', dropReason: 42, provenance: 42 },
     {
-      status: 'unknown',
       seenAt: null,
       blockNumber: null,
       dropReason: 'unknown',
@@ -152,6 +158,27 @@ describe('watchTrades', () => {
     const frame = tradeFrame('polymarket', 'tok-1', 't1', 0.4);
     FakeWebSocket.last!.emit({ ...frame, ...metadata });
     expect(received).toStrictEqual([{ venue: 'polymarket', marketId: 'tok-1', trade: frame.data }]);
+    close();
+  });
+
+  // Dropping only the bad status would make the frame look like a native confirmed trade.
+  it.each(
+    [undefined, 'confirmed', 'pending', 'all'].flatMap((requested) =>
+      ['bogus', 'pending_unknown', 'Confirmed', '', null, 42, ['confirmed'], {}].map(
+        (status) => [requested, status] as [WatchTradesParams['status'], unknown],
+      ),
+    ),
+  )('with status %j requested, rejects a trade whose status is %j', (requested, status) => {
+    const client = new Predictefy({ apiKey: 'pk_test', webSocket: Ctor });
+    const received: string[] = [];
+    const close = client.watchTrades(
+      { venue: 'polymarket', marketId: 'tok-1', status: requested },
+      (u) => received.push(u.trade.id),
+    );
+    const fake = FakeWebSocket.last!;
+    fake.emit({ ...tradeFrame('polymarket', 'tok-1', 'bad', 0.4), status });
+    fake.emit({ ...tradeFrame('polymarket', 'tok-1', 'good', 0.4), status: 'confirmed' });
+    expect(received).toEqual(['good']);
     close();
   });
 
@@ -175,6 +202,37 @@ describe('watchTrades', () => {
     fake.emit(frame);
     expect(received).toStrictEqual([{ venue: 'polymarket', marketId: 'tok-1', trade: frame.data }]);
     close();
+  });
+
+  it.each(['kalshi', 'Kalshi', 'sxbet', 'polymarket_us'])(
+    'refuses pending trades for %s before opening a socket',
+    (venue) => {
+      const client = new Predictefy({ apiKey: 'pk_test', webSocket: Ctor });
+      FakeWebSocket.last = undefined;
+      const watch = (): unknown => client.watchTrades({ venue, marketId: 'K', status: 'pending' });
+      expect(watch).toThrow(NotSupportedError);
+      expect(watch).toThrow(expect.objectContaining({ code: 'NOT_SUPPORTED' }));
+      expect(FakeWebSocket.last).toBeUndefined();
+    },
+  );
+
+  // The mempool lifecycle ends in a 'confirmed' or 'dropped' frame, so 'pending' keeps both.
+  it.each<[WatchTradesParams['status'], string[]]>([
+    [undefined, ['native', 'confirmed']],
+    ['confirmed', ['native', 'confirmed']],
+    ['pending', ['pending', 'confirmed', 'dropped']],
+    ['all', ['native', 'pending', 'confirmed', 'dropped']],
+  ])('status %s delivers only %j', (status, expected) => {
+    const client = new Predictefy({ apiKey: 'pk_test', webSocket: Ctor });
+    const received: string[] = [];
+    client.watchTrades({ venue: 'Polymarket', marketId: 'M', status }, (u) =>
+      received.push(u.trade.id),
+    );
+    FakeWebSocket.last!.emit(tradeFrame('polymarket', 'M', 'native', 0.4));
+    for (const s of ['pending', 'confirmed', 'dropped']) {
+      FakeWebSocket.last!.emit({ ...tradeFrame('polymarket', 'M', s, 0.4), status: s });
+    }
+    expect(received).toEqual(expected);
   });
 
   it('authenticates then sends the per-market trades subscribe frame (default hosted origin)', () => {

@@ -21,6 +21,7 @@ from predictefy.backtest.fees import (
     order_fee_from,
 )
 from predictefy.backtest.fill_model import (
+    MAX_BOOK_FUTURE_SKEW_MS,
     Book,
     BookLevel,
     FillModelConfig,
@@ -28,6 +29,7 @@ from predictefy.backtest.fill_model import (
     PriorFills,
     SimOrder,
     apply_fill_model,
+    book_time_skip,
 )
 
 TS = 1_000
@@ -50,7 +52,7 @@ def _book(bids: Any = None, asks: Any = None, ts_recv: Any = TS) -> Book:
 
 
 def _run(**over: Any) -> Any:
-    args = {"order": _order(), "book": _book(), "venue": "rain", "now_ms": TS, **over}
+    args = {"order": _order(), "book": _book(), "venue": "sxbet", "now_ms": TS, **over}
     return apply_fill_model(**args)
 
 
@@ -116,10 +118,12 @@ def test_bad_clocks_are_refused_before_the_freshness_check(time: Any) -> None:
         {"config": "invalid"},
         {"config": FillModelConfig(participation_cap=None)},  # type: ignore[arg-type]
         {"config": FillModelConfig(staleness_ms=None)},  # type: ignore[arg-type]
+        {"config": FillModelConfig(allow_unmodeled_fees=1)},  # type: ignore[arg-type]
         {"prior_fills": "invalid"},
         {"prior_fills": PriorFills(size=None)},  # type: ignore[arg-type]
         {"prior_fills": PriorFills(fees=None)},  # type: ignore[arg-type]
         {"prior_fills": PriorFills(size=1, evidence="invalid")},  # type: ignore[arg-type]
+        {"prior_fills": PriorFills(size=1, had_taker_fill=0)},  # type: ignore[arg-type]
         {"consumed": []},
         {"consumed": {"ask": None}},
         {"consumed": {"ASK": {0.5: 1}}},
@@ -161,8 +165,13 @@ def test_an_overflowed_charge_is_never_published() -> None:
         fee_for_fill("kalshi", 0.5, sys.float_info.max)
 
 
-def test_a_cent_boundary_is_not_a_rebate() -> None:
-    assert fee_for_fill("kalshi", 1, 0.1 + 0.2).fee == 0
+def test_kalshi_debit_rounds_up_from_exact_decimal_share_count_at_a_cent_boundary() -> None:
+    # Mirrors packages/fill-model/test/fees.test.ts: at $1 the trade fee is zero, so only
+    # balance rounding contributes to the net fee (never a negative rebate).
+    assert fee_for_fill("kalshi", 1, 0.29999999999999993).fee == 7e-17
+    assert fee_for_fill("kalshi", 1, 0.3).fee == 0
+    # The sum is 0.30000000000000004, so the debit rounds up to $0.31.
+    assert fee_for_fill("kalshi", 1, 0.1 + 0.2).fee == 0.00999999999999996
 
 
 @pytest.mark.parametrize("tif", ["gtc", None])
@@ -177,3 +186,30 @@ def test_engine_rejects_an_unknown_tif_without_aborting_the_run(tif: Any) -> Non
     ]
     result = Backtest(feed, Buyer(), venue="sxbet", initial_cash=100).run()
     assert [(o.status, o.reject_reason) for o in result.orders] == [("rejected", "invalid_order")]
+
+
+@pytest.mark.parametrize(
+    ("ts_recv", "now_ms", "staleness_ms"),
+    [
+        (math.nan, TS, 3_600_000),
+        (TS, math.nan, 3_600_000),
+        (TS, TS, math.inf),
+        (TS, TS, -math.inf),
+        (TS + 1, TS, -1),
+        (TS, TS, None),
+        (str(TS), TS, 3_600_000),
+        (True, TS, 3_600_000),
+        (TS, TS, False),
+    ],
+)
+def test_book_time_skip_fails_closed_on_invalid_freshness_inputs(
+    ts_recv: Any, now_ms: Any, staleness_ms: Any
+) -> None:
+    assert book_time_skip(ts_recv, now_ms, staleness_ms) == "stale_book"
+
+
+def test_book_time_skip_enforces_staleness_and_future_skew_boundaries() -> None:
+    assert book_time_skip(TS + MAX_BOOK_FUTURE_SKEW_MS, TS, 0) is None
+    assert book_time_skip(TS + MAX_BOOK_FUTURE_SKEW_MS + 1, TS, 3_600_000) == "future_book"
+    assert book_time_skip(TS, TS, 0) is None
+    assert book_time_skip(TS - 1, TS, 0) == "stale_book"

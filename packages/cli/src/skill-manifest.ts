@@ -1,7 +1,7 @@
 export function skillManifest(readOnly: boolean): string {
   // WHY (2026-09-23, L12): Agents can discover sports while its API routes launch dark.
   const readOnlyNote = readOnly
-    ? '\n## Read-only mode\n\nThis installation is marked read-only. Do not run `webhooks create`, `webhooks delete`, `webhooks rotate`, temporary `webhooks listen`, `trade buy`, `trade sell`, `trade submit`, `trade cancel`, `trade modify`, `billing checkout`, `billing subscribe`, `billing portal`, `bridge session create`, or `bridge session payment`. Listening is read-only only when `--endpoint <id>` names an existing endpoint.\n'
+    ? '\n## Read-only mode\n\nThis installation is marked read-only. Do not run `webhooks create`, `webhooks delete`, `webhooks rotate`, temporary `webhooks listen`, `trade buy`, `trade sell`, `trade submit`, `trade cancel`, `trade modify`, `billing checkout`, `billing subscribe`, `billing portal`, `bridge session create`, `bridge session payment`, `agents fork`, `agents halt`, `agents kill`, `agents kill-switch engage`, or `agents kill-switch reset`. Listening is read-only only when `--endpoint <id>` names an existing endpoint.\n'
     : '';
   return `---
 name: predictefy-cli
@@ -28,11 +28,11 @@ For a one-request API command, \`--json\` writes the API response bytes unchange
 
 Run \`predictefy trade doctor --json\` first. It is read-only and reports key scopes, enabled venues, which credentials are set, and the next step for each venue. An entry in \`issues\` means that part is unknown, not that no venue is available.
 
-ALWAYS run \`trade buy\` or \`trade sell\` to create a persisted unsigned preview. Show its complete artifact and digest to the user. Submit only with the exact command the preview prints: \`trade submit <executionId> --side buy|sell --artifact-digest <digest> --yes\`. Never rebuild between review and signing. Signing keys and venue API credentials belong only in environment variables; never put them in arguments, config, logs, or chat. Venue credentials use \`PREDICTEFY_VENUE_CRED_<VENUE>_<FIELD>\`.
+ALWAYS run \`trade buy\` or \`trade sell\` to create a persisted unsigned preview. Show its complete artifact and digest to the user. Submit only with the exact command the preview prints: \`trade submit <executionId> --side buy|sell --artifact-digest <digest> --yes\`. Never rebuild between review and signing. Pass \`--idempotency-key <key>\` on \`trade buy\` or \`trade sell\` with one new key per intended order; if a preview fails, repeat it with the SAME key. Signing keys and venue API credentials belong only in environment variables; never put them in arguments, config, logs, or chat. Venue credentials use \`PREDICTEFY_VENUE_CRED_<VENUE>_<FIELD>\`.
 
 Which venues can trade is decided at runtime by the server venue registry, not by this skill: run \`predictefy exec venues\` to see the armed venues. Never claim a venue is tradeable from memory.
 
-\`--field\` is for ADDITIVE venue fields only. It cannot set \`venue\`, \`owner\`, \`isBuy\`, \`side\`, \`price\`, \`size\`, \`outcome\`, \`outcomeSide\`, \`dryRun\`, or \`idempotencyKey\`, which come from the command's own arguments and flags; attempting it is a usage error. \`--tif\` applies to \`hyperliquid\` only. \`trade buy\`/\`trade sell\` do not serve \`polymarket_us\`, and \`trade cancel\`/\`trade modify\` sign for \`hyperliquid\` only — use the REST API or SDK for those. Report a refusal to the user verbatim; never work around it.
+\`--field\` is for ADDITIVE venue fields only. It cannot set \`venue\`, \`owner\`, \`isBuy\`, \`side\`, \`price\`, \`size\`, \`outcome\`, \`outcomeSide\`, \`dryRun\`, \`idempotencyKey\`, or \`clientOrderId\`, which come from the command's own arguments and flags; attempting it is a usage error. \`--tif\` applies to \`hyperliquid\` only. \`trade buy\`/\`trade sell\` do not serve \`polymarket_us\`, and \`trade cancel\`/\`trade modify\` sign for \`hyperliquid\` only: use the REST API or SDK for those. Report a refusal to the user verbatim; never work around it.
 
 ## Commands
 
@@ -57,6 +57,7 @@ Which venues can trade is decided at runtime by the server venue registry, not b
 - \`webhooks create\`, \`webhooks list\`, \`webhooks delete\`, \`webhooks rotate\`, \`webhooks listen\`
 - \`trade buy\`, \`trade sell\`, \`trade submit\`, \`trade cancel\`, \`trade modify\`, \`trade status\`, \`trade doctor\`
 - \`exec venues|orders|trades|positions|balance\`
+- \`agents templates|template <slug>|schema|strategies|strategy <id>|revisions <strategy-id>|backtests <strategy-id>|backtest <id>|runs|run <id>|run-events <id>\`, \`agents fork <id>\`, \`agents halt <run-id>\`, \`agents kill <run-id>\`, \`agents kill-switch status|engage|reset\`: Trading Agent Studio, alerts, paper runs and backtests only; no command here places a real order. Use a personal API key; organization keys are refused. \`NOT_ENABLED\` means Studio is not open on this deployment, so do not retry. \`fork\` and every stop or reset need \`--idempotency-key <key>\`: use a new key per action, and the SAME key to retry it. \`halt\`, \`kill\`, \`kill-switch engage\` and \`kill-switch reset\` also need \`--confirm\`: pass it only after the user approves that exact action. \`kill-switch engage\` without \`--run-id\` stops EVERY run of the account. A stopped run cannot restart, and its simulated positions stay open
 - \`watch orderbook|trades|price|feed-ticker|arbitrage\` — streams until Ctrl-C; \`--raw\` emits NDJSON
 
 Treat discrepancies as indicative. Call output arbitrage only when the API returns executable assessments that passed its live depth, fees, open-market, and resolution-equivalence gates.
