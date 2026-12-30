@@ -38,10 +38,25 @@ function byteLength(text: string): number {
   return Buffer.byteLength(text, 'utf8');
 }
 
+/** Fast UTF-8 byte budget check avoiding Buffer.byteLength when UTF-16 length bounds decide it. */
+export function fitsByteBudget(text: string, maxBytes: number): boolean {
+  if (text.length * 3 <= maxBytes) return true;
+  if (text.length > maxBytes) return false;
+  return Buffer.byteLength(text, 'utf8') <= maxBytes;
+}
+
+function decimalDigitCount(n: number): number {
+  if (n < 10) return 1;
+  if (n < 100) return 2;
+  if (n < 1_000) return 3;
+  if (n < 10_000) return 4;
+  return String(n).length;
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
   const proto: unknown = Object.getPrototypeOf(value);
-  if (proto === null) return true;
+  if (proto === Object.prototype || proto === null) return true;
   // Cross-realm safe (e.g. Response.json() under Node/VM contexts): a plain object's
   // prototype sits directly at the root of its realm's chain and has tag [object Object].
   return (
@@ -65,11 +80,23 @@ export function withAttachedArrayMeta(
   }
   if (!isPlainObject(extra.meta)) return extra;
 
-  const mergedMeta = Object.assign(Object.create(null) as Record<string, unknown>, attached);
-  for (const [key, value] of Object.entries(extra.meta)) {
-    if (value !== undefined) mergedMeta[key] = value;
+  const mergedMeta: Record<string, unknown> = { ...attached };
+  for (const key in extra.meta) {
+    if (!Object.hasOwn(extra.meta, key)) continue;
+    const value = extra.meta[key];
+    if (value === undefined) continue;
+    if (key === '__proto__') {
+      Object.defineProperty(mergedMeta, key, {
+        value,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    } else {
+      mergedMeta[key] = value;
+    }
   }
-  return { ...extra, meta: { ...mergedMeta } };
+  return { ...extra, meta: mergedMeta };
 }
 
 /** Serialize `{...extra, data}` under a byte budget. Oversized arrays are sliced to
@@ -82,46 +109,73 @@ export function capPayload(
 ): string {
   const resolvedExtra = withAttachedArrayMeta(data, extra);
   const full = JSON.stringify({ ...resolvedExtra, data });
-  if (byteLength(full) <= maxBytes) return full;
+  if (fitsByteBudget(full, maxBytes)) return full;
 
-  if (Array.isArray(data)) {
-    const envelope = (slice: unknown[], total: number): string =>
+  if (Array.isArray(data) && data.length > 0) {
+    const total = data.length;
+    const buildShell = (shown: number): string =>
       JSON.stringify({
         ...resolvedExtra,
         truncated: true,
-        truncatedNote: `showing ${slice.length} of ${total} items (${maxBytes}-byte response budget)`,
-        data: slice,
+        truncatedNote: `showing ${shown} of ${total} items (${maxBytes}-byte response budget)`,
+        data: [],
       });
-    // Binary-search the largest prefix that fits the budget (items stay intact).
-    let lo = 0;
-    let hi = data.length;
-    while (lo < hi) {
-      const mid = Math.ceil((lo + hi) / 2);
-      if (byteLength(envelope(data.slice(0, mid), data.length)) <= maxBytes) lo = mid;
-      else hi = mid - 1;
+    const shell1 = buildShell(1);
+    const shell1Bytes = byteLength(shell1);
+    if (shell1Bytes <= maxBytes) {
+      const serializedItems: string[] = [];
+      let itemsBytes = 0;
+      for (let i = 0; i < total; i += 1) {
+        const serialized = JSON.stringify(data[i]) ?? 'null';
+        const nextItemsBytes = itemsBytes + byteLength(serialized) + (i > 0 ? 1 : 0);
+        const digitDelta = decimalDigitCount(i + 1) - 1;
+        if (shell1Bytes + digitDelta + nextItemsBytes > maxBytes) break;
+        itemsBytes = nextItemsBytes;
+        serializedItems.push(serialized);
+      }
+      const kept = serializedItems.length;
+      if (kept > 0) {
+        if (!Object.hasOwn(resolvedExtra, 'data')) {
+          const shell = kept === 1 ? shell1 : buildShell(kept);
+          return `${shell.slice(0, -2)}${serializedItems.join(',')}]}`;
+        }
+        return JSON.stringify({
+          ...resolvedExtra,
+          truncated: true,
+          truncatedNote: `showing ${kept} of ${total} items (${maxBytes}-byte response budget)`,
+          data: data.slice(0, kept),
+        });
+      }
     }
-    if (lo > 0) return envelope(data.slice(0, lo), data.length);
     // Even one item blows the budget: fall through to the preview path.
   }
 
   // Non-array (or single-oversized-item) payload: a marked string preview.
-  return previewPayload(data, resolvedExtra, maxBytes);
+  return previewPayloadResolved(data, resolvedExtra, maxBytes);
 }
 
 /** The marked JSON preview, shared by capPayload and the paged helper when no row fits. */
 function previewPayload(data: unknown, extra: Record<string, unknown>, maxBytes: number): string {
+  return previewPayloadResolved(data, withAttachedArrayMeta(data, extra), maxBytes);
+}
+
+function previewPayloadResolved(
+  data: unknown,
+  resolvedExtra: Record<string, unknown>,
+  maxBytes: number,
+): string {
   if (!(maxBytes >= 0)) throw new RangeError('response byte budget must be non-negative');
-  const resolvedExtra = withAttachedArrayMeta(data, extra);
   const raw = JSON.stringify(data) ?? 'null';
   const note = `payload exceeded the ${maxBytes}-byte response budget; showing a JSON prefix`;
-  const envelope = (length: number): string =>
+  const hasOwnPreview = Object.hasOwn(resolvedExtra, 'dataPreview');
+  const buildEnvelope = (length: number): string =>
     JSON.stringify({
       ...resolvedExtra,
       truncated: true,
       truncatedNote: note,
       dataPreview: raw.slice(0, length),
     });
-  let best = envelope(0);
+  let best = buildEnvelope(0);
   const room = Math.floor(maxBytes - byteLength(best));
   if (room < 0) {
     // Keep the documented note when it fits; otherwise fall back to the bare marker.
@@ -133,14 +187,19 @@ function previewPayload(data: unknown, extra: Record<string, unknown>, maxBytes:
     return maxBytes >= 1 ? '0' : '';
   }
 
+  const shellPrefix = hasOwnPreview ? undefined : best.slice(0, -3);
   let lo = 0;
   let hi = Math.min(raw.length, room);
   while (lo < hi) {
     const mid = Math.ceil((lo + hi) / 2);
     const last = raw.charCodeAt(mid - 1);
     // Back up to the previous complete character when the cut splits a surrogate pair.
-    const candidate = envelope(last >= 0xd800 && last <= 0xdbff ? mid - 1 : mid);
-    if (byteLength(candidate) <= maxBytes) {
+    const cut = last >= 0xd800 && last <= 0xdbff ? mid - 1 : mid;
+    const candidate =
+      shellPrefix !== undefined
+        ? `${shellPrefix}${JSON.stringify(raw.slice(0, cut))}}`
+        : buildEnvelope(cut);
+    if (fitsByteBudget(candidate, maxBytes)) {
       best = candidate;
       lo = mid;
     } else {
@@ -316,14 +375,20 @@ function largestServed(
   build: (served: number) => PageResult,
   serialize: (result: PageResult) => string,
   maxBytes: number,
-): number {
+): { served: number; text: string | undefined } {
   let lo = 0;
+  let bestText: string | undefined;
   while (lo < hi) {
     const mid = Math.ceil((lo + hi) / 2);
-    if (byteLength(serialize(build(mid))) <= maxBytes) lo = mid;
-    else hi = mid - 1;
+    const candidate = serialize(build(mid));
+    if (fitsByteBudget(candidate, maxBytes)) {
+      lo = mid;
+      bestText = candidate;
+    } else {
+      hi = mid - 1;
+    }
   }
-  return lo;
+  return { served: lo, text: bestText };
 }
 
 /** One stderr line per refetch: tool, requested, served and serialized bytes. */
@@ -404,7 +469,7 @@ export async function fetchPageWithinBudget(
   const first = await fetchOnce(requestedLimit);
   const firstDuration = Date.now() - firstStarted;
   const full = serialize(first);
-  if (byteLength(full) <= maxBytes) return full;
+  if (fitsByteBudget(full, maxBytes)) return full;
 
   // N is the FIRST page's row count, the same N capPayload's note reports today.
   const total = first.data.length;
@@ -415,8 +480,8 @@ export async function fetchPageWithinBudget(
       (served) => reducedResult(source, served, requestedLimit, total, maxBytes, requests),
       serialize,
       maxBytes,
-    );
-  let served = fittingPrefix();
+    ).served;
+  let served = maxRefetches > 0 ? fittingPrefix() : source.data.length;
 
   for (let refetch = 0; refetch < maxRefetches; refetch += 1) {
     if (served === 0) break;
@@ -449,8 +514,9 @@ export async function fetchPageWithinBudget(
       requests,
     );
     const text = serialize(attempt);
-    logRefetch(tool, requestedLimit, next.data.length, byteLength(text));
-    if (byteLength(text) <= maxBytes) return text;
+    const textBytes = byteLength(text);
+    logRefetch(tool, requestedLimit, next.data.length, textBytes);
+    if (textBytes <= maxBytes) return text;
     // Rows grew between the calls: recompute the prefix from this page and retry.
     source = next;
     served = fittingPrefix();
@@ -463,8 +529,10 @@ export async function fetchPageWithinBudget(
     serialize,
     maxBytes,
   );
-  if (withheld === 0) return previewPayload(source.data, withoutData(source), maxBytes);
-  return serialize(withheldResult(source, withheld, requestedLimit, total, maxBytes, requests));
+  if (withheld.served === 0 || withheld.text === undefined) {
+    return previewPayload(source.data, withoutData(source), maxBytes);
+  }
+  return withheld.text;
 }
 
 /** Thrown when a tool call exceeds its time budget. */
@@ -538,15 +606,19 @@ export function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> 
 
 /** True when fetch can send `text` as a header value: tab, printable ASCII or Latin-1. */
 export function isHeaderSafe(text: string): boolean {
-  return /^[\t\x20-\x7e\x80-\xff]*$/.test(text);
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code > 0xff || (code < 0x20 && code !== 0x09) || code === 0x7f) return false;
+  }
+  return true;
 }
 /** Completes "idempotencyKey ..." in a refusal. The key itself is never echoed. */
 export const HEADER_UNSAFE_HELP =
   'must hold only characters an HTTP header can carry (use plain ASCII text)';
 
-/** Strip every occurrence of the API key from outbound text (belt and braces —
+/** Strip every occurrence of the API key from outbound text (belt and braces -
  *  the SDK already redacts server messages; this covers OUR error paths too). */
 export function redactSecret(text: string, secret: string | undefined): string {
-  if (!secret) return text;
-  return text.split(secret).join('[redacted]');
+  if (!secret || !text.includes(secret)) return text;
+  return text.replaceAll(secret, '[redacted]');
 }

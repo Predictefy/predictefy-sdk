@@ -43,7 +43,7 @@ Guides:
 
 ## Install
 
-> **Beta version:** This guide covers `predictefy==1.0.0b24`. Pin an exact version from PyPI
+> **Beta version:** This guide covers `predictefy==1.0.0b25`. Pin an exact version from PyPI
 > or install the local package from the repository.
 
 ```bash

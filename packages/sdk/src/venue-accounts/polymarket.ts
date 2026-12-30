@@ -28,10 +28,12 @@ import {
 import {
   TypedDataEncoder,
   computeHmac,
+  concat,
   decodeBase64,
   encodeBase64,
   hexlify,
   isAddress,
+  keccak256,
   parseUnits,
   recoverAddress,
   toBeHex,
@@ -102,13 +104,53 @@ export const POLYMARKET_DOMAIN_NAME = 'Polymarket CTF Exchange';
 export const POLYMARKET_DOMAIN_VERSION = '2';
 export const POLYMARKET_CTF_EXCHANGE = '0xE111180000d2663C0091e4f400237545B87B996B';
 export const POLYMARKET_NEG_RISK_CTF_EXCHANGE = '0xe2222d279d744050d28e00520010520000310F59';
+const POLYMARKET_CTF_EXCHANGE_LOWER = POLYMARKET_CTF_EXCHANGE.toLowerCase();
+const POLYMARKET_NEG_RISK_CTF_EXCHANGE_LOWER = POLYMARKET_NEG_RISK_CTF_EXCHANGE.toLowerCase();
 const CLOB_AUTH_MESSAGE = 'This message attests that I control the given wallet';
 const UINT_RE = /^(0|[1-9]\d*)$/;
 const BYTES32_RE = /^0x[0-9a-fA-F]{64}$/;
 const SIGNATURE_RE = /^0x[0-9a-fA-F]{130}$/;
+const DEPOSIT_WALLET_SIG_RE = /^0x(?:[0-9a-fA-F]{2})*$/;
+const DASH_UNDERSCORE_RE = /[-_]/g;
+const HORIZONTAL_WS_RE = /[^\S\n]+/g;
+const UNBOUNDED_WORD_RE = /\bunbounded\b/g;
+const WHITESPACE_RE = /\s/;
+const LEADING_QUOTE_RE = /^\\*["']/;
+const ZERO_AMOUNT_RE = /^[+-]?0*\.?0*$/;
+const SPACE_DASH_RE = /[ -]/g;
+const JSON_CHARS_RE = /[{["]/;
+const DIRECT_PRIVKEY_RE = /^(?:0x)?[\da-fA-F]{64}$/;
+const DIRECT_SECRET_RE = /^[\w+/-]+={0,2}$/;
+const DIRECT_TOKEN_ID_RE = /^(0|[1-9]\d{0,77})$/;
 const ZERO_BYTES32 = `0x${'00'.repeat(32)}`;
 const POLYMARKET_COLLATERAL_DECIMALS = 6;
 const UINT256_LIMIT = 1n << 256n;
+const MAX_SAFE_INT_BIG = BigInt(Number.MAX_SAFE_INTEGER);
+const POW10_BIGINT: readonly bigint[] = [
+  1n,
+  10n,
+  100n,
+  1_000n,
+  10_000n,
+  100_000n,
+  1_000_000n,
+  10_000_000n,
+  100_000_000n,
+  1_000_000_000n,
+  10_000_000_000n,
+  100_000_000_000n,
+  1_000_000_000_000n,
+  10_000_000_000_000n,
+  100_000_000_000_000n,
+  1_000_000_000_000_000n,
+  10_000_000_000_000_000n,
+  100_000_000_000_000_000n,
+  1_000_000_000_000_000_000n,
+];
+
+function pow10BigInt(exp: number): bigint {
+  return exp >= 0 && exp < POW10_BIGINT.length ? POW10_BIGINT[exp]! : 10n ** BigInt(exp);
+}
 const PRE_SEND_NETWORK_CODES = new Set([
   'EAI_AGAIN',
   'ECONNREFUSED',
@@ -142,8 +184,6 @@ const POLYMARKET_BUILD_KEYS = new Set([
 const POLYMARKET_ROUNDING_CONFIGS = [
   { price: 1, size: 2, amount: 3 },
   { price: 2, size: 2, amount: 4 },
-  { price: 3, size: 2, amount: 5 },
-  { price: 4, size: 2, amount: 6 },
   { price: 3, size: 2, amount: 5 },
   { price: 4, size: 2, amount: 6 },
 ] as const;
@@ -222,6 +262,72 @@ const POLYMARKET_TYPED_DATA_SIGN_EIP712_TYPES = {
   ...POLYMARKET_TYPED_DATA_SIGN_TYPES,
 } as const;
 
+const POLYMARKET_ORDER_ENCODER = TypedDataEncoder.from(ETHERS_POLYMARKET_ORDER_TYPES);
+const POLYMARKET_TYPED_DATA_SIGN_ENCODER = TypedDataEncoder.from(ETHERS_TYPED_DATA_SIGN_TYPES);
+const POLYMARKET_CTF_DOMAIN_HASH = TypedDataEncoder.hashDomain({
+  name: POLYMARKET_DOMAIN_NAME,
+  version: POLYMARKET_DOMAIN_VERSION,
+  chainId: POLYMARKET_CHAIN_ID,
+  verifyingContract: POLYMARKET_CTF_EXCHANGE,
+});
+const POLYMARKET_NEG_RISK_DOMAIN_HASH = TypedDataEncoder.hashDomain({
+  name: POLYMARKET_DOMAIN_NAME,
+  version: POLYMARKET_DOMAIN_VERSION,
+  chainId: POLYMARKET_CHAIN_ID,
+  verifyingContract: POLYMARKET_NEG_RISK_CTF_EXCHANGE,
+});
+const POLYMARKET_ORDER_TYPE_BYTES = toUtf8Bytes(POLYMARKET_ORDER_ENCODER.encodeType('Order'));
+const POLYMARKET_ORDER_TYPE_SUFFIX_HEX =
+  hexlify(POLYMARKET_ORDER_TYPE_BYTES).slice(2) +
+  toBeHex(POLYMARKET_ORDER_TYPE_BYTES.length, 2).slice(2);
+
+const POLYMARKET_ORDER_KEY_SET = new Set([
+  'salt',
+  'maker',
+  'signer',
+  'tokenId',
+  'makerAmount',
+  'takerAmount',
+  'side',
+  'signatureType',
+  'timestamp',
+  'metadata',
+  'builder',
+  'expiration',
+]);
+const POLYMARKET_DOMAIN_KEY_SET = new Set(['name', 'version', 'chainId', 'verifyingContract']);
+const POLYMARKET_MESSAGE_KEY_SET = new Set([
+  'salt',
+  'maker',
+  'signer',
+  'tokenId',
+  'makerAmount',
+  'takerAmount',
+  'side',
+  'signatureType',
+  'timestamp',
+  'metadata',
+  'builder',
+]);
+
+function polymarketDomainHash(domain: {
+  name: string;
+  version: string;
+  chainId: number;
+  verifyingContract: string;
+}): string {
+  if (
+    domain.chainId === POLYMARKET_CHAIN_ID &&
+    domain.name === POLYMARKET_DOMAIN_NAME &&
+    domain.version === POLYMARKET_DOMAIN_VERSION
+  ) {
+    const lower = domain.verifyingContract.toLowerCase();
+    if (lower === POLYMARKET_CTF_EXCHANGE_LOWER) return POLYMARKET_CTF_DOMAIN_HASH;
+    if (lower === POLYMARKET_NEG_RISK_CTF_EXCHANGE_LOWER) return POLYMARKET_NEG_RISK_DOMAIN_HASH;
+  }
+  return TypedDataEncoder.hashDomain(domain);
+}
+
 export function polymarketDepositWalletSignatureSuffix(
   order: {
     maker: string;
@@ -238,26 +344,17 @@ export function polymarketDepositWalletSignatureSuffix(
   },
   domain: { name: string; version: string; chainId: number; verifyingContract: string },
 ): string {
-  const typeString = TypedDataEncoder.from(ETHERS_POLYMARKET_ORDER_TYPES).encodeType('Order');
-  const typeBytes = toUtf8Bytes(typeString);
-  const parts = [
-    TypedDataEncoder.hashDomain(domain),
-    TypedDataEncoder.hashStruct(
-      'Order',
-      ETHERS_POLYMARKET_ORDER_TYPES,
-      orderMessage(order as PolymarketServerOrder),
-    ),
-    hexlify(typeBytes),
-    toBeHex(typeBytes.length, 2),
-  ];
-  return `0x${parts.map((part) => part.slice(2)).join('')}`;
+  const domainHash = polymarketDomainHash(domain);
+  const structHash = POLYMARKET_ORDER_ENCODER.hash(orderMessage(order as PolymarketServerOrder));
+  return `0x${domainHash.slice(2)}${structHash.slice(2)}${POLYMARKET_ORDER_TYPE_SUFFIX_HEX}`;
 }
 
 function polymarketDepositWalletInnerDigest(
   order: PolymarketServerOrder,
   domain: { name: string; version: string; chainId: number; verifyingContract: string },
 ): string {
-  return TypedDataEncoder.hash(domain, ETHERS_TYPED_DATA_SIGN_TYPES, {
+  const domainHash = polymarketDomainHash(domain);
+  const structHash = POLYMARKET_TYPED_DATA_SIGN_ENCODER.hash({
     contents: orderMessage(order),
     name: 'DepositWallet',
     version: '1',
@@ -265,6 +362,7 @@ function polymarketDepositWalletInnerDigest(
     verifyingContract: order.maker,
     salt: ZERO_BYTES32,
   });
+  return keccak256(concat(['0x1901', domainHash, structHash]));
 }
 
 interface PolymarketServerOrder {
@@ -636,8 +734,12 @@ function stripRequirementClauses(sentence: string): string {
 
 // "unbounded" reads as "max" here, so it needs the same closed demand and gets the same cap veto.
 function demandsMax(clause: string): boolean {
-  const text = clause.replace(/\bunbounded\b/g, 'max');
-  return !CAP_RE.test(text) && MAX_DEMAND_PATTERNS.some((pattern) => pattern.test(text));
+  const text = clause.includes('unbounded') ? clause.replace(UNBOUNDED_WORD_RE, 'max') : clause;
+  if (CAP_RE.test(text)) return false;
+  for (let i = 0; i < MAX_DEMAND_PATTERNS.length; i += 1) {
+    if (MAX_DEMAND_PATTERNS[i]!.test(text)) return true;
+  }
+  return false;
 }
 
 function namesMaxPusdApproval(sentence: string): boolean {
@@ -725,15 +827,22 @@ const PUSD_NAMES = new Set(['pusd', POLYMARKET_APPROVAL_CONTRACTS.pusd.toLowerCa
 
 /** Which token the records name: pUSD only, any other token, or none. */
 function namedToken(records: readonly Record<string, unknown>[]): 'pusd' | 'other' | 'none' {
-  const names = records
-    .flatMap((record) => Object.entries(record))
-    .filter(([key]) => TOKEN_FIELDS.has(key.toLowerCase().replace(/[-_]/g, '')))
-    .map(([, value]) => value)
-    .filter((value) => value !== null && value !== undefined && value !== '');
-  if (names.length === 0) return 'none';
-  return names.every((n) => typeof n === 'string' && PUSD_NAMES.has(n.trim().toLowerCase()))
-    ? 'pusd'
-    : 'other';
+  let sawPusd = false;
+  for (let i = 0; i < records.length; i += 1) {
+    const rec = records[i]!;
+    for (const key in rec) {
+      if (!Object.hasOwn(rec, key)) continue;
+      const value = rec[key];
+      if (value === null || value === undefined || value === '') continue;
+      const normalizedKey = key.toLowerCase().replace(DASH_UNDERSCORE_RE, '');
+      if (!TOKEN_FIELDS.has(normalizedKey)) continue;
+      if (typeof value !== 'string' || !PUSD_NAMES.has(value.trim().toLowerCase())) {
+        return 'other';
+      }
+      sawPusd = true;
+    }
+  }
+  return sawPusd ? 'pusd' : 'none';
 }
 
 /** A structured approval code. A code that names no token ("max_allowance_required") counts only
@@ -752,33 +861,52 @@ function hasMaxAmount(field: unknown, pusdNamed: boolean): boolean {
 
 function normalizeText(value: string): string {
   // Repeated spaces collapse, so "no  need" reads like "no need". Newlines stay: they end sentences.
-  return value
-    .trim()
-    .toLowerCase()
-    .replace(/[-_]/g, ' ')
-    .replace(/[^\S\n]+/g, ' ');
+  return value.trim().toLowerCase().replace(DASH_UNDERSCORE_RE, ' ').replace(HORIZONTAL_WS_RE, ' ');
 }
 
 function deniesApproval(text: string): boolean {
-  return DENIAL_PATTERNS.some((pattern) => pattern.test(text));
+  for (let i = 0; i < DENIAL_PATTERNS.length; i += 1) {
+    if (DENIAL_PATTERNS[i]!.test(text)) return true;
+  }
+  return false;
 }
 
 /** True when any value in the response, at any depth, denies the approval. A one-word or boolean
  *  value is read together with its key, so `approvalRequired: false` counts and `retry: "no"` does
  *  not. A response too large to read in full also counts, so it never prompts. */
 function responseDeniesApproval(payload: unknown): boolean {
-  const pending: [key: string, value: unknown][] = [['', payload]];
-  for (let read = 0; pending.length > 0; read += 1) {
+  const pendingKeys: string[] = [''];
+  const pendingValues: unknown[] = [payload];
+  for (let read = 0; pendingValues.length > 0; read += 1) {
     if (read >= DENIAL_MAX_VALUES) return true;
-    const [key, value] = pending.pop()!;
+    const key = pendingKeys.pop()!;
+    const value = pendingValues.pop();
     if (Array.isArray(value)) {
       if (value.length > DENIAL_MAX_VALUES) return true;
-      for (const item of value) pending.push([key, item]);
+      for (let i = 0; i < value.length; i += 1) {
+        pendingKeys.push(key);
+        pendingValues.push(value[i]);
+      }
     } else if (value !== null && typeof value === 'object') {
-      for (const entry of Object.entries(value)) pending.push(entry);
-    } else if (typeof value === 'string' && /\s/.test(value.trim())) {
-      if (deniesApproval(normalizeText(value))) return true;
-    } else if (['string', 'boolean', 'number'].includes(typeof value)) {
+      for (const k in value) {
+        if (!Object.hasOwn(value, k)) continue;
+        pendingKeys.push(k);
+        pendingValues.push(Reflect.get(value, k));
+      }
+    } else if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (WHITESPACE_RE.test(trimmed)) {
+        if (
+          deniesApproval(
+            trimmed.toLowerCase().replace(DASH_UNDERSCORE_RE, ' ').replace(HORIZONTAL_WS_RE, ' '),
+          )
+        ) {
+          return true;
+        }
+      } else if (deniesApproval(normalizeText(`${key}: ${value}`))) {
+        return true;
+      }
+    } else if (typeof value === 'boolean' || typeof value === 'number') {
       if (deniesApproval(normalizeText(`${key}: ${String(value)}`))) return true;
     }
   }
@@ -794,32 +922,44 @@ function matchesMaxPusdText(value: unknown, pusdNamed: boolean): boolean {
 
 function matchesMaxPusdRecord(record: Record<string, unknown>, pusdNamed: boolean): boolean {
   // Generic code fields must carry an approval code; a bare "max_pusd" there may be a size cap.
-  const codeFields = [record.code, record.errorCode, record.error_code, record.requirement];
-  if (codeFields.some((f) => hasStructuredCode(f, pusdNamed))) return true;
-  // Fields that are themselves about approval or allowance may also hold a bare max amount.
-  const approvalFields = [
-    record.approvalRequirement,
-    record.approval_requirement,
-    record.allowanceMode,
-    record.allowance_mode,
-    record.approvalMode,
-    record.approval_mode,
-    record.requiredAllowance,
-    record.required_allowance,
-  ];
-  if (approvalFields.some((f) => hasStructuredCode(f, pusdNamed) || hasMaxAmount(f, pusdNamed))) {
+  if (
+    hasStructuredCode(record.code, pusdNamed) ||
+    hasStructuredCode(record.errorCode, pusdNamed) ||
+    hasStructuredCode(record.error_code, pusdNamed) ||
+    hasStructuredCode(record.requirement, pusdNamed)
+  ) {
     return true;
   }
-  const textFields = [
-    record.errorMsg,
-    record.error_msg,
-    record.error_message,
-    record.error,
-    record.message,
-    record.detail,
-    record.reason,
-  ];
-  return textFields.some((f) => matchesMaxPusdText(f, pusdNamed));
+  // Fields that are themselves about approval or allowance may also hold a bare max amount.
+  if (
+    hasStructuredCode(record.approvalRequirement, pusdNamed) ||
+    hasMaxAmount(record.approvalRequirement, pusdNamed) ||
+    hasStructuredCode(record.approval_requirement, pusdNamed) ||
+    hasMaxAmount(record.approval_requirement, pusdNamed) ||
+    hasStructuredCode(record.allowanceMode, pusdNamed) ||
+    hasMaxAmount(record.allowanceMode, pusdNamed) ||
+    hasStructuredCode(record.allowance_mode, pusdNamed) ||
+    hasMaxAmount(record.allowance_mode, pusdNamed) ||
+    hasStructuredCode(record.approvalMode, pusdNamed) ||
+    hasMaxAmount(record.approvalMode, pusdNamed) ||
+    hasStructuredCode(record.approval_mode, pusdNamed) ||
+    hasMaxAmount(record.approval_mode, pusdNamed) ||
+    hasStructuredCode(record.requiredAllowance, pusdNamed) ||
+    hasMaxAmount(record.requiredAllowance, pusdNamed) ||
+    hasStructuredCode(record.required_allowance, pusdNamed) ||
+    hasMaxAmount(record.required_allowance, pusdNamed)
+  ) {
+    return true;
+  }
+  return (
+    matchesMaxPusdText(record.errorMsg, pusdNamed) ||
+    matchesMaxPusdText(record.error_msg, pusdNamed) ||
+    matchesMaxPusdText(record.error_message, pusdNamed) ||
+    matchesMaxPusdText(record.error, pusdNamed) ||
+    matchesMaxPusdText(record.message, pusdNamed) ||
+    matchesMaxPusdText(record.detail, pusdNamed) ||
+    matchesMaxPusdText(record.reason, pusdNamed)
+  );
 }
 
 /**
@@ -836,14 +976,23 @@ export function detectPolymarketMaxPusdApprovalRequirement(
   }
   const root = asPlainRecord(payload);
   if (!root) return null;
-  const records = [root, asPlainRecord(root.data), asPlainRecord(root.error)].filter(
-    (record): record is Record<string, unknown> => record !== null,
-  );
+  const records: Record<string, unknown>[] = [root];
+  const dataRec = asPlainRecord(root.data);
+  if (dataRec) records.push(dataRec);
+  const errRec = asPlainRecord(root.error);
+  if (errRec) records.push(errRec);
   // An answer about another token (for example USDC) never asks for a pUSD approval.
   const token = namedToken(records);
-  if (token === 'other' || !records.some((r) => matchesMaxPusdRecord(r, token === 'pusd'))) {
-    return null;
+  if (token === 'other') return null;
+  const pusdNamed = token === 'pusd';
+  let matched = false;
+  for (let i = 0; i < records.length; i += 1) {
+    if (matchesMaxPusdRecord(records[i]!, pusdNamed)) {
+      matched = true;
+      break;
+    }
   }
+  if (!matched) return null;
   // An explicit denial anywhere in the response vetoes structured and text matches alike.
   return responseDeniesApproval(root) ? null : buildPolymarketMaxPusdApprovalPrompt(options);
 }
@@ -1031,18 +1180,41 @@ interface PlacementNode {
 function placementNodes(body: unknown): PlacementNode[] | null {
   const nodes: PlacementNode[] = [{ value: body, depth: 0, refused: false }];
   // The loop also visits the nodes it appends.
-  for (const { value, depth, refused } of nodes) {
+  for (let i = 0; i < nodes.length; i += 1) {
+    const { value, depth, refused } = nodes[i]!;
     const scope = asRecord(value);
-    const nested = scope ? PLACEMENT_NESTED_FIELDS.map((field) => scope[field]) : value;
-    if (!Array.isArray(nested)) continue;
-    const children = nested.filter((child) => child !== null && child !== undefined);
-    if (children.length === 0) continue;
-    if (depth >= PLACEMENT_MAX_DEPTH || nodes.length + children.length > PLACEMENT_MAX_NODES) {
-      return null;
-    }
-    const childRefused = refused || scope?.success === false;
-    for (const child of children) {
-      nodes.push({ value: child, depth: depth + 1, refused: childRefused });
+    if (scope) {
+      let childCount = 0;
+      for (let f = 0; f < PLACEMENT_NESTED_FIELDS.length; f += 1) {
+        const child = scope[PLACEMENT_NESTED_FIELDS[f]!];
+        if (child !== null && child !== undefined) childCount += 1;
+      }
+      if (childCount === 0) continue;
+      if (depth >= PLACEMENT_MAX_DEPTH || nodes.length + childCount > PLACEMENT_MAX_NODES) {
+        return null;
+      }
+      const childRefused = refused || scope.success === false;
+      for (let f = 0; f < PLACEMENT_NESTED_FIELDS.length; f += 1) {
+        const child = scope[PLACEMENT_NESTED_FIELDS[f]!];
+        if (child !== null && child !== undefined) {
+          nodes.push({ value: child, depth: depth + 1, refused: childRefused });
+        }
+      }
+    } else if (Array.isArray(value)) {
+      let childCount = 0;
+      for (let j = 0; j < value.length; j += 1) {
+        if (value[j] !== null && value[j] !== undefined) childCount += 1;
+      }
+      if (childCount === 0) continue;
+      if (depth >= PLACEMENT_MAX_DEPTH || nodes.length + childCount > PLACEMENT_MAX_NODES) {
+        return null;
+      }
+      for (let j = 0; j < value.length; j += 1) {
+        const child = value[j];
+        if (child !== null && child !== undefined) {
+          nodes.push({ value: child, depth: depth + 1, refused });
+        }
+      }
     }
   }
   return nodes;
@@ -1123,7 +1295,7 @@ const RAW_PLAIN_REFUSED_STATUS_RE =
 /** The full value of a quoted string at the start of `text`, or null when it is not a string or
  *  has no closing quote. An escaped opening quote (JSON inside JSON) closes on the same mark. */
 function readRawString(text: string): string | null {
-  const open = /^\\*["']/.exec(text)?.[0];
+  const open = LEADING_QUOTE_RE.exec(text)?.[0];
   if (!open) return null;
   if (open.length > 1) {
     const end = text.indexOf(open, open.length);
@@ -1140,25 +1312,37 @@ function readRawString(text: string): string | null {
  *  off, blank, unknown or not a string leaves the order state unknown, so it counts (Codex R2 on
  *  1245). Unquoted keys (`status: rejected`) are prose, so they are read only when `prose` is set. */
 function hasUnrefusedRawStatus(text: string, prose: boolean): boolean {
-  return [...text.matchAll(RAW_STATUS_KEY_RE)].some((match) => {
+  for (const match of text.matchAll(RAW_STATUS_KEY_RE)) {
     const rest = text.slice(match.index + match[0].length);
     const quotedKey = match[1] !== '';
-    if (!quotedKey && !prose) return false;
-    if (!quotedKey && !/^\\*["']/.test(rest)) return !RAW_PLAIN_REFUSED_STATUS_RE.test(rest);
+    if (!quotedKey && !prose) continue;
+    if (!quotedKey && !LEADING_QUOTE_RE.test(rest)) {
+      if (!RAW_PLAIN_REFUSED_STATUS_RE.test(rest)) return true;
+      continue;
+    }
     const status = readRawString(rest)?.trim().toLowerCase();
-    return !status || !REFUSED_STATUSES.has(status);
-  });
+    if (!status || !REFUSED_STATUSES.has(status)) return true;
+  }
+  return false;
 }
 
 function hasTxHash(value: unknown): boolean {
-  const items = Array.isArray(value) ? value : [value];
-  return items.some((item) => typeof item === 'string' && item.trim() !== '');
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      const item = value[i];
+      if (typeof item === 'string' && item.trim() !== '') return true;
+    }
+    return false;
+  }
+  return typeof value === 'string' && value.trim() !== '';
 }
 
 /** Non-zero amount. A non-numeric, non-blank string also counts, so odd shapes fail closed. */
 function nonZeroAmount(value: unknown): boolean {
   if (typeof value === 'number') return value !== 0 && !Number.isNaN(value);
-  return typeof value === 'string' && value.trim() !== '' && !/^[+-]?0*\.?0*$/.test(value.trim());
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  return trimmed.length > 0 && !ZERO_AMOUNT_RE.test(trimmed);
 }
 
 /** Placement or fill evidence in free text or an unreadable body. A proxy's HTML page is checked
@@ -1168,7 +1352,7 @@ function textShowsPlacement(value: unknown, strict: boolean): boolean {
   if (RAW_PLACEMENT_EVIDENCE_RE.test(value) || RAW_FILL_EVIDENCE_RE.test(value)) return true;
   if (strict && hasUnrefusedRawStatus(value, true)) return true;
   if (!strict && value.trimStart().startsWith('<')) return false;
-  return PLACED_TEXT_RE.test(value.toLowerCase().replace(/[-_]/g, ' '));
+  return PLACED_TEXT_RE.test(value.toLowerCase().replace(DASH_UNDERSCORE_RE, ' '));
 }
 
 /** No status, a known refusal, or an echoed HTTP 4xx code. */
@@ -1179,28 +1363,35 @@ function isRefusedStatus(value: unknown): boolean {
 }
 
 function scopeShowsPlacementOrFill(scope: Record<string, unknown>, strict: boolean): boolean {
-  if (
-    TX_HASH_FIELDS.some((field) => hasTxHash(scope[field])) ||
-    FILL_AMOUNT_FIELDS.some((field) => nonZeroAmount(scope[field]))
-  ) {
-    return true;
+  for (let i = 0; i < TX_HASH_FIELDS.length; i += 1) {
+    if (hasTxHash(scope[TX_HASH_FIELDS[i]!])) return true;
   }
-  const statuses = STATUS_FIELDS.map((field) => scope[field]);
+  for (let i = 0; i < FILL_AMOUNT_FIELDS.length; i += 1) {
+    if (nonZeroAmount(scope[FILL_AMOUNT_FIELDS[i]!])) return true;
+  }
   if (strict) {
-    return (
-      hasPlacementId(scope) ||
-      !statuses.every(isRefusedStatus) ||
-      Object.values(scope).some((value) => textShowsPlacement(value, true))
-    );
+    if (hasPlacementId(scope)) return true;
+    for (let i = 0; i < STATUS_FIELDS.length; i += 1) {
+      if (!isRefusedStatus(scope[STATUS_FIELDS[i]!])) return true;
+    }
+    for (const key in scope) {
+      if (Object.hasOwn(scope, key) && textShowsPlacement(scope[key], true)) return true;
+    }
+    return false;
   }
-  return (
-    MESSAGE_FIELDS.some((field) => textShowsPlacement(scope[field], false)) ||
-    statuses.some(
-      (status) =>
-        typeof status === 'string' &&
-        PLACED_STATUSES.has(status.trim().toLowerCase().replace(/[ -]/g, '_')),
-    )
-  );
+  for (let i = 0; i < MESSAGE_FIELDS.length; i += 1) {
+    if (textShowsPlacement(scope[MESSAGE_FIELDS[i]!], false)) return true;
+  }
+  for (let i = 0; i < STATUS_FIELDS.length; i += 1) {
+    const status = scope[STATUS_FIELDS[i]!];
+    if (
+      typeof status === 'string' &&
+      PLACED_STATUSES.has(status.trim().toLowerCase().replace(SPACE_DASH_RE, '_'))
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** True when an order-submit answer claims a placed order, or when any envelope or array level
@@ -1426,10 +1617,14 @@ function requiredBytes32(value: unknown, field: string): string {
   return value;
 }
 
-function hasExactKeys(record: Record<string, unknown>, keys: readonly string[]): boolean {
-  const actual = Object.keys(record).sort();
-  const expected = [...keys].sort();
-  return actual.length === expected.length && actual.every((key, index) => key === expected[index]);
+function hasExactKeySet(record: Record<string, unknown>, expected: ReadonlySet<string>): boolean {
+  let count = 0;
+  for (const key in record) {
+    if (!Object.hasOwn(record, key)) continue;
+    if (!expected.has(key)) return false;
+    count += 1;
+  }
+  return count === expected.size;
 }
 
 function invalidHostedBuildField(key: PropertyKey): ValidationError {
@@ -1496,8 +1691,10 @@ function intentDecimal(value: unknown, field: string): IntentDecimal {
 
 function intentUint(value: unknown, field: string): string {
   if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return String(value);
-  if (typeof value === 'string' && UINT_RE.test(value.trim()))
-    return BigInt(value.trim()).toString();
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (UINT_RE.test(trimmed)) return BigInt(trimmed).toString();
+  }
   throw invalidServerOrder(`does not match original order intent for ${field}`);
 }
 
@@ -1566,7 +1763,7 @@ function decimalUnitPlaces(value: bigint): number {
 }
 
 function decimalQuantum(decimals: number): bigint {
-  return 10n ** BigInt(18 - decimals);
+  return pow10BigInt(18 - decimals);
 }
 
 function roundDecimalNormal(value: bigint, decimals: number): bigint {
@@ -1696,25 +1893,36 @@ async function assertPolymarketOrderIntent(
 
   const price = intentDecimal(params.price, 'price');
   const size = intentDecimal(params.size, 'size');
-  const possibleAmounts = new Set(
-    POLYMARKET_ROUNDING_CONFIGS.flatMap((config) => {
-      const amounts = roundedIntentAmounts(params.isBuy, size, price, config);
-      return amounts ? [`${amounts.makerAmount}:${amounts.takerAmount}`] : [];
-    }),
-  );
-  if (
-    !respectsLimit(params.isBuy, price.units, parsed.order) ||
-    !possibleAmounts.has(`${parsed.order.makerAmount}:${parsed.order.takerAmount}`)
-  ) {
+  if (!respectsLimit(params.isBuy, price.units, parsed.order)) {
+    throw invalidServerOrder('does not match original order intent for price, size, or amounts');
+  }
+  let matchedAmounts = false;
+  for (let i = 0; i < POLYMARKET_ROUNDING_CONFIGS.length; i += 1) {
+    const amounts = roundedIntentAmounts(
+      params.isBuy,
+      size,
+      price,
+      POLYMARKET_ROUNDING_CONFIGS[i]!,
+    );
+    if (
+      amounts &&
+      amounts.makerAmount === parsed.order.makerAmount &&
+      amounts.takerAmount === parsed.order.takerAmount
+    ) {
+      matchedAmounts = true;
+      break;
+    }
+  }
+  if (!matchedAmounts) {
     throw invalidServerOrder('does not match original order intent for price, size, or amounts');
   }
 
   if (marketId !== undefined) {
     const mapping = await resolvePolymarketMarketTokenMapping(marketMapping, marketId);
-    const expectedExchange = mapping.negRisk
-      ? POLYMARKET_NEG_RISK_CTF_EXCHANGE
-      : POLYMARKET_CTF_EXCHANGE;
-    if (parsed.domain.verifyingContract.toLowerCase() !== expectedExchange.toLowerCase()) {
+    const expectedExchangeLower = mapping.negRisk
+      ? POLYMARKET_NEG_RISK_CTF_EXCHANGE_LOWER
+      : POLYMARKET_CTF_EXCHANGE_LOWER;
+    if (parsed.domain.verifyingContract.toLowerCase() !== expectedExchangeLower) {
       throw invalidServerOrder(
         'does not match the verified market mapping for domain.verifyingContract',
       );
@@ -1760,23 +1968,7 @@ function parsePolymarketServerOrder(unsigned: unknown): ParsedPolymarketServerOr
   }
 
   const rawOrder = asRecord(payload.order);
-  if (
-    !rawOrder ||
-    !hasExactKeys(rawOrder, [
-      'salt',
-      'maker',
-      'signer',
-      'tokenId',
-      'makerAmount',
-      'takerAmount',
-      'side',
-      'signatureType',
-      'timestamp',
-      'metadata',
-      'builder',
-      'expiration',
-    ])
-  ) {
+  if (!rawOrder || !hasExactKeySet(rawOrder, POLYMARKET_ORDER_KEY_SET)) {
     throw invalidServerOrder('has an invalid order field set');
   }
   const side = requiredUint(rawOrder.side, 'order.side');
@@ -1807,7 +1999,7 @@ function parsePolymarketServerOrder(unsigned: unknown): ParsedPolymarketServerOr
   if (BigInt(order.makerAmount) === 0n || BigInt(order.takerAmount) === 0n) {
     throw invalidServerOrder('has zero makerAmount or takerAmount');
   }
-  if (BigInt(order.salt) > BigInt(Number.MAX_SAFE_INTEGER)) {
+  if (BigInt(order.salt) > MAX_SAFE_INT_BIG) {
     throw invalidServerOrder('salt exceeds the safe-integer wire range');
   }
   const sameIdentity = order.maker.toLowerCase() === order.signer.toLowerCase();
@@ -1829,7 +2021,7 @@ function parsePolymarketServerOrder(unsigned: unknown): ParsedPolymarketServerOr
   }
 
   const rawDomain = asRecord(payload.domain);
-  if (!rawDomain || !hasExactKeys(rawDomain, ['name', 'version', 'chainId', 'verifyingContract'])) {
+  if (!rawDomain || !hasExactKeySet(rawDomain, POLYMARKET_DOMAIN_KEY_SET)) {
     throw invalidServerOrder('has an invalid domain field set');
   }
   const chainId = Number(rawDomain.chainId);
@@ -1837,14 +2029,13 @@ function parsePolymarketServerOrder(unsigned: unknown): ParsedPolymarketServerOr
     rawDomain.verifyingContract,
     'domain.verifyingContract',
   );
-  const knownExchanges = [POLYMARKET_CTF_EXCHANGE, POLYMARKET_NEG_RISK_CTF_EXCHANGE].map((value) =>
-    value.toLowerCase(),
-  );
+  const verifyingContractLower = verifyingContract.toLowerCase();
   if (
     rawDomain.name !== POLYMARKET_DOMAIN_NAME ||
     rawDomain.version !== POLYMARKET_DOMAIN_VERSION ||
     chainId !== POLYMARKET_CHAIN_ID ||
-    !knownExchanges.includes(verifyingContract.toLowerCase())
+    (verifyingContractLower !== POLYMARKET_CTF_EXCHANGE_LOWER &&
+      verifyingContractLower !== POLYMARKET_NEG_RISK_CTF_EXCHANGE_LOWER)
   ) {
     throw invalidServerOrder('has an unrecognized EIP-712 domain');
   }
@@ -1857,14 +2048,34 @@ function parsePolymarketServerOrder(unsigned: unknown): ParsedPolymarketServerOr
 
   const message = asRecord(payload.message);
   const expectedMessage = orderMessage(order);
-  if (!message || !hasExactKeys(message, Object.keys(expectedMessage))) {
+  if (!message || !hasExactKeySet(message, POLYMARKET_MESSAGE_KEY_SET)) {
     throw invalidServerOrder('has an invalid message field set');
   }
+  const domainHash =
+    verifyingContractLower === POLYMARKET_CTF_EXCHANGE_LOWER
+      ? POLYMARKET_CTF_DOMAIN_HASH
+      : POLYMARKET_NEG_RISK_DOMAIN_HASH;
   let expectedHash: string;
   let messageHash: string;
+  const exactMessageMatch =
+    Object.is(message.salt, expectedMessage.salt) &&
+    Object.is(message.maker, expectedMessage.maker) &&
+    Object.is(message.signer, expectedMessage.signer) &&
+    Object.is(message.tokenId, expectedMessage.tokenId) &&
+    Object.is(message.makerAmount, expectedMessage.makerAmount) &&
+    Object.is(message.takerAmount, expectedMessage.takerAmount) &&
+    Object.is(message.side, expectedMessage.side) &&
+    Object.is(message.signatureType, expectedMessage.signatureType) &&
+    Object.is(message.timestamp, expectedMessage.timestamp) &&
+    Object.is(message.metadata, expectedMessage.metadata) &&
+    Object.is(message.builder, expectedMessage.builder);
   try {
-    expectedHash = TypedDataEncoder.hash(domain, ETHERS_POLYMARKET_ORDER_TYPES, expectedMessage);
-    messageHash = TypedDataEncoder.hash(domain, ETHERS_POLYMARKET_ORDER_TYPES, message);
+    expectedHash = keccak256(
+      concat(['0x1901', domainHash, POLYMARKET_ORDER_ENCODER.hash(expectedMessage)]),
+    );
+    messageHash = exactMessageMatch
+      ? expectedHash
+      : keccak256(concat(['0x1901', domainHash, POLYMARKET_ORDER_ENCODER.hash(message)]));
   } catch {
     throw invalidServerOrder('has invalid typed-data values');
   }
@@ -2075,7 +2286,7 @@ export function buildPolymarketOrderPayload(
 ): Record<string, unknown> {
   const parsed = parsePolymarketServerOrder(unsigned);
   if (parsed.order.signatureType === '3') {
-    if (!/^0x(?:[0-9a-fA-F]{2})*$/.test(signature)) {
+    if (!DEPOSIT_WALLET_SIG_RE.test(signature)) {
       throw invalidServerOrder('deposit wallet signature must be 0x-prefixed hex bytes');
     }
     const suffix = polymarketDepositWalletSignatureSuffix(parsed.order, parsed.domain)
@@ -2469,7 +2680,7 @@ export class PolymarketAccountClient {
     });
     const exchange: PolymarketApprovalExchange =
       String(asRecord(asRecord(built.unsigned)?.domain)?.verifyingContract ?? '').toLowerCase() ===
-      POLYMARKET_NEG_RISK_CTF_EXCHANGE.toLowerCase()
+      POLYMARKET_NEG_RISK_CTF_EXCHANGE_LOWER
         ? 'neg_risk'
         : 'ctf';
     const submitContext: OrderSubmitContext = {
@@ -2628,10 +2839,16 @@ export class PolymarketAccountClient {
     const credentials = await this.resolveCredentials(account);
     const raw = await this.authedClobJson('DELETE', ORDER_PATH, credentials, { orderID: id });
     const response = asRecord(raw);
-    const canceled = Array.isArray(response?.canceled)
-      ? response.canceled.filter((value): value is string => typeof value === 'string')
-      : [];
-    if (canceled.includes(id)) {
+    let wasCanceled = false;
+    if (Array.isArray(response?.canceled)) {
+      for (let i = 0; i < response.canceled.length; i += 1) {
+        if (response.canceled[i] === id) {
+          wasCanceled = true;
+          break;
+        }
+      }
+    }
+    if (wasCanceled) {
       // 2026-11-09: report the observed state after the venue confirms the cancel.
       reportOrderState(this.volumeReporter, {
         venueId: 'polymarket',
@@ -2665,9 +2882,14 @@ export class PolymarketAccountClient {
       filter_amount: 0,
       status: 'OPEN',
     });
-    return (Array.isArray(page?.data) ? page.data : [])
-      .map((row) => this.position(row))
-      .filter((position): position is AccountPosition => position !== null);
+    const rawRows = page?.data;
+    if (!Array.isArray(rawRows) || rawRows.length === 0) return [];
+    const positions: AccountPosition[] = [];
+    for (let i = 0; i < rawRows.length; i += 1) {
+      const pos = this.position(rawRows[i]!);
+      if (pos !== null) positions.push(pos);
+    }
+    return positions;
   }
 
   /**
@@ -2720,20 +2942,18 @@ export class PolymarketAccountClient {
     const timestamp = Math.floor(this.clock() / 1_000);
     // The official client signs only the endpoint path, not its pagination/filter query string.
     const headers = buildPolymarketL2Headers(credentials, timestamp, 'GET', OPEN_ORDERS_PATH);
-    const queryFilter = {
-      ...(market ? { market } : {}),
-      ...(asset ? { asset_id: asset } : {}),
-    };
+    const pageHeaders = { accept: 'application/json', ...headers };
+    const query: Record<string, unknown> = { next_cursor: INITIAL_CURSOR };
+    if (market) query.market = market;
+    if (asset) query.asset_id = asset;
     const orders: AccountOpenOrderRow[] = [];
     const seenOrderIds = new Set<string>();
     const seenCursors = new Set<string>([INITIAL_CURSOR]);
     let cursor = INITIAL_CURSOR;
 
     for (let page = 0; page < MAX_OPEN_ORDER_PAGES; page++) {
-      const response = await this.getOpenOrdersPage(headers, {
-        ...queryFilter,
-        next_cursor: cursor,
-      });
+      query.next_cursor = cursor;
+      const response = await this.getOpenOrdersPage(pageHeaders, query);
       if (!Array.isArray(response.data)) {
         throw new NetworkError({
           status: 0,
@@ -3044,7 +3264,7 @@ export class PolymarketAccountClient {
   ): Promise<PolymarketOpenOrdersPage> {
     const qs = buildQuery(query);
     return (await this.clobJson('GET', `${OPEN_ORDERS_PATH}?${qs}`, {
-      headers: { accept: 'application/json', ...headers },
+      headers,
     })) as PolymarketOpenOrdersPage;
   }
 
@@ -3111,8 +3331,6 @@ export class PolymarketAccountClient {
 
 // --- Wave 2 Direct zero-hop adapter ---
 
-const types = { Order: [...POLYMARKET_TYPED_DATA_SIGN_TYPES.Order] };
-
 export interface PolymarketDirectAdapterOptions {
   origin?: string;
   address: string;
@@ -3129,16 +3347,20 @@ export interface PolymarketDirectAdapterOptions {
 
 class OffStepSizeError extends Error {}
 
+const VALID_POLYMARKET_TICK_UNITS = new Set<bigint>([1000n, 100n, 50n, 25n, 10n, 1n]);
+const DIRECT_REJECT_STATUSES = new Set(['rejected', 'failed', 'invalid']);
+const DIRECT_ACCEPTED_STATUSES = new Set(['live', 'matched', 'delayed', 'unmatched']);
+
 function amounts(order: Readonly<DirectOrder>, spec: MarketExecutionSpec, salt: number) {
   const price = directPriceUnits(order, spec, 'polymarket', salt);
-  directCheck([1000n, 100n, 50n, 25n, 10n, 1n].includes(parseUnits(spec.tickSize, 4)));
+  directCheck(VALID_POLYMARKET_TICK_UNITS.has(parseUnits(spec.tickSize, 4)));
   // V2 assesses fees separately. The signed legs are gross, both at six decimals.
   directCheck(
     Number.isInteger(spec.feeRateBps) && spec.feeRateBps >= 0 && spec.feeRateBps <= 10000,
   );
   directCheck(order.size <= Math.floor(Number.MAX_SAFE_INTEGER / 1e6));
   const { units, scale } = directToScaledDecimal(order.size);
-  const divisor = 10n ** BigInt(scale);
+  const divisor = pow10BigInt(scale);
   if ((units * 100n) % divisor !== 0n)
     throw new OffStepSizeError('Polymarket order size must be a multiple of 0.01');
   const hundredths = (units * 100n) / divisor;
@@ -3215,7 +3437,6 @@ function parseStrictJson(text: string): { ok: true; value: unknown } | { ok: fal
     if (ch === 0x7b) {
       pos += 1;
       const obj: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-      const keys = new Set<string>();
       skipWs();
       if (pos < len && text.charCodeAt(pos) === 0x7d) {
         pos += 1;
@@ -3224,8 +3445,7 @@ function parseStrictJson(text: string): { ok: true; value: unknown } | { ok: fal
       while (pos < len) {
         skipWs();
         const key = readString();
-        if (key === null || keys.has(key)) return { ok: false };
-        keys.add(key);
+        if (key === null || key in obj) return { ok: false };
         skipWs();
         if (pos >= len || text.charCodeAt(pos) !== 0x3a) return { ok: false };
         pos += 1;
@@ -3330,7 +3550,7 @@ function isDirectMaxPusdRefusal(response: VenueResponse): boolean {
     payload = parsed.value;
   } else {
     // Broken or duplicate-key JSON may hide an order ID, so leave the outcome unknown.
-    if (/[{["]/.test(text)) return false;
+    if (JSON_CHARS_RE.test(text)) return false;
     payload = text;
   }
   if (ok) {
@@ -3349,9 +3569,12 @@ export class PolymarketDirectAdapter implements VenueDirectAdapter {
   readonly #maker: string;
   readonly #chainId: number;
   readonly #signatureType: number;
+  readonly #ctfDomainHash: string;
+  readonly #negRiskDomainHash: string;
   #apiKey: string;
   #passphrase: string;
   #key = Buffer.alloc(32);
+  #signingKey?: DirectSigningKey;
   #secret = Buffer.alloc(0);
   #native?: DirectPolymarketSigner;
   #owned = false;
@@ -3371,23 +3594,42 @@ export class PolymarketDirectAdapter implements VenueDirectAdapter {
         chainId = 137,
         nativeSigner,
       } = options;
-      directCheck(directValidId(privateKeyHex) && /^(?:0x)?[\da-fA-F]{64}$/.test(privateKeyHex));
+      directCheck(directValidId(privateKeyHex) && DIRECT_PRIVKEY_RE.test(privateKeyHex));
       this.#key.write(privateKeyHex.slice(-64), 'hex');
       this.#address = directGetAddress(address);
       this.#maker = directGetAddress(funder);
-      directCheck(directComputeAddress(new DirectSigningKey(this.#key)) === this.#address);
+      const signingKey = new DirectSigningKey(this.#key);
+      directCheck(directComputeAddress(signingKey) === this.#address);
       directCheck(
-        [0, 1, 2].includes(signatureType) &&
+        (signatureType === 0 || signatureType === 1 || signatureType === 2) &&
           (signatureType === 0) === (this.#address === this.#maker),
       );
       directCheck(Number.isSafeInteger(chainId) && chainId > 0);
       this.#chainId = chainId;
       this.#signatureType = signatureType;
+      this.#ctfDomainHash =
+        chainId === POLYMARKET_CHAIN_ID
+          ? POLYMARKET_CTF_DOMAIN_HASH
+          : TypedDataEncoder.hashDomain({
+              name: POLYMARKET_DOMAIN_NAME,
+              version: POLYMARKET_DOMAIN_VERSION,
+              chainId,
+              verifyingContract: POLYMARKET_CTF_EXCHANGE,
+            });
+      this.#negRiskDomainHash =
+        chainId === POLYMARKET_CHAIN_ID
+          ? POLYMARKET_NEG_RISK_DOMAIN_HASH
+          : TypedDataEncoder.hashDomain({
+              name: POLYMARKET_DOMAIN_NAME,
+              version: POLYMARKET_DOMAIN_VERSION,
+              chainId,
+              verifyingContract: POLYMARKET_NEG_RISK_CTF_EXCHANGE,
+            });
       directCheck(
         directValidId(apiKey) &&
           directValidId(apiPassphrase) &&
           directValidId(apiSecret) &&
-          /^[\w+/-]+={0,2}$/.test(apiSecret),
+          DIRECT_SECRET_RE.test(apiSecret),
       );
       this.#apiKey = apiKey;
       this.#passphrase = apiPassphrase;
@@ -3400,6 +3642,9 @@ export class PolymarketDirectAdapter implements VenueDirectAdapter {
         this.#owned = typeof signer === 'function';
         this.#native = typeof signer === 'function' ? new signer(this.#key) : signer;
         if (this.#native) this.#key.fill(0);
+      }
+      if (!this.#native) {
+        this.#signingKey = signingKey;
       }
     } catch {
       this.close();
@@ -3429,8 +3674,9 @@ export class PolymarketDirectAdapter implements VenueDirectAdapter {
     if (this.#closed) throw Error('Polymarket adapter closed');
     try {
       const legs = amounts(order, spec, salt);
-      directCheck(typeof spec.negRisk === 'boolean');
-      const verifyingContract = spec.negRisk
+      const negRisk = spec.negRisk;
+      directCheck(typeof negRisk === 'boolean');
+      const verifyingContract = negRisk
         ? POLYMARKET_NEG_RISK_CTF_EXCHANGE
         : POLYMARKET_CTF_EXCHANGE;
       directCheck(
@@ -3440,8 +3686,8 @@ export class PolymarketDirectAdapter implements VenueDirectAdapter {
       const tokenId = spec.extra?.tokenId ?? order.outcomeId;
       directCheck(
         directValidId(tokenId) &&
-          /^(0|[1-9]\d{0,77})$/.test(tokenId) &&
-          BigInt(tokenId) < 1n << 256n,
+          DIRECT_TOKEN_ID_RE.test(tokenId) &&
+          BigInt(tokenId) < UINT256_LIMIT,
       );
       const now = Date.now();
       const message = {
@@ -3455,24 +3701,24 @@ export class PolymarketDirectAdapter implements VenueDirectAdapter {
         metadata: DirectZeroHash,
         builder: DirectZeroHash,
       };
-      const domain = {
-        name: POLYMARKET_DOMAIN_NAME,
-        version: POLYMARKET_DOMAIN_VERSION,
-        chainId: this.#chainId,
-        verifyingContract,
-      };
-      const digest = TypedDataEncoder.hash(domain, types, message);
+      const isNegRisk = verifyingContract === POLYMARKET_NEG_RISK_CTF_EXCHANGE;
+      const domainHash = isNegRisk ? this.#negRiskDomainHash : this.#ctfDomainHash;
+      const digest = keccak256(
+        concat(['0x1901', domainHash, POLYMARKET_ORDER_ENCODER.hash(message)]),
+      );
       let signature: string;
       if (this.#native) {
         const out = Buffer.alloc(97);
-        directCheck(this.#native.signOrder(packed(message, spec.negRisk), out) === 0);
+        directCheck(this.#native.signOrder(packed(message, isNegRisk), out) === 0);
         signature = hexlify(out.subarray(32));
         directCheck(
           hexlify(out.subarray(0, 32)) === digest &&
             recoverAddress(digest, signature) === this.#address,
         );
       } else {
-        signature = new DirectSigningKey(this.#key).sign(digest).serialized;
+        const signingKey = this.#signingKey;
+        directCheck(signingKey !== undefined);
+        signature = signingKey.sign(digest).serialized;
       }
       const body = JSON.stringify({
         deferExec: false,
@@ -3523,17 +3769,11 @@ export class PolymarketDirectAdapter implements VenueDirectAdapter {
     const taken = directQuantity(takingAmount === '' ? 0 : (takingAmount ?? 0));
     const made = directQuantity(makingAmount === '' ? 0 : (makingAmount ?? 0));
     if (success === false || success === undefined) {
-      directCheck(
-        (success === false && !status) || ['rejected', 'failed', 'invalid'].includes(status),
-      );
+      directCheck((success === false && !status) || DIRECT_REJECT_STATUSES.has(status));
       directCheck((orderID == null || orderID === '') && !taken && !made && !hashes.length);
       return { accepted: false };
     }
-    directCheck(
-      success === true &&
-        directValidId(orderID) &&
-        ['live', 'matched', 'delayed', 'unmatched'].includes(status),
-    );
+    directCheck(success === true && directValidId(orderID) && DIRECT_ACCEPTED_STATUSES.has(status));
     const accepted = { accepted: true, venueOrderId: orderID };
     if (!taken && !made) return accepted;
     directCheck(taken && made);
@@ -3559,6 +3799,7 @@ export class PolymarketDirectAdapter implements VenueDirectAdapter {
     if (this.#closed) return;
     this.#closed = true;
     this.#key.fill(0);
+    this.#signingKey = undefined;
     this.#secret.fill(0);
     this.#apiKey = this.#passphrase = '';
     const signer = this.#native;

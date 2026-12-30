@@ -280,6 +280,96 @@ describe('DirectEngine', () => {
     engine.dispose();
   });
 
+  describe('venue order salts', () => {
+    const maxSalt = 2_147_483_647;
+    const engines: DirectEngine[] = [];
+    afterEach(() => engines.splice(0).forEach((engine) => engine.dispose()));
+
+    async function acquire(venue: string, leaseTag: number, initialSeq32 = 0) {
+      const leaseClient = new DirectLeaseClient({
+        baseUrl: BASE_URL,
+        monotonicNow: () => 0,
+        fetchFn: async () =>
+          jsonResponse(201, {
+            success: true,
+            data: {
+              leaseId: 'lease-salt',
+              leaseTag,
+              epoch: 1,
+              expiresAt: ISO(T0 + 60_000),
+              serverNowMs: T0,
+            },
+          }),
+      });
+      const engine = new DirectEngine({ leaseClient, accountId: 'acct-1', initialSeq32 });
+      engines.push(engine);
+      await engine.acquire({
+        venue,
+        exposureSlice: 5,
+        filledSlice: 10,
+        ttlSec: 60,
+        idempotencyKey: 'salt-acq',
+      });
+      return engine;
+    }
+
+    it.each([
+      [0, 1, 1_023],
+      [1, 1_024, 2_047],
+      [MAX_LEASE_TAG, maxSalt - 1_023, maxSalt],
+    ])('uses only positive, consecutive Predict.fun salts for tag %i', async (tag, first, last) => {
+      const engine = await acquire('predictfun', tag);
+      const salts = Array.from({ length: last - first + 1 }, () => engine.allocateSalt());
+      expect(salts).toEqual(Array.from({ length: salts.length }, (_, i) => first + i));
+      expect(salts.every((salt) => Number.isInteger(salt) && salt > 0 && salt <= maxSalt)).toBe(
+        true,
+      );
+      expect(() => engine.allocateSalt()).toThrow(PredictefyError);
+      expect(engine.getSnapshot()).toMatchObject({
+        quarantineReason: 'salt_exhausted',
+        nextSeq32: last + 1,
+      });
+      expect(() => engine.allocateSalt()).toThrow('quarantined');
+    });
+
+    it('resumes Predict.fun at the last two valid salts without wrapping', async () => {
+      const engine = await acquire('predictfun', MAX_LEASE_TAG, maxSalt - 1);
+      expect(engine.allocateSalt()).toBe(maxSalt - 1);
+      expect(engine.allocateSalt()).toBe(maxSalt);
+      expect(() => engine.allocateSalt()).toThrow('sequence exhausted');
+    });
+
+    it.each([maxSalt - 1_024, maxSalt + 1, MAX_SEQ32, MAX_SEQ32 + 1])(
+      'quarantines an out-of-range Predict.fun cursor %i before allocating',
+      async (initialSeq32) => {
+        const engine = await acquire('predictfun', MAX_LEASE_TAG, initialSeq32);
+        expect(() => engine.allocateSalt()).toThrow('sequence exhausted');
+        expect(engine.getSnapshot()).toMatchObject({
+          quarantineReason: 'salt_exhausted',
+          nextSeq32: initialSeq32,
+        });
+      },
+    );
+
+    it.each([-1, MAX_LEASE_TAG + 1, 2 ** 31])(
+      'refuses an invalid Predict.fun lease tag %i before allocation',
+      async (tag) => {
+        await expect(acquire('predictfun', tag)).rejects.toMatchObject({
+          code: 'INVALID_RESPONSE',
+        });
+      },
+    );
+
+    it.each(['polymarket', 'opinion', 'limitless'])(
+      'retains the full 53-bit salt for %s',
+      async (venue) => {
+        const engine = await acquire(venue, MAX_LEASE_TAG, MAX_SEQ32 - 1);
+        expect(engine.allocateSalt()).toBe(Number.MAX_SAFE_INTEGER - 1);
+        expect(engine.allocateSalt()).toBe(Number.MAX_SAFE_INTEGER);
+      },
+    );
+  });
+
   it('chunks scoped cancels by 20 under halt/walError/quarantine, rejects bad scopes, and caps batches at 15', async () => {
     const fetchFn = (async () =>
       jsonResponse(201, {

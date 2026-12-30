@@ -62,6 +62,31 @@ const paperId = z
   .regex(/\S/)
   .refine((id) => id.length <= 256, 'At most 256 characters');
 const MAX_PAPER_ORDER_SIZE = 999_999_999;
+const PAPER_SIZE_GRID_RE = /^-?\d+(?:\.\d{1,6})?$/;
+const stringifyPageResult = (result: PageResult): string => JSON.stringify(result);
+const SIMULATED_EXTRA: Record<string, unknown> = Object.freeze({ simulated: true });
+const RESET_EXTRA: Record<string, unknown> = Object.freeze({ reset: true });
+const EMPTY_RESET_PARAMS: { initialCash?: number } = Object.freeze({});
+
+function isOnPaperSizeGrid(size: number): boolean {
+  return Number.isSafeInteger(size) || PAPER_SIZE_GRID_RE.test(String(size));
+}
+
+function isPrintableAsciiNonSpace(code: number): boolean {
+  return code >= 33 && code <= 126;
+}
+
+function fastTrim(value: string): string {
+  const len = value.length;
+  if (
+    len > 0 &&
+    isPrintableAsciiNonSpace(value.charCodeAt(0)) &&
+    isPrintableAsciiNonSpace(value.charCodeAt(len - 1))
+  ) {
+    return value;
+  }
+  return value.trim();
+}
 
 /** The order statuses the route filters on, kept in the order the lifecycle walks them. */
 const ORDER_STATUSES = [
@@ -108,24 +133,32 @@ const PAPER_ERROR_HINTS: Record<string, string> = {
     'key) never resolves here.',
 };
 
+const PAPER_ERROR_HINT_MAP: ReadonlyMap<string, string> = new Map(
+  Object.entries(PAPER_ERROR_HINTS),
+);
+
+function enrichPaperError(err: unknown): never {
+  if (!(err instanceof PredictefyError)) throw err;
+  const hint = PAPER_ERROR_HINT_MAP.get(err.code);
+  if (hint === undefined) throw err;
+  throw new PredictefyError({
+    status: err.status,
+    code: err.code,
+    message: `${err.message} \u2014 ${hint}`,
+    retryable: err.retryable,
+    requestId: err.requestId,
+    exchange: err.exchange,
+  });
+}
+
 /** Run one paper API call, re-throwing a KNOWN refusal with its actionable note appended.
  *  Rebuilt as a PredictefyError so the shared runner still prints the code and the requestId;
  *  anything unrecognized is re-thrown untouched rather than dressed up. */
-async function withPaperHints<T>(work: () => Promise<T>): Promise<T> {
+function withPaperHints<T>(work: () => Promise<T>): Promise<T> {
   try {
-    return await work();
+    return work().catch(enrichPaperError);
   } catch (err) {
-    if (!(err instanceof PredictefyError)) throw err;
-    const hint = PAPER_ERROR_HINTS[err.code];
-    if (hint === undefined) throw err;
-    throw new PredictefyError({
-      status: err.status,
-      code: err.code,
-      message: `${err.message} — ${hint}`,
-      retryable: err.retryable,
-      requestId: err.requestId,
-      exchange: err.exchange,
-    });
+    enrichPaperError(err);
   }
 }
 
@@ -150,7 +183,7 @@ function paperPagePayload<T>(
   return fetchPageWithinBudget(
     async (limit) => paperPageResult(await fetchPage(limit)),
     requestedLimit,
-    (result) => JSON.stringify(result),
+    stringifyPageResult,
     MAX_RESPONSE_BYTES,
     tool,
   );
@@ -158,6 +191,14 @@ function paperPagePayload<T>(
 
 /** Reject an empty order id before the wire: `/v1/paper/orders//cancel` is not this route. */
 function requireOrderId(orderId: string, tool: string): string {
+  const len = orderId.length;
+  if (len === 0) throw new Error(`${tool} needs the orderId of one of YOUR paper orders.`);
+  if (
+    isPrintableAsciiNonSpace(orderId.charCodeAt(0)) &&
+    isPrintableAsciiNonSpace(orderId.charCodeAt(len - 1))
+  ) {
+    return orderId;
+  }
   const trimmed = orderId.trim();
   if (!trimmed) throw new Error(`${tool} needs the orderId of one of YOUR paper orders.`);
   if (trimmed !== orderId) throw new Error('orderId must not be whitespace-padded.');
@@ -230,8 +271,9 @@ export function registerPaperTools(server: McpServer, deps: PaperToolDeps): void
             },
           );
         }
-        const params = args.initialCash === undefined ? {} : { initialCash: args.initialCash };
-        return capPayload(await deps.api.resetPaperAccount(params), { reset: true });
+        const params =
+          args.initialCash === undefined ? EMPTY_RESET_PARAMS : { initialCash: args.initialCash };
+        return capPayload(await deps.api.resetPaperAccount(params), RESET_EXTRA);
       }),
   );
 
@@ -268,10 +310,7 @@ export function registerPaperTools(server: McpServer, deps: PaperToolDeps): void
         size: z
           .number()
           .max(MAX_PAPER_ORDER_SIZE)
-          .refine(
-            (size) => /^-?\d+(?:\.\d{1,6})?$/.test(String(size)),
-            'size must be on the 0.000001 share grid',
-          )
+          .refine(isOnPaperSizeGrid, 'size must be on the 0.000001 share grid')
           .describe(
             'Contracts/shares to order, on the 0.000001 share grid. Rejected, never rounded.',
           ),
@@ -303,15 +342,15 @@ export function registerPaperTools(server: McpServer, deps: PaperToolDeps): void
         }
         if (!(args.size > 0))
           throw new Error('size must be a positive number of contracts/shares.');
-        const idempotencyKey = args.idempotencyKey.trim();
+        const idempotencyKey = fastTrim(args.idempotencyKey);
         if (!idempotencyKey) {
           throw new Error(
-            'idempotencyKey is required (a stable client-chosen key) — reuse it when you retry.',
+            'idempotencyKey is required (a stable client-chosen key) \u2014 reuse it when you retry.',
           );
         }
         // The key travels as a header; one fetch cannot send would read as a retryable outage.
         if (!isHeaderSafe(idempotencyKey)) throw new Error(`idempotencyKey ${HEADER_UNSAFE_HELP}.`);
-        const order = await deps.api.placePaperOrder({
+        const orderParams: Parameters<Predictefy['placePaperOrder']>[0] = {
           venue: args.venue,
           marketId: args.marketId,
           outcomeId: args.outcomeId,
@@ -319,13 +358,12 @@ export function registerPaperTools(server: McpServer, deps: PaperToolDeps): void
           price: args.price,
           size: args.size,
           idempotencyKey,
-          ...(args.tif === undefined ? {} : { tif: args.tif }),
-          ...(args.expiresAt === undefined ? {} : { expiresAt: args.expiresAt }),
-          ...(args.clientOrderId === undefined ? {} : { clientOrderId: args.clientOrderId }),
-        });
-        return capPayload(order, {
-          simulated: true, // never let a reader mistake a paper order for a venue order
-        });
+        };
+        if (args.tif !== undefined) orderParams.tif = args.tif;
+        if (args.expiresAt !== undefined) orderParams.expiresAt = args.expiresAt;
+        if (args.clientOrderId !== undefined) orderParams.clientOrderId = args.clientOrderId;
+        const order = await deps.api.placePaperOrder(orderParams);
+        return capPayload(order, SIMULATED_EXTRA);
       }),
   );
 
@@ -355,16 +393,20 @@ export function registerPaperTools(server: McpServer, deps: PaperToolDeps): void
     async (args) =>
       run(async () => {
         if (args.venue !== undefined) assertVenue(args.venue);
+        const requestedLimit = clampLimit(args.limit, MAX_LIST_LIMIT, 50);
+        const baseParams: Parameters<Predictefy['listPaperOrders']>[0] = {
+          limit: requestedLimit,
+        };
+        if (args.status !== undefined) baseParams.status = args.status;
+        if (args.venue !== undefined) baseParams.venue = args.venue;
+        if (args.cursor !== undefined) baseParams.cursor = args.cursor;
         // 2026-10-29: refetch the same page at a fitting limit.
         return paperPagePayload(
           (limit) =>
-            deps.api.listPaperOrders({
-              limit,
-              ...(args.status === undefined ? {} : { status: args.status }),
-              ...(args.venue === undefined ? {} : { venue: args.venue }),
-              ...(args.cursor === undefined ? {} : { cursor: args.cursor }),
-            }),
-          clampLimit(args.limit, MAX_LIST_LIMIT, 50),
+            deps.api.listPaperOrders(
+              limit === requestedLimit ? baseParams : { ...baseParams, limit },
+            ),
+          requestedLimit,
           'paper_list_orders',
         );
       }),
@@ -435,18 +477,22 @@ export function registerPaperTools(server: McpServer, deps: PaperToolDeps): void
       annotations: READ_ONLY,
     },
     async (args) =>
-      run(async () =>
+      run(async () => {
+        const requestedLimit = clampLimit(args.limit, MAX_LIST_LIMIT, 50);
+        const baseParams: Parameters<Predictefy['listPaperFills']>[0] =
+          args.cursor === undefined
+            ? { limit: requestedLimit }
+            : { limit: requestedLimit, cursor: args.cursor };
         // 2026-10-29: refetch the same page at a fitting limit.
-        paperPagePayload(
+        return paperPagePayload(
           (limit) =>
-            deps.api.listPaperFills({
-              limit,
-              ...(args.cursor === undefined ? {} : { cursor: args.cursor }),
-            }),
-          clampLimit(args.limit, MAX_LIST_LIMIT, 50),
+            deps.api.listPaperFills(
+              limit === requestedLimit ? baseParams : { ...baseParams, limit },
+            ),
+          requestedLimit,
           'paper_list_fills',
-        ),
-      ),
+        );
+      }),
   );
 
   // ── paper_positions ── per-outcome size, cost, and a catalog mark. ────────────────────

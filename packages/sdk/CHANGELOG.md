@@ -5,6 +5,34 @@ Changes and Deprecations first, with a sunset date when one is set, or says None
 
 ## Unreleased
 
+## 1.0.0-beta.25 (2026-12-29)
+
+Matches `@predictefy/cli` and `@predictefy/mcp` 1.0.0-beta.25 and Python `predictefy` 1.0.0b25.
+
+### Breaking Changes
+
+None.
+
+### Deprecations
+
+None.
+
+### Fixed
+
+- `client.accounts.opinion` now treats `null` `result.list` payloads from Opinion as empty lists
+  instead of failing, surfaces sanitized `errno` and `errmsg` details on rejected responses, and
+  preserves non-sensitive structured `SCREAMING_SNAKE_CASE` error codes while continuing to redact
+  credential-like tokens.
+- `DirectEngine.allocateOrderSalt()` now keeps direct Predict.fun order salts within the positive
+  32-bit integer range (1 to 2,147,483,647) required by the Predict.fun API so orders are not
+  rejected, while keeping 53-bit salts on other venues.
+
+### Changed
+
+- Streamlined HTTP request handling, query serialization, response mapping, market filtering, and
+  error formatting with full API compatibility preserved.
+- Aligned the package README with the current 77 default / 87 total MCP tool surface.
+
 ## 1.0.0-beta.24 (2026-12-29)
 
 Matches `@predictefy/cli` and `@predictefy/mcp` 1.0.0-beta.24 and Python `predictefy` 1.0.0b24.

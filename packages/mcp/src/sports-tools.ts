@@ -12,7 +12,6 @@ import {
   READ_ONLY,
   type ToolRunner,
   capCompleteSet,
-  csvList,
   cursorArg,
   rejectUnsupported,
   requirePathSegment,
@@ -49,36 +48,51 @@ const SPORTS_HISTORY_ERROR_HINTS: Record<string, string> = {
     'If PREDICTEFY_API_URL points somewhere other than the hosted API, check that first.',
 };
 
+const SPORTS_ERROR_HINT_MAP: ReadonlyMap<string, string> = new Map(
+  Object.entries(SPORTS_ERROR_HINTS),
+);
+
+const SPORTS_HISTORY_ERROR_HINT_MAP: ReadonlyMap<string, string> = new Map(
+  Object.entries(SPORTS_HISTORY_ERROR_HINTS),
+);
+
+function enrichSportsError(err: unknown, hints: ReadonlyMap<string, string>): never {
+  if (!(err instanceof PredictefyError)) throw err;
+  const hint = hints.get(err.code);
+  if (hint === undefined) throw err;
+  throw new PredictefyError({
+    status: err.status,
+    code: err.code,
+    message: `${err.message}. ${hint}`,
+    retryable: err.retryable,
+    requestId: err.requestId,
+    exchange: err.exchange,
+  });
+}
+
 /** Add known sports hints without changing codes, retryability or request ids. */
-async function withSportsHints<T>(work: () => Promise<T>, hints = SPORTS_ERROR_HINTS): Promise<T> {
+function withSportsHints<T>(
+  work: () => Promise<T>,
+  hints: ReadonlyMap<string, string> = SPORTS_ERROR_HINT_MAP,
+): Promise<T> {
   try {
-    return await work();
+    return work().catch((err) => enrichSportsError(err, hints));
   } catch (err) {
-    if (!(err instanceof PredictefyError)) throw err;
-    const hint = Object.hasOwn(hints, err.code) ? hints[err.code] : undefined;
-    if (hint === undefined) throw err;
-    throw new PredictefyError({
-      status: err.status,
-      code: err.code,
-      message: `${err.message}. ${hint}`,
-      retryable: err.retryable,
-      requestId: err.requestId,
-      exchange: err.exchange,
-    });
+    enrichSportsError(err, hints);
   }
 }
 
 /** WHY (2026-09-23, L12): The server cursor resumes after its full page, not our prefix. */
 function sportsPagePayload(rows: SportsPageOf<unknown>): string {
-  const data = [...rows];
-  const extra = {
+  const envelope: Record<string, unknown> = {
     meta: rows.meta,
     page: rows.page,
-    ...(rows.nextCursor === undefined ? {} : { nextCursor: rows.nextCursor }),
   };
-  const full = JSON.stringify({ ...extra, data });
+  if (rows.nextCursor !== undefined) envelope.nextCursor = rows.nextCursor;
+  envelope.data = rows;
+  const full = JSON.stringify(envelope);
   if (Buffer.byteLength(full, 'utf8') <= MAX_RESPONSE_BYTES) return full;
-  return capPayload(data, {
+  return capPayload([...rows], {
     meta: rows.meta,
     page: { ...rows.page, nextCursor: null },
     cursorWithheld:
@@ -87,40 +101,103 @@ function sportsPagePayload(rows: SportsPageOf<unknown>): string {
   });
 }
 
-function venueList(value: string | undefined): string[] | undefined {
-  const venues = csvList(value);
-  venues?.forEach((venue) => assertVenue(venue));
-  return venues;
+function isPrintableAsciiNonSpace(code: number): boolean {
+  return code >= 33 && code <= 126;
 }
+
+function fastTrim(value: string): string {
+  const len = value.length;
+  if (
+    len > 0 &&
+    isPrintableAsciiNonSpace(value.charCodeAt(0)) &&
+    isPrintableAsciiNonSpace(value.charCodeAt(len - 1))
+  ) {
+    return value;
+  }
+  return value.trim();
+}
+
+function venueList(value: string | undefined): string[] | undefined {
+  if (value === undefined) return undefined;
+  const venues: string[] = [];
+  let start = 0;
+  for (;;) {
+    const comma = value.indexOf(',', start);
+    const raw = comma === -1 ? value.slice(start) : value.slice(start, comma);
+    const item = fastTrim(raw);
+    if (item.length > 0) {
+      assertVenue(item);
+      venues.push(item);
+    }
+    if (comma === -1) break;
+    start = comma + 1;
+  }
+  return venues.length > 0 ? venues : undefined;
+}
+
+const AVG_WEIGHT_ENTRY_RE = /^([a-z0-9_]{1,32}):(\d+)$/;
+const AVG_WEIGHTS_ERROR =
+  'avgWeights must use polymarket:2,kalshi:1 form with integer weights 0..10.';
 
 function averageWeights(value: string | undefined): Record<string, number> | undefined {
   if (value === undefined) return undefined;
-  return Object.fromEntries(
-    value.split(',').map((entry) => {
-      const match = /^([a-z0-9_]{1,32}):(\d+)$/.exec(entry.trim());
-      if (!match || Number(match[2]) > 10) {
-        throw new Error(
-          'avgWeights must use polymarket:2,kalshi:1 form with integer weights 0..10.',
-        );
-      }
-      const venue = match[1]!;
-      assertVenue(venue);
-      return [venue, Number(match[2])];
-    }),
-  );
+  const weights: Record<string, number> = {};
+  let start = 0;
+  for (;;) {
+    const comma = value.indexOf(',', start);
+    const raw = comma === -1 ? value.slice(start) : value.slice(start, comma);
+    const match = AVG_WEIGHT_ENTRY_RE.exec(fastTrim(raw));
+    if (!match) {
+      throw new Error(AVG_WEIGHTS_ERROR);
+    }
+    const weight = Number(match[2]);
+    if (weight > 10) {
+      throw new Error(AVG_WEIGHTS_ERROR);
+    }
+    const venue = match[1]!;
+    assertVenue(venue);
+    weights[venue] = weight;
+    if (comma === -1) break;
+    start = comma + 1;
+  }
+  return weights;
 }
 
 const fixtureStatus = z.enum(['scheduled', 'live', 'final', 'postponed', 'cancelled']);
+type FixtureStatus = z.infer<typeof fixtureStatus>;
+const FIXTURE_STATUS_MAP: ReadonlyMap<string, FixtureStatus> = new Map<string, FixtureStatus>([
+  ['scheduled', 'scheduled'],
+  ['live', 'live'],
+  ['final', 'final'],
+  ['postponed', 'postponed'],
+  ['cancelled', 'cancelled'],
+]);
 
-function statusList(value: string | undefined): Array<z.infer<typeof fixtureStatus>> | undefined {
-  return csvList(value)?.map((status) => fixtureStatus.parse(status));
+function statusList(value: string | undefined): FixtureStatus[] | undefined {
+  if (value === undefined) return undefined;
+  const statuses: FixtureStatus[] = [];
+  let start = 0;
+  for (;;) {
+    const comma = value.indexOf(',', start);
+    const raw = comma === -1 ? value.slice(start) : value.slice(start, comma);
+    const token = fastTrim(raw);
+    if (token.length > 0) {
+      const known = FIXTURE_STATUS_MAP.get(token);
+      statuses.push(known !== undefined ? known : fixtureStatus.parse(token));
+    }
+    if (comma === -1) break;
+    start = comma + 1;
+  }
+  return statuses.length > 0 ? statuses : undefined;
 }
 
 /** WHY (2026-09-23, L12): An empty id hits an unmatched route and falsely looks dark. */
 function requireFixtureId(value: string): string {
-  return requirePathSegment(value, 'fixtureId', {
-    missingMessage: 'fixtureId is required; find ids with get_fixtures.',
-  }).trim();
+  return fastTrim(
+    requirePathSegment(value, 'fixtureId', {
+      missingMessage: 'fixtureId is required; find ids with get_fixtures.',
+    }),
+  );
 }
 
 const identityArgs = {
@@ -152,7 +229,7 @@ const definitions =
 
 /** Register pure reads unconditionally. Deployment availability is decided on each API call. */
 export function registerSportsTools(server: McpServer, deps: SportsToolDeps): void {
-  const run = (work: () => Promise<string>, hints = SPORTS_ERROR_HINTS) =>
+  const run = (work: () => Promise<string>, hints = SPORTS_ERROR_HINT_MAP) =>
     deps.run(() => withSportsHints(work, hints));
 
   server.registerTool(
@@ -175,8 +252,10 @@ export function registerSportsTools(server: McpServer, deps: SportsToolDeps): vo
       run(async () => {
         const kind = args.kind ?? 'cascade';
         if (kind === 'cascade') {
-          rejectUnsupported('get_sports_facets', kind, 'kind=teams', { query: args.query });
-          if (!args.competition?.trim()) {
+          if (args.query !== undefined) {
+            rejectUnsupported('get_sports_facets', kind, 'kind=teams', { query: args.query });
+          }
+          if (!args.competition || !fastTrim(args.competition)) {
             throw new Error(
               'kind=cascade requires competition; list ids with kind=competitions first.',
             );
@@ -192,10 +271,17 @@ export function registerSportsTools(server: McpServer, deps: SportsToolDeps): vo
           );
         }
         if (kind === 'competitions') {
-          rejectUnsupported('get_sports_facets', kind, 'kind=teams (competition also on cascade)', {
-            competition: args.competition,
-            query: args.query,
-          });
+          if (args.competition !== undefined || args.query !== undefined) {
+            rejectUnsupported(
+              'get_sports_facets',
+              kind,
+              'kind=teams (competition also on cascade)',
+              {
+                competition: args.competition,
+                query: args.query,
+              },
+            );
+          }
           const rows = await deps.api.fetchSportsCompetitions({ sport: args.sport });
           return capCompleteSet(
             [...rows],
@@ -397,10 +483,10 @@ export function registerSportsTools(server: McpServer, deps: SportsToolDeps): vo
         });
         // WHY (2026-09-29, SPORTS-3.1): Budget whole series, keeping history and metadata intact.
         return capCompleteSet(
-          [...series],
+          Object.hasOwn(series, 'meta') ? [...series] : series,
           { history, meta },
           'Narrow with `venues`, `from`/`to` or `interval`, then repeat.',
         );
-      }, SPORTS_HISTORY_ERROR_HINTS),
+      }, SPORTS_HISTORY_ERROR_HINT_MAP),
   );
 }

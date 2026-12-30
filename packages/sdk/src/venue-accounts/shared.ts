@@ -213,6 +213,24 @@ const REDACTED = '(redacted)';
 // comment or XML declaration starts with `<` plus a letter, `!` or `?`, so "<5 shares" survives.
 const HTML_PAGE_RE = /^\s*<[a-z!?]/i;
 
+const CREDENTIAL_WORD_RE =
+  /\b(?:keys?|secrets?|tokens?|passwords?|passphrases?|bearers?|auth(?:orization)?|credentials?|signatures?|cookies?|sessions?|hmac|jwt|private)\b/i;
+const SECRET_SEGMENT_RE =
+  /^(?:SECRET|PASSWORD|PASSPHRASE|BEARER|PRIVATE|CREDENTIAL|CREDENTIALS|TOKEN|TOKENS|COOKIE|SESSION|HMAC|JWT)$/;
+const ERROR_SEGMENT_RE =
+  /^(?:INSUFFICIENT|INVALID|EXPIRED|MISSING|DENIED|FORBIDDEN|UNAUTHORIZED|REJECTED|EXCEEDED|FAILED|UNSUPPORTED|DISABLED|LIMIT|PERMISSION|PERMISSIONS|BALANCE|ORDER|MARKET|ACCOUNT|NONCE|TIMEOUT|UNAVAILABLE|SUSPENDED|RESTRICTED|PAUSED|DUPLICATE|CONFLICT|ERROR|TOO|MANY|NOT|FOUND|BAD|MINIMUM|MAXIMUM|CLOSED|HALTED)$/;
+
+function isPreservedScreamingSnakeCode(token: string, fullText: string, offset: number): boolean {
+  // A venue can echo a credential long after naming it, even across sentences.
+  if (CREDENTIAL_WORD_RE.test(fullText.slice(0, offset))) return false;
+  if (token.length > 64 || !/^[A-Z]{2,}(?:_[A-Z]{2,}){1,7}$/.test(token)) return false;
+  const segments = token.split('_');
+  return (
+    !segments.some((segment) => SECRET_SEGMENT_RE.test(segment)) &&
+    segments.some((segment) => ERROR_SEGMENT_RE.test(segment))
+  );
+}
+
 /** Make venue text safe to surface and log: no control characters, one-line whitespace, no
  *  credential-shaped tokens (whole `Authorization` header values, Bearer/Basic/Digest
  *  credentials, JWTs, 64+ hex keys or signatures, `secret=` style pairs including quoted JSON
@@ -242,7 +260,11 @@ function sanitizeVenueText(raw: string): string {
       /\b([\w-]*(?:api[-_]?key|secret|token|password|passphrase)|lmts-[a-z-]+)(["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}\]]+)/gi,
       `$1$2${REDACTED}`,
     )
-    .replace(/[A-Za-z0-9+/_=-]{32,}/g, (token) => (EVM_ADDRESS_RE.test(token) ? token : REDACTED))
+    .replace(/[A-Za-z0-9+/_=-]{32,}/g, (token, offset: number, fullText: string) =>
+      EVM_ADDRESS_RE.test(token) || isPreservedScreamingSnakeCode(token, fullText, offset)
+        ? token
+        : REDACTED,
+    )
     .replace(/\s+/g, ' ')
     .trim();
   return text.length > MAX_VENUE_ERROR_LENGTH

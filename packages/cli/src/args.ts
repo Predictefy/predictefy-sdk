@@ -8,9 +8,24 @@ export class UsageError extends Error {}
 
 // Accepts standard decimal notation only: no hex (0x), binary (0b), or octal (0o) prefixes.
 export const DECIMAL_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+const STAKE_USD_RE = /^\d+(?:\.\d{1,2})?$/;
+const UNSET_VAR_RE = /^(?:undefined|null)$/i;
+const KEY_SEPARATOR_RE = /[-_ ]/g;
+const CREDENTIAL_LABEL_RE = /^[\w.-]+:?$/;
+const CREDENTIAL_HEADER_RE = /^[ \t]*([\w.-]+)[ \t]*:(?=\s*\S)/gm;
+
+function isAsciiDigits(value: string): boolean {
+  const len = value.length;
+  if (len === 0) return false;
+  for (let i = 0; i < len; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 48 || code > 57) return false;
+  }
+  return true;
+}
 
 export function positiveInteger(value: string): number {
-  if (!/^\d+$/.test(value)) throw new InvalidArgumentError('expected a positive integer');
+  if (!isAsciiDigits(value)) throw new InvalidArgumentError('expected a positive integer');
   const parsed = Number(value);
   if (!Number.isSafeInteger(parsed) || parsed < 1) {
     throw new InvalidArgumentError('expected a positive integer');
@@ -19,7 +34,7 @@ export function positiveInteger(value: string): number {
 }
 
 export function nonNegativeInteger(value: string): number {
-  if (!/^\d+$/.test(value)) throw new InvalidArgumentError('expected a non-negative integer');
+  if (!isAsciiDigits(value)) throw new InvalidArgumentError('expected a non-negative integer');
   const parsed = Number(value);
   if (!Number.isSafeInteger(parsed)) {
     throw new InvalidArgumentError('expected a non-negative integer');
@@ -28,10 +43,11 @@ export function nonNegativeInteger(value: string): number {
 }
 
 export function positiveNumber(value: string): number {
-  if (!DECIMAL_RE.test(value.trim())) {
+  const trimmed = value.trim();
+  if (!DECIMAL_RE.test(trimmed)) {
     throw new InvalidArgumentError('expected a positive number');
   }
-  const parsed = Number(value);
+  const parsed = Number(trimmed);
   if (!isLosslessNumber(parsed) || parsed <= 0) {
     throw new InvalidArgumentError('expected a positive number');
   }
@@ -52,7 +68,7 @@ export function pollSeconds(value: string): number {
 
 // WHY (2026-09-29, SPORTS-3.1): Validate USD cents before the SDK can make a request.
 export function stakeUsd(value: string): number {
-  if (!/^\d+(\.\d{1,2})?$/.test(value)) {
+  if (!STAKE_USD_RE.test(value)) {
     throw new InvalidArgumentError('stake must be a decimal number with at most 2 decimal places');
   }
   const parsed = Number(value);
@@ -72,10 +88,11 @@ export function probability(value: string): number {
 
 /** Similarity/difference filters are raw cosine-like scores in [0, 1]. */
 export function unitInterval(value: string): number {
-  if (!DECIMAL_RE.test(value.trim())) {
+  const trimmed = value.trim();
+  if (!DECIMAL_RE.test(trimmed)) {
     throw new InvalidArgumentError('expected a number in [0, 1]');
   }
-  const parsed = Number(value);
+  const parsed = Number(trimmed);
   if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1) {
     throw new InvalidArgumentError('expected a number in [0, 1]');
   }
@@ -84,7 +101,7 @@ export function unitInterval(value: string): number {
 
 /** Strict base-10 integer in [0, 100] for 0-100 score filters. */
 export function scoreInteger(value: string): number {
-  if (!/^\d+$/.test(value)) {
+  if (!isAsciiDigits(value)) {
     throw new InvalidArgumentError('expected an integer in [0, 100]');
   }
   const parsed = Number(value);
@@ -95,10 +112,23 @@ export function scoreInteger(value: string): number {
 }
 
 export function commaSeparated(value: string): string[] {
-  const values = value
-    .split(',')
-    .map((item) => item.trim())
-    .filter(Boolean);
+  const firstComma = value.indexOf(',');
+  if (firstComma === -1) {
+    const single = value.trim();
+    if (!single) throw new InvalidArgumentError('expected a comma-separated list');
+    return [single];
+  }
+  const values: string[] = [];
+  let start = 0;
+  let comma = firstComma;
+  for (;;) {
+    const end = comma === -1 ? value.length : comma;
+    const item = value.slice(start, end).trim();
+    if (item.length > 0) values.push(item);
+    if (comma === -1) break;
+    start = comma + 1;
+    comma = value.indexOf(',', start);
+  }
   if (values.length === 0) throw new InvalidArgumentError('expected a comma-separated list');
   return values;
 }
@@ -107,7 +137,7 @@ export function commaSeparated(value: string): string[] {
  *  either be refused by the service or shared by unrelated orders, so both stop here. */
 export function idempotencyKey(value: string): string {
   const key = value.trim();
-  if (!key || /^(undefined|null)$/i.test(key)) {
+  if (!key || ((key.length === 4 || key.length === 9) && UNSET_VAR_RE.test(key))) {
     throw new UsageError('--idempotency-key must be a non-empty key that you choose per order');
   }
   return key;
@@ -165,38 +195,47 @@ const EXTRA_CREDENTIAL_FIELD =
 const PRIVATE_KEY_BLOCK = /-----BEGIN [A-Z ]*PRIVATE KEY-----/;
 const PAIR_LABEL = /^(?:name|key|header|headername|headerkey|field|fieldname|label|k|n)$/i;
 
+function normalizeFieldKey(key: string): string {
+  if (key.indexOf('-') === -1 && key.indexOf('_') === -1 && key.indexOf(' ') === -1) {
+    return key;
+  }
+  return key.replace(KEY_SEPARATOR_RE, '');
+}
+
+function isFieldCredentialKeyNormalized(normalized: string): boolean {
+  return (
+    isCredentialField(normalized) ||
+    (normalized.length >= 3 && EXTRA_CREDENTIAL_FIELD.test(normalized))
+  );
+}
+
 function isFieldCredentialKey(key: string): boolean {
-  return isCredentialField(key) || EXTRA_CREDENTIAL_FIELD.test(key.replace(/[-_ ]/g, ''));
+  if (key.length < 3) return false;
+  return isFieldCredentialKeyNormalized(normalizeFieldKey(key));
 }
 
 function isCredentialLabel(value: unknown): boolean {
   if (typeof value !== 'string') return false;
   const trimmed = value.trim();
-  if (!/^[\w.-]+:?$/.test(trimmed)) return false;
-  return isFieldCredentialKey(trimmed.replace(/:$/, ''));
+  if (trimmed.length < 3 || !CREDENTIAL_LABEL_RE.test(trimmed)) return false;
+  const withoutColon = trimmed.endsWith(':') ? trimmed.slice(0, -1) : trimmed;
+  return isFieldCredentialKey(withoutColon);
 }
 
 function hasCredentialHeader(text: string): boolean {
-  const headers = text.matchAll(/^[ \t]*([\w.-]+)[ \t]*:(?=\s*\S)/gm);
-  return Array.from(headers).some(([, name]) => isFieldCredentialKey(name as string));
+  if (text.indexOf(':') === -1) return false;
+  CREDENTIAL_HEADER_RE.lastIndex = 0;
+  let match = CREDENTIAL_HEADER_RE.exec(text);
+  while (match !== null) {
+    const name = match[1];
+    if (name !== undefined && isFieldCredentialKey(name)) return true;
+    match = CREDENTIAL_HEADER_RE.exec(text);
+  }
+  return false;
 }
 
-// Catches headers written as { name/key, value } objects, 2-element [name, value] tuples,
-// or flat [name, value, ...] lists, while leaving typed-data { name, type } schemas alone.
-function isCredentialPair(item: object): boolean {
-  if (Array.isArray(item)) {
-    for (let i = 0; i + 1 < item.length; i += 2) {
-      if (isCredentialLabel(item[i])) return true;
-    }
-    return false;
-  }
-  const keys = Object.keys(item);
-  return Object.entries(item).some(
-    ([label, name]) =>
-      PAIR_LABEL.test(label.replace(/[-_ ]/g, '')) &&
-      isCredentialLabel(name) &&
-      keys.some((key) => key !== label && key !== 'type'),
-  );
+function isObjectRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function containsCredential(value: unknown): boolean {
@@ -204,17 +243,43 @@ function containsCredential(value: unknown): boolean {
   while (stack.length > 0) {
     const item = stack.pop();
     if (typeof item === 'string') {
-      if (PRIVATE_KEY_BLOCK.test(item) || hasCredentialHeader(item)) return true;
+      if (
+        (item.includes('PRIVATE KEY') && PRIVATE_KEY_BLOCK.test(item)) ||
+        hasCredentialHeader(item)
+      ) {
+        return true;
+      }
       continue;
     }
     if (typeof item !== 'object' || item === null) continue;
-    if (
-      (!Array.isArray(item) && Object.keys(item).some(isFieldCredentialKey)) ||
-      isCredentialPair(item)
-    ) {
-      return true;
+    if (Array.isArray(item)) {
+      for (let i = 0; i < item.length; i += 1) {
+        const child = item[i];
+        if (i % 2 === 0 && i + 1 < item.length && isCredentialLabel(child)) return true;
+        if (typeof child === 'string' || (typeof child === 'object' && child !== null)) {
+          stack.push(child);
+        }
+      }
+      continue;
     }
-    for (const child of Object.values(item)) stack.push(child);
+    if (isObjectRecord(item)) {
+      let nonTypeCount = 0;
+      let hasCredPairLabel = false;
+      for (const key in item) {
+        if (!Object.hasOwn(item, key)) continue;
+        const normalized = normalizeFieldKey(key);
+        if (normalized.length >= 3 && isFieldCredentialKeyNormalized(normalized)) return true;
+        if (key !== 'type') nonTypeCount += 1;
+        const child = item[key];
+        if (!hasCredPairLabel && PAIR_LABEL.test(normalized) && isCredentialLabel(child)) {
+          hasCredPairLabel = true;
+        }
+        if (typeof child === 'string' || (typeof child === 'object' && child !== null)) {
+          stack.push(child);
+        }
+      }
+      if (hasCredPairLabel && nonTypeCount >= 2) return true;
+    }
   }
   return false;
 }
@@ -224,25 +289,33 @@ export function additiveFields(
   field: Record<string, unknown> | undefined,
   verb: string,
 ): Record<string, unknown> {
-  const entries = field ?? {};
-  if (containsCredential(entries)) {
+  if (!field) return {};
+  if (containsCredential(field)) {
     throw new UsageError(
       `--field cannot carry venue credentials on ${verb}: credentials belong only in environment ` +
         'variables (PREDICTEFY_VENUE_CRED_<VENUE>_<FIELD>), never in command arguments.',
     );
   }
-  const rejected = Object.keys(entries).filter((key) => DERIVED_FIELD_KEYS.has(key));
-  if (rejected.length > 0) {
+  let rejected: string[] | undefined;
+  let hasIdKey = false;
+  for (const key in field) {
+    if (!Object.hasOwn(field, key)) continue;
+    if (DERIVED_FIELD_KEYS.has(key)) {
+      (rejected ??= []).push(key);
+      if (key === 'clientOrderId' || key === 'idempotencyKey') hasIdKey = true;
+    }
+  }
+  if (rejected !== undefined) {
     throw new UsageError(
       `--field cannot set ${rejected.join(', ')} on ${verb}: those come from the command's own ` +
         'arguments, --venue, its dedicated flags, and the signing key, and the safety gates ' +
         'already ran against them. Use --field only for additive venue-shaped fields.' +
-        (rejected.some((key) => key === 'clientOrderId' || key === 'idempotencyKey')
+        (hasIdKey
           ? ' To give an order your own id, use --idempotency-key on trade buy or trade sell.'
           : ''),
     );
   }
-  return entries;
+  return field;
 }
 
 function jsonScalar(raw: string): unknown {
@@ -287,7 +360,18 @@ function isLosslessNumber(value: number): boolean {
 function hasLossyNumber(value: unknown): boolean {
   if (typeof value === 'number') return !isLosslessNumber(value);
   if (value === null || typeof value !== 'object') return false;
-  return Object.values(value).some(hasLossyNumber);
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      if (hasLossyNumber(value[i])) return true;
+    }
+    return false;
+  }
+  if (isObjectRecord(value)) {
+    for (const key in value) {
+      if (Object.hasOwn(value, key) && hasLossyNumber(value[key])) return true;
+    }
+  }
+  return false;
 }
 
 export function addPageOptions(command: Command): void {
@@ -301,14 +385,22 @@ export function addCursorOptions(command: Command): void {
   command.option('--cursor <cursor>', 'opaque page cursor from the previous response');
 }
 
+function isFlagLikeValue(value: string): boolean {
+  if (value.length < 2 || value.charCodeAt(0) !== 45) return false; // '-'
+  const next = value.charCodeAt(1);
+  return next === 45 || (next >= 65 && next <= 90) || (next >= 97 && next <= 122);
+}
+
 // Commander consumes the next flag as a required option's value. Check each occurrence
 // before a repeated option can replace it. Signed numbers still go to their own parser.
 export function guardOptionValues(command: Command): void {
   for (const option of command.options) {
     if (!option.required) continue;
+    const isVenue = option.long === '--venue';
+    const message = `${option.long} needs a value`;
     command.on(`option:${option.name()}`, (value: string) => {
-      if (/^-(?:-|[a-z])/i.test(value) || (option.long === '--venue' && !value.trim())) {
-        throw new UsageError(`${option.long} needs a value`);
+      if (isFlagLikeValue(value) || (isVenue && !value.trim())) {
+        throw new UsageError(message);
       }
     });
   }

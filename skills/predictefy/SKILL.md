@@ -25,7 +25,7 @@ installed version; do not upgrade it merely to match this skill's release table.
   isolated `.mjs` example in a CommonJS project rather than changing its module type.
 - **Python project:** install `predictefy` into the existing environment with its dependency
   manager; use a local virtual environment for a new project. It is a beta release, so allow
-  pre-releases (`pip install --pre predictefy`) or pin it (`pip install predictefy==1.0.0b24`).
+  pre-releases (`pip install --pre predictefy`) or pin it (`pip install predictefy==1.0.0b25`).
 - **Chat-client setup:** configure `@predictefy/mcp` for the user's client using
   [https://docs.predictefy.com/guides/agents.md](https://docs.predictefy.com/guides/agents.md) and
   [https://docs.predictefy.com/guides/mcp.md](https://docs.predictefy.com/guides/mcp.md). Merge only the Predictefy server entry and preserve
@@ -117,10 +117,10 @@ serve. Check venue coverage first.
 
 | Package           | Registry | Version           |
 | ----------------- | -------- | ----------------- |
-| `@predictefy/sdk` | npm      | `1.0.0-beta.24` |
-| `@predictefy/mcp` | npm      | `1.0.0-beta.24` |
-| `@predictefy/cli` | npm      | `1.0.0-beta.24` |
-| `predictefy`      | PyPI     | `1.0.0b24`  |
+| `@predictefy/sdk` | npm      | `1.0.0-beta.25` |
+| `@predictefy/mcp` | npm      | `1.0.0-beta.25` |
+| `@predictefy/cli` | npm      | `1.0.0-beta.25` |
+| `predictefy`      | PyPI     | `1.0.0b25`  |
 
 Because these are beta lines the versions move; pin an exact one rather than tracking `latest`.
 This block is time-sensitive — verify before relying on it:
@@ -357,16 +357,19 @@ submits none of them, and no balance moves through the API.
 
 ### MCP server
 
-`@predictefy/mcp` runs over stdio and registers **77 tools** by default.
-These include paper trading and two account management tools (`manage_webhook` and
-`create_billing_session`). Ten execution and collateral tools are off by default.
-Set `MCP_ENABLE_TRADE=true` or `1` to enable them. Unset or `false` leaves them off.
+`@predictefy/mcp` runs over stdio and registers **77 tools** by default
+(52 read, intelligence, and platform tools, 9 paper-trading tools, and 16 Trading Agent Studio
+tools). These include two account management tools (`manage_webhook` and
+`create_billing_session`). Ten execution and collateral tools are off by default (87 tools in
+total when enabled). Set `MCP_ENABLE_TRADE=true` or `1` to enable them. Unset or `false` leaves
+them off.
 
 If your agent only needs market data, use `--read-only` or set `MCP_READ_ONLY=true` (or `1`).
 This registers only the 49 read-only tools (market-data reads plus `get_account`, `get_usage`, and
 `trade_doctor`, which reports what a trading setup still needs).
-It drops all trade tools, paper-trading tools, `get_webhooks`, `manage_webhook`, and
-`create_billing_session`. The server refuses to start if trade mode is also enabled.
+It drops all trade tools, paper-trading tools, Trading Agent Studio tools, `get_webhooks`,
+`manage_webhook`, and `create_billing_session`. The server refuses to start if trade mode is also
+enabled.
 
 For an onboarding connection, pin the package and disable the trade tools:
 
@@ -375,7 +378,7 @@ For an onboarding connection, pin the package and disable the trade tools:
   "mcpServers": {
     "predictefy": {
       "command": "npx",
-      "args": ["-y", "@predictefy/mcp@1.0.0-beta.24"],
+      "args": ["-y", "@predictefy/mcp@1.0.0-beta.25"],
       "env": {
         "PREDICTEFY_API_KEY": "pk_live_your_key_here",
         "MCP_ENABLE_TRADE": "false",

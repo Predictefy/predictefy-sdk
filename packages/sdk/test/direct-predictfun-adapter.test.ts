@@ -1512,15 +1512,17 @@ describe('PredictfunDirectAdapter', () => {
         accountId: 'acct-1',
         heartbeatIntervalMs: 60_000,
       });
-      await engine.acquire({
+      const leaseParams = {
         venue: 'predictfun',
         exposureSlice: 100,
         filledSlice: 100,
         ttlSec: 60,
         idempotencyKey: 'idem-1',
-      });
+      };
+      await engine.acquire(leaseParams);
 
       const wal = new DirectWal(join(dir, 'pf.wal'));
+      let submittedSalt: unknown;
       const transport: VenueTransport = {
         warmup: jest.fn<VenueTransport['warmup']>(async () => undefined),
         request: jest.fn<VenueTransport['request']>(async (req) => {
@@ -1531,9 +1533,11 @@ describe('PredictfunDirectAdapter', () => {
                 : Buffer.isBuffer(req.body)
                   ? req.body.toString('utf8')
                   : '';
+            const { order } = JSON.parse(rawBody).data;
+            submittedSalt = order.salt;
             return ok({
               success: true,
-              data: { orderId: '777', status: 'OPEN', order: JSON.parse(rawBody).data.order },
+              data: { orderId: '777', status: 'OPEN', order },
             });
           }
           return ok({ success: true, removed: ['777'], noop: [] });
@@ -1561,10 +1565,26 @@ describe('PredictfunDirectAdapter', () => {
 
       const placed = await session.placeOrder(baseOrder);
       expect(placed).toEqual({ accepted: true, venueOrderId: '777' });
+      const { lastSalt, nextSeq32 } = wal.leaseState('lease-1');
+      expect(lastSalt).toBeGreaterThan(0);
+      expect(lastSalt).toBeLessThanOrEqual(2_147_483_647);
+      expect(submittedSalt).toBe(String(lastSalt));
+      expect(nextSeq32).toBe(engine.getSnapshot().nextSeq32);
       await expect(session.cancelOrder('777')).rejects.toThrow('Cancellation failed');
-
       session.close();
       adapter.close();
+
+      const resumed = new DirectEngine({
+        leaseClient,
+        accountId: 'acct-1',
+        initialSeq32: nextSeq32,
+      });
+      try {
+        await resumed.acquire(leaseParams);
+        expect(resumed.allocateSalt()).toBe(nextSeq32);
+      } finally {
+        resumed.dispose();
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

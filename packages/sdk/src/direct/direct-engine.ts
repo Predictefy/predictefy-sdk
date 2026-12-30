@@ -1,5 +1,6 @@
 // Venue-agnostic bounded-lease lifecycle state machine for direct execution.
 // Reuses EX-04 kill-switch, scoped cancel, batch bounds, and exact decimal primitives.
+import { predictfunVenueId } from '../account/registry.js';
 import { PredictefyError, ValidationError } from '../errors.js';
 import {
   MAX_BATCH_ORDERS,
@@ -29,6 +30,8 @@ import { CANCEL_CHUNK_SIZE, resolveScopedCancel, type CancelScope } from './scop
 export const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000;
 export const DEFAULT_QUARANTINE_BUFFER_MS = 5_000;
 export const MAX_SEQ32 = 0xffff_ffff;
+// Predict.fun /v1/orders requires a positive signed 32-bit salt. Keep all 21 lease-tag bits.
+const INT32_SALTS_PER_TAG = 2 ** 10;
 
 export type QuarantineReason =
   | 'expiry_imminent'
@@ -257,6 +260,17 @@ export class DirectEngine {
     const lease = this.requireLease();
     this.checkExpiryGuard();
     if (this.quarantined) conflict('lease_quarantined', 'cannot allocate salt while quarantined');
+    if (lease.venue === predictfunVenueId) {
+      // Zero starts a fresh lease. The WAL resumes with the last wire salt plus one.
+      const start = lease.leaseTag * INT32_SALTS_PER_TAG;
+      const salt = this.seq32 === 0 ? Math.max(1, start) : this.seq32;
+      if (salt < start || salt >= start + INT32_SALTS_PER_TAG || salt > 0x7fff_ffff) {
+        this.enterQuarantine('salt_exhausted');
+        conflict('salt_exhausted', 'Predict.fun salt sequence exhausted for this lease');
+      }
+      this.seq32 = salt + 1;
+      return salt;
+    }
     if (this.seq32 > MAX_SEQ32) {
       this.enterQuarantine('salt_exhausted');
       conflict('salt_exhausted', 'lease 32-bit salt sequence exhausted');

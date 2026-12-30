@@ -10,6 +10,7 @@ import {
   getBytes,
   keccak256,
   Signature,
+  toUtf8Bytes,
   verifyTypedData,
 } from 'ethers';
 import type {
@@ -39,7 +40,43 @@ const OUTCOME_ASSET_BASE = 100_000_000;
 const OUTCOME_MULTIPLIER = 10;
 const SPOT_DECIMAL_PATTERN = /^(0|[1-9]\d*)(?:\.(\d+))?$/;
 const SPOT_DECIMAL_SCALE = 18;
+const SPOT_DECIMAL_FACTOR = 10n ** BigInt(SPOT_DECIMAL_SCALE);
 const MAX_SPOT_WHOLE_TOKENS = 10n ** 12n;
+const TRAILING_ZEROS_RE = /0+$/;
+const HEX_CHAIN_ID_RE = /^0x[0-9a-fA-F]+$/;
+const VALID_UNTIL_SUFFIX_RE = / valid_until \d+$/;
+const ALL_ZERO_DECIMAL_RE = /^0+(?:\.0+)?$/;
+const WIRE_FLOAT_FAST_RE = /^\d+(?:\.\d{1,8})?$/;
+const TRAILING_DECIMAL_ZEROS_RE = /\.?0+$/;
+const LEADING_ZERO_DOT_RE = /^0\.0*/;
+const SURROGATE_RE = /\p{Cs}/u;
+const ZERO_BYTE = new Uint8Array([0]);
+const ONE_BYTE = new Uint8Array([1]);
+const POW10_BIGINT: readonly bigint[] = [
+  1n,
+  10n,
+  100n,
+  1_000n,
+  10_000n,
+  100_000n,
+  1_000_000n,
+  10_000_000n,
+  100_000_000n,
+  1_000_000_000n,
+  10_000_000_000n,
+  100_000_000_000n,
+  1_000_000_000_000n,
+  10_000_000_000_000n,
+  100_000_000_000_000n,
+  1_000_000_000_000_000n,
+  10_000_000_000_000_000n,
+  100_000_000_000_000_000n,
+  1_000_000_000_000_000_000n,
+];
+
+function pow10BigInt(exp: number): bigint {
+  return exp >= 0 && exp < POW10_BIGINT.length ? POW10_BIGINT[exp]! : 10n ** BigInt(exp);
+}
 
 export type HyperliquidChain = 'Mainnet' | 'Testnet';
 export type HyperliquidHex = `0x${string}`;
@@ -297,20 +334,24 @@ function spotDecimalUnits(value: unknown): bigint {
   if (typeof raw !== 'string') throw invalidSpotUsdcResponse();
   const match = SPOT_DECIMAL_PATTERN.exec(raw);
   if (!match) throw invalidSpotUsdcResponse();
-  const fraction = (match[2] ?? '').replace(/0+$/, '');
+  const rawFraction = match[2];
+  const fraction = rawFraction ? rawFraction.replace(TRAILING_ZEROS_RE, '') : '';
   if (fraction.length > SPOT_DECIMAL_SCALE) throw invalidSpotUsdcResponse();
   const whole = BigInt(match[1]!);
   if (whole > MAX_SPOT_WHOLE_TOKENS) throw invalidSpotUsdcResponse();
-  return (
-    whole * 10n ** BigInt(SPOT_DECIMAL_SCALE) +
-    BigInt(fraction.padEnd(SPOT_DECIMAL_SCALE, '0') || '0')
-  );
+  return fraction.length === 0
+    ? whole * SPOT_DECIMAL_FACTOR
+    : whole * SPOT_DECIMAL_FACTOR + BigInt(fraction.padEnd(SPOT_DECIMAL_SCALE, '0'));
 }
 
 function spotDecimalString(units: bigint): string {
-  const scale = 10n ** BigInt(SPOT_DECIMAL_SCALE);
-  const whole = units / scale;
-  const fraction = (units % scale).toString().padStart(SPOT_DECIMAL_SCALE, '0').replace(/0+$/, '');
+  const whole = units / SPOT_DECIMAL_FACTOR;
+  const remainder = units % SPOT_DECIMAL_FACTOR;
+  if (remainder === 0n) return String(whole);
+  const fraction = remainder
+    .toString()
+    .padStart(SPOT_DECIMAL_SCALE, '0')
+    .replace(TRAILING_ZEROS_RE, '');
   return fraction ? `${whole}.${fraction}` : String(whole);
 }
 
@@ -413,7 +454,7 @@ function parseSignatureChainId(value: string): {
   hex: HyperliquidHex;
   number: number;
 } {
-  if (!/^0x[0-9a-fA-F]+$/.test(value)) {
+  if (!HEX_CHAIN_ID_RE.test(value)) {
     throw validation('signatureChainId must be a 0x-prefixed hexadecimal chain id');
   }
   const number = Number(BigInt(value));
@@ -439,7 +480,7 @@ export function buildApproveAgent(params: BuildApproveAgentParams): HyperliquidA
   }
   const agentAddress = requireAddress(params.agentAddress, 'hyperliquid agent').toLowerCase();
   const agentName = params.agentName ?? '';
-  if (agentName.replace(/ valid_until \d+$/, '').length > 16) {
+  if (agentName.replace(VALID_UNTIL_SUFFIX_RE, '').length > 16) {
     throw validation('agentName must be at most 16 characters before any valid_until suffix');
   }
   const signatureChainId = parseSignatureChainId(params.signatureChainId);
@@ -527,7 +568,7 @@ export function buildSendAsset(params: BuildSendAssetParams): HyperliquidSendAss
   if (!params.token || params.token.trim() !== params.token) {
     throw validation('token must be a non-empty collateral token identifier');
   }
-  if (!/^\d+(?:\.\d+)?$/.test(params.amount) || /^0+(?:\.0+)?$/.test(params.amount)) {
+  if (!HYPERLIQUID_DECIMAL_RE.test(params.amount) || ALL_ZERO_DECIMAL_RE.test(params.amount)) {
     throw validation('amount must be a positive unsigned decimal string');
   }
   const signatureChainId = parseSignatureChainId(params.signatureChainId);
@@ -875,7 +916,10 @@ export class HyperliquidAccountClient {
       type: 'spotClearinghouseState',
       user,
     });
-    return [...this.spotBalances(spot), ...this.perpBalance(state)];
+    const out: AccountBalance[] = [];
+    this.appendSpotBalances(spot, out);
+    this.appendPerpBalance(state, out);
+    return out;
   }
 
   /** Read default-perp USDC for callers that explicitly need that separate ledger. */
@@ -911,13 +955,12 @@ export class HyperliquidAccountClient {
     });
     const response = record(state);
     if (!response || !Array.isArray(response.balances)) throw invalidSpotUsdcResponse();
-    const balances: Array<Record<string, unknown>> = [];
-    for (const raw of response.balances) {
-      const balance = record(raw);
+    let usdc: Record<string, unknown> | undefined;
+    for (let i = 0; i < response.balances.length; i += 1) {
+      const balance = record(response.balances[i]);
       if (!balance || typeof balance.coin !== 'string') throw invalidSpotUsdcResponse();
-      balances.push(balance);
+      if (usdc === undefined && balance.coin === 'USDC') usdc = balance;
     }
-    const usdc = balances.find((balance) => balance.coin === 'USDC');
     if (!usdc) return 0;
     const total = spotDecimalUnits(usdc.total);
     const hold = spotDecimalUnits(usdc.hold);
@@ -935,9 +978,14 @@ export class HyperliquidAccountClient {
       type: 'clearinghouseState',
       user,
     });
-    return (state.assetPositions ?? [])
-      .map((entry) => this.position(entry.position))
-      .filter((position): position is AccountPosition => position !== null);
+    const rawPositions = state.assetPositions;
+    if (!rawPositions || rawPositions.length === 0) return [];
+    const out: AccountPosition[] = [];
+    for (let i = 0; i < rawPositions.length; i += 1) {
+      const pos = this.position(rawPositions[i]!.position);
+      if (pos !== null) out.push(pos);
+    }
+    return out;
   }
 
   /**
@@ -947,46 +995,49 @@ export class HyperliquidAccountClient {
   async fetchOpenOrders(address?: string): Promise<AccountOpenOrder[]> {
     const user = requireAddress(address ?? this.configuredAddress, 'hyperliquid');
     const raw = await this.postInfo<HyperliquidRawOpenOrder[]>({ type: 'openOrders', user });
-    return (Array.isArray(raw) ? raw : [])
-      .map((order) => this.order(order))
-      .filter((order): order is AccountOpenOrder => order !== null);
+    if (!Array.isArray(raw) || raw.length === 0) return [];
+    const out: AccountOpenOrder[] = [];
+    for (let i = 0; i < raw.length; i += 1) {
+      const ord = this.order(raw[i]!);
+      if (ord !== null) out.push(ord);
+    }
+    return out;
   }
 
-  private spotBalances(state: HyperliquidRawSpotState): AccountBalance[] {
-    return (state.balances ?? []).flatMap((raw) => {
+  private appendSpotBalances(state: HyperliquidRawSpotState, out: AccountBalance[]): void {
+    const balances = state.balances;
+    if (!balances) return;
+    for (let i = 0; i < balances.length; i += 1) {
+      const raw = balances[i]!;
       const total = finiteNumber(raw.total);
+      if (total == null || total === 0) continue;
       const locked = finiteNumber(raw.hold) ?? 0;
-      if (total == null || total === 0) return [];
-      return [
-        {
-          venue: 'hyperliquid',
-          currency: raw.coin ?? 'UNKNOWN',
-          total,
-          available: subtractDecimal(total, locked),
-          locked,
-          kind: 'cash',
-          raw,
-        },
-      ];
-    });
-  }
-
-  private perpBalance(state: HyperliquidRawUserState): AccountBalance[] {
-    const summary = state.crossMarginSummary ?? state.marginSummary;
-    const total = finiteNumber(summary?.accountValue);
-    const locked = finiteNumber(summary?.totalMarginUsed) ?? 0;
-    if (total == null || total === 0) return [];
-    return [
-      {
+      out.push({
         venue: 'hyperliquid',
-        currency: 'USDC_PERP',
+        currency: raw.coin ?? 'UNKNOWN',
         total,
         available: subtractDecimal(total, locked),
         locked,
-        kind: 'perp_margin',
-        raw: summary,
-      },
-    ];
+        kind: 'cash',
+        raw,
+      });
+    }
+  }
+
+  private appendPerpBalance(state: HyperliquidRawUserState, out: AccountBalance[]): void {
+    const summary = state.crossMarginSummary ?? state.marginSummary;
+    const total = finiteNumber(summary?.accountValue);
+    if (total == null || total === 0) return;
+    const locked = finiteNumber(summary?.totalMarginUsed) ?? 0;
+    out.push({
+      venue: 'hyperliquid',
+      currency: 'USDC_PERP',
+      total,
+      available: subtractDecimal(total, locked),
+      locked,
+      kind: 'perp_margin',
+      raw: summary,
+    });
   }
 
   private position(raw: HyperliquidRawPosition | undefined): AccountPosition | null {
@@ -995,7 +1046,8 @@ export class HyperliquidAccountClient {
     const ids = decodeCoin(raw.coin);
     return {
       venue: 'hyperliquid',
-      ...ids,
+      marketId: ids.marketId,
+      outcomeId: ids.outcomeId,
       outcomeLabel: raw.coin,
       size,
       entryPrice: finiteNumber(raw.entryPx) ?? undefined,
@@ -1014,7 +1066,8 @@ export class HyperliquidAccountClient {
     return {
       venue: 'hyperliquid',
       id: String(raw.oid),
-      ...ids,
+      marketId: ids.marketId,
+      outcomeId: ids.outcomeId,
       side: side(raw.side),
       price,
       amount,
@@ -1036,12 +1089,12 @@ const HYPERLIQUID_L1_DOMAIN = {
   chainId: 1337,
   verifyingContract: ZERO_ADDRESS,
 } as const;
-const HYPERLIQUID_L1_AGENT_TYPES = {
-  Agent: [
-    { name: 'source', type: 'string' },
-    { name: 'connectionId', type: 'bytes32' },
-  ],
-};
+const HYPERLIQUID_L1_DOMAIN_HASH = TypedDataEncoder.hashDomain(HYPERLIQUID_L1_DOMAIN);
+const HYPERLIQUID_L1_AGENT_TYPEHASH = keccak256(
+  toUtf8Bytes('Agent(string source,bytes32 connectionId)'),
+);
+const HYPERLIQUID_L1_SOURCE_MAINNET_HASH = keccak256(toUtf8Bytes('a'));
+const HYPERLIQUID_L1_SOURCE_TESTNET_HASH = keccak256(toUtf8Bytes('b'));
 const HYPERLIQUID_MAX_CACHED_ORDERS = 4_096;
 const HYPERLIQUID_CLOID_RE = /^0x[0-9a-fA-F]{32}$/;
 const HYPERLIQUID_EVM_ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
@@ -1121,6 +1174,25 @@ const HYPERLIQUID_CANCEL_EXECUTION_EVIDENCE_KEYS = [
   'fillId',
   'totalSz',
   'avgPx',
+] as const;
+const HYPERLIQUID_STATUS_ROW_FORBIDDEN_KEYS = [
+  'oid',
+  'orderId',
+  'fills',
+  'tid',
+  'fillId',
+  'totalSz',
+  'avgPx',
+  'success',
+] as const;
+const HYPERLIQUID_RESTING_FORBIDDEN_KEYS = [
+  'filled',
+  'fills',
+  'totalSz',
+  'avgPx',
+  'tid',
+  'fillId',
+  'orderId',
 ] as const;
 const HYPERLIQUID_CLOID_DOMAIN = 'predictefy.hyperliquid.cloid.v1\0';
 const HYPERLIQUID_SECP256K1_N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
@@ -1202,13 +1274,14 @@ export interface HyperliquidDirectAdapterOptions {
 }
 
 function directHyperliquidId(value: unknown): value is string {
-  return validId(value) && value !== '.' && value !== '..' && !/\p{Cs}/u.test(value);
+  return validId(value) && value !== '.' && value !== '..' && !SURROGATE_RE.test(value);
 }
 
 function directHyperliquidOrigin(raw: string): string {
   directCheck(typeof raw === 'string');
   const url = new URL(raw);
-  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  const host = url.hostname;
+  const loopback = host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
   directCheck(url.protocol === 'https:' || (loopback && url.protocol === 'http:'));
   directCheck(raw === url.origin || raw === url.origin + '/');
   return url.origin;
@@ -1226,15 +1299,15 @@ function compareNonNegDecimal(a: string, b: string): number {
   const x = parseNonNegDecimal(a);
   const y = parseNonNegDecimal(b);
   const scale = Math.max(x.scale, y.scale);
-  const xu = x.units * 10n ** BigInt(scale - x.scale);
-  const yu = y.units * 10n ** BigInt(scale - y.scale);
+  const xu = x.units * pow10BigInt(scale - x.scale);
+  const yu = y.units * pow10BigInt(scale - y.scale);
   return xu < yu ? -1 : xu > yu ? 1 : 0;
 }
 
 function toScaledWireUnits(value: string): bigint {
   const parsed = parseNonNegDecimal(value);
   directCheck(parsed.scale <= HYPERLIQUID_WIRE_DECIMAL_SCALE);
-  return parsed.units * 10n ** BigInt(HYPERLIQUID_WIRE_DECIMAL_SCALE - parsed.scale);
+  return parsed.units * pow10BigInt(HYPERLIQUID_WIRE_DECIMAL_SCALE - parsed.scale);
 }
 
 function isDefinitiveHyperliquidRejection(
@@ -1244,11 +1317,17 @@ function isDefinitiveHyperliquidRejection(
   if (typeof raw !== 'string') return false;
   const trimmed = raw.trim();
   if (trimmed.length === 0 || trimmed.length > 256) return false;
-  return patterns.some((pattern) => pattern.test(trimmed));
+  for (let i = 0; i < patterns.length; i += 1) {
+    if (patterns[i]!.test(trimmed)) return true;
+  }
+  return false;
 }
 
 function hasAnyKey(level: Record<string, unknown>, keys: readonly string[]): boolean {
-  return keys.some((key) => level[key] !== undefined);
+  for (let i = 0; i < keys.length; i += 1) {
+    if (level[keys[i]!] !== undefined) return true;
+  }
+  return false;
 }
 
 function isDecimalMultiple(value: string, step: string): boolean {
@@ -1256,9 +1335,7 @@ function isDecimalMultiple(value: string, step: string): boolean {
   const s = parseNonNegDecimal(step);
   directCheck(s.units > 0n);
   const scale = Math.max(v.scale, s.scale);
-  return (
-    (v.units * 10n ** BigInt(scale - v.scale)) % (s.units * 10n ** BigInt(scale - s.scale)) === 0n
-  );
+  return (v.units * pow10BigInt(scale - v.scale)) % (s.units * pow10BigInt(scale - s.scale)) === 0n;
 }
 
 function hyperliquidFloatToWire(value: number): string {
@@ -1269,17 +1346,17 @@ function hyperliquidFloatToWire(value: number): string {
       value <= Number.MAX_SAFE_INTEGER,
   );
   const text = String(value);
-  if (/^\d+(?:\.\d{1,8})?$/.test(text)) return text;
+  if (WIRE_FLOAT_FAST_RE.test(text)) return text;
   const rounded = value.toFixed(8);
   directCheck(Number(rounded) === value);
-  const trimmed = rounded.replace(/\.?0+$/, '');
+  const trimmed = rounded.replace(TRAILING_DECIMAL_ZEROS_RE, '');
   directCheck(HYPERLIQUID_WIRE_DECIMAL_RE.test(trimmed) && Number(trimmed) > 0);
   return trimmed;
 }
 
 function hyperliquidPriceWire(value: number): string {
   const price = hyperliquidFloatToWire(value);
-  directCheck(value <= 1 && price.replace(/^0\.0*/, '').length <= 5);
+  directCheck(value <= 1 && price.replace(LEADING_ZERO_DOT_RE, '').length <= 5);
   return price;
 }
 
@@ -1349,17 +1426,17 @@ function hyperliquidU64Be(value: number): Uint8Array {
 function hyperliquidActionHash(
   action: Record<string, unknown>,
   nonce: number,
-  vaultAddress: string | undefined,
+  vaultAddressBytes: Uint8Array | undefined,
   expiresAfter: number | undefined,
 ): string {
   const parts: Uint8Array[] = [encode(action), hyperliquidU64Be(nonce)];
-  if (vaultAddress !== undefined) {
-    parts.push(new Uint8Array([1]), getBytes(vaultAddress));
+  if (vaultAddressBytes !== undefined) {
+    parts.push(ONE_BYTE, vaultAddressBytes);
   } else {
-    parts.push(new Uint8Array([0]));
+    parts.push(ZERO_BYTE);
   }
   if (expiresAfter !== undefined) {
-    parts.push(new Uint8Array([0]), hyperliquidU64Be(expiresAfter));
+    parts.push(ZERO_BYTE, hyperliquidU64Be(expiresAfter));
   }
   return keccak256(concat(parts));
 }
@@ -1592,9 +1669,7 @@ function parseDirectHyperliquidOrderReceipt(
   directCheck(Object.prototype.hasOwnProperty.call(statuses, 0));
   const row = statuses[0];
   directCheck(directRecord(row));
-  directCheck(
-    !hasAnyKey(row, ['oid', 'orderId', 'fills', 'tid', 'fillId', 'totalSz', 'avgPx', 'success']),
-  );
+  directCheck(!hasAnyKey(row, HYPERLIQUID_STATUS_ROW_FORBIDDEN_KEYS));
 
   const hasResting = row.resting !== undefined;
   const hasFilled = row.filled !== undefined;
@@ -1621,7 +1696,7 @@ function parseDirectHyperliquidOrderReceipt(
     directCheck(
       directRecord(resting) &&
         !hasRefusalSignal(resting) &&
-        !hasAnyKey(resting, ['filled', 'fills', 'totalSz', 'avgPx', 'tid', 'fillId', 'orderId']),
+        !hasAnyKey(resting, HYPERLIQUID_RESTING_FORBIDDEN_KEYS),
     );
     const venueOrderId = parseHyperliquidOrderId(resting.oid);
     const observedCloid = checkCloidConsistency(envelopeCloid, row.cloid, resting.cloid);
@@ -1739,6 +1814,8 @@ export class HyperliquidDirectAdapter implements VenueDirectAdapter {
   readonly #fallbackAssetsByOrderId = new Map<string, number>();
   #owner: string;
   #vaultAddress?: string;
+  #vaultAddressBytes?: Uint8Array;
+  readonly #sourceHash: string;
   #native?: HyperliquidNativeSigner;
   #signingKey?: SigningKey;
   #owned = false;
@@ -1772,6 +1849,10 @@ export class HyperliquidDirectAdapter implements VenueDirectAdapter {
         directCheck(isMainnet === (chain === 'Mainnet'));
       }
       this.#chain = (isMainnet ?? chain !== 'Testnet') ? 'Mainnet' : 'Testnet';
+      this.#sourceHash =
+        this.#chain === 'Mainnet'
+          ? HYPERLIQUID_L1_SOURCE_MAINNET_HASH
+          : HYPERLIQUID_L1_SOURCE_TESTNET_HASH;
       directCheck(origin === undefined || typeof origin === 'string');
       this.origin = directHyperliquidOrigin(
         origin ??
@@ -1799,6 +1880,7 @@ export class HyperliquidDirectAdapter implements VenueDirectAdapter {
           typeof vaultAddress === 'string' && HYPERLIQUID_EVM_ADDRESS_RE.test(vaultAddress),
         );
         this.#vaultAddress = vaultAddress.toLowerCase();
+        this.#vaultAddressBytes = getBytes(this.#vaultAddress);
       }
       if (owner !== undefined) {
         directCheck(typeof owner === 'string' && HYPERLIQUID_EVM_ADDRESS_RE.test(owner));
@@ -1969,11 +2051,16 @@ export class HyperliquidDirectAdapter implements VenueDirectAdapter {
     }
     const signingKey = this.#signingKey;
     directCheck(signingKey !== undefined);
-    const connectionId = hyperliquidActionHash(action, nonce, this.#vaultAddress, expiresAfter);
-    const digest = TypedDataEncoder.hash(HYPERLIQUID_L1_DOMAIN, HYPERLIQUID_L1_AGENT_TYPES, {
-      source: this.#chain === 'Mainnet' ? 'a' : 'b',
-      connectionId,
-    });
+    const connectionId = hyperliquidActionHash(
+      action,
+      nonce,
+      this.#vaultAddressBytes,
+      expiresAfter,
+    );
+    const structHash = keccak256(
+      concat([HYPERLIQUID_L1_AGENT_TYPEHASH, this.#sourceHash, connectionId]),
+    );
+    const digest = keccak256(concat(['0x1901', HYPERLIQUID_L1_DOMAIN_HASH, structHash]));
     const sig = signingKey.sign(digest);
     if (this.#closed) throw Error('Hyperliquid adapter closed');
     return validateHyperliquidSignature({ r: sig.r, s: sig.s, v: sig.v });
@@ -2026,9 +2113,8 @@ export class HyperliquidDirectAdapter implements VenueDirectAdapter {
       const signature = this.#signAction('signOrderAction', action, nonce, expiresAfter);
       if (this.#closed) throw Error('Hyperliquid adapter closed');
       if (cloid !== undefined) {
-        const lowerCloid = cloid.toLowerCase();
-        if (!this.#restingAssetsByCloid.has(lowerCloid)) {
-          this.#rememberBounded(this.#pendingAssetsByCloid, lowerCloid, snap.asset);
+        if (!this.#restingAssetsByCloid.has(cloid)) {
+          this.#rememberBounded(this.#pendingAssetsByCloid, cloid, snap.asset);
         }
       }
       return this.#envelope(action, nonce, signature, expiresAfter);
@@ -2070,7 +2156,7 @@ export class HyperliquidDirectAdapter implements VenueDirectAdapter {
         sizeStr,
       });
       if (this.#closed) throw Error('Hyperliquid adapter closed');
-      const resolvedCloid = parsed.cloid ?? expectedCloid?.toLowerCase();
+      const resolvedCloid = parsed.cloid ?? expectedCloid;
       const asset =
         expectedAsset ??
         (resolvedCloid !== undefined
@@ -2095,7 +2181,7 @@ export class HyperliquidDirectAdapter implements VenueDirectAdapter {
           if (resolvedCloid !== undefined) this.#removeRestingByCloid(resolvedCloid);
         }
       } else if (expectedCloid !== undefined) {
-        this.#pendingAssetsByCloid.delete(expectedCloid.toLowerCase());
+        this.#pendingAssetsByCloid.delete(expectedCloid);
       }
       return parsed.result;
     } catch (error) {
@@ -2114,9 +2200,11 @@ export class HyperliquidDirectAdapter implements VenueDirectAdapter {
       let asset: number | undefined;
       let action: Record<string, unknown>;
       let method: 'signCancelAction' | 'signCancelByCloidAction';
+      let lowerCloid: string | undefined;
+      let oid: string | undefined;
 
       if (isCloid) {
-        const lowerCloid = venueOrderId.toLowerCase();
+        lowerCloid = venueOrderId.toLowerCase();
         asset =
           explicitAsset !== undefined
             ? parseHyperliquidAssetId(explicitAsset)
@@ -2126,7 +2214,7 @@ export class HyperliquidDirectAdapter implements VenueDirectAdapter {
         method = 'signCancelByCloidAction';
         action = { type: 'cancelByCloid', cancels: [{ asset, cloid: venueOrderId }] };
       } else {
-        const oid = parseHyperliquidOrderId(venueOrderId);
+        oid = parseHyperliquidOrderId(venueOrderId);
         asset =
           explicitAsset !== undefined
             ? parseHyperliquidAssetId(explicitAsset)
@@ -2140,13 +2228,11 @@ export class HyperliquidDirectAdapter implements VenueDirectAdapter {
       if (this.#closed) throw Error('Hyperliquid adapter closed');
       const signature = this.#signAction(method, action, nonce, expiresAfter);
       if (this.#closed) throw Error('Hyperliquid adapter closed');
-      if (isCloid) {
-        const lowerCloid = venueOrderId.toLowerCase();
+      if (lowerCloid !== undefined) {
         if (!this.#restingAssetsByCloid.has(lowerCloid)) {
           this.#rememberBounded(this.#pendingAssetsByCloid, lowerCloid, asset);
         }
-      } else {
-        const oid = parseHyperliquidOrderId(venueOrderId);
+      } else if (oid !== undefined) {
         if (!this.#restingAssetsByOrderId.has(oid)) {
           this.#rememberBounded(this.#fallbackAssetsByOrderId, oid, asset);
         }
@@ -2169,14 +2255,18 @@ export class HyperliquidDirectAdapter implements VenueDirectAdapter {
     try {
       let seenOid: string | undefined;
       let seenCloid: string | undefined;
-      const expectedIsCloid =
-        venueOrderId !== undefined ? HYPERLIQUID_CLOID_RE.test(venueOrderId) : undefined;
-      const expectedOid =
-        venueOrderId !== undefined && !expectedIsCloid
-          ? parseHyperliquidOrderId(venueOrderId)
-          : undefined;
-      const expectedCloid =
-        venueOrderId !== undefined && expectedIsCloid ? venueOrderId.toLowerCase() : undefined;
+      let expectedIsCloid: boolean | undefined;
+      let expectedOid: string | undefined;
+      let expectedCloid: string | undefined;
+      if (venueOrderId !== undefined) {
+        directCheck(directHyperliquidId(venueOrderId));
+        expectedIsCloid = HYPERLIQUID_CLOID_RE.test(venueOrderId);
+        if (expectedIsCloid) {
+          expectedCloid = venueOrderId.toLowerCase();
+        } else {
+          expectedOid = parseHyperliquidOrderId(venueOrderId);
+        }
+      }
 
       const checkCancelId = (level: Record<string, unknown>) => {
         if (level.oid !== undefined) {
@@ -2202,13 +2292,6 @@ export class HyperliquidDirectAdapter implements VenueDirectAdapter {
           seenCloid = cloid;
         }
       };
-
-      if (venueOrderId !== undefined) {
-        directCheck(directHyperliquidId(venueOrderId));
-        if (!HYPERLIQUID_CLOID_RE.test(venueOrderId)) {
-          parseHyperliquidOrderId(venueOrderId);
-        }
-      }
 
       if (body.status === 'err') {
         directCheck(
@@ -2294,6 +2377,7 @@ export class HyperliquidDirectAdapter implements VenueDirectAdapter {
     this.#fallbackAssetsByOrderId.clear();
     this.#owner = '';
     this.#vaultAddress = undefined;
+    this.#vaultAddressBytes = undefined;
     this.#signingKey = undefined;
     const signer = this.#native;
     this.#native = undefined;

@@ -97,9 +97,20 @@ export {
 } from '../venue-accounts/erc1155-approval.js';
 
 const APPROVE_SELECTOR = '095ea7b3';
+const TRANSFER_SELECTOR = 'a9059cbb';
+const WRAP_SELECTOR = '62355638';
 const ADDRESS_PATTERN = /^0x[0-9a-fA-F]{40}$/;
+const PLAIN_DECIMAL_RE = /^(0|[1-9]\d*)(?:\.(\d+))?$/;
+const UINT_STR_RE = /^(0|[1-9]\d*)$/;
+const HEX_BYTES_RE = /^0x(?:[0-9a-fA-F]{2})+$/;
+const ZERO_ADDRESS_RE = /^0x0{40}$/;
+const TRAILING_ZEROS_RE = /0+$/;
+const NON_PRINTABLE_ASCII_RE = /[^\x21-\x7e]/;
 const MAX_WHOLE_TOKENS = 10n ** 12n;
 const UINT256_MAX = 2n ** 256n - 1n;
+const UINT256_MAX_DIGITS = 78;
+const SCALE_6 = 1_000_000n;
+const SCALE_18 = 1_000_000_000_000_000_000n;
 const HYPERLIQUID_FUNDING_CAPABILITY_CODES = new Set([
   'ROUTE_NOT_FOUND',
   'NOT_FOUND',
@@ -132,19 +143,52 @@ const POLYMARKET_WITHDRAW_URL = 'https://bridge.polymarket.com/withdraw' as cons
 // #12: the answer is three addresses and a note, so anything past this is not that answer.
 const WITHDRAW_RESPONSE_MAX_BYTES = 256 * 1024;
 
+const POLYMARKET_CTF_EXCHANGE_LOWER = POLYMARKET_APPROVAL_CONTRACTS.ctfExchange.toLowerCase();
+const POLYMARKET_NEG_RISK_EXCHANGE_LOWER =
+  POLYMARKET_APPROVAL_CONTRACTS.negRiskExchange.toLowerCase();
+const POLYMARKET_NEG_RISK_ADAPTER_LOWER =
+  POLYMARKET_APPROVAL_CONTRACTS.negRiskAdapter.toLowerCase();
+
+const HYPERLIQUID_BRIDGE2_TRANSFER_PREFIX = `0x${TRANSFER_SELECTOR}${HYPERLIQUID_BRIDGE2.slice(2).toLowerCase().padStart(64, '0')}`;
+const POLYMARKET_ONRAMP_APPROVE_PREFIX = `0x${APPROVE_SELECTOR}${POLYMARKET_ONRAMP.slice(2).toLowerCase().padStart(64, '0')}`;
+const POLYMARKET_WRAP_USDCE_PREFIX = `0x${WRAP_SELECTOR}${POLYMARKET_USDCE.slice(2).toLowerCase().padStart(64, '0')}`;
+const SX_ORBIT_APPROVE_PREFIX = `0x${APPROVE_SELECTOR}${SX_ORBIT_PARENT_ERC20_GATEWAY.slice(2).toLowerCase().padStart(64, '0')}`;
+
+const SELECTABLE_SPENDERS_BY_VENUE = new Map<string, ReadonlyMap<string, string> | null>();
+
+function selectableSpenderLookup(venue: string): ReadonlyMap<string, string> | null {
+  const cached = SELECTABLE_SPENDERS_BY_VENUE.get(venue);
+  if (cached !== undefined) return cached;
+  const list = selectableSpenders(venue);
+  if (!list) {
+    SELECTABLE_SPENDERS_BY_VENUE.set(venue, null);
+    return null;
+  }
+  const map = new Map<string, string>();
+  for (let i = 0; i < list.length; i += 1) {
+    const addr = list[i]!;
+    map.set(addr.toLowerCase(), addr);
+  }
+  SELECTABLE_SPENDERS_BY_VENUE.set(venue, map);
+  return map;
+}
+
 /** This fallback stays experimental until a live-verified SX fee-data golden vector exists. */
 export const SX_ORBIT_DEPOSIT_EXPERIMENTAL = true as const;
 
-const erc20Interface = new Interface([
-  'function approve(address spender,uint256 amount) returns (bool)',
-  'function transfer(address to,uint256 amount) returns (bool)',
-]);
-const polymarketOnrampInterface = new Interface([
-  'function wrap(address asset,address to,uint256 amount)',
-]);
 const sxOrbitRouterInterface = new Interface([
   'function outboundTransfer(address _token,address _to,uint256 _amount,uint256 _maxGas,uint256 _gasPriceBid,bytes _data)',
 ]);
+
+function scaleForDecimals(decimals: number): bigint {
+  if (decimals === 6) return SCALE_6;
+  if (decimals === 18) return SCALE_18;
+  return 10n ** BigInt(decimals);
+}
+
+function uint256Word(units: bigint): string {
+  return units.toString(16).padStart(64, '0');
+}
 
 function validation(message: string): ValidationError {
   return new ValidationError({
@@ -174,15 +218,16 @@ function parseUnits(amount: string | number, decimals: number, label = 'amount')
     }
     amount = String(amount);
   }
-  const match = /^(0|[1-9]\d*)(?:\.(\d+))?$/.exec(amount);
+  const match = PLAIN_DECIMAL_RE.exec(amount);
   if (!match) throw validation(`${label} must be a positive plain decimal string`);
   const whole = BigInt(match[1]!);
   const fraction = match[2] ?? '';
   if (fraction.length > decimals) {
     throw validation(`${label} has more than ${decimals} decimal places`);
   }
-  const scale = 10n ** BigInt(decimals);
-  const units = whole * scale + BigInt(fraction.padEnd(decimals, '0') || '0');
+  const scale = scaleForDecimals(decimals);
+  const units =
+    fraction.length === 0 ? whole * scale : whole * scale + BigInt(fraction.padEnd(decimals, '0'));
   if (units <= 0n) throw validation(`${label} must be greater than zero`);
   if (units > MAX_WHOLE_TOKENS * scale) {
     throw validation(`${label} exceeds the 10^12 whole-token finite cap`);
@@ -191,9 +236,11 @@ function parseUnits(amount: string | number, decimals: number, label = 'amount')
 }
 
 function decimalAmount(units: bigint, decimals: number): string {
-  const scale = 10n ** BigInt(decimals);
+  const scale = scaleForDecimals(decimals);
   const whole = units / scale;
-  const fraction = (units % scale).toString().padStart(decimals, '0').replace(/0+$/, '');
+  const remainder = units % scale;
+  if (remainder === 0n) return whole.toString();
+  const fraction = remainder.toString().padStart(decimals, '0').replace(TRAILING_ZEROS_RE, '');
   return fraction ? `${whole}.${fraction}` : whole.toString();
 }
 
@@ -204,14 +251,19 @@ function uintString(value: string | number, name: string, positive = false): str
     }
     value = String(value);
   }
-  if (!/^(0|[1-9]\d*)$/.test(value)) {
+  if (!UINT_STR_RE.test(value)) {
     throw validation(`${name} must be an unsigned plain integer`);
   }
-  const parsed = BigInt(value);
-  if ((positive && parsed === 0n) || parsed > UINT256_MAX) {
+  if (positive && value === '0') {
     throw validation(`${name} is outside the supported uint256 range`);
   }
-  return parsed.toString();
+  if (value.length >= UINT256_MAX_DIGITS) {
+    const parsed = BigInt(value);
+    if (parsed > UINT256_MAX) {
+      throw validation(`${name} is outside the supported uint256 range`);
+    }
+  }
+  return value;
 }
 
 function requiredString(value: string, name: string): string {
@@ -222,7 +274,7 @@ function requiredString(value: string, name: string): string {
 }
 
 function requiredBytes(value: string, name: string): string {
-  if (!/^0x(?:[0-9a-fA-F]{2})+$/.test(value)) {
+  if (!HEX_BYTES_RE.test(value)) {
     throw validation(`${name} must be non-empty 0x-prefixed ABI bytes`);
   }
   return value;
@@ -253,7 +305,7 @@ function checkedAddress(address: string, name: string): string {
  */
 function recipientAddress(address: string, name: string): string {
   checkedAddress(address, name);
-  if (/^0x0{40}$/.test(address)) throw validation(`${name} must not be the zero address`);
+  if (ZERO_ADDRESS_RE.test(address)) throw validation(`${name} must not be the zero address`);
   try {
     getAddress(address);
   } catch {
@@ -279,12 +331,10 @@ function requireVenue(
 /** Maps a known Polymarket spender to its exchange; any other address stays unverified. */
 function polymarketExchangeForSpender(spender: string): PolymarketApprovalExchange | undefined {
   const lower = spender.toLowerCase();
-  if (lower === POLYMARKET_APPROVAL_CONTRACTS.ctfExchange.toLowerCase()) return 'ctf';
-  const negRisk = [
-    POLYMARKET_APPROVAL_CONTRACTS.negRiskExchange,
-    POLYMARKET_APPROVAL_CONTRACTS.negRiskAdapter,
-  ];
-  return negRisk.some((a) => a.toLowerCase() === lower) ? 'neg_risk' : undefined;
+  if (lower === POLYMARKET_CTF_EXCHANGE_LOWER) return 'ctf';
+  return lower === POLYMARKET_NEG_RISK_EXCHANGE_LOWER || lower === POLYMARKET_NEG_RISK_ADAPTER_LOWER
+    ? 'neg_risk'
+    : undefined;
 }
 
 function addressWord(address: string, name: string): string {
@@ -464,10 +514,10 @@ export class FundingClient {
       ? recipientAddress(params.marketSpender!, 'marketSpender')
       : funding.approval.spender;
     // A caller-chosen spender must be on the verified list, so a phished address is never approved.
-    const selectable = selectableSpenders(params.venue);
+    const selectable = selectableSpenderLookup(params.venue);
     if (selectable && params.marketSpender !== undefined) {
       const wanted = checkedAddress(params.marketSpender, 'marketSpender').toLowerCase();
-      const verified = selectable.find((address) => address.toLowerCase() === wanted);
+      const verified = selectable.get(wanted);
       if (!verified) {
         throw validation(`marketSpender is not a verified spender for ${params.venue}`);
       }
@@ -497,10 +547,9 @@ export class FundingClient {
       });
     }
     const units = parseUnits(params.amount, funding.collateral.decimals);
-    const amountWord = units.toString(16).padStart(64, '0');
     const tx: UnsignedApprovalTx = {
       to: funding.collateral.address,
-      data: `0x${APPROVE_SELECTOR}${addressWord(spender, 'spender')}${amountWord}`,
+      data: `0x${APPROVE_SELECTOR}${addressWord(spender, 'spender')}${uint256Word(units)}`,
       value: '0x0',
       chainId: funding.chainId,
     };
@@ -529,7 +578,7 @@ export class FundingClient {
     }
     return {
       to: HYPERLIQUID_USDC,
-      data: erc20Interface.encodeFunctionData('transfer', [HYPERLIQUID_BRIDGE2, units]),
+      data: `${HYPERLIQUID_BRIDGE2_TRANSFER_PREFIX}${uint256Word(units)}`,
       value: '0x0',
       chainId: HYPERLIQUID_CHAIN_ID,
     };
@@ -599,16 +648,18 @@ export class FundingClient {
     requireVenue(params.venue, 'polymarket', 'buildCollateralWrapTxs', true);
     const to = recipientAddress(params.to, 'to');
     const units = parseUnits(params.amount, 6);
+    const amountWord = uint256Word(units);
+    const toWord = to.slice(2).toLowerCase().padStart(64, '0');
     return [
       {
         to: POLYMARKET_USDCE,
-        data: erc20Interface.encodeFunctionData('approve', [POLYMARKET_ONRAMP, units]),
+        data: `${POLYMARKET_ONRAMP_APPROVE_PREFIX}${amountWord}`,
         value: '0x0',
         chainId: POLYGON_CHAIN_ID,
       },
       {
         to: POLYMARKET_ONRAMP,
-        data: polymarketOnrampInterface.encodeFunctionData('wrap', [POLYMARKET_USDCE, to, units]),
+        data: `${POLYMARKET_WRAP_USDCE_PREFIX}${toWord}${amountWord}`,
         value: '0x0',
         chainId: POLYGON_CHAIN_ID,
       },
@@ -624,9 +675,10 @@ export class FundingClient {
     requireVenue(params.venue, 'polymarket', 'buildDepositWalletFundingTx', true);
     const depositWallet = recipientAddress(params.depositWallet, 'depositWallet');
     const units = parseUnits(params.amount, 6);
+    const depositWord = depositWallet.slice(2).toLowerCase().padStart(64, '0');
     return {
       to: POLYMARKET_PUSD,
-      data: erc20Interface.encodeFunctionData('transfer', [depositWallet, units]),
+      data: `0x${TRANSFER_SELECTOR}${depositWord}${uint256Word(units)}`,
       value: '0x0',
       chainId: POLYGON_CHAIN_ID,
     };
@@ -645,12 +697,17 @@ export class FundingClient {
     const toTokenAddress = requiredString(params.toTokenAddress, 'toTokenAddress');
     const recipientAddr = requiredString(params.recipientAddr, 'recipientAddr');
     // No address format has spaces or control characters, and padding would skip the check below.
-    if (/[^\x21-\x7e]/.test(recipientAddr)) {
+    if (NON_PRINTABLE_ASCII_RE.test(recipientAddr)) {
       throw validation('recipientAddr must not contain spaces or control characters');
     }
     // Solana and Bitcoin recipients have their own formats, which the bridge checks. Neither can
     // start with 0x, so a malformed EVM address is refused here.
-    if (/^0x/i.test(recipientAddr)) recipientAddress(recipientAddr, 'recipientAddr');
+    if (
+      recipientAddr.charCodeAt(0) === 48 &&
+      (recipientAddr.charCodeAt(1) === 120 || recipientAddr.charCodeAt(1) === 88)
+    ) {
+      recipientAddress(recipientAddr, 'recipientAddr');
+    }
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (params.builderCode !== undefined) {
       headers['X-Builder-Code'] = requiredString(params.builderCode, 'builderCode');
@@ -732,7 +789,7 @@ export class FundingClient {
     return [
       {
         to: ETHEREUM_USDC,
-        data: erc20Interface.encodeFunctionData('approve', [SX_ORBIT_PARENT_ERC20_GATEWAY, units]),
+        data: `${SX_ORBIT_APPROVE_PREFIX}${uint256Word(units)}`,
         value: '0x0',
         chainId: ETHEREUM_CHAIN_ID,
       },

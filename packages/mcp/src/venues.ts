@@ -164,46 +164,62 @@ export const PRODUCT_VENUES = (Object.keys(VENUES) as Exchange[]).filter(
   (venue) => VENUES[venue].dark !== true,
 );
 
+const PRODUCT_VENUE_LIST = PRODUCT_VENUES.join(', ');
+const VALID_VENUES: ReadonlySet<string> = new Set(Object.keys(VENUES));
+const RAIN_PRICE_RE = /^0*[1-9]\d?0{16}$/;
+const DECIMAL_AMOUNT_RE = /^(?:\d+(?:\.\d*)?|\.\d+)$/;
+const UNIT_PRICE_STRING_RE = /^0*(?:1(?:\.0*)?|\.\d+)$/;
+
 /** Thrown on a venue the hosted API does not serve. */
 export class UnknownVenueError extends Error {
   constructor(venue: string) {
-    super(`Unknown venue "${venue}". Valid venues: ${PRODUCT_VENUES.join(', ')}.`);
+    super(`Unknown venue "${venue}". Valid venues: ${PRODUCT_VENUE_LIST}.`);
     this.name = 'UnknownVenueError';
   }
 }
 
 /** Validate a venue id against the product registry (sandbox/deferred rejected). */
 export function assertVenue(venue: string): asserts venue is Exchange {
-  if (!Object.prototype.hasOwnProperty.call(VENUES, venue)) {
+  if (!VALID_VENUES.has(venue)) {
     throw new UnknownVenueError(venue);
   }
+}
+
+function assertPositiveFiniteAmount(value: unknown, field: 'price' | 'size'): number {
+  const amount = typeof value === 'string' && DECIMAL_AMOUNT_RE.test(value) ? Number(value) : value;
+  if (typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0) {
+    throw new Error(`${field} must be a positive finite decimal.`);
+  }
+  return amount;
 }
 
 /** Build and modify accept venue-specific bodies. Check common fields without
  *  rewriting decimal strings or inspecting the venue's opaque build artifact. */
 export function assertOrderAmounts(venue: Exchange, order: Record<string, unknown>): void {
-  for (const field of ['price', 'size'] as const) {
-    if (!Object.hasOwn(order, field)) continue;
-    const value = order[field];
-    if (value === undefined) continue;
-    // Rain quotes probabilities in 10^18 units, in ticks of 10^16.
-    if (field === 'price' && venue === 'rain') {
-      if (typeof value !== 'string' || !/^0*[1-9]\d?0{16}$/.test(value)) {
-        throw new Error('price must be a scaled integer string on the 0.01 probability grid.');
+  if (Object.hasOwn(order, 'price')) {
+    const value = order.price;
+    if (value !== undefined) {
+      // Rain quotes probabilities in 10^18 units, in ticks of 10^16.
+      if (venue === 'rain') {
+        if (typeof value !== 'string' || !RAIN_PRICE_RE.test(value)) {
+          throw new Error('price must be a scaled integer string on the 0.01 probability grid.');
+        }
+      } else {
+        const amount = assertPositiveFiniteAmount(value, 'price');
+        // Compare strings exactly when rounding could hide excess above 1 (e.g. 1.000000000000000001).
+        if (
+          amount > 1 ||
+          (amount === 1 && typeof value === 'string' && !UNIT_PRICE_STRING_RE.test(value))
+        ) {
+          throw new Error('price must not exceed 1.');
+        }
       }
-      continue;
     }
-    const amount =
-      typeof value === 'string' && /^(?:\d+(?:\.\d*)?|\.\d+)$/.test(value) ? Number(value) : value;
-    if (typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0) {
-      throw new Error(`${field} must be a positive finite decimal.`);
-    }
-    // Compare strings exactly: Number('1.000000000000000001') rounds down to 1.
-    if (
-      field === 'price' &&
-      (typeof value === 'string' ? !/^0*(?:1(?:\.0*)?|\.\d+)$/.test(value) : amount > 1)
-    ) {
-      throw new Error('price must not exceed 1.');
+  }
+  if (Object.hasOwn(order, 'size')) {
+    const value = order.size;
+    if (value !== undefined) {
+      assertPositiveFiniteAmount(value, 'size');
     }
   }
 }

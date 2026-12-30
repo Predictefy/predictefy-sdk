@@ -70,6 +70,29 @@ const ERC20_ABI = [
 ] as const;
 const tradeInterface = new Interface(TRADE_ABI);
 const erc20Interface = new Interface(ERC20_ABI);
+const BASE_TOKEN_CALLDATA = tradeInterface.encodeFunctionData('baseToken');
+const BASE_TOKEN_DECIMALS_CALLDATA = tradeInterface.encodeFunctionData('baseTokenDecimals');
+const RAIN_ARBITRUM_CHAIN_ID_BIGINT = BigInt(RAIN_ARBITRUM_CHAIN_ID);
+const RAIN_SUPPORTED_BASE_TOKENS = new Set([
+  getAddress(RAIN_ARBITRUM_USDT),
+  getAddress(RAIN_ARBITRUM_USDC),
+]);
+const RAIN_BUY_TOPIC_V2 = tradeInterface
+  .getEvent('PlaceBuyOrder(uint256,uint8,uint256,uint256,uint256,address)')!
+  .topicHash.toLowerCase();
+const RAIN_BUY_TOPIC_V1 = tradeInterface
+  .getEvent('PlaceBuyOrder(uint256,uint256,uint256,uint256,address)')!
+  .topicHash.toLowerCase();
+const RAIN_SELL_TOPIC_V2 = tradeInterface
+  .getEvent('PlaceSellOrder(uint256,uint8,uint256,uint256,uint256,address)')!
+  .topicHash.toLowerCase();
+const RAIN_SELL_TOPIC_V1 = tradeInterface
+  .getEvent('PlaceSellOrder(uint256,uint256,uint256,uint256,address)')!
+  .topicHash.toLowerCase();
+const RAIN_GEN_PREFIX_RE = /^v[12]:/;
+const RAIN_MARKET_ID_RE = /^rain:(?:v[12]:)?([a-zA-Z0-9_-]+)$/;
+const HEX_PREFIX_RE = /^0x/i;
+const UINT_RE = /^\d+$/;
 
 export interface RainRawTransaction {
   to: string;
@@ -161,8 +184,32 @@ function notSupported(message: string): NotSupportedError {
 }
 
 function checkedAddress(value: string, label: string): string {
-  if (!isAddress(value)) throw validation(`${label} must be a valid EVM address`);
-  return getAddress(value);
+  if (typeof value !== 'string') throw validation(`${label} must be a valid EVM address`);
+  try {
+    return getAddress(value);
+  } catch {
+    throw validation(`${label} must be a valid EVM address`);
+  }
+}
+
+function sameAsciiIgnoreCase(left: string, right: string): boolean {
+  if (left === right) return true;
+  const len = left.length;
+  if (len !== right.length) return false;
+  for (let i = 0; i < len; i++) {
+    const a = left.charCodeAt(i);
+    const b = right.charCodeAt(i);
+    if (a === b) continue;
+    const aLower = a >= 65 && a <= 90 ? a + 32 : a;
+    const bLower = b >= 65 && b <= 90 ? b + 32 : b;
+    if (aLower !== bLower) return false;
+  }
+  return true;
+}
+
+function normalizeRainId(id: string): string {
+  if (typeof id !== 'string') throw validation('Rain IDs must be strings');
+  return RAIN_GEN_PREFIX_RE.test(id) ? `rain:${id}` : id;
 }
 
 function positiveUnits(value: number, decimals: number, label: string): bigint {
@@ -278,10 +325,12 @@ function validateOrderDirection(params: RainOrderBuildParams | RainCreateOrderPa
   }
 }
 
-/** Encode Rain V2's verified market/limit calldata without importing the venue SDK. */
-export function buildRainOrderTransaction(params: RainOrderBuildParams): RainRawTransaction {
+function buildRainOrderTransactionInternal(
+  params: RainOrderBuildParams,
+  prevalidatedTo?: string,
+): { tx: RainRawTransaction; amount: bigint; price1e18: bigint } {
   validateOrderDirection(params);
-  const to = checkedAddress(params.contractAddress, 'Rain market contract');
+  const to = prevalidatedTo ?? checkedAddress(params.contractAddress, 'Rain market contract');
   const option = marketOption(params.choiceIndex);
   const optionSide = marketOptionSide(params.optionSide);
   const amount = positiveUnits(params.amount, params.decimals, 'Rain order amount');
@@ -294,33 +343,46 @@ export function buildRainOrderTransaction(params: RainOrderBuildParams): RainRaw
     // base-token proceeds. Both take the same protected 5-argument shape.
     const method = params.side === 'buy' ? 'enterOption' : 'sellOption';
     return {
-      to,
-      data: tradeInterface.encodeFunctionData(method, [
-        option,
-        optionSide,
-        amount,
-        marketMinOut(protection),
-        marketDeadline(protection.deadline),
-      ]),
-      value: 0n,
+      tx: {
+        to,
+        data: tradeInterface.encodeFunctionData(method, [
+          option,
+          optionSide,
+          amount,
+          marketMinOut(protection),
+          marketDeadline(protection.deadline),
+        ]),
+        value: 0n,
+      },
+      amount,
+      price1e18: 0n,
     };
   }
-  const price = priceUnits(params.price);
+  const price1e18 = priceUnits(params.price);
   const method = params.side === 'buy' ? 'placeBuyOrder' : 'placeSellOrder';
   // Same ABI position and type in both directions, but placeBuyOrder's fourth argument is
   // base-token `amount` while placeSellOrder's is `shares`. `amount` already carries the
   // caller's direction-appropriate unit.
   return {
-    to,
-    data: tradeInterface.encodeFunctionData(method, [
-      option,
-      optionSide,
-      price,
-      amount,
-      limitPostOnly(params.postOnly),
-    ]),
-    value: 0n,
+    tx: {
+      to,
+      data: tradeInterface.encodeFunctionData(method, [
+        option,
+        optionSide,
+        price1e18,
+        amount,
+        limitPostOnly(params.postOnly),
+      ]),
+      value: 0n,
+    },
+    amount,
+    price1e18,
   };
+}
+
+/** Encode Rain V2's verified market/limit calldata without importing the venue SDK. */
+export function buildRainOrderTransaction(params: RainOrderBuildParams): RainRawTransaction {
+  return buildRainOrderTransactionInternal(params).tx;
 }
 
 /** Rain buys require an ERC-20 allowance for the market contract. */
@@ -364,12 +426,10 @@ export function buildRainCancelTransaction(ref: RainCancelBuildParams): RainRawT
   };
 }
 
-/** Sign an Arbitrum legacy transaction locally with the user's EVM key. */
-export function signRainTransaction(
-  privateKey: string,
+function signRainTransactionWithWallet(
+  wallet: Wallet,
   tx: RainSignableTransaction,
 ): Promise<string> {
-  const wallet = new Wallet(privateKey);
   return wallet.signTransaction({
     type: 0,
     chainId: RAIN_ARBITRUM_CHAIN_ID,
@@ -380,6 +440,14 @@ export function signRainTransaction(
     data: tx.data,
     value: tx.value,
   });
+}
+
+/** Sign an Arbitrum legacy transaction locally with the user's EVM key. */
+export function signRainTransaction(
+  privateKey: string,
+  tx: RainSignableTransaction,
+): Promise<string> {
+  return signRainTransactionWithWallet(new Wallet(privateKey), tx);
 }
 
 /**
@@ -421,7 +489,11 @@ export class RainAccountClient {
     const wallet = this.requireWallet();
     const market = await this.resolveMarket(marketId);
     await this.assertArbitrum();
-    const raw = buildRainOrderTransaction(
+    const {
+      tx: raw,
+      amount,
+      price1e18,
+    } = buildRainOrderTransactionInternal(
       params.type === 'market'
         ? {
             contractAddress: market.contractAddress,
@@ -444,15 +516,14 @@ export class RainAccountClient {
             optionSide: params.optionSide,
             postOnly: params.postOnly,
           },
+      market.contractAddress,
     );
     // Validate the full order before a buy can spend gas on an approval.
-    const amount = positiveUnits(params.amount, market.decimals, 'Rain order amount');
     if (params.side === 'buy') {
       await this.ensureApproval(wallet, market, amount);
     }
     const txHash = await this.send(wallet, raw, true);
     const receipt = await this.waitForOrderReceipt(txHash);
-    const price1e18 = params.type === 'limit' ? priceUnits(params.price) : 0n;
     const ref = {
       contractAddress: market.contractAddress,
       side: params.side,
@@ -562,14 +633,10 @@ export class RainAccountClient {
 
   private orderIds(params: RainCreateOrderParams) {
     // Exchange reads omit the venue prefix. Each ID can come from either SDK surface.
-    const normalize = (id: string) => {
-      if (typeof id !== 'string') throw validation('Rain IDs must be strings');
-      return /^v[12]:/.test(id) ? `rain:${id}` : id;
-    };
-    const marketId = normalize(params.marketId);
-    const outcomeId = normalize(params.outcomeId);
-    const nativeId = /^rain:(?:v[12]:)?([a-zA-Z0-9_-]+)$/.exec(marketId)?.[1];
-    if (!nativeId || (/^0x/i.test(nativeId) && !isAddress(nativeId))) {
+    const marketId = normalizeRainId(params.marketId);
+    const outcomeId = normalizeRainId(params.outcomeId);
+    const nativeId = RAIN_MARKET_ID_RE.exec(marketId)?.[1];
+    if (!nativeId || (HEX_PREFIX_RE.test(nativeId) && !isAddress(nativeId))) {
       throw validation(`Invalid Rain marketId "${params.marketId}"; expected rain:{marketId}`);
     }
     const separator = outcomeId.lastIndexOf(':');
@@ -580,7 +647,7 @@ export class RainAccountClient {
     }
     const choice = outcomeId.slice(separator + 1);
     const choiceIndex = Number(choice);
-    if (!/^\d+$/.test(choice) || !Number.isSafeInteger(choiceIndex)) {
+    if (!UINT_RE.test(choice) || !Number.isSafeInteger(choiceIndex)) {
       throw validation(`Invalid Rain choice index in outcomeId "${params.outcomeId}"`);
     }
     marketOption(choiceIndex);
@@ -615,17 +682,14 @@ export class RainAccountClient {
     }
     const contractAddress = checkedAddress(rawAddress, 'Rain market contract');
     const [baseTokenRaw, decimalsRaw] = await Promise.all([
-      this.ethCall(contractAddress, tradeInterface.encodeFunctionData('baseToken')),
-      this.ethCall(contractAddress, tradeInterface.encodeFunctionData('baseTokenDecimals')),
+      this.ethCall(contractAddress, BASE_TOKEN_CALLDATA),
+      this.ethCall(contractAddress, BASE_TOKEN_DECIMALS_CALLDATA),
     ]);
     const baseToken = checkedAddress(
       String(tradeInterface.decodeFunctionResult('baseToken', baseTokenRaw)[0]),
       'Rain base token',
     );
-    const supported = [RAIN_ARBITRUM_USDT, RAIN_ARBITRUM_USDC].some(
-      (token) => token.toLowerCase() === baseToken.toLowerCase(),
-    );
-    if (!supported) {
+    if (!RAIN_SUPPORTED_BASE_TOKENS.has(baseToken)) {
       throw notSupported(
         `Rain market base token ${baseToken} is unsupported; only Arbitrum USDT and USDC are supported`,
       );
@@ -671,7 +735,7 @@ export class RainAccountClient {
 
   private async assertArbitrum(): Promise<void> {
     const chainId = BigInt(await this.rpc<string>('eth_chainId', []));
-    if (chainId !== BigInt(RAIN_ARBITRUM_CHAIN_ID)) {
+    if (chainId !== RAIN_ARBITRUM_CHAIN_ID_BIGINT) {
       throw validation(
         `Rain RPC is connected to chainId ${chainId}; expected Arbitrum ${RAIN_ARBITRUM_CHAIN_ID}`,
       );
@@ -697,7 +761,7 @@ export class RainAccountClient {
     ]);
     const nonce = Number(BigInt(nonceHex));
     if (!Number.isSafeInteger(nonce)) throw validation('Rain account nonce exceeds safe range');
-    const signed = await signRainTransaction(wallet.privateKey, {
+    const signed = await signRainTransactionWithWallet(wallet, {
       ...raw,
       nonce,
       // Leave room for Arbitrum fee and gas changes between estimation and inclusion.
@@ -709,7 +773,7 @@ export class RainAccountClient {
     const rpcHash = await (isOrder
       ? orderWrite(broadcast, `check transaction ${localHash} on Arbitrum`)
       : broadcast);
-    if (rpcHash.toLowerCase() !== localHash.toLowerCase()) {
+    if (!sameAsciiIgnoreCase(rpcHash, localHash)) {
       throw new PredictefyError({
         status: 0,
         code: 'VENUE_TRANSACTION_HASH_MISMATCH',
@@ -770,8 +834,20 @@ export class RainAccountClient {
     postOnly = false,
   ): bigint {
     const eventName = ref.side === 'buy' ? 'PlaceBuyOrder' : 'PlaceSellOrder';
-    for (const log of receipt.logs ?? []) {
-      if (log.address.toLowerCase() !== ref.contractAddress.toLowerCase()) continue;
+    const topicV2 = ref.side === 'buy' ? RAIN_BUY_TOPIC_V2 : RAIN_SELL_TOPIC_V2;
+    const topicV1 = ref.side === 'buy' ? RAIN_BUY_TOPIC_V1 : RAIN_SELL_TOPIC_V1;
+    const expectedOption = BigInt(ref.choiceIndex);
+    const logs = receipt.logs ?? [];
+    for (let i = 0; i < logs.length; i++) {
+      const log = logs[i]!;
+      if (!sameAsciiIgnoreCase(log.address, ref.contractAddress)) continue;
+      const topic0 = log.topics[0];
+      if (
+        !topic0 ||
+        (!sameAsciiIgnoreCase(topic0, topicV2) && !sameAsciiIgnoreCase(topic0, topicV1))
+      ) {
+        continue;
+      }
       try {
         const parsed = tradeInterface.parseLog({ data: log.data, topics: log.topics });
         if (parsed?.name !== eventName) continue;
@@ -780,7 +856,7 @@ export class RainAccountClient {
         const optionSide = Number(args.optionSide ?? ref.optionSide);
         if (
           args.maker !== maker ||
-          args.orderOption !== BigInt(ref.choiceIndex) ||
+          args.orderOption !== expectedOption ||
           optionSide !== ref.optionSide ||
           args.orderPrice !== ref.price1e18 ||
           args.orderID <= 0n
@@ -807,16 +883,7 @@ export class RainAccountClient {
 
   /** Carries optionSide, because a V2 cancel cannot be encoded without it. */
   private encodeOrderId(ref: RainOrderRef): string {
-    return [
-      'rain',
-      ref.contractAddress,
-      ref.side,
-      ref.choiceIndex,
-      ref.optionSide,
-      ref.price1e18,
-      ref.rainOrderId,
-      ref.txHash,
-    ].join(':');
+    return `rain:${ref.contractAddress}:${ref.side}:${ref.choiceIndex}:${ref.optionSide}:${ref.price1e18}:${ref.rainOrderId}:${ref.txHash}`;
   }
 
   private decodeOrderId(orderId: string): RainOrderRef {

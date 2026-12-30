@@ -3,8 +3,10 @@ import {
   TypedDataEncoder,
   Wallet,
   computeAddress,
+  concat,
   getAddress,
   isAddress,
+  keccak256,
   parseUnits,
   recoverAddress,
   verifyTypedData,
@@ -97,8 +99,38 @@ const UINT_RE = /^(0|[1-9]\d*)$/;
 const DIGEST_RE = /^0x[0-9a-fA-F]{64}$/;
 const SIGNATURE_RE = /^0x[0-9a-fA-F]{130}$/;
 const UINT256_LIMIT = 1n << 256n;
+const MAX_SAFE_INT_BIG = BigInt(Number.MAX_SAFE_INTEGER);
+const PREDICTFUN_MAX_SLIPPAGE_BPS_BIG = BigInt(PREDICTFUN_MAX_SLIPPAGE_BPS);
 const ONE_ETHER = 1_000_000_000_000_000_000n;
 const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
+const SURROGATE_RE = /\p{Cs}/u;
+const WHITESPACE_RE = /\s/;
+const CONTROL_OR_FORMAT_RE = /[\p{Cc}\p{Cf}\p{Cs}]/u;
+const POW10_BIGINT: readonly bigint[] = [
+  1n,
+  10n,
+  100n,
+  1_000n,
+  10_000n,
+  100_000n,
+  1_000_000n,
+  10_000_000n,
+  100_000_000n,
+  1_000_000_000n,
+  10_000_000_000n,
+  100_000_000_000n,
+  1_000_000_000_000n,
+  10_000_000_000_000n,
+  100_000_000_000_000n,
+  1_000_000_000_000_000n,
+  10_000_000_000_000_000n,
+  100_000_000_000_000_000n,
+  1_000_000_000_000_000_000n,
+];
+
+function pow10BigInt(exp: number): bigint {
+  return exp >= 0 && exp < POW10_BIGINT.length ? POW10_BIGINT[exp]! : 10n ** BigInt(exp);
+}
 const PRE_SEND_NETWORK_CODES = new Set([
   'EAI_AGAIN',
   'ECONNREFUSED',
@@ -126,7 +158,11 @@ export const PREDICTFUN_KNOWN_EXCHANGES = [
   PREDICTFUN_YIELD_BEARING_CTF_EXCHANGE,
   PREDICTFUN_YIELD_BEARING_NEG_RISK_CTF_EXCHANGE,
 ] as const;
+const PREDICTFUN_KNOWN_EXCHANGES_LOWER = new Set(
+  PREDICTFUN_KNOWN_EXCHANGES.map((exchange) => exchange.toLowerCase()),
+);
 export const PREDICTFUN_USDT_BSC = getAddress('0x55d398326f99059fF775485246999027B3197955');
+const PREDICTFUN_USDT_BSC_LOWER = PREDICTFUN_USDT_BSC.toLowerCase();
 
 const PREDICTFUN_BUILD_KEYS = new Set([
   'builder',
@@ -182,6 +218,51 @@ export const PREDICTFUN_EIP712_TYPES = {
 
 type EthersTypedDataTypes = Record<string, Array<{ name: string; type: string }>>;
 const ETHERS_PREDICTFUN_ORDER_TYPES = PREDICTFUN_ORDER_TYPES as unknown as EthersTypedDataTypes;
+const PREDICTFUN_ORDER_ENCODER = TypedDataEncoder.from(ETHERS_PREDICTFUN_ORDER_TYPES);
+const PREDICTFUN_DOMAIN_HASH_BY_EXCHANGE = new Map<string, string>(
+  PREDICTFUN_KNOWN_EXCHANGES.map((verifyingContract) => [
+    verifyingContract.toLowerCase(),
+    TypedDataEncoder.hashDomain({
+      name: PREDICTFUN_DOMAIN_NAME,
+      version: PREDICTFUN_DOMAIN_VERSION,
+      chainId: PREDICTFUN_CHAIN_ID,
+      verifyingContract,
+    }),
+  ]),
+);
+
+const PREDICTFUN_ORDER_KEY_SET = new Set([
+  'salt',
+  'maker',
+  'signer',
+  'taker',
+  'tokenId',
+  'makerAmount',
+  'takerAmount',
+  'expiration',
+  'nonce',
+  'feeRateBps',
+  'side',
+  'signatureType',
+]);
+const PREDICTFUN_DOMAIN_KEY_SET = new Set(['name', 'version', 'chainId', 'verifyingContract']);
+
+function hashPredictfunOrder(verifyingContract: string, message: Record<string, unknown>): string {
+  const domainHash = PREDICTFUN_DOMAIN_HASH_BY_EXCHANGE.get(verifyingContract.toLowerCase());
+  if (domainHash === undefined) {
+    return TypedDataEncoder.hash(
+      {
+        name: PREDICTFUN_DOMAIN_NAME,
+        version: PREDICTFUN_DOMAIN_VERSION,
+        chainId: PREDICTFUN_CHAIN_ID,
+        verifyingContract,
+      },
+      ETHERS_PREDICTFUN_ORDER_TYPES,
+      message,
+    );
+  }
+  return keccak256(concat(['0x1901', domainHash, PREDICTFUN_ORDER_ENCODER.hash(message)]));
+}
 
 interface PredictfunServerOrder {
   salt: string;
@@ -397,10 +478,14 @@ function outcomeUnknown(
   });
 }
 
-function hasExactKeys(record: Record<string, unknown>, keys: readonly string[]): boolean {
-  const actual = Object.keys(record).sort();
-  const expected = [...keys].sort();
-  return actual.length === expected.length && actual.every((key, index) => key === expected[index]);
+function hasExactKeySet(record: Record<string, unknown>, expected: ReadonlySet<string>): boolean {
+  let count = 0;
+  for (const key in record) {
+    if (!Object.hasOwn(record, key)) continue;
+    if (!expected.has(key)) return false;
+    count += 1;
+  }
+  return count === expected.size;
 }
 
 function requiredUint(value: unknown, field: string): string {
@@ -470,21 +555,7 @@ function parsePredictfunServerOrder(unsigned: unknown): ParsedPredictfunServerOr
   }
 
   const rawOrder = asRecord(payload.order);
-  const orderKeys = [
-    'salt',
-    'maker',
-    'signer',
-    'taker',
-    'tokenId',
-    'makerAmount',
-    'takerAmount',
-    'expiration',
-    'nonce',
-    'feeRateBps',
-    'side',
-    'signatureType',
-  ] as const;
-  if (!rawOrder || !hasExactKeys(rawOrder, orderKeys)) {
+  if (!rawOrder || !hasExactKeySet(rawOrder, PREDICTFUN_ORDER_KEY_SET)) {
     throw invalidServerOrder('has an invalid order field set');
   }
   const side = requiredUint(rawOrder.side, 'order.side');
@@ -505,7 +576,7 @@ function parsePredictfunServerOrder(unsigned: unknown): ParsedPredictfunServerOr
     side,
     signatureType,
   };
-  if (order.nonce !== '0' || BigInt(order.feeRateBps) > BigInt(Number.MAX_SAFE_INTEGER)) {
+  if (order.nonce !== '0' || BigInt(order.feeRateBps) > MAX_SAFE_INT_BIG) {
     throw invalidServerOrder('does not use the server builder nonce and fee fields');
   }
   if (
@@ -517,26 +588,25 @@ function parsePredictfunServerOrder(unsigned: unknown): ParsedPredictfunServerOr
   }
   if (
     order.maker.toLowerCase() !== order.signer.toLowerCase() ||
-    BigInt(order.expiration) > BigInt(Number.MAX_SAFE_INTEGER)
+    BigInt(order.expiration) > MAX_SAFE_INT_BIG
   ) {
     throw invalidServerOrder('has inconsistent EOA identity or expiration semantics');
   }
 
   const rawDomain = asRecord(payload.domain);
-  if (!rawDomain || !hasExactKeys(rawDomain, ['name', 'version', 'chainId', 'verifyingContract'])) {
+  if (!rawDomain || !hasExactKeySet(rawDomain, PREDICTFUN_DOMAIN_KEY_SET)) {
     throw invalidServerOrder('has an invalid domain field set');
   }
   const verifyingContract = requiredCanonicalAddress(
     rawDomain.verifyingContract,
     'domain.verifyingContract',
   );
+  const verifyingContractLower = verifyingContract.toLowerCase();
   if (
     rawDomain.name !== PREDICTFUN_DOMAIN_NAME ||
     rawDomain.version !== PREDICTFUN_DOMAIN_VERSION ||
     rawDomain.chainId !== PREDICTFUN_CHAIN_ID ||
-    !PREDICTFUN_KNOWN_EXCHANGES.some(
-      (known) => known.toLowerCase() === verifyingContract.toLowerCase(),
-    )
+    !PREDICTFUN_KNOWN_EXCHANGES_LOWER.has(verifyingContractLower)
   ) {
     throw invalidServerOrder('has an unrecognized EIP-712 domain');
   }
@@ -548,12 +618,12 @@ function parsePredictfunServerOrder(unsigned: unknown): ParsedPredictfunServerOr
   };
 
   const exchangeAddress = requiredCanonicalAddress(payload.exchangeAddress, 'exchangeAddress');
-  if (exchangeAddress.toLowerCase() !== verifyingContract.toLowerCase()) {
+  if (exchangeAddress.toLowerCase() !== verifyingContractLower) {
     throw invalidServerOrder('exchangeAddress does not match the EIP-712 domain');
   }
   const currencyAddress = requiredCanonicalAddress(payload.currencyAddress, 'currencyAddress');
   if (
-    currencyAddress.toLowerCase() !== PREDICTFUN_USDT_BSC.toLowerCase() ||
+    currencyAddress.toLowerCase() !== PREDICTFUN_USDT_BSC_LOWER ||
     payload.currencyDecimal !== 18
   ) {
     throw invalidServerOrder('has unrecognized collateral metadata');
@@ -576,10 +646,8 @@ function parsePredictfunServerOrder(unsigned: unknown): ParsedPredictfunServerOr
   if (BigInt(pricePerShare) === 0n || BigInt(pricePerShare) >= ONE_ETHER) {
     throw invalidServerOrder('has invalid pricePerShare');
   }
-  for (const control of ['reservedBalancePolicy', 'selfTradePrevention']) {
-    if (payload[control] !== undefined) {
-      throw invalidServerOrder('has unexpected order controls');
-    }
+  if (payload.reservedBalancePolicy !== undefined || payload.selfTradePrevention !== undefined) {
+    throw invalidServerOrder('has unexpected order controls');
   }
   // The server builder always returns the default here; a MARKET artifact must carry it back.
   if (payload.isMinAmountOut !== undefined && payload.isMinAmountOut !== false) {
@@ -593,7 +661,7 @@ function parsePredictfunServerOrder(unsigned: unknown): ParsedPredictfunServerOr
     if (
       typeof slippageBps !== 'string' ||
       !UINT_RE.test(slippageBps) ||
-      BigInt(slippageBps) > BigInt(PREDICTFUN_MAX_SLIPPAGE_BPS)
+      BigInt(slippageBps) > PREDICTFUN_MAX_SLIPPAGE_BPS_BIG
     ) {
       throw invalidServerOrder('must carry a MARKET slippageBps within 0..10000');
     }
@@ -612,25 +680,21 @@ function parsePredictfunServerOrder(unsigned: unknown): ParsedPredictfunServerOr
 
   const message = asRecord(payload.message);
   const expectedMessage = orderMessage(order);
-  if (!message || !hasExactKeys(message, Object.keys(expectedMessage))) {
+  if (!message || !hasExactKeySet(message, PREDICTFUN_ORDER_KEY_SET)) {
     throw invalidServerOrder('has an invalid message field set');
   }
-  for (const [key, value] of Object.entries(expectedMessage)) {
-    if (message[key] !== value) {
+  for (const key in expectedMessage) {
+    if (!Object.hasOwn(expectedMessage, key)) continue;
+    if (message[key] !== expectedMessage[key]) {
       throw invalidServerOrder('message does not match the independently derived order');
     }
   }
 
   let expectedHash: string;
-  let messageHash: string;
   try {
-    expectedHash = TypedDataEncoder.hash(domain, ETHERS_PREDICTFUN_ORDER_TYPES, expectedMessage);
-    messageHash = TypedDataEncoder.hash(domain, ETHERS_PREDICTFUN_ORDER_TYPES, message);
+    expectedHash = hashPredictfunOrder(verifyingContract, expectedMessage);
   } catch {
     throw invalidServerOrder('has invalid typed-data values');
-  }
-  if (messageHash.toLowerCase() !== expectedHash.toLowerCase()) {
-    throw invalidServerOrder('message digest does not match the independently derived order');
   }
   const structHash = requiredDigest(payload.structHash, 'structHash');
   if (structHash.toLowerCase() !== expectedHash.toLowerCase()) {
@@ -701,8 +765,9 @@ function intentDecimal(value: unknown, field: string): string {
 
 function intentUint(value: unknown, field: string): string {
   if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return String(value);
-  if (typeof value === 'string' && UINT_RE.test(value.trim())) {
-    return BigInt(value.trim()).toString();
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (UINT_RE.test(trimmed)) return BigInt(trimmed).toString();
   }
   throw invalidServerOrder(`does not match original order intent for ${field}`);
 }
@@ -1256,7 +1321,9 @@ export function buildPredictfunOrderPayload(
 }
 
 function stringValue(value: unknown): string | null {
-  return typeof value === 'string' && value.trim() ? value.trim() : null;
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 /**
@@ -1529,7 +1596,13 @@ export class PredictfunAccountClient {
     for (const book of protocol ? [protocol] : (['LEGACY', 'PREDICT'] as const)) {
       rows.push(...(await this.fetchOrders(get, book)));
     }
-    return marketId === undefined ? rows : rows.filter((row) => row.marketId === String(marketId));
+    if (marketId === undefined) return rows;
+    const targetMarketId = String(marketId);
+    const filtered: AccountOpenOrderRow[] = [];
+    for (let i = 0; i < rows.length; i += 1) {
+      if (rows[i]!.marketId === targetMarketId) filtered.push(rows[i]!);
+    }
+    return filtered;
   }
 
   /** Fetch one owner order by the distinct order hash returned from order creation. */
@@ -1542,6 +1615,7 @@ export class PredictfunAccountClient {
   }
 
   private async lookupOrder(get: VenueRead, hash: string, protocol?: Protocol) {
+    const hashLower = hash.toLowerCase();
     for (const book of protocol ? [protocol] : (['LEGACY', 'PREDICT'] as const)) {
       const path = book === 'PREDICT' ? '/v2/orders' : PREDICTFUN_ORDER_PATH;
       let raw: unknown;
@@ -1565,7 +1639,7 @@ export class PredictfunAccountClient {
         envelope?.success !== true ||
         !data ||
         typeof order?.hash !== 'string' ||
-        order.hash.toLowerCase() !== hash.toLowerCase()
+        order.hash.toLowerCase() !== hashLower
       ) {
         throw invalidResponse(
           'predict.fun order response was incomplete or returned a mismatched hash',
@@ -1680,11 +1754,27 @@ export class PredictfunAccountClient {
         cursors.add(after);
       } while (after);
     }
-    return events.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+    if (events.length <= 1) return events;
+    const stamped = new Array<{ event: PredictfunActivity; ts: number }>(events.length);
+    for (let i = 0; i < events.length; i += 1) {
+      const event = events[i]!;
+      stamped[i] = { event, ts: Date.parse(event.createdAt) };
+    }
+    stamped.sort((a, b) => b.ts - a.ts);
+    for (let i = 0; i < stamped.length; i += 1) {
+      events[i] = stamped[i]!.event;
+    }
+    return events;
   }
 
   async fetchMyTrades() {
-    return (await this.fetchActivity()).flatMap((row) => (row.fill ? [row.fill] : []));
+    const activity = await this.fetchActivity();
+    const fills: NonNullable<PredictfunActivity['fill']>[] = [];
+    for (let i = 0; i < activity.length; i += 1) {
+      const fill = activity[i]!.fill;
+      if (fill) fills.push(fill);
+    }
+    return fills;
   }
 
   private async fetchOrders(
@@ -1943,6 +2033,12 @@ const FILL_PRICE_KEYS = [
 ] as const;
 const FILL_SIZE_KEYS = ['size', 'quantity', 'contracts', 'shares'] as const;
 const SUCCESS_FLAG_KEYS = ['success', 'ok'] as const;
+const ORDER_ID_KEYS = ['orderId', 'id'] as const;
+const ORDER_HASH_KEYS = ['orderHash', 'hash'] as const;
+const EXCHANGE_KEYS = ['verifyingContract', 'exchangeAddress'] as const;
+const TX_HASH_KEYS = ['transactionsHashes', 'transactionHashes', 'txHashes'] as const;
+const FILL_ARRAY_KEYS = ['fills', 'matches'] as const;
+const CANCELED_KEYS = ['canceled', 'cancelled'] as const;
 
 const POSITIVE_SETTLEMENT_STATUSES = new Set([
   'CONFIRMED',
@@ -2136,22 +2232,23 @@ function isPredictfunDirectId(value: unknown): value is string {
     directValidId(value) &&
     value !== '.' &&
     value !== '..' &&
-    !/\p{Cs}/u.test(value) &&
-    !/\s/.test(value)
+    !SURROGATE_RE.test(value) &&
+    !WHITESPACE_RE.test(value)
   );
 }
 
 function resolvePredictfunDirectOrigin(raw = PREDICTFUN_API_URL): string {
   directCheck(typeof raw === 'string' && raw.length > 0 && raw.length <= 512);
   const url = new URL(raw);
-  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  const host = url.hostname;
+  const loopback = host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
   directCheck(url.protocol === 'https:' || (loopback && url.protocol === 'http:'));
   directCheck(raw === url.origin || raw === url.origin + '/');
   return url.origin;
 }
 
 function isKnownPredictfunExchange(address: string): boolean {
-  return PREDICTFUN_KNOWN_EXCHANGES.some((known) => known.toLowerCase() === address.toLowerCase());
+  return PREDICTFUN_KNOWN_EXCHANGES_LOWER.has(address.toLowerCase());
 }
 
 function isNativeCtfSignerInstance(value: unknown): value is PredictfunCtfOrderSigner {
@@ -2207,13 +2304,17 @@ function parseNonNegExactDecimal(value: unknown): ExactDecimal {
 
 function compareExactDecimal(a: ExactDecimal, b: ExactDecimal): number {
   const scale = Math.max(a.scale, b.scale);
-  const au = a.units * 10n ** BigInt(scale - a.scale);
-  const bu = b.units * 10n ** BigInt(scale - b.scale);
+  const au = a.units * pow10BigInt(scale - a.scale);
+  const bu = b.units * pow10BigInt(scale - b.scale);
   return au < bu ? -1 : au > bu ? 1 : 0;
 }
 
+function eqExactDecimal(a: ExactDecimal, b: ExactDecimal): boolean {
+  return compareExactDecimal(a, b) === 0;
+}
+
 function exactDecimalToWei(value: ExactDecimal): bigint {
-  return value.units * 10n ** BigInt(18 - value.scale);
+  return value.units * pow10BigInt(18 - value.scale);
 }
 
 function absDiffBigInt(a: bigint, b: bigint): bigint {
@@ -2252,6 +2353,30 @@ function checkDenseArray(value: unknown): readonly unknown[] {
   return value;
 }
 
+function singleConsistentField<T>(
+  sources: readonly Record<string, unknown>[],
+  key: string,
+  parse: (raw: unknown) => T,
+  equal: (a: T, b: T) => boolean = (a, b) => a === b,
+): T | undefined {
+  let found: T | undefined;
+  let hasFound = false;
+  for (let i = 0; i < sources.length; i += 1) {
+    const src = sources[i]!;
+    if (!Object.hasOwn(src, key)) continue;
+    const raw = src[key];
+    if (raw === undefined || raw === null) continue;
+    const parsed = parse(raw);
+    if (hasFound) {
+      directCheck(equal(found!, parsed));
+    } else {
+      found = parsed;
+      hasFound = true;
+    }
+  }
+  return found;
+}
+
 function singleConsistentValue<T>(
   sources: readonly Record<string, unknown>[],
   keys: readonly string[],
@@ -2260,11 +2385,14 @@ function singleConsistentValue<T>(
 ): T | undefined {
   let found: T | undefined;
   let hasFound = false;
-  for (const src of sources) {
-    for (const key of keys) {
-      if (!Object.hasOwn(src, key) || src[key] === undefined) continue;
-      if (src[key] === null) continue;
-      const parsed = parse(src[key]);
+  for (let i = 0; i < sources.length; i += 1) {
+    const src = sources[i]!;
+    for (let k = 0; k < keys.length; k += 1) {
+      const key = keys[k]!;
+      if (!Object.hasOwn(src, key)) continue;
+      const raw = src[key];
+      if (raw === undefined || raw === null) continue;
+      const parsed = parse(raw);
       if (hasFound) {
         directCheck(equal(found!, parsed));
       } else {
@@ -2283,8 +2411,12 @@ function parseCanonicalOptionalBoolean(raw: unknown): boolean {
 
 function parseCanonicalOptionalString(raw: unknown): string {
   directCheck(typeof raw === 'string' && raw.length > 0 && raw.length <= 256);
-  directCheck(raw.trim() === raw && !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(raw));
+  directCheck(raw.trim() === raw && !CONTROL_OR_FORMAT_RE.test(raw));
   return raw;
+}
+
+function parseUpperOptionalString(raw: unknown): string {
+  return parseCanonicalOptionalString(raw).toUpperCase();
 }
 
 function parseSideValue(raw: unknown): 0 | 1 {
@@ -2499,43 +2631,29 @@ function validateEchoedIdentity(
   order: Readonly<DirectOrder> | undefined,
   binding: SubmittedPredictfunBinding | undefined,
 ): { venueOrderId?: string; orderHash?: string } {
-  const venueOrderId = singleConsistentValue(sources, ['orderId', 'id'], parseIdValue);
-  const orderHash = singleConsistentValue(sources, ['orderHash', 'hash'], parseDigestValue);
-  const echoedSalt = singleConsistentValue(sources, ['salt'], parseExactUint256String);
-  const echoedSignature = singleConsistentValue(sources, ['signature'], parseSignatureValue);
-  const echoedMaker = singleConsistentValue(sources, ['maker'], parsePositiveAddress);
-  const echoedSigner = singleConsistentValue(sources, ['signer'], parsePositiveAddress);
-  const echoedTaker = singleConsistentValue(sources, ['taker'], parsePositiveAddress);
-  const echoedTokenId = singleConsistentValue(sources, ['tokenId'], parseExactUint256String);
-  const echoedMakerAmount = singleConsistentValue(
+  const venueOrderId = singleConsistentValue(sources, ORDER_ID_KEYS, parseIdValue);
+  const orderHash = singleConsistentValue(sources, ORDER_HASH_KEYS, parseDigestValue);
+  const echoedSalt = singleConsistentField(sources, 'salt', parseExactUint256String);
+  const echoedSignature = singleConsistentField(sources, 'signature', parseSignatureValue);
+  const echoedMaker = singleConsistentField(sources, 'maker', parsePositiveAddress);
+  const echoedSigner = singleConsistentField(sources, 'signer', parsePositiveAddress);
+  const echoedTaker = singleConsistentField(sources, 'taker', parsePositiveAddress);
+  const echoedTokenId = singleConsistentField(sources, 'tokenId', parseExactUint256String);
+  const echoedMakerAmount = singleConsistentField(sources, 'makerAmount', parseExactUint256String);
+  const echoedTakerAmount = singleConsistentField(sources, 'takerAmount', parseExactUint256String);
+  const echoedExpiration = singleConsistentField(sources, 'expiration', parseExactUint256String);
+  const echoedNonce = singleConsistentField(sources, 'nonce', parseExactUint256String);
+  const echoedFeeRateBps = singleConsistentField(sources, 'feeRateBps', parseExactUint256String);
+  const echoedSide = singleConsistentField(sources, 'side', parseSideValue);
+  const echoedSigType = singleConsistentField(sources, 'signatureType', parseExactUint256String);
+  const echoedExchange = singleConsistentValue(sources, EXCHANGE_KEYS, parsePositiveAddress);
+  const echoedChainId = singleConsistentField(sources, 'chainId', parseExactUint256String);
+  const echoedMarketId = singleConsistentField(sources, 'marketId', parseIdValue);
+  const echoedOutcomeId = singleConsistentField(sources, 'outcomeId', parseIdValue);
+  const echoedStrategy = singleConsistentField(sources, 'strategy', parseUpperOptionalString);
+  const echoedPricePerShare = singleConsistentField(
     sources,
-    ['makerAmount'],
-    parseExactUint256String,
-  );
-  const echoedTakerAmount = singleConsistentValue(
-    sources,
-    ['takerAmount'],
-    parseExactUint256String,
-  );
-  const echoedExpiration = singleConsistentValue(sources, ['expiration'], parseExactUint256String);
-  const echoedNonce = singleConsistentValue(sources, ['nonce'], parseExactUint256String);
-  const echoedFeeRateBps = singleConsistentValue(sources, ['feeRateBps'], parseExactUint256String);
-  const echoedSide = singleConsistentValue(sources, ['side'], parseSideValue);
-  const echoedSigType = singleConsistentValue(sources, ['signatureType'], parseExactUint256String);
-  const echoedExchange = singleConsistentValue(
-    sources,
-    ['verifyingContract', 'exchangeAddress'],
-    parsePositiveAddress,
-  );
-  const echoedChainId = singleConsistentValue(sources, ['chainId'], parseExactUint256String);
-  const echoedMarketId = singleConsistentValue(sources, ['marketId'], parseIdValue);
-  const echoedOutcomeId = singleConsistentValue(sources, ['outcomeId'], parseIdValue);
-  const echoedStrategy = singleConsistentValue(sources, ['strategy'], (raw) =>
-    parseCanonicalOptionalString(raw).toUpperCase(),
-  );
-  const echoedPricePerShare = singleConsistentValue(
-    sources,
-    ['pricePerShare'],
+    'pricePerShare',
     parseExactUint256String,
   );
 
@@ -2576,30 +2694,36 @@ function parseExecutionEvidence(
   sources: readonly Record<string, unknown>[],
   fallbackFillId: string | undefined,
 ): ParsedExecutionEvidence {
-  const eqDec = (a: ExactDecimal, b: ExactDecimal) => compareExactDecimal(a, b) === 0;
-  const contractsGross = singleConsistentValue(
+  const contractsGross = singleConsistentField(
     sources,
-    ['contractsGross'],
+    'contractsGross',
     parseNonNegExactDecimal,
-    eqDec,
+    eqExactDecimal,
   );
-  const filledQuantity = singleConsistentValue(
+  const filledQuantity = singleConsistentField(
     sources,
-    ['filledQuantity'],
+    'filledQuantity',
     parseNonNegExactDecimal,
-    eqDec,
+    eqExactDecimal,
   );
-  const amountFilledWei = singleConsistentValue(sources, ['amountFilled'], parseExactWeiUint256);
-  const usdGross = singleConsistentValue(sources, ['usdGross'], parseNonNegExactDecimal, eqDec);
+  const amountFilledWei = singleConsistentField(sources, 'amountFilled', parseExactWeiUint256);
+  const usdGross = singleConsistentField(
+    sources,
+    'usdGross',
+    parseNonNegExactDecimal,
+    eqExactDecimal,
+  );
   const avgPrice = singleConsistentValue(
     sources,
     TOP_EXEC_PRICE_KEYS,
     parseNonNegExactDecimal,
-    eqDec,
+    eqExactDecimal,
   );
-  const matched = singleConsistentValue(sources, ['matched'], parseCanonicalOptionalBoolean);
-  const settlementStatus = singleConsistentValue(sources, ['settlementStatus'], (raw) =>
-    parseCanonicalOptionalString(raw).toUpperCase(),
+  const matched = singleConsistentField(sources, 'matched', parseCanonicalOptionalBoolean);
+  const settlementStatus = singleConsistentField(
+    sources,
+    'settlementStatus',
+    parseUpperOptionalString,
   );
 
   // Reject contradictory or unknown settlement status values.
@@ -2614,8 +2738,10 @@ function parseExecutionEvidence(
 
   let txHashes: string[] = [];
   let hasTxHashes = false;
-  for (const src of sources) {
-    for (const key of ['transactionsHashes', 'transactionHashes', 'txHashes']) {
+  for (let s = 0; s < sources.length; s += 1) {
+    const src = sources[s]!;
+    for (let k = 0; k < TX_HASH_KEYS.length; k += 1) {
+      const key = TX_HASH_KEYS[k]!;
       if (!Object.hasOwn(src, key) || src[key] === undefined || src[key] === null) continue;
       const arr = checkDenseArray(src[key]).map((item) => parseCanonicalOptionalString(item));
       if (hasTxHashes) {
@@ -2632,8 +2758,10 @@ function parseExecutionEvidence(
   const parsedFills: { fillId: string; size: ExactDecimal; price: ExactDecimal }[] = [];
   const seenFillIds = new Set<string>();
   let hasFillArray = false;
-  for (const src of sources) {
-    for (const key of ['fills', 'matches']) {
+  for (let s = 0; s < sources.length; s += 1) {
+    const src = sources[s]!;
+    for (let k = 0; k < FILL_ARRAY_KEYS.length; k += 1) {
+      const key = FILL_ARRAY_KEYS[k]!;
       if (!Object.hasOwn(src, key) || src[key] === undefined || src[key] === null) continue;
       const arr = checkDenseArray(src[key]);
       if (hasFillArray) {
@@ -2642,17 +2770,18 @@ function parseExecutionEvidence(
         for (let i = 0; i < arr.length; i += 1) {
           const item = asRecord(arr[i]);
           directCheck(item !== null);
+          const itemArr = [item];
           const itemSize = singleConsistentValue(
-            [item],
+            itemArr,
             FILL_SIZE_KEYS,
             parseNonNegExactDecimal,
-            eqDec,
+            eqExactDecimal,
           );
           const itemPrice = singleConsistentValue(
-            [item],
+            itemArr,
             FILL_PRICE_KEYS,
             parseNonNegExactDecimal,
-            eqDec,
+            eqExactDecimal,
           );
           directCheck(itemSize !== undefined && itemPrice !== undefined);
           directCheck(
@@ -2666,12 +2795,18 @@ function parseExecutionEvidence(
       for (let i = 0; i < arr.length; i += 1) {
         const item = asRecord(arr[i]);
         directCheck(item !== null);
-        const size = singleConsistentValue([item], FILL_SIZE_KEYS, parseNonNegExactDecimal, eqDec);
+        const itemArr = [item];
+        const size = singleConsistentValue(
+          itemArr,
+          FILL_SIZE_KEYS,
+          parseNonNegExactDecimal,
+          eqExactDecimal,
+        );
         const price = singleConsistentValue(
-          [item],
+          itemArr,
           FILL_PRICE_KEYS,
           parseNonNegExactDecimal,
-          eqDec,
+          eqExactDecimal,
         );
         directCheck(size !== undefined && price !== undefined);
         directCheck(size.units > 0n && price.units > 0n);
@@ -2899,21 +3034,15 @@ function parseDirectPredictfunOrderReceipt(
   directCheck(typeof body.success === 'boolean');
   const success = parseConsistentSuccessFlag(sources);
   directCheck(success === body.success);
-  const statusRaw = singleConsistentValue(sources, ['status'], parseCanonicalOptionalString);
+  const statusRaw = singleConsistentField(sources, 'status', parseCanonicalOptionalString);
   const status = statusRaw?.toLowerCase();
-  const canceledFlag = singleConsistentValue(
-    sources,
-    ['canceled', 'cancelled'],
-    parseCanonicalOptionalBoolean,
-  );
-  const hasError = sources.some(
-    (src) => Object.hasOwn(src, 'error') && src.error !== undefined && src.error !== null,
-  );
-  if (hasError) {
-    for (const src of sources) {
-      if (Object.hasOwn(src, 'error') && src.error !== undefined && src.error !== null) {
-        directCheck(typeof src.error === 'string' && src.error.trim().length > 0);
-      }
+  const canceledFlag = singleConsistentValue(sources, CANCELED_KEYS, parseCanonicalOptionalBoolean);
+  let hasError = false;
+  for (let i = 0; i < sources.length; i += 1) {
+    const src = sources[i]!;
+    if (Object.hasOwn(src, 'error') && src.error !== undefined && src.error !== null) {
+      hasError = true;
+      directCheck(typeof src.error === 'string' && src.error.trim().length > 0);
     }
   }
 
@@ -3041,26 +3170,20 @@ function parseDirectPredictfunCancelReceipt(
   const sources = collectReceiptSources(body);
 
   const success = parseConsistentSuccessFlag(sources);
-  const canceledFlag = singleConsistentValue(
-    sources,
-    ['canceled', 'cancelled'],
-    parseCanonicalOptionalBoolean,
-  );
-  const statusRaw = singleConsistentValue(sources, ['status'], parseCanonicalOptionalString);
+  const canceledFlag = singleConsistentValue(sources, CANCELED_KEYS, parseCanonicalOptionalBoolean);
+  const statusRaw = singleConsistentField(sources, 'status', parseCanonicalOptionalString);
   const status = statusRaw?.toLowerCase();
-  const echoedOrderId = singleConsistentValue(sources, ['orderId', 'id'], parseIdValue);
+  const echoedOrderId = singleConsistentValue(sources, ORDER_ID_KEYS, parseIdValue);
   if (echoedOrderId !== undefined) {
     directCheck(echoedOrderId === expectedOrderId);
   }
 
-  const hasError = sources.some(
-    (src) => Object.hasOwn(src, 'error') && src.error !== undefined && src.error !== null,
-  );
-  if (hasError) {
-    for (const src of sources) {
-      if (Object.hasOwn(src, 'error') && src.error !== undefined && src.error !== null) {
-        directCheck(typeof src.error === 'string' && src.error.trim().length > 0);
-      }
+  let hasError = false;
+  for (let i = 0; i < sources.length; i += 1) {
+    const src = sources[i]!;
+    if (Object.hasOwn(src, 'error') && src.error !== undefined && src.error !== null) {
+      hasError = true;
+      directCheck(typeof src.error === 'string' && src.error.trim().length > 0);
     }
   }
 
@@ -3149,6 +3272,7 @@ export class PredictfunDirectAdapter implements VenueDirectAdapter {
   #apiKey = '';
   #authToken = '';
   #key = Buffer.alloc(32);
+  #signingKey?: SigningKey;
   #native?: PredictfunCtfOrderSigner;
   #owned = false;
   #closed = false;
@@ -3208,7 +3332,8 @@ export class PredictfunDirectAdapter implements VenueDirectAdapter {
       } else {
         directCheck(typeof privateKeyHex === 'string' && DIRECT_PRIVATE_KEY_RE.test(privateKeyHex));
         this.#key.write(privateKeyHex.slice(-64), 'hex');
-        const derived = computeAddress(new SigningKey(this.#key));
+        const signingKey = new SigningKey(this.#key);
+        const derived = computeAddress(signingKey);
         directCheck(derived === this.#address);
 
         if (nativeSigner !== false) {
@@ -3235,6 +3360,9 @@ export class PredictfunDirectAdapter implements VenueDirectAdapter {
             );
             this.#key.fill(0);
           }
+        }
+        if (!this.#native) {
+          this.#signingKey = signingKey;
         }
       }
     } catch {
@@ -3352,7 +3480,9 @@ export class PredictfunDirectAdapter implements VenueDirectAdapter {
             !this.#submitted.has(order.id) &&
             !this.#predictSubmitted.has(order.id),
         );
-        const signature = new SigningKey(this.#key).sign(prepared.hash).serialized;
+        const signingKey = this.#signingKey;
+        directCheck(signingKey !== undefined);
+        const signature = signingKey.sign(prepared.hash).serialized;
         const body = JSON.stringify(prepared.payload(signature));
         this.#predictSubmitted.set(order.id, {
           hash: prepared.hash,
@@ -3404,11 +3534,7 @@ export class PredictfunDirectAdapter implements VenueDirectAdapter {
         throw Error('Predict.fun order binding capacity reached');
       }
       const message = { ...prepared.ctfOrder };
-      const expectedDigest = TypedDataEncoder.hash(
-        prepared.domain,
-        ETHERS_PREDICTFUN_ORDER_TYPES,
-        message,
-      );
+      const expectedDigest = hashPredictfunOrder(prepared.domain.verifyingContract, message);
       let signature: string;
       if (this.#native) {
         const out = this.#native.signOrder(prepared.domain, prepared.ctfOrder);
@@ -3433,7 +3559,9 @@ export class PredictfunDirectAdapter implements VenueDirectAdapter {
         directCheck(getAddress(recovered) === this.#address);
         signature = out.signature;
       } else {
-        signature = new SigningKey(this.#key).sign(expectedDigest).serialized;
+        const signingKey = this.#signingKey;
+        directCheck(signingKey !== undefined);
+        signature = signingKey.sign(expectedDigest).serialized;
         if (this.#closed) throw Error('Predict.fun adapter closed');
         directCheck(
           SIGNATURE_RE.test(signature) &&
@@ -3616,6 +3744,7 @@ export class PredictfunDirectAdapter implements VenueDirectAdapter {
     if (this.#closed) return;
     this.#closed = true;
     this.#key.fill(0);
+    this.#signingKey = undefined;
     this.#apiKey = '';
     this.#authToken = '';
     this.#submitted.clear();

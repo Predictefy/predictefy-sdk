@@ -5,6 +5,7 @@ import {
   computeAddress,
   formatUnits,
   getAddress,
+  keccak256,
   parseUnits,
   recoverAddress,
 } from 'ethers';
@@ -77,7 +78,17 @@ import { sdkVolumeAmount } from '../volume-observations.js';
 
 const DEFAULT_SXBET_BASE_URL = 'https://api.sx.bet';
 const HASH_RE = /^0x[0-9a-fA-F]{64}$/;
+const UINT_RE = /^\d+$/;
+const SIGNED_INT_RE = /^-?\d+$/;
+const SXBET_SIGNATURE_65_RE = /^0x[0-9a-fA-F]{130}$/;
 const UINT256_MAX = (1n << 256n) - 1n;
+const SXBET_V3_ORDER_ENCODER = TypedDataEncoder.from(SXBET_V3_ORDER_TYPES);
+type SxbetCancelBucket = 'cancelled' | 'notCancelled' | 'unconfirmed';
+const SXBET_V3_CANCEL_BUCKETS: readonly SxbetCancelBucket[] = [
+  'cancelled',
+  'notCancelled',
+  'unconfirmed',
+];
 const BASE_TOKEN_DECIMALS = 6;
 const MAX_MAKER_MARKETS = 3;
 const MAX_IN_FLIGHT_FILLS = 10;
@@ -459,8 +470,58 @@ function probabilityUnits(price: number): bigint {
   }
 }
 
+function sameAsciiIgnoreCase(left: string, right: string): boolean {
+  if (left === right) return true;
+  const len = left.length;
+  if (len !== right.length) return false;
+  for (let i = 0; i < len; i++) {
+    const a = left.charCodeAt(i);
+    const b = right.charCodeAt(i);
+    if (a === b) continue;
+    const aLower = a >= 65 && a <= 90 ? a + 32 : a;
+    const bLower = b >= 65 && b <= 90 ? b + 32 : b;
+    if (aLower !== bLower) return false;
+  }
+  return true;
+}
+
+function regionEqualsIgnoreCaseAscii(source: string, len: number, target: string): boolean {
+  if (len !== target.length) return false;
+  for (let i = 0; i < len; i++) {
+    const a = source.charCodeAt(i);
+    const b = target.charCodeAt(i);
+    if (a === b) continue;
+    const aLower = a >= 65 && a <= 90 ? a + 32 : a;
+    const bLower = b >= 65 && b <= 90 ? b + 32 : b;
+    if (aLower !== bLower) return false;
+  }
+  return true;
+}
+
+function hexNibble(code: number): number {
+  if (code >= 48 && code <= 57) return code - 48;
+  if (code >= 97 && code <= 102) return code - 87;
+  if (code >= 65 && code <= 70) return code - 55;
+  return 0;
+}
+
+function writeHex32(hex: string, target: Uint8Array, offset: number): void {
+  for (let i = 0; i < 32; i++) {
+    target[offset + i] =
+      (hexNibble(hex.charCodeAt(2 + i * 2)) << 4) | hexNibble(hex.charCodeAt(3 + i * 2));
+  }
+}
+
+function toLowerAsciiIfNeeded(value: string): string {
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    if (c >= 65 && c <= 90) return value.toLowerCase();
+  }
+  return value;
+}
+
 function uintString(value: string, label: string): string {
-  if (!/^\d+$/.test(value)) throw validation(`${label} must be an unsigned decimal integer`);
+  if (!UINT_RE.test(value)) throw validation(`${label} must be an unsigned decimal integer`);
   const parsed = BigInt(value);
   if (parsed > UINT256_MAX) throw validation(`${label} exceeds uint256`);
   return parsed.toString();
@@ -473,9 +534,18 @@ function record(value: unknown): Record<string, unknown> | null {
 }
 
 function tokenValue(values: unknown, token: string): string | null {
-  const entries = Object.entries(record(values) ?? {});
-  const match = entries.find(([key]) => key.toLowerCase() === token.toLowerCase());
-  return typeof match?.[1] === 'string' && /^\d+$/.test(match[1]) ? match[1] : null;
+  const map = record(values);
+  if (!map) return null;
+  const direct = map[token];
+  if (typeof direct === 'string' && UINT_RE.test(direct)) return direct;
+  for (const key in map) {
+    if (!Object.hasOwn(map, key)) continue;
+    if (sameAsciiIgnoreCase(key, token)) {
+      const val = map[key];
+      return typeof val === 'string' && UINT_RE.test(val) ? val : null;
+    }
+  }
+  return null;
 }
 
 function configuredChainId(baseUrl: string): number {
@@ -513,30 +583,41 @@ function v3OrderStatus(state: string | null, timeInForce: SxbetTimeInForce): Sxb
   }
 }
 
+function parseMarketCore(
+  marketId: string,
+  outcomeId: string,
+  side: 'buy' | 'sell',
+): {
+  marketHash: string;
+  isBettingOutcomeOne: boolean;
+} {
+  const marketHash = marketId.startsWith('sxbet:') ? marketId.slice(6) : marketId;
+  if (!HASH_RE.test(marketHash)) {
+    throw validation('SX Bet marketId must be sxbet:{marketHash} or a bare bytes32 marketHash');
+  }
+  const hashPos = outcomeId.indexOf('#');
+  const suffixCode = hashPos === -1 ? -1 : outcomeId.charCodeAt(hashPos + 1);
+  if (
+    hashPos !== marketHash.length ||
+    outcomeId.length !== hashPos + 2 ||
+    (suffixCode !== 48 && suffixCode !== 49) ||
+    !regionEqualsIgnoreCaseAscii(outcomeId, hashPos, marketHash)
+  ) {
+    throw validation('SX Bet outcomeId must be {marketHash}#0 or {marketHash}#1');
+  }
+  const outcomeOne = suffixCode === 48;
+  // Selling one outcome has the same protocol direction as betting its opposite.
+  return {
+    marketHash,
+    isBettingOutcomeOne: side === 'buy' ? outcomeOne : !outcomeOne,
+  };
+}
+
 function parseMarket(params: SxbetCreateOrderParams): {
   marketHash: string;
   isBettingOutcomeOne: boolean;
 } {
-  const marketHash = params.marketId.startsWith('sxbet:')
-    ? params.marketId.slice('sxbet:'.length)
-    : params.marketId;
-  if (!HASH_RE.test(marketHash)) {
-    throw validation('SX Bet marketId must be sxbet:{marketHash} or a bare bytes32 marketHash');
-  }
-  const outcome = params.outcomeId.split('#');
-  if (
-    outcome.length !== 2 ||
-    outcome[0]?.toLowerCase() !== marketHash.toLowerCase() ||
-    (outcome[1] !== '0' && outcome[1] !== '1')
-  ) {
-    throw validation('SX Bet outcomeId must be {marketHash}#0 or {marketHash}#1');
-  }
-  const outcomeOne = outcome[1] === '0';
-  // Selling one outcome has the same protocol direction as betting its opposite.
-  return {
-    marketHash,
-    isBettingOutcomeOne: params.side === 'buy' ? outcomeOne : !outcomeOne,
-  };
+  return parseMarketCore(params.marketId, params.outcomeId, params.side);
 }
 
 function checkedHash(value: unknown, label: string): string {
@@ -604,10 +685,11 @@ export class SxbetAccountClient {
   async createOrder(params: SxbetCreateOrderParams): Promise<SxbetOrder | SxbetPendingFill> {
     const order = await this.submitCreateOrder(params);
     // 2026-12-02: one placed observation after the venue accepts; never changes this result.
+    const hashPos = order.outcomeId.indexOf('#');
     this.volume.placed({
       instrumentId: order.marketId,
       // The venue outcome id is `{marketHash}#{0|1}`, and `#` is not a valid wire id character.
-      outcomeId: order.outcomeId.split('#')[1] ?? null,
+      outcomeId: hashPos === -1 ? null : order.outcomeId.slice(hashPos + 1),
       orderId: order.id,
       quantity: sdkVolumeAmount(order.amount, 'base-token'),
       limitPrice: order.type === 'limit' ? sdkVolumeAmount(order.price, 'probability') : null,
@@ -991,7 +1073,7 @@ export class SxbetAccountClient {
     signature: string,
   ): Promise<SxbetProxyDeposit> {
     this.requireV3('submitProxyDeposit');
-    if (!/^0x[0-9a-fA-F]{130}$/.test(signature)) {
+    if (!SXBET_SIGNATURE_65_RE.test(signature)) {
       throw validation('SX Bet permit signature must be a 65-byte hex string');
     }
     // This entry point relays a permit built anywhere — by hand, by an older SDK, by another
@@ -1027,7 +1109,7 @@ export class SxbetAccountClient {
     );
     const proxyAddress = assertSxbetAddress(data?.proxyAddress, 'deposit proxyAddress');
     const requested = permit.submission.body.proxyAddress;
-    if (requested && requested.toLowerCase() !== proxyAddress.toLowerCase()) {
+    if (requested && !sameAsciiIgnoreCase(requested, proxyAddress)) {
       throw invalidResponse(
         `SX Bet routed the deposit to ${proxyAddress}, not the requested ${requested}`,
       );
@@ -1132,13 +1214,17 @@ export class SxbetAccountClient {
 
   /** Authenticated non-trading routes. V3 keys every /user route. */
   private keyedHeaders(): Record<string, string> {
-    return { ...this.publicHeaders(), [this.config.apiKeyHeader]: this.requireApiKey() };
+    return {
+      accept: 'application/json',
+      'content-type': 'application/json',
+      [this.config.apiKeyHeader]: this.requireApiKey(),
+    };
   }
 
   private parseBalanceRow(entry: unknown): SxbetProxyBalanceRow {
     const row = record(entry);
     const signed = (value: unknown, label: string): string => {
-      if (typeof value !== 'string' || !/^-?\d+$/.test(value)) {
+      if (typeof value !== 'string' || !SIGNED_INT_RE.test(value)) {
         throw invalidResponse(`SX Bet balance row ${label} is not a base-unit integer`);
       }
       return value;
@@ -1285,7 +1371,7 @@ export class SxbetAccountClient {
     }
     const fillAmount = typeof outcome?.fillAmount === 'string' ? outcome.fillAmount : null;
     const filled =
-      fillAmount && /^\d+$/.test(fillAmount)
+      fillAmount && UINT_RE.test(fillAmount)
         ? Number(formatUnits(fillAmount, BASE_TOKEN_DECIMALS))
         : 0;
     return {
@@ -1349,20 +1435,27 @@ export class SxbetAccountClient {
     const data = await orderWrite(write, RECONCILE_ORDERS);
     const rawOrders = Array.isArray(data?.orders) ? data.orders : null;
     const responseHash = checkedHash(rawOrders?.[0], 'orderHash');
-    if (responseHash.toLowerCase() !== signed.orderHash.toLowerCase()) {
+    if (!sameAsciiIgnoreCase(responseHash, signed.orderHash)) {
       throw invalidResponse(
         'SX Bet order response hash does not match the locally signed order digest',
       );
     }
     const statuses = record(data?.statuses);
-    const statusEntry = Object.entries(statuses ?? {}).find(
-      ([hash]) => hash.toLowerCase() === signed.orderHash.toLowerCase(),
-    );
-    if (typeof statusEntry?.[1] !== 'string') {
+    let statusValue: unknown = statuses?.[signed.orderHash];
+    if (statusValue === undefined && statuses) {
+      for (const hash in statuses) {
+        if (!Object.hasOwn(statuses, hash)) continue;
+        if (sameAsciiIgnoreCase(hash, signed.orderHash)) {
+          statusValue = statuses[hash];
+          break;
+        }
+      }
+    }
+    if (typeof statusValue !== 'string') {
       throw invalidResponse('SX Bet order response did not contain a per-order status');
     }
     // HTTP success is only transport success; the per-order map is venue truth.
-    if (statusEntry[1] !== 'OK') throw venueError(statusEntry[1]);
+    if (statusValue !== 'OK') throw venueError(statusValue);
     return {
       id: responseHash,
       marketId: params.marketId,
@@ -1424,9 +1517,9 @@ export class SxbetAccountClient {
     if (
       typeof data?.isPartialFill !== 'boolean' ||
       typeof data.totalFilled !== 'string' ||
-      !/^\d+$/.test(data.totalFilled) ||
+      !UINT_RE.test(data.totalFilled) ||
       typeof data.averageOdds !== 'string' ||
-      !/^\d+$/.test(data.averageOdds)
+      !UINT_RE.test(data.averageOdds)
     ) {
       throw invalidResponse('SX Bet fill response did not contain the documented fill fields');
     }
@@ -1530,51 +1623,54 @@ export class SxbetAccountClient {
     if (!Array.isArray(rawOrders) || !Array.isArray(rawNotCancelled)) {
       throw invalidResponse('SX Bet cancel response contained invalid order arrays');
     }
-    const orders = rawOrders.map((value): SxbetCancelledOrder => {
-      const order = record(value);
+    const orders = new Array<SxbetCancelledOrder>(rawOrders.length);
+    let allOrdersSettled = rawOrders.length > 0;
+    for (let i = 0; i < rawOrders.length; i++) {
+      const order = record(rawOrders[i]);
       const orderHash = checkedHash(order?.orderHash, 'cancel orderHash');
       const rawPending = order?.pendingFills === undefined ? [] : order.pendingFills;
       if (!Array.isArray(rawPending)) {
         throw invalidResponse('SX Bet cancel response contained invalid pendingFills');
       }
-      const pendingFills = rawPending.map((pending): SxbetPendingCancelFill => {
-        const item = record(pending);
+      const pendingFills = new Array<SxbetPendingCancelFill>(rawPending.length);
+      let allPendingZero = true;
+      for (let j = 0; j < rawPending.length; j++) {
+        const item = record(rawPending[j]);
         const fillHash = checkedHash(item?.fillHash, 'pending fillHash');
-        if (typeof item?.pendingFillAmount !== 'string' || !/^\d+$/.test(item.pendingFillAmount)) {
+        if (typeof item?.pendingFillAmount !== 'string' || !UINT_RE.test(item.pendingFillAmount)) {
           throw invalidResponse('SX Bet cancel response contained an invalid pendingFillAmount');
         }
-        return { fillHash, pendingFillAmount: item.pendingFillAmount };
-      });
+        if (item.pendingFillAmount !== '0') allPendingZero = false;
+        pendingFills[j] = { fillHash, pendingFillAmount: item.pendingFillAmount };
+      }
       const status = typeof order?.status === 'string' ? order.status : undefined;
       const pendingFillAmount =
         typeof order?.pendingFillAmount === 'string' ? order.pendingFillAmount : undefined;
       // Cancel finality needs INACTIVE, zero aggregate pending, and no non-zero pending fill.
-      const settled =
-        status === 'INACTIVE' &&
-        pendingFillAmount === '0' &&
-        pendingFills.every((pending) => pending.pendingFillAmount === '0');
-      return {
+      const settled = status === 'INACTIVE' && pendingFillAmount === '0' && allPendingZero;
+      if (!settled) allOrdersSettled = false;
+      orders[i] = {
         orderHash,
         ...(status ? { status } : {}),
         ...(pendingFillAmount ? { pendingFillAmount } : {}),
         pendingFills,
         settled,
       };
-    });
-    const notCancelled = rawNotCancelled.map((value): SxbetNotCancelledOrder => {
-      const item = record(value);
+    }
+    const notCancelled = new Array<SxbetNotCancelledOrder>(rawNotCancelled.length);
+    for (let i = 0; i < rawNotCancelled.length; i++) {
+      const item = record(rawNotCancelled[i]);
       const orderHash = checkedHash(item?.orderHash, 'notCancelled orderHash');
       if (typeof item?.reason !== 'string') {
         throw invalidResponse('SX Bet cancel response contained an invalid notCancelled reason');
       }
-      return { orderHash, reason: item.reason };
-    });
+      notCancelled[i] = { orderHash, reason: item.reason };
+    }
     return {
       cancelledCount: Number(result.cancelledCount),
       orders,
       notCancelled,
-      settled:
-        orders.length > 0 && orders.every((order) => order.settled) && notCancelled.length === 0,
+      settled: allOrdersSettled && notCancelled.length === 0,
     };
   }
 
@@ -1598,33 +1694,36 @@ export class SxbetAccountClient {
   private parseV3CancelResult(data: unknown, shape: 'by-id' | 'submitted'): SxbetCancelResult {
     const result = record(data);
     if (!result) throw invalidResponse('SX Bet cancel response was not an object');
-    const list = (value: unknown, label: string): Record<string, unknown>[] => {
-      if (value === undefined) return [];
-      if (!Array.isArray(value)) {
-        throw invalidResponse(`SX Bet cancel response contained an invalid ${label} array`);
-      }
-      return value.map((entry) => {
-        const row = record(entry);
-        if (!row) throw invalidResponse(`SX Bet cancel response contained an invalid ${label} row`);
-        return row;
-      });
-    };
-    const cancelledRow = (row: Record<string, unknown>, settled: boolean): SxbetCancelledOrder => ({
-      // Reported under the V2 field name so the result shape stays stable for callers.
-      orderHash: checkedHash(row.orderId, 'cancel orderId'),
-      // Only a by-id confirmation proves the order left the book.
-      ...(settled ? { status: 'INACTIVE' } : {}),
-      // V3 in-lines refunds and removed pendingFills; there is nothing to report.
-      pendingFills: [],
-      settled,
-    });
 
     if (shape === 'submitted') {
       if (result.hasMore !== undefined && typeof result.hasMore !== 'boolean') {
         throw invalidResponse('SX Bet cancel response contained an invalid hasMore flag');
       }
-      const submitted = list(result.cancelledSubmitted, 'cancelledSubmitted');
-      const orders = submitted.map((row) => cancelledRow(row, false));
+      const rawSubmitted = result.cancelledSubmitted;
+      let orders: SxbetCancelledOrder[];
+      if (rawSubmitted === undefined) {
+        orders = [];
+      } else {
+        if (!Array.isArray(rawSubmitted)) {
+          throw invalidResponse(
+            'SX Bet cancel response contained an invalid cancelledSubmitted array',
+          );
+        }
+        orders = new Array<SxbetCancelledOrder>(rawSubmitted.length);
+        for (let i = 0; i < rawSubmitted.length; i++) {
+          const row = record(rawSubmitted[i]);
+          if (!row) {
+            throw invalidResponse(
+              'SX Bet cancel response contained an invalid cancelledSubmitted row',
+            );
+          }
+          orders[i] = {
+            orderHash: checkedHash(row.orderId, 'cancel orderId'),
+            pendingFills: [],
+            settled: false,
+          };
+        }
+      }
       return {
         cancelledCount: orders.length,
         orders,
@@ -1635,21 +1734,72 @@ export class SxbetAccountClient {
       };
     }
 
-    const cancelled = list(result.cancelled, 'cancelled');
-    const notCancelled = list(result.notCancelled, 'notCancelled');
-    const unconfirmed = list(result.unconfirmed, 'unconfirmed');
-    const orders = cancelled.map((row) => cancelledRow(row, true));
-    const refused = notCancelled.map((row): SxbetNotCancelledOrder => {
-      if (typeof row.reason !== 'string') {
-        throw invalidResponse('SX Bet cancel response contained an invalid notCancelled reason');
+    const rawCancelled = result.cancelled;
+    let orders: SxbetCancelledOrder[];
+    if (rawCancelled === undefined) {
+      orders = [];
+    } else {
+      if (!Array.isArray(rawCancelled)) {
+        throw invalidResponse('SX Bet cancel response contained an invalid cancelled array');
       }
-      return { orderHash: checkedHash(row.orderId, 'notCancelled orderId'), reason: row.reason };
-    });
+      orders = new Array<SxbetCancelledOrder>(rawCancelled.length);
+      for (let i = 0; i < rawCancelled.length; i++) {
+        const row = record(rawCancelled[i]);
+        if (!row) {
+          throw invalidResponse('SX Bet cancel response contained an invalid cancelled row');
+        }
+        orders[i] = {
+          orderHash: checkedHash(row.orderId, 'cancel orderId'),
+          status: 'INACTIVE',
+          pendingFills: [],
+          settled: true,
+        };
+      }
+    }
+
+    const rawNotCancelled = result.notCancelled;
+    let refused: SxbetNotCancelledOrder[];
+    if (rawNotCancelled === undefined) {
+      refused = [];
+    } else {
+      if (!Array.isArray(rawNotCancelled)) {
+        throw invalidResponse('SX Bet cancel response contained an invalid notCancelled array');
+      }
+      refused = new Array<SxbetNotCancelledOrder>(rawNotCancelled.length);
+      for (let i = 0; i < rawNotCancelled.length; i++) {
+        const row = record(rawNotCancelled[i]);
+        if (!row) {
+          throw invalidResponse('SX Bet cancel response contained an invalid notCancelled row');
+        }
+        if (typeof row.reason !== 'string') {
+          throw invalidResponse('SX Bet cancel response contained an invalid notCancelled reason');
+        }
+        refused[i] = {
+          orderHash: checkedHash(row.orderId, 'notCancelled orderId'),
+          reason: row.reason,
+        };
+      }
+    }
+
+    const rawUnconfirmed = result.unconfirmed;
+    let unconfirmedCount = 0;
+    if (rawUnconfirmed !== undefined) {
+      if (!Array.isArray(rawUnconfirmed)) {
+        throw invalidResponse('SX Bet cancel response contained an invalid unconfirmed array');
+      }
+      for (let i = 0; i < rawUnconfirmed.length; i++) {
+        if (!record(rawUnconfirmed[i])) {
+          throw invalidResponse('SX Bet cancel response contained an invalid unconfirmed row');
+        }
+      }
+      unconfirmedCount = rawUnconfirmed.length;
+    }
+
     return {
       cancelledCount: orders.length,
       orders,
       notCancelled: refused,
-      settled: orders.length > 0 && refused.length === 0 && unconfirmed.length === 0,
+      settled: orders.length > 0 && refused.length === 0 && unconfirmedCount === 0,
     };
   }
 
@@ -1699,9 +1849,9 @@ export class SxbetAccountClient {
       stepNumber <= 0 ||
       stepNumber > 1000 ||
       typeof orderMinimum !== 'string' ||
-      !/^\d+$/.test(orderMinimum) ||
+      !UINT_RE.test(orderMinimum) ||
       typeof restingMinimum !== 'string' ||
-      !/^\d+$/.test(restingMinimum)
+      !UINT_RE.test(restingMinimum)
     ) {
       throw invalidResponse('SX Bet metadata omitted a required V3 trading field');
     }
@@ -1732,7 +1882,7 @@ export class SxbetAccountClient {
     }
     if (
       typeof escrowAddress !== 'string' ||
-      escrowAddress.toLowerCase() !== verifyingContract.toLowerCase()
+      !sameAsciiIgnoreCase(escrowAddress, verifyingContract)
     ) {
       throw validation(
         'SX Bet V3 signing domain verifyingContract does not match activeAsset.escrowAddress',
@@ -1892,12 +2042,17 @@ export class SxbetAccountClient {
   }
 
   private tradingHeaders(): Record<string, string> {
-    const base = this.publicHeaders();
     // V2 trading is signature-authorized and keyless; never leak the heartbeat key there.
-    if (!this.config.apiKeyRequiredForTrading) return base;
+    if (!this.config.apiKeyRequiredForTrading) {
+      return { accept: 'application/json', 'content-type': 'application/json' };
+    }
     // V3 changed the contract: every authenticated route needs the key, order
     // placement included. A keyless V3 caller cannot trade at all.
-    return { ...base, [this.config.apiKeyHeader]: this.requireApiKey() };
+    return {
+      accept: 'application/json',
+      'content-type': 'application/json',
+      [this.config.apiKeyHeader]: this.requireApiKey(),
+    };
   }
 
   private heartbeatHeaders(): Record<string, string> {
@@ -1965,7 +2120,6 @@ const SXBET_V3_ORDERS_PATH = '/orders-v3';
 const SXBET_V3_API_KEY_HEADER = 'x-sx-api-key';
 const SXBET_API_KEY_RE = /^[!-~]{1,256}$/;
 const SXBET_PRIVATE_KEY_RE = /^(?:0x)?[0-9a-fA-F]{64}$/;
-const SXBET_SIGNATURE_65_RE = /^0x[0-9a-fA-F]{130}$/;
 const SXBET_DECIMAL_RE = /^\d+(?:\.\d+)?$/;
 const SXBET_SECP256K1_N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
 const SXBET_SECP256K1_HALF_N = 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0n;
@@ -2057,7 +2211,8 @@ export interface SxbetDirectAdapterOptions {
 function directSxbetOrigin(raw = DEFAULT_SXBET_BASE_URL): string {
   directCheck(typeof raw === 'string');
   const url = new URL(raw);
-  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  const host = url.hostname;
+  const loopback = host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
   directCheck(url.protocol === 'https:' || (loopback && url.protocol === 'http:'));
   directCheck(raw === url.origin || raw === url.origin + '/');
   return url.origin;
@@ -2109,7 +2264,7 @@ function directSxbetBaseToken(raw: string | undefined, chainId: number): string 
   directCheck(typeof raw === 'string' && EVM_ADDRESS_RE.test(raw));
   const checksummed = getAddress(raw);
   if (known !== undefined) {
-    directCheck(checksummed.toLowerCase() === known.toLowerCase());
+    directCheck(sameAsciiIgnoreCase(checksummed, known));
   }
   return checksummed;
 }
@@ -2123,7 +2278,7 @@ function directSxbetLadderStep(raw: unknown): bigint {
     directCheck(Number.isSafeInteger(raw) && raw > 0 && raw <= 1000);
     return BigInt(raw);
   }
-  if (typeof raw === 'string' && /^\d+$/.test(raw)) {
+  if (typeof raw === 'string' && UINT_RE.test(raw)) {
     const parsed = BigInt(raw);
     directCheck(parsed > 0n && parsed <= 1000n);
     return parsed;
@@ -2133,17 +2288,12 @@ function directSxbetLadderStep(raw: unknown): bigint {
 
 function assertCanonicalSxbetSignature(signatureHex: string): string {
   directCheck(typeof signatureHex === 'string' && SXBET_SIGNATURE_65_RE.test(signatureHex));
-  const lower = signatureHex.toLowerCase();
+  const lower = toLowerAsciiIfNeeded(signatureHex);
+  const v = (hexNibble(lower.charCodeAt(130)) << 4) | hexNibble(lower.charCodeAt(131));
+  directCheck(v === 27 || v === 28);
   const r = BigInt(lower.slice(0, 66));
   const s = BigInt('0x' + lower.slice(66, 130));
-  const v = Number.parseInt(lower.slice(130, 132), 16);
-  directCheck(
-    r >= 1n &&
-      r < SXBET_SECP256K1_N &&
-      s >= 1n &&
-      s <= SXBET_SECP256K1_HALF_N &&
-      (v === 27 || v === 28),
-  );
+  directCheck(r >= 1n && r < SXBET_SECP256K1_N && s >= 1n && s <= SXBET_SECP256K1_HALF_N);
   return lower;
 }
 
@@ -2152,16 +2302,9 @@ function parseSxbetMarketRef(
   outcomeId: string,
   side: 'buy' | 'sell',
 ): { marketHash: string; isMakerBettingOutcomeOne: boolean } {
-  const parsed = parseMarket({
-    marketId,
-    outcomeId,
-    side,
-    type: 'limit',
-    price: 0.5,
-    amount: 1,
-  });
+  const parsed = parseMarketCore(marketId, outcomeId, side);
   return {
-    marketHash: parsed.marketHash.toLowerCase(),
+    marketHash: toLowerAsciiIfNeeded(parsed.marketHash),
     isMakerBettingOutcomeOne: parsed.isBettingOutcomeOne,
   };
 }
@@ -2190,7 +2333,7 @@ function parseSxbetOutcomeFillPrice(
 
   let execProbUnits: bigint;
   if (hasAverageOdds) {
-    directCheck(typeof rawOdds === 'string' && /^\d+$/.test(rawOdds));
+    directCheck(typeof rawOdds === 'string' && UINT_RE.test(rawOdds));
     const oddsUnits = BigInt(rawOdds);
     directCheck(oddsUnits > 0n && oddsUnits < SXBET_ODDS_SCALE);
     execProbUnits = side === 'sell' ? SXBET_ODDS_SCALE - oddsUnits : oddsUnits;
@@ -2238,21 +2381,23 @@ function assertSxbetEchoedOrderIdentity(
   if (target.marketHash !== undefined) {
     directCheck(typeof target.marketHash === 'string' && HASH_RE.test(target.marketHash));
     if (expected.marketHash !== undefined) {
-      directCheck(target.marketHash.toLowerCase() === expected.marketHash);
+      directCheck(sameAsciiIgnoreCase(target.marketHash, expected.marketHash));
     }
   }
   if (target.maker !== undefined) {
-    directCheck(typeof target.maker === 'string' && EVM_ADDRESS_RE.test(target.maker));
-    directCheck(getAddress(target.maker) === expected.makerAddress);
+    if (target.maker !== expected.makerAddress) {
+      directCheck(typeof target.maker === 'string' && EVM_ADDRESS_RE.test(target.maker));
+      directCheck(getAddress(target.maker) === expected.makerAddress);
+    }
   }
   if (target.totalBetSize !== undefined) {
-    directCheck(typeof target.totalBetSize === 'string' && /^\d+$/.test(target.totalBetSize));
+    directCheck(typeof target.totalBetSize === 'string' && UINT_RE.test(target.totalBetSize));
     if (expected.amountUnits !== undefined) {
       directCheck(BigInt(target.totalBetSize) === expected.amountUnits);
     }
   }
   if (target.percentageOdds !== undefined) {
-    directCheck(typeof target.percentageOdds === 'string' && /^\d+$/.test(target.percentageOdds));
+    directCheck(typeof target.percentageOdds === 'string' && UINT_RE.test(target.percentageOdds));
     if (expected.signedOddsUnits !== undefined) {
       directCheck(BigInt(target.percentageOdds) === expected.signedOddsUnits);
     }
@@ -2265,19 +2410,19 @@ function assertSxbetEchoedOrderIdentity(
   }
   if (target.baseToken !== undefined) {
     directCheck(typeof target.baseToken === 'string' && EVM_ADDRESS_RE.test(target.baseToken));
-    directCheck(target.baseToken.toLowerCase() === expected.baseTokenLower);
+    directCheck(sameAsciiIgnoreCase(target.baseToken, expected.baseTokenLower));
   }
   if (expected.allowOrderHash) {
     if (target.orderHash !== undefined) {
       directCheck(typeof target.orderHash === 'string' && HASH_RE.test(target.orderHash));
       if (expected.expectedOrderIdLower !== undefined) {
-        directCheck(target.orderHash.toLowerCase() === expected.expectedOrderIdLower);
+        directCheck(sameAsciiIgnoreCase(target.orderHash, expected.expectedOrderIdLower));
       }
     }
     if (target.orderId !== undefined) {
       directCheck(typeof target.orderId === 'string' && HASH_RE.test(target.orderId));
       if (expected.expectedOrderIdLower !== undefined) {
-        directCheck(target.orderId.toLowerCase() === expected.expectedOrderIdLower);
+        directCheck(sameAsciiIgnoreCase(target.orderId, expected.expectedOrderIdLower));
       }
     }
   } else {
@@ -2331,13 +2476,12 @@ function parseSxbetDirectOrderReceipt(
   body: Record<string, unknown>,
   timeInForce: SxbetTimeInForce,
   makerAddress: string,
-  baseToken: string,
+  baseTokenLower: string,
   order?: Readonly<DirectOrder>,
 ): OrderResult {
   const status = body.status;
   directCheck(status === 'success' || status === 'failure');
 
-  const expectedBaseTokenLower = baseToken.toLowerCase();
   let expectedClientOrderId: string | undefined;
   let expectedMarketHash: string | undefined;
   let expectedIsMakerBettingOutcomeOne: boolean | undefined;
@@ -2364,18 +2508,23 @@ function parseSxbetDirectOrderReceipt(
       order.side === 'sell' ? SXBET_ODDS_SCALE - expectedReqProbUnits : expectedReqProbUnits;
   }
 
-  const rejectIdentity: SxbetExpectedOrderIdentity = {
+  const makeIdentity = (
+    allowOrderHash: boolean,
+    expectedOrderIdLower?: string,
+  ): SxbetExpectedOrderIdentity => ({
     clientOrderId: expectedClientOrderId,
     marketHash: expectedMarketHash,
     isMakerBettingOutcomeOne: expectedIsMakerBettingOutcomeOne,
-    baseTokenLower: expectedBaseTokenLower,
+    baseTokenLower,
     makerAddress,
     amountUnits: expectedAmountUnits,
     signedOddsUnits: expectedSignedOddsUnits,
-    allowOrderHash: false,
-  };
+    expectedOrderIdLower,
+    allowOrderHash,
+  });
 
   if (status === 'failure') {
+    const rejectIdentity = makeIdentity(false);
     const hasErrorCode = typeof body.errorCode === 'string' && body.errorCode.length > 0;
     const hasError = typeof body.error === 'string' && body.error.length > 0;
     if (body.errorCode !== undefined) directCheck(hasErrorCode);
@@ -2407,6 +2556,7 @@ function parseSxbetDirectOrderReceipt(
   directCheck(directRecord(row));
 
   if (row.status === 'FAILED') {
+    const rejectIdentity = makeIdentity(false);
     directCheck(row.outcome == null);
     if (row.reason !== undefined) {
       directCheck(typeof row.reason === 'string' && row.reason.length > 0);
@@ -2448,17 +2598,7 @@ function parseSxbetDirectOrderReceipt(
 
   const orderId = row.orderId;
   directCheck(typeof orderId === 'string' && HASH_RE.test(orderId));
-  const acceptedIdentity: SxbetExpectedOrderIdentity = {
-    clientOrderId: expectedClientOrderId,
-    marketHash: expectedMarketHash,
-    isMakerBettingOutcomeOne: expectedIsMakerBettingOutcomeOne,
-    baseTokenLower: expectedBaseTokenLower,
-    makerAddress,
-    amountUnits: expectedAmountUnits,
-    signedOddsUnits: expectedSignedOddsUnits,
-    expectedOrderIdLower: orderId.toLowerCase(),
-    allowOrderHash: true,
-  };
+  const acceptedIdentity = makeIdentity(true, toLowerAsciiIfNeeded(orderId));
   assertSxbetNestedOrderIdentity(body, acceptedIdentity);
   assertSxbetNestedOrderIdentity(data, acceptedIdentity);
   assertSxbetNestedOrderIdentity(row, acceptedIdentity);
@@ -2481,7 +2621,7 @@ function parseSxbetDirectOrderReceipt(
 
   let fillUnits = 0n;
   if (outcome.fillAmount !== undefined) {
-    directCheck(typeof outcome.fillAmount === 'string' && /^\d+$/.test(outcome.fillAmount));
+    directCheck(typeof outcome.fillAmount === 'string' && UINT_RE.test(outcome.fillAmount));
     fillUnits = BigInt(outcome.fillAmount);
   }
   if (
@@ -2533,13 +2673,11 @@ function parseSxbetDirectCancelReceipt(
 ): boolean {
   const status = body.status;
   directCheck(status === 'success' || status === 'failure');
-  const expectedOrderId =
-    venueOrderId === undefined
-      ? undefined
-      : (() => {
-          directCheck(typeof venueOrderId === 'string' && HASH_RE.test(venueOrderId));
-          return venueOrderId.toLowerCase();
-        })();
+  let expectedOrderId: string | undefined;
+  if (venueOrderId !== undefined) {
+    directCheck(typeof venueOrderId === 'string' && HASH_RE.test(venueOrderId));
+    expectedOrderId = toLowerAsciiIfNeeded(venueOrderId);
+  }
 
   if (status === 'failure') {
     const hasErrorCode = typeof body.errorCode === 'string' && body.errorCode.length > 0;
@@ -2566,20 +2704,41 @@ function parseSxbetDirectCancelReceipt(
     const normalized = data.status.trim().toUpperCase();
     directCheck(normalized.length > 0 && !SXBET_V3_FAILED_CANCEL_STATUSES.has(normalized));
   }
-  const buckets = ['cancelled', 'notCancelled', 'unconfirmed'] as const;
   let sawBucket = false;
-  const seen = new Map<string, (typeof buckets)[number]>();
-  for (const bucket of buckets) {
+  let totalSeen = 0;
+  let firstKey: string | undefined;
+  let firstBucket: SxbetCancelBucket | undefined;
+  let seen: Map<string, SxbetCancelBucket> | undefined;
+  let hasCancelled = false;
+  let hasNotCancelled = false;
+  let hasUnconfirmed = false;
+  for (let b = 0; b < SXBET_V3_CANCEL_BUCKETS.length; b++) {
+    const bucket = SXBET_V3_CANCEL_BUCKETS[b]!;
     const raw = data[bucket];
     if (raw === undefined) continue;
     directCheck(Array.isArray(raw));
     sawBucket = true;
-    for (const entry of raw) {
+    for (let i = 0; i < raw.length; i++) {
+      const entry = raw[i];
       directCheck(directRecord(entry));
       directCheck(typeof entry.orderId === 'string' && HASH_RE.test(entry.orderId));
-      const key = entry.orderId.toLowerCase();
-      directCheck(!seen.has(key));
+      const key = toLowerAsciiIfNeeded(entry.orderId);
+      if (totalSeen === 0) {
+        firstKey = key;
+        firstBucket = bucket;
+      } else if (seen === undefined) {
+        directCheck(key !== firstKey);
+        seen = new Map<string, SxbetCancelBucket>([
+          [firstKey!, firstBucket!],
+          [key, bucket],
+        ]);
+      } else {
+        directCheck(!seen.has(key));
+        seen.set(key, bucket);
+      }
+      totalSeen++;
       if (bucket === 'cancelled') {
+        hasCancelled = true;
         assertNoCancelErrorFields(entry, { strictSuccess: false });
         if (entry.status !== undefined && entry.status !== null) {
           directCheck(
@@ -2588,26 +2747,32 @@ function parseSxbetDirectCancelReceipt(
           );
         }
       } else if (bucket === 'notCancelled') {
+        hasNotCancelled = true;
         directCheck(typeof entry.reason === 'string' && entry.reason.length > 0);
+      } else {
+        hasUnconfirmed = true;
       }
       if (entry.commandId !== undefined) {
         directCheck(typeof entry.commandId === 'string' && entry.commandId.length > 0);
       }
-      seen.set(key, bucket);
     }
   }
   directCheck(sawBucket);
 
   if (expectedOrderId !== undefined) {
-    const outcome = seen.get(expectedOrderId);
+    const outcome =
+      seen !== undefined
+        ? seen.get(expectedOrderId)
+        : firstKey === expectedOrderId
+          ? firstBucket
+          : undefined;
     // An unconfirmed cancel can still land, so it is unknown, not refused.
     directCheck(outcome !== undefined && outcome !== 'unconfirmed');
     return outcome === 'cancelled';
   }
-  const outcomes = [...seen.values()];
-  directCheck(outcomes.length > 0);
-  if (outcomes.every((bucket) => bucket === 'cancelled')) return true;
-  if (outcomes.every((bucket) => bucket === 'notCancelled')) return false;
+  directCheck(totalSeen > 0);
+  if (hasCancelled && !hasNotCancelled && !hasUnconfirmed) return true;
+  if (hasNotCancelled && !hasCancelled && !hasUnconfirmed) return false;
   throw Error('Invalid venue response');
 }
 
@@ -2621,7 +2786,9 @@ export class SxbetDirectAdapter implements VenueDirectAdapter {
   readonly origin: string;
   readonly #chainId: number;
   readonly #domain: Readonly<SxbetV3Domain>;
+  readonly #domainSeparatorPrefix: Uint8Array;
   readonly #baseToken: string;
+  readonly #baseTokenLower: string;
   readonly #oddsLadderStepSize: bigint;
   readonly #timeInForce: SxbetTimeInForce;
   readonly #expirySeconds: number;
@@ -2630,7 +2797,12 @@ export class SxbetDirectAdapter implements VenueDirectAdapter {
   readonly #maker: string;
   #apiKey: string;
   #key?: Buffer;
+  #signingKey?: SigningKey;
   #native?: SxbetNativeSigner;
+  #lastMinOrderSizeStr?: string;
+  #lastMinOrderSizeUnits?: bigint;
+  #lastTickSizeStr?: string;
+  #lastTickSizeUnits?: bigint;
   #owned = false;
   #closed = false;
 
@@ -2653,7 +2825,14 @@ export class SxbetDirectAdapter implements VenueDirectAdapter {
       this.origin = directSxbetOrigin(options.origin);
       this.#chainId = configuredChainId(this.origin);
       this.#domain = directSxbetDomain(domain, this.#chainId);
+      const domainHash = TypedDataEncoder.hashDomain(this.#domain);
+      const prefix = new Uint8Array(34);
+      prefix[0] = 0x19;
+      prefix[1] = 0x01;
+      writeHex32(domainHash, prefix, 2);
+      this.#domainSeparatorPrefix = prefix;
       this.#baseToken = directSxbetBaseToken(baseToken, this.#chainId);
+      this.#baseTokenLower = this.#baseToken.toLowerCase();
       this.#oddsLadderStepSize = directSxbetLadderStep(oddsLadderStepSize);
       directCheck(timeInForce === 'GTC' || timeInForce === 'IOC' || timeInForce === 'FOK');
       this.#timeInForce = timeInForce;
@@ -2685,7 +2864,8 @@ export class SxbetDirectAdapter implements VenueDirectAdapter {
         const keyBuf = Buffer.alloc(32);
         directCheck(keyBuf.write(privateKey.slice(-64), 'hex') === 32);
         this.#key = keyBuf;
-        this.#maker = getAddress(computeAddress(new SigningKey(keyBuf)));
+        const signingKey = new SigningKey(keyBuf);
+        this.#maker = getAddress(computeAddress(signingKey));
         if (signer !== false) {
           const addon = directNativeAddon() as SxbetNativeAddonSurface | undefined;
           if (typeof addon?.SxbetSigner === 'function') {
@@ -2699,7 +2879,11 @@ export class SxbetDirectAdapter implements VenueDirectAdapter {
             );
             this.#key.fill(0);
             this.#key = undefined;
+          } else {
+            this.#signingKey = signingKey;
           }
+        } else {
+          this.#signingKey = signingKey;
         }
       }
 
@@ -2722,27 +2906,21 @@ export class SxbetDirectAdapter implements VenueDirectAdapter {
   }
 
   #signOrderDigest(rawOrder: SxbetV3RawOrder): string {
-    const domain: SxbetV3Domain = {
-      name: this.#domain.name,
-      version: this.#domain.version,
-      chainId: this.#domain.chainId,
-      verifyingContract: this.#domain.verifyingContract,
-    };
-    const expectedDigest = TypedDataEncoder.hash(
-      domain,
-      SXBET_V3_ORDER_TYPES,
-      rawOrder,
-    ).toLowerCase();
+    const structHash = SXBET_V3_ORDER_ENCODER.hash(rawOrder);
+    const digestInput = new Uint8Array(66);
+    digestInput.set(this.#domainSeparatorPrefix, 0);
+    writeHex32(structHash, digestInput, 34);
+    const expectedDigest = keccak256(digestInput);
     let signature: string;
     if (this.#native) {
       if (this.#closed || this.#native.closed === true) throw Error('SX Bet adapter closed');
       const out = this.#native.signOrder(
         { ...rawOrder },
         {
-          name: domain.name,
-          version: domain.version,
-          chainId: domain.chainId,
-          verifyingContract: domain.verifyingContract,
+          name: this.#domain.name,
+          version: this.#domain.version,
+          chainId: this.#domain.chainId,
+          verifyingContract: this.#domain.verifyingContract,
         },
       );
       if (this.#closed) throw Error('SX Bet adapter closed');
@@ -2750,16 +2928,15 @@ export class SxbetDirectAdapter implements VenueDirectAdapter {
         directRecord(out) &&
           typeof out.digestHex === 'string' &&
           HASH_RE.test(out.digestHex) &&
-          out.digestHex.toLowerCase() === expectedDigest,
+          sameAsciiIgnoreCase(out.digestHex, expectedDigest),
       );
       signature = assertCanonicalSxbetSignature(out.signatureHex);
     } else {
-      if (this.#closed || !this.#key) throw Error('SX Bet adapter closed');
-      const key = new SigningKey(this.#key);
-      signature = assertCanonicalSxbetSignature(key.sign(expectedDigest).serialized);
+      if (this.#closed || !this.#signingKey) throw Error('SX Bet adapter closed');
+      signature = assertCanonicalSxbetSignature(this.#signingKey.sign(expectedDigest).serialized);
       if (this.#closed) throw Error('SX Bet adapter closed');
     }
-    directCheck(getAddress(recoverAddress(expectedDigest, signature)) === this.#maker);
+    directCheck(recoverAddress(expectedDigest, signature) === this.#maker);
     return signature;
   }
 
@@ -2773,6 +2950,10 @@ export class SxbetDirectAdapter implements VenueDirectAdapter {
       const side = order.side;
       const price = order.price;
       const size = order.size;
+      const specVersion = spec.version;
+      const specVenue = spec.venue;
+      const specMarketId = spec.marketId;
+      const specOutcomeId = spec.outcomeId;
       directCheck(
         validId(id) &&
           validId(marketId) &&
@@ -2780,48 +2961,76 @@ export class SxbetDirectAdapter implements VenueDirectAdapter {
           (side === 'buy' || side === 'sell') &&
           Number.isSafeInteger(salt) &&
           salt >= 0 &&
-          spec.version === 1 &&
-          spec.venue === 'sxbet' &&
-          spec.marketId === marketId &&
-          spec.outcomeId === outcomeId &&
+          specVersion === 1 &&
+          specVenue === 'sxbet' &&
+          specMarketId === marketId &&
+          specOutcomeId === outcomeId &&
           typeof price === 'number' &&
           Number.isFinite(price) &&
           price > 0 &&
           price < 1 &&
           typeof size === 'number' &&
           Number.isFinite(size) &&
-          size > 0 &&
-          typeof spec.minOrderSize === 'string' &&
-          SXBET_DECIMAL_RE.test(spec.minOrderSize) &&
-          typeof spec.tickSize === 'string' &&
-          SXBET_DECIMAL_RE.test(spec.tickSize),
+          size > 0,
       );
-      if (spec.exchangeContract !== null) {
+      const minOrderSize = spec.minOrderSize;
+      let minUnits: bigint;
+      if (
+        typeof minOrderSize === 'string' &&
+        minOrderSize === this.#lastMinOrderSizeStr &&
+        this.#lastMinOrderSizeUnits !== undefined
+      ) {
+        minUnits = this.#lastMinOrderSizeUnits;
+      } else {
+        directCheck(typeof minOrderSize === 'string' && SXBET_DECIMAL_RE.test(minOrderSize));
+        minUnits = parseUnits(minOrderSize, BASE_TOKEN_DECIMALS);
+        directCheck(minUnits > 0n);
+        this.#lastMinOrderSizeStr = minOrderSize;
+        this.#lastMinOrderSizeUnits = minUnits;
+      }
+      const tickSize = spec.tickSize;
+      let tickUnits: bigint;
+      if (
+        typeof tickSize === 'string' &&
+        tickSize === this.#lastTickSizeStr &&
+        this.#lastTickSizeUnits !== undefined
+      ) {
+        tickUnits = this.#lastTickSizeUnits;
+      } else {
+        directCheck(typeof tickSize === 'string' && SXBET_DECIMAL_RE.test(tickSize));
+        tickUnits = parseUnits(tickSize, 20);
+        directCheck(tickUnits > 0n);
+        this.#lastTickSizeStr = tickSize;
+        this.#lastTickSizeUnits = tickUnits;
+      }
+      const exchangeContract = spec.exchangeContract;
+      if (exchangeContract !== null && exchangeContract !== this.#domain.verifyingContract) {
         directCheck(
-          typeof spec.exchangeContract === 'string' &&
-            EVM_ADDRESS_RE.test(spec.exchangeContract) &&
-            getAddress(spec.exchangeContract) === this.#domain.verifyingContract,
+          typeof exchangeContract === 'string' &&
+            EVM_ADDRESS_RE.test(exchangeContract) &&
+            getAddress(exchangeContract) === this.#domain.verifyingContract,
         );
       }
-      if (spec.extra?.baseToken !== undefined) {
+      const specExtra = spec.extra;
+      const specBaseToken = specExtra?.baseToken;
+      if (specBaseToken !== undefined && specBaseToken !== this.#baseToken) {
         directCheck(
-          typeof spec.extra.baseToken === 'string' &&
-            EVM_ADDRESS_RE.test(spec.extra.baseToken) &&
-            getAddress(spec.extra.baseToken) === this.#baseToken,
+          typeof specBaseToken === 'string' &&
+            EVM_ADDRESS_RE.test(specBaseToken) &&
+            getAddress(specBaseToken) === this.#baseToken,
         );
       }
+      const specOddsLadderStepSize = specExtra?.oddsLadderStepSize;
       const ladderStep =
-        spec.extra?.oddsLadderStepSize !== undefined
-          ? directSxbetLadderStep(spec.extra.oddsLadderStepSize)
+        specOddsLadderStepSize !== undefined
+          ? directSxbetLadderStep(specOddsLadderStepSize)
           : this.#oddsLadderStepSize;
 
       const market = parseSxbetMarketRef(marketId, outcomeId, side);
       const amount = amountUnits(size);
-      const minUnits = parseUnits(spec.minOrderSize, BASE_TOKEN_DECIMALS);
-      directCheck(minUnits > 0n && amount >= minUnits);
+      directCheck(amount >= minUnits);
       const requested = probabilityUnits(price);
-      const tickUnits = parseUnits(spec.tickSize, 20);
-      directCheck(tickUnits > 0n && requested % tickUnits === 0n);
+      directCheck(requested % tickUnits === 0n);
       const percentageOdds = side === 'sell' ? SXBET_ODDS_SCALE - requested : requested;
       directCheck(percentageOdds > 0n && percentageOdds < SXBET_ODDS_SCALE);
       if (this.#timeInForce === 'GTC') {
@@ -2847,7 +3056,7 @@ export class SxbetDirectAdapter implements VenueDirectAdapter {
         baseToken: this.#baseToken,
         totalBetSize: amount.toString(),
         percentageOdds: percentageOdds.toString(),
-        salt: saltRaw.toLowerCase(),
+        salt: toLowerAsciiIfNeeded(saltRaw),
         expiry,
         maker: this.#maker,
         isMakerBettingOutcomeOne: market.isMakerBettingOutcomeOne,
@@ -2888,7 +3097,7 @@ export class SxbetDirectAdapter implements VenueDirectAdapter {
         body,
         this.#timeInForce,
         this.#maker,
-        this.#baseToken,
+        this.#baseTokenLower,
         order,
       );
     } catch {
@@ -2933,6 +3142,11 @@ export class SxbetDirectAdapter implements VenueDirectAdapter {
     this.#apiKey = '';
     this.#key?.fill(0);
     this.#key = undefined;
+    this.#signingKey = undefined;
+    this.#lastMinOrderSizeStr = undefined;
+    this.#lastMinOrderSizeUnits = undefined;
+    this.#lastTickSizeStr = undefined;
+    this.#lastTickSizeUnits = undefined;
     const signer = this.#native;
     this.#native = undefined;
     const owned = this.#owned;

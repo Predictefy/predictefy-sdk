@@ -218,17 +218,48 @@ export class WalletApprovalRequiredError extends PredictefyError {
   }
 }
 
-/** Replace every occurrence of the API key in a message — keys never leak into
+type NormalizedSecret = { readonly raw: string; readonly trimmed: string } | null;
+
+function isAsciiWhitespace(code: number): boolean {
+  return code === 0x20 || (code >= 0x09 && code <= 0x0d);
+}
+
+function fastTrim(value: string): string {
+  const len = value.length;
+  if (len === 0) return value;
+  const first = value.charCodeAt(0);
+  const last = value.charCodeAt(len - 1);
+  if (first < 128 && last < 128 && !isAsciiWhitespace(first) && !isAsciiWhitespace(last)) {
+    return value;
+  }
+  return value.trim();
+}
+
+function normalizeSecret(secret: string | undefined): NormalizedSecret {
+  if (!secret) return null;
+  const trimmed = fastTrim(secret);
+  if (!trimmed) return null;
+  return { raw: secret, trimmed };
+}
+
+function redactSecretNormalized(text: string, secret: NormalizedSecret): string {
+  if (secret === null) return text;
+  let out = text.includes(secret.raw) ? text.replaceAll(secret.raw, '[redacted]') : text;
+  if (secret.trimmed !== secret.raw && out.includes(secret.trimmed)) {
+    out = out.replaceAll(secret.trimmed, '[redacted]');
+  }
+  return out;
+}
+
+/** Replace every occurrence of the API key in a message - keys never leak into
  *  error strings (and the SDK never logs). The trimmed key is matched as well, because fetch trims
  *  a header value: a key pasted with a newline is echoed back without it. */
 export function redactSecret(text: string, secret: string | undefined): string {
-  const trimmed = secret?.trim();
-  if (!secret || !trimmed) return text;
-  const redacted = text.split(secret).join('[redacted]');
-  return trimmed === secret ? redacted : redacted.split(trimmed).join('[redacted]');
+  return redactSecretNormalized(text, normalizeSecret(secret));
 }
 
 const REDACTED = '[REDACTED]';
+const REDACT_ASSIGNMENT_REPLACEMENT = '$1' + REDACTED;
 const SECRET_NAME =
   /(?:proxy-)?authorization|x-api-key|(?:api|private)[_ -]?key|(?:relay(?:[_ -]?link)?|link|pairing)[_ -]?code|(?:(?:relay|link|pairing|api|client)[_ -]?)?secret|(?:(?:access|refresh|session)[_ -]?)?token|password|passphrase|signature/;
 const SECRET_FIELD = new RegExp('^(?:' + SECRET_NAME.source + ')$', 'i');
@@ -237,35 +268,75 @@ const SECRET_ASSIGNMENT = new RegExp(
   String.raw`(\b(?:${SECRET_NAME.source})["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,;&"']+)`,
   'gi',
 );
+const BEARER_RE = /\b(Bearer\s+)([^\s,;&"')]+)/gi;
+const AUTH_SCHEME_RE = /(\bauthorization["']?\s*[:=]\s*)[a-z][\w.-]*[ \t]+[^\s,;&"']+/gi;
+const HEX_KEY_ASSIGNMENT_RE =
+  /(\b(?:private[_ -]?key|key|secret)\b["']?(?:\s*[:=]\s*|\s+(?:is\s+)?)["']?)0x[a-f\d]{64}\b/gi;
+const PREFIXED_TOKEN_RE =
+  /(?<![A-Za-z0-9_])(?:(?:pfy_|sk_)[a-zA-Z0-9_-]{8,}|(?:relay_link_|pfy_relay_)[a-zA-Z0-9_-]+)/g;
+const URL_CREDENTIALS_RE = /\/\/[^\s/?#]*@/g;
+const KEY_FIELD_RE = /^key$/i;
+const HEX64_RE = /^0x[a-f\d]{64}$/i;
+const FLAT_ERROR_CODE_RE = /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*$/;
+
+function replaceBearer(_match: string, prefix: string, token: string): string {
+  return prefix + (token === '[redacted]' ? token : REDACTED);
+}
+
+function containsAsciiBearer(text: string): boolean {
+  const end = text.length - 6;
+  for (let i = 0; i <= end; i++) {
+    const c0 = text.charCodeAt(i);
+    if (c0 !== 66 && c0 !== 98) continue;
+    const c1 = text.charCodeAt(i + 1);
+    if (c1 !== 69 && c1 !== 101) continue;
+    const c2 = text.charCodeAt(i + 2);
+    if (c2 !== 65 && c2 !== 97) continue;
+    const c3 = text.charCodeAt(i + 3);
+    if (c3 !== 82 && c3 !== 114) continue;
+    const c4 = text.charCodeAt(i + 4);
+    if (c4 !== 69 && c4 !== 101) continue;
+    const c5 = text.charCodeAt(i + 5);
+    if (c5 === 82 || c5 === 114) return true;
+  }
+  return false;
+}
 
 /** Scrub recognizable credentials even when the client has no API key. */
-function redactErrorText(text: string, secret: string | undefined): string {
+function redactErrorTextNormalized(text: string, secret: NormalizedSecret): string {
   // Match the whole configured key before a prefix pattern can leave a suffix behind.
-  return (
-    redactSecret(text, secret)
-      // Preserve the existing configured-key marker in transport diagnostics.
-      .replace(
-        /\b(Bearer\s+)([^\s,;&"')]+)/gi,
-        (_, prefix: string, token: string) => prefix + (token === '[redacted]' ? token : REDACTED),
-      )
-      .replace(/(\bauthorization["']?\s*[:=]\s*)[a-z][\w.-]*[ \t]+[^\s,;&"']+/gi, '$1' + REDACTED)
-      .replace(SECRET_ASSIGNMENT, '$1' + REDACTED)
-      // A transaction hash looks just like a private key. Require a key or secret label.
-      .replace(
-        /(\b(?:private[_ -]?key|key|secret)\b["']?(?:\s*[:=]\s*|\s+(?:is\s+)?)["']?)0x[a-f\d]{64}\b/gi,
-        '$1' + REDACTED,
-      )
-      .replace(
-        /(?<![A-Za-z0-9_])(?:(?:pfy_|sk_)[a-zA-Z0-9_-]{8,}|(?:relay_link_|pfy_relay_)[a-zA-Z0-9_-]+)/g,
-        REDACTED,
-      )
-  );
+  let out = redactSecretNormalized(text, secret);
+  // Preserve the existing configured-key marker in transport diagnostics.
+  if (out.length >= 8 && containsAsciiBearer(out)) {
+    out = out.replace(BEARER_RE, replaceBearer);
+  }
+  if (out.length >= 5 && (out.includes(':') || out.includes('='))) {
+    if (out.length >= 17) {
+      out = out.replace(AUTH_SCHEME_RE, REDACT_ASSIGNMENT_REPLACEMENT);
+    }
+    out = out.replace(SECRET_ASSIGNMENT, REDACT_ASSIGNMENT_REPLACEMENT);
+  }
+  // A transaction hash looks just like a private key. Require a key or secret label.
+  if (out.length >= 70 && (out.includes('0x') || out.includes('0X'))) {
+    out = out.replace(HEX_KEY_ASSIGNMENT_RE, REDACT_ASSIGNMENT_REPLACEMENT);
+  }
+  if (
+    out.length >= 11 &&
+    (out.includes('sk_') || out.includes('pfy_') || out.includes('relay_link_'))
+  ) {
+    out = out.replace(PREFIXED_TOKEN_RE, REDACTED);
+  }
+  return out;
 }
 
 /** Redact a fetch or driver error message. It can quote the whole request URL, so a
  *  `user:password@` in the caller's base URL is removed along with the key. */
 export function redactTransportText(text: string, secret: string | undefined): string {
-  return redactErrorText(text.replace(/\/\/[^\s/?#]*@/g, '//[redacted]@'), secret);
+  const withoutCreds =
+    text.includes('@') && text.includes('//')
+      ? text.replace(URL_CREDENTIALS_RE, '//[redacted]@')
+      : text;
+  return redactErrorTextNormalized(withoutCreds, normalizeSecret(secret));
 }
 
 /** A server message as text. A JSON object can carry a null `toString`, which makes String() throw
@@ -282,33 +353,74 @@ function messageText(message: unknown, status: number): string {
 // would replace the typed server error with a RangeError.
 const MAX_DETAILS_DEPTH = 32;
 
+function isObjectRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function setSafeProperty(out: Record<string, unknown>, key: string, value: unknown): void {
+  if (key === '__proto__') {
+    Object.defineProperty(out, '__proto__', {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  } else {
+    out[key] = value;
+  }
+}
+
 /** Injected responses can contain cycles even though JSON cannot. */
-function redactJson(value: unknown, secret: string | undefined, ancestors: Set<object>): unknown {
-  if (typeof value === 'string') return redactErrorText(value, secret);
-  if (typeof value !== 'object' || value === null) return value;
+function redactJson(value: unknown, secret: NormalizedSecret, ancestors: Set<object>): unknown {
+  if (typeof value === 'string') return redactErrorTextNormalized(value, secret);
+  if (!isObjectRecord(value)) return value;
   if (ancestors.size >= MAX_DETAILS_DEPTH || ancestors.has(value)) return '[truncated]';
   ancestors.add(value);
-  const result = Array.isArray(value)
-    ? value.map((item) => redactJson(item, secret, ancestors))
-    : redactRecord(value, secret, ancestors);
+  let result: unknown;
+  if (Array.isArray(value)) {
+    const out = new Array<unknown>(value.length);
+    for (let i = 0; i < value.length; i++) {
+      if (i in value) out[i] = redactJson(value[i], secret, ancestors);
+    }
+    result = out;
+  } else {
+    result = redactRecord(value, secret, ancestors);
+  }
   ancestors.delete(value);
   return result;
 }
 
 function redactRecord(
-  value: object,
-  secret: string | undefined,
-  ancestors = new Set([value]),
+  value: Record<string, unknown>,
+  secret: NormalizedSecret,
+  ancestors: Set<object> | null = null,
 ): Record<string, unknown> {
-  return Object.fromEntries(
-    Object.entries(value).map(([name, item]) => [
-      redactErrorText(name, secret),
+  const out: Record<string, unknown> = {};
+  for (const name in value) {
+    if (!Object.hasOwn(value, name)) continue;
+    const item = value[name];
+    const redactedName = redactErrorTextNormalized(name, secret);
+    let redactedItem: unknown;
+    if (
       SECRET_FIELD.test(name) ||
-      (/^key$/i.test(name) && typeof item === 'string' && /^0x[a-f\d]{64}$/i.test(item))
-        ? REDACTED
-        : redactJson(item, secret, ancestors),
-    ]),
-  );
+      (name.length === 3 &&
+        KEY_FIELD_RE.test(name) &&
+        typeof item === 'string' &&
+        item.length === 66 &&
+        HEX64_RE.test(item))
+    ) {
+      redactedItem = REDACTED;
+    } else if (typeof item === 'string') {
+      redactedItem = redactErrorTextNormalized(item, secret);
+    } else if (isObjectRecord(item)) {
+      ancestors ??= new Set<object>([value]);
+      redactedItem = redactJson(item, secret, ancestors);
+    } else {
+      redactedItem = item;
+    }
+    setSafeProperty(out, redactedName, redactedItem);
+  }
+  return out;
 }
 
 const HALT_MESSAGE = 'trading is halted';
@@ -320,15 +432,22 @@ export function flatResponseError(
 ): Record<string, unknown> | undefined {
   if (!body || body.success !== undefined) return undefined;
   const { error: code, reason, since, message, retryable, requestId, exchange } = body;
-  if (typeof code !== 'string' || !/^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*$/.test(code)) return undefined;
+  if (typeof code !== 'string' || !FLAT_ERROR_CODE_RE.test(code)) return undefined;
   const halted = code === 'TRADING_HALTED';
   if (!halted && status !== 503) return undefined;
 
   const details: Record<string, unknown> = {};
-  if (typeof reason === 'string' || reason === null) details.reason = reason;
-  if (typeof since === 'string' || since === null) details.since = since;
-  const explanation = typeof reason === 'string' ? reason.trim() : '';
-  const serverMessage = typeof message === 'string' ? message.trim() : '';
+  let hasDetails = false;
+  if (typeof reason === 'string' || reason === null) {
+    details.reason = reason;
+    hasDetails = true;
+  }
+  if (typeof since === 'string' || since === null) {
+    details.since = since;
+    hasDetails = true;
+  }
+  const explanation = typeof reason === 'string' ? fastTrim(reason) : '';
+  const serverMessage = !halted && typeof message === 'string' ? fastTrim(message) : '';
   const haltMessage = explanation ? `${HALT_MESSAGE}: ${explanation}` : HALT_MESSAGE;
   return {
     code,
@@ -336,7 +455,7 @@ export function flatResponseError(
     retryable: halted && typeof retryable !== 'boolean' ? false : retryable,
     requestId,
     exchange,
-    details: Object.keys(details).length ? details : undefined,
+    details: hasDetails ? details : undefined,
   };
 }
 
@@ -363,23 +482,30 @@ export function sanitizeErrorDetail(
 ): Partial<ErrorDetail> | undefined {
   // The legacy string envelope keeps the status default for retryability.
   if (error === 'TRADING_HALTED') error = { code: error, message: HALT_MESSAGE };
-  if (typeof error !== 'object' || error === null) return undefined;
-  const raw = error as Record<string, unknown>;
+  if (!isObjectRecord(error)) return undefined;
+  const normSecret = normalizeSecret(secret);
   // The message keeps its historical coercion (any shape becomes a string) so a server
   // message is never silently lost; the rest are type-gated.
   const detail: Partial<ErrorDetail> = {
-    message: redactErrorText(messageText(raw.message, status), secret),
+    message: redactErrorTextNormalized(messageText(error.message, status), normSecret),
   };
   // Kept only when the key is nowhere in it (see above: a rewritten code is a changed
   // discriminant).
-  if (typeof raw.code === 'string' && redactErrorText(raw.code, secret) === raw.code) {
-    detail.code = raw.code;
+  if (
+    typeof error.code === 'string' &&
+    redactErrorTextNormalized(error.code, normSecret) === error.code
+  ) {
+    detail.code = error.code;
   }
-  if (typeof raw.retryable === 'boolean') detail.retryable = raw.retryable;
-  if (typeof raw.requestId === 'string') detail.requestId = redactErrorText(raw.requestId, secret);
-  if (typeof raw.exchange === 'string') detail.exchange = redactErrorText(raw.exchange, secret);
-  if (typeof raw.details === 'object' && raw.details !== null && !Array.isArray(raw.details)) {
-    detail.details = redactRecord(raw.details, secret);
+  if (typeof error.retryable === 'boolean') detail.retryable = error.retryable;
+  if (typeof error.requestId === 'string') {
+    detail.requestId = redactErrorTextNormalized(error.requestId, normSecret);
+  }
+  if (typeof error.exchange === 'string') {
+    detail.exchange = redactErrorTextNormalized(error.exchange, normSecret);
+  }
+  if (isObjectRecord(error.details) && !Array.isArray(error.details)) {
+    detail.details = redactRecord(error.details, normSecret);
   }
   return detail;
 }
@@ -394,7 +520,12 @@ export function responseErrorDetail(
   const detail = sanitizeErrorDetail(error, secret, res.status);
   if (detail?.requestId) return detail;
   const requestId = headerRequestId(res, secret);
-  return requestId ? { ...detail, requestId } : detail;
+  if (!requestId) return detail;
+  if (detail) {
+    detail.requestId = requestId;
+    return detail;
+  }
+  return { requestId };
 }
 
 export function headerRequestId(
@@ -402,7 +533,7 @@ export function headerRequestId(
   secret: string | undefined,
 ): string | null {
   const value = res.headers.get('x-request-id');
-  return value ? redactErrorText(value, secret) : null;
+  return value ? redactErrorTextNormalized(value, normalizeSecret(secret)) : null;
 }
 
 // 404-family codes the reads funnel emits (plus venue-propagated NOT_FOUND).
@@ -435,7 +566,7 @@ const HOSTED_WALLET_APPROVAL_MESSAGE =
 export function mapApiError(
   status: number,
   detail: Partial<ErrorDetail> | undefined,
-  opts: { retryAfterMs?: number } = {},
+  opts?: { retryAfterMs?: number },
 ): PredictefyError {
   const code = detail?.code ?? `HTTP_${status}`;
   const message = detail?.message ?? (status === 425 ? TOO_EARLY_MESSAGE : `HTTP ${status}`);
@@ -459,17 +590,19 @@ export function mapApiError(
   // Before the 402 fallback: a plan refusal can arrive as 402, and credits do not fix it.
   if (code === 'PLAN_REQUIRED') {
     // `HTTP <status>` is the placeholder for a missing server message.
-    const missing = message === `HTTP ${status}`;
-    return new PlanRequiredError({ ...init, message: missing ? PLAN_REQUIRED_MESSAGE : message });
+    if (message === `HTTP ${status}`) init.message = PLAN_REQUIRED_MESSAGE;
+    return new PlanRequiredError(init);
   }
   if (code === 'INSUFFICIENT_CREDITS' || status === 402) return new InsufficientCreditsError(init);
   if (code === 'UNAUTHORIZED' || code === 'AUTHENTICATION_ERROR' || status === 401) {
     return new UnauthorizedError(init);
   }
   if (code === 'RATE_LIMITED' || code === 'RATE_LIMIT_EXCEEDED' || status === 429) {
-    // `init.retryable` already says "explicit server setting wins, else 429 → true". Forcing
+    // `init.retryable` already says "explicit server setting wins, else 429 -> true". Forcing
     // true here would claim a quota the server declared exhausted is worth retrying.
-    return new RateLimitedError({ ...init, retryAfterMs: opts.retryAfterMs });
+    return opts?.retryAfterMs !== undefined
+      ? new RateLimitedError({ ...init, retryAfterMs: opts.retryAfterMs })
+      : new RateLimitedError(init);
   }
   if (
     code === 'NOT_SUPPORTED' ||
@@ -480,26 +613,23 @@ export function mapApiError(
   ) {
     return new NotSupportedError(init);
   }
-  if (WALLET_APPROVAL_REQUIRED_CODE_RE.test(code)) {
+  if (code.endsWith('_APPROVAL_REQUIRED') && WALLET_APPROVAL_REQUIRED_CODE_RE.test(code)) {
     // The hosted envelope carries no verified spender, and its message may name spender addresses
     // the SDK cannot check, so a neutral message replaces it. `details` is dropped for the same
     // reason.
-    return new WalletApprovalRequiredError({
-      ...init,
-      message: HOSTED_WALLET_APPROVAL_MESSAGE,
-      details: undefined,
-    });
+    init.message = HOSTED_WALLET_APPROVAL_MESSAGE;
+    init.details = undefined;
+    return new WalletApprovalRequiredError(init);
   }
   if (status === 404 || NOT_FOUND_CODES.has(code)) return new NotFoundError(init);
   if (status === 400) return new ValidationError(init);
   if (status === 503) return new PlatformUnavailableError(init);
   if (code === 'BRIDGE_UPSTREAM') {
-    // An explicit server setting wins; otherwise the STATUS decides — a 5xx upstream is a
+    // An explicit server setting wins; otherwise the STATUS decides - a 5xx upstream is a
     // transient bridge blip, a 4xx is the provider permanently refusing (403/422). Forcing
     // true told callers to replay a refusal that can never succeed.
-    const upstreamRetryable =
-      typeof detail?.retryable === 'boolean' ? detail.retryable : status >= 500;
-    return new PlatformUnavailableError({ ...init, retryable: upstreamRetryable });
+    init.retryable = typeof detail?.retryable === 'boolean' ? detail.retryable : status >= 500;
+    return new PlatformUnavailableError(init);
   }
   return new PredictefyError(init);
 }
@@ -522,6 +652,24 @@ const REPEAT_SWEEP_WARNING =
  *  safety code carries a venue prefix. */
 const PRE_EXECUTION_REFUSAL_RE =
   /^(?:TRADING_HALTED|VENUE_REGION_BLOCKED|CALLER_VERIFICATION_BUSY|[A-Z0-9]+_POOL_SAFETY_CHECK_FAILED)$/;
+
+function isPreExecutionRefusal(code: string): boolean {
+  if (
+    code === 'TRADING_HALTED' ||
+    code === 'VENUE_REGION_BLOCKED' ||
+    code === 'CALLER_VERIFICATION_BUSY'
+  ) {
+    return true;
+  }
+  return code.endsWith('_POOL_SAFETY_CHECK_FAILED') && PRE_EXECUTION_REFUSAL_RE.test(code);
+}
+
+function isHttp5xxCode(code: string): boolean {
+  if (code.length !== 8 || !code.startsWith('HTTP_5')) return false;
+  const c6 = code.charCodeAt(6);
+  const c7 = code.charCodeAt(7);
+  return c6 >= 48 && c6 <= 57 && c7 >= 48 && c7 <= 57;
+}
 
 /**
  * Classify a failed hosted order write (build, submit, cancel, modify).
@@ -552,20 +700,17 @@ export function execWriteError(
 ): unknown {
   if (!(error instanceof PredictefyError)) return error;
   const { venue, executionId, key, relays = false, sent = true } = write;
-  const refused =
-    PRE_EXECUTION_REFUSAL_RE.test(error.code) || (!relays && error.code === 'EXEC_UNAVAILABLE');
+  const preExecRefusal = isPreExecutionRefusal(error.code);
+  const refused = preExecRefusal || (!relays && error.code === 'EXEC_UNAVAILABLE');
   const lostResponse =
     sent &&
     (error instanceof NetworkError ||
       (error.status === 503 && !refused) ||
-      (/^HTTP_5\d\d$/.test(error.code) && error.status !== 501));
+      (error.status !== 501 && isHttp5xxCode(error.code)));
   if (!lostResponse && (key.callerSupplied || !error.retryable)) return error;
 
   // A 4xx or a proven refusal is definite, so only the other answers leave the effect in doubt.
-  const mayHaveActed =
-    sent &&
-    !PRE_EXECUTION_REFUSAL_RE.test(error.code) &&
-    !(error.status >= 400 && error.status < 500);
+  const mayHaveActed = sent && !preExecRefusal && !(error.status >= 400 && error.status < 500);
 
   // Only the SDK's own timeout is a NetworkError. A server error with this code keeps the server's
   // `retryable`.
@@ -599,6 +744,6 @@ export function execWriteError(
   return mapApiError(
     error.status,
     { ...init, requestId: error.requestId ?? undefined },
-    error instanceof RateLimitedError ? { retryAfterMs: error.retryAfterMs } : {},
+    error instanceof RateLimitedError ? { retryAfterMs: error.retryAfterMs } : undefined,
   );
 }

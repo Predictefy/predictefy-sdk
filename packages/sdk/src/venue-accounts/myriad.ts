@@ -6,7 +6,7 @@ import {
   formatUnits,
   getAddress,
   hexlify,
-  isAddress,
+  keccak256,
   parseUnits,
   randomBytes,
 } from 'ethers';
@@ -39,6 +39,14 @@ const DEFAULT_BNB_RPC_URL = 'https://bsc-dataseed.binance.org';
 const UINT256_MAX = (1n << 256n) - 1n;
 const ORDER_HASH_RE = /^0x[0-9a-fA-F]{64}$/;
 const CLIENT_ORDER_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const HTTP_METHOD_RE = /^[A-Z]+$/;
+const UINT_RE = /^\d+$/;
+const MYRIAD_CHAIN_ID_STR = String(MYRIAD_BNB_CHAIN_ID);
+const MYRIAD_PRICE_MAX = 1_000_000_000_000_000_000n;
+const MYRIAD_PRICE_TICK = 10_000_000_000_000_000n;
+const MYRIAD_PRICE_STRINGS: readonly string[] = Array.from({ length: 101 }, (_, cents) =>
+  (BigInt(cents) * MYRIAD_PRICE_TICK).toString(),
+);
 const MYRIAD_AUTH_ERROR_CODES = new Set([
   'SIGNATURE_REQUIRED',
   'NO_WALLET_CONNECTED',
@@ -69,6 +77,7 @@ const managerInterface = new Interface([
   'function getMarketCollateral(uint256 marketId) view returns (address)',
 ]);
 const erc20Interface = new Interface(['function decimals() view returns (uint8)']);
+const ERC20_DECIMALS_CALLDATA = erc20Interface.encodeFunctionData('decimals');
 const orderTypes = {
   Order: [
     { name: 'trader', type: 'address' },
@@ -90,6 +99,37 @@ export const MYRIAD_ORDER_DOMAIN = {
   verifyingContract: MYRIAD_EXCHANGE_ADDRESS,
 };
 const orderDomain = MYRIAD_ORDER_DOMAIN;
+const MYRIAD_ORDER_ENCODER = TypedDataEncoder.from(orderTypes);
+const MYRIAD_EIP712_PREFIX = (() => {
+  const domainHash = TypedDataEncoder.hashDomain(orderDomain);
+  const out = new Uint8Array(34);
+  out[0] = 0x19;
+  out[1] = 0x01;
+  writeHex32(domainHash, out, 2);
+  return out;
+})();
+
+function hexNibble(code: number): number {
+  if (code >= 48 && code <= 57) return code - 48;
+  if (code >= 97 && code <= 102) return code - 87;
+  if (code >= 65 && code <= 70) return code - 55;
+  return 0;
+}
+
+function writeHex32(hex: string, target: Uint8Array, offset: number): void {
+  for (let i = 0; i < 32; i++) {
+    target[offset + i] =
+      (hexNibble(hex.charCodeAt(2 + i * 2)) << 4) | hexNibble(hex.charCodeAt(3 + i * 2));
+  }
+}
+
+function hashMyriadOrder(order: MyriadRawOrder): string {
+  const structHash = MYRIAD_ORDER_ENCODER.hash(order);
+  const buf = new Uint8Array(66);
+  buf.set(MYRIAD_EIP712_PREFIX, 0);
+  writeHex32(structHash, buf, 34);
+  return keccak256(buf);
+}
 
 interface MyriadOrderBuildArgs {
   trader: string;
@@ -171,8 +211,10 @@ class LruCache<K, V> {
   get(key: K): V | undefined {
     const node = this.nodes.get(key);
     if (!node) return undefined;
-    this.unlink(node);
-    this.append(node);
+    if (node !== this.tail) {
+      this.unlink(node);
+      this.append(node);
+    }
     return node.value;
   }
 
@@ -181,8 +223,10 @@ class LruCache<K, V> {
     const existing = this.nodes.get(key);
     if (existing) {
       existing.value = value;
-      this.unlink(existing);
-      this.append(existing);
+      if (existing !== this.tail) {
+        this.unlink(existing);
+        this.append(existing);
+      }
       return;
     }
     if (this.nodes.size >= this.cap && this.head) this.delete(this.head.key);
@@ -222,9 +266,33 @@ class LruCache<K, V> {
   }
 }
 
+function sameAsciiIgnoreCase(left: string, right: string): boolean {
+  if (left === right) return true;
+  const len = left.length;
+  if (len !== right.length) return false;
+  for (let i = 0; i < len; i++) {
+    const a = left.charCodeAt(i);
+    const b = right.charCodeAt(i);
+    if (a === b) continue;
+    const aLower = a >= 65 && a <= 90 ? a + 32 : a;
+    const bLower = b >= 65 && b <= 90 ? b + 32 : b;
+    if (aLower !== bLower) return false;
+  }
+  return true;
+}
+
 /** Order hashes are hex, so one lowercase spelling keys every cache access. */
 function canonicalOrderHash(id: string): string {
-  return id.trim().toLowerCase();
+  const len = id.length;
+  if (len === 0) return id;
+  const first = id.charCodeAt(0);
+  const last = id.charCodeAt(len - 1);
+  const trimmed = first > 32 && first < 127 && last > 32 && last < 127 ? id : id.trim();
+  for (let i = 0; i < trimmed.length; i++) {
+    const c = trimmed.charCodeAt(i);
+    if (c >= 65 && c <= 90) return trimmed.toLowerCase();
+  }
+  return trimmed;
 }
 
 /** Canonical Order Book ids, shared by the cached and the reloaded cancel paths. */
@@ -257,7 +325,10 @@ function authError(code: string, message: string, status = 0): UnauthorizedError
 }
 
 function nonEmptyCredential(value: string | undefined): string | undefined {
-  return typeof value === 'string' && value.trim() ? value : undefined;
+  if (typeof value !== 'string' || value.length === 0) return undefined;
+  const first = value.charCodeAt(0);
+  if (first > 32 && first < 127) return value;
+  return value.trim().length > 0 ? value : undefined;
 }
 
 function resolveMyriadRequestAuth(
@@ -291,13 +362,23 @@ function resolveMyriadRequestAuth(
   );
 }
 
+function uppercaseMethod(raw: string): string {
+  const len = raw.length;
+  if (len === 0) return raw;
+  for (let i = 0; i < len; i++) {
+    const c = raw.charCodeAt(i);
+    if (c < 65 || c > 90) return raw.toUpperCase();
+  }
+  return raw;
+}
+
 /** Build the exact Myriad HMAC input: timestamp.METHOD.path+query.rawBody. */
 export function buildMyriadCanonicalRequest(args: MyriadCanonicalRequestArgs): string {
   if (!Number.isSafeInteger(args.timestampSeconds) || args.timestampSeconds <= 0) {
     throw authError('MYRIAD_CLOCK_INVALID', 'Myriad HMAC clock must return unix seconds');
   }
-  const method = args.method.toUpperCase();
-  if (!/^[A-Z]+$/.test(method)) throw validation('Myriad request method is invalid');
+  const method = uppercaseMethod(args.method);
+  if (!HTTP_METHOD_RE.test(method)) throw validation('Myriad request method is invalid');
   if (!args.pathWithQuery.startsWith('/') || args.pathWithQuery.startsWith('//')) {
     throw validation('Myriad signed request path must start with one slash');
   }
@@ -307,32 +388,43 @@ export function buildMyriadCanonicalRequest(args: MyriadCanonicalRequestArgs): s
   return `${args.timestampSeconds}.${method}.${args.pathWithQuery}.${args.rawBody ?? ''}`;
 }
 
+function buildMyriadRequestHeadersWithAuth(
+  auth: MyriadRequestAuth,
+  method: string,
+  pathWithQuery: string,
+  rawBody: string | undefined,
+  timestampSeconds: number | undefined,
+): Record<string, string> {
+  const headers: Record<string, string> = { accept: 'application/json' };
+  if (rawBody !== undefined) headers['content-type'] = 'application/json';
+  if (auth.kind === 'session') {
+    headers.authorization = `Bearer ${auth.accessToken}`;
+    if (auth.apiKey) headers['x-api-key'] = auth.apiKey;
+    return headers;
+  }
+  const ts = timestampSeconds ?? Number.NaN;
+  const canonical = buildMyriadCanonicalRequest({
+    timestampSeconds: ts,
+    method,
+    pathWithQuery,
+    ...(rawBody === undefined ? {} : { rawBody }),
+  });
+  headers['x-api-key'] = auth.apiKey;
+  headers['x-api-timestamp'] = String(timestampSeconds);
+  headers['x-api-signature'] = createHmac('sha256', auth.apiSecret).update(canonical).digest('hex');
+  return headers;
+}
+
 /** Build HMAC or bearer-session headers locally without retaining either credential. */
 export function buildMyriadRequestHeaders(args: MyriadRequestHeadersArgs): Record<string, string> {
   const auth = resolveMyriadRequestAuth(args.credentials);
-  const common = {
-    accept: 'application/json',
-    ...(args.rawBody === undefined ? {} : { 'content-type': 'application/json' }),
-  };
-  if (auth.kind === 'session') {
-    return {
-      ...common,
-      authorization: `Bearer ${auth.accessToken}`,
-      ...(auth.apiKey ? { 'x-api-key': auth.apiKey } : {}),
-    };
-  }
-  const canonical = buildMyriadCanonicalRequest({
-    timestampSeconds: args.timestampSeconds ?? Number.NaN,
-    method: args.method,
-    pathWithQuery: args.pathWithQuery,
-    ...(args.rawBody === undefined ? {} : { rawBody: args.rawBody }),
-  });
-  return {
-    ...common,
-    'x-api-key': auth.apiKey,
-    'x-api-timestamp': String(args.timestampSeconds),
-    'x-api-signature': createHmac('sha256', auth.apiSecret).update(canonical).digest('hex'),
-  };
+  return buildMyriadRequestHeadersWithAuth(
+    auth,
+    args.method,
+    args.pathWithQuery,
+    args.rawBody,
+    args.timestampSeconds,
+  );
 }
 
 /** Myriad accepts an HMAC timestamp at either inclusive edge of its ±30s window. */
@@ -402,7 +494,15 @@ function unsupported(verb: string, reason: string): NotSupportedError {
 }
 
 function uintString(value: number | string, label: string): string {
-  if (!/^\d+$/.test(String(value))) throw validation(`${label} must be an unsigned integer`);
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value) || value < 0) {
+      throw validation(`${label} must be an unsigned integer`);
+    }
+    return String(value);
+  }
+  if (typeof value !== 'string' || !UINT_RE.test(value)) {
+    throw validation(`${label} must be an unsigned integer`);
+  }
   const parsed = BigInt(value);
   if (parsed > UINT256_MAX) throw validation(`${label} exceeds uint256`);
   return parsed.toString();
@@ -433,12 +533,16 @@ function priceUnits(price: number): string {
   if (cents / 100 !== price) {
     throw validation('Myriad limit price must use the documented 0.01 tick size');
   }
-  return (BigInt(cents) * 10_000_000_000_000_000n).toString();
+  return MYRIAD_PRICE_STRINGS[cents]!;
 }
 
 function checkedTrader(trader: string): string {
-  if (!isAddress(trader)) throw validation('Myriad trader must be a valid EVM address');
-  return getAddress(trader);
+  if (typeof trader !== 'string') throw validation('Myriad trader must be a valid EVM address');
+  try {
+    return getAddress(trader);
+  } catch {
+    throw validation('Myriad trader must be a valid EVM address');
+  }
 }
 
 /** Build the exact documented Myriad EIP-712 order without signing or I/O. */
@@ -462,25 +566,43 @@ export function buildMyriadOrder(args: MyriadOrderBuildArgs): MyriadRawOrder {
   };
 }
 
+function validateSignableMyriadOrder(order: MyriadRawOrder): void {
+  if (
+    (order.side !== 0 && order.side !== 1) ||
+    (order.outcomeId !== 0 && order.outcomeId !== 1) ||
+    typeof order.amount !== 'string' ||
+    !UINT_RE.test(order.amount) ||
+    BigInt(order.amount) <= 0n ||
+    typeof order.price !== 'string' ||
+    !UINT_RE.test(order.price)
+  ) {
+    throw validation('Myriad requires a valid side, outcome, positive amount and on-tick price');
+  }
+  const priceBig = BigInt(order.price);
+  if (priceBig <= 0n || priceBig > MYRIAD_PRICE_MAX || priceBig % MYRIAD_PRICE_TICK !== 0n) {
+    throw validation('Myriad requires a valid side, outcome, positive amount and on-tick price');
+  }
+}
+
+function signMyriadOrderWithWallet(
+  wallet: Wallet,
+  order: MyriadRawOrder,
+): { orderHash: string; signature: string } {
+  validateSignableMyriadOrder(order);
+  if (wallet.address !== checkedTrader(order.trader)) {
+    throw validation('Myriad order trader does not match the signing private key');
+  }
+  const orderHash = hashMyriadOrder(order);
+  const signature = wallet.signingKey.sign(orderHash).serialized;
+  return { orderHash, signature };
+}
+
 /** Sign the official BNB Chain MyriadCTFExchange EIP-712 domain locally. */
 export async function signMyriadOrder(
   privateKey: string,
   order: MyriadRawOrder,
 ): Promise<{ orderHash: string; signature: string }> {
-  if (
-    (order.side !== 0 && order.side !== 1) ||
-    (order.outcomeId !== 0 && order.outcomeId !== 1) ||
-    typeof order.amount !== 'string' ||
-    !/^\d+$/.test(order.amount) ||
-    BigInt(order.amount) <= 0n ||
-    typeof order.price !== 'string' ||
-    !/^\d+$/.test(order.price) ||
-    BigInt(order.price) <= 0n ||
-    BigInt(order.price) > 10n ** 18n ||
-    BigInt(order.price) % 10n ** 16n !== 0n
-  ) {
-    throw validation('Myriad requires a valid side, outcome, positive amount and on-tick price');
-  }
+  validateSignableMyriadOrder(order);
   let wallet: Wallet;
   try {
     wallet = new Wallet(privateKey);
@@ -490,35 +612,45 @@ export async function signMyriadOrder(
   if (wallet.address !== checkedTrader(order.trader)) {
     throw validation('Myriad order trader does not match the signing private key');
   }
-  return {
-    orderHash: TypedDataEncoder.hash(orderDomain, orderTypes, order),
-    signature: await wallet.signTypedData(orderDomain, orderTypes, order),
-  };
+  const orderHash = hashMyriadOrder(order);
+  const signature = wallet.signingKey.sign(orderHash).serialized;
+  return { orderHash, signature };
 }
 
 function parseIds(params: MyriadCreateOrderParams): { marketId: number; outcomeId: 0 | 1 } {
   const marketRaw = params.marketId.startsWith('myriad:')
-    ? params.marketId.slice('myriad:'.length)
+    ? params.marketId.slice(7)
     : params.marketId;
   const outcomeRaw = params.outcomeId.startsWith('myriad:')
-    ? params.outcomeId.slice('myriad:'.length)
+    ? params.outcomeId.slice(7)
     : params.outcomeId;
-  const market = marketRaw.split(':');
-  const outcome = outcomeRaw.split(':');
-  const qualified = market.length === 3 && market[0] === 'ob';
-  const legacy = market.length === 2;
-  const networkId = qualified ? market[1] : market[0];
-  const nativeMarketId = qualified ? market[2] : market[1];
-  if ((!qualified && !legacy) || networkId !== String(MYRIAD_BNB_CHAIN_ID)) {
+  const m1 = marketRaw.indexOf(':');
+  const m2 = m1 === -1 ? -1 : marketRaw.indexOf(':', m1 + 1);
+  const m3 = m2 === -1 ? -1 : marketRaw.indexOf(':', m2 + 1);
+  const qualified = m2 !== -1 && m3 === -1 && marketRaw.startsWith('ob:');
+  const legacy = m1 !== -1 && m2 === -1;
+  const networkId = qualified ? marketRaw.slice(3, m2) : m1 === -1 ? '' : marketRaw.slice(0, m1);
+  const nativeMarketId = qualified ? marketRaw.slice(m2 + 1) : marketRaw.slice(m1 + 1);
+  if ((!qualified && !legacy) || networkId !== MYRIAD_CHAIN_ID_STR) {
     throw validation(
       'Myriad Order Book marketId must use myriad:ob:56:{marketId} (legacy 56:{marketId} is accepted)',
     );
   }
-  const qualifiedOutcome = outcome.length === 4 && outcome[0] === 'ob';
-  const legacyOutcome = outcome.length === 3;
-  const outcomeNetwork = qualifiedOutcome ? outcome[1] : outcome[0];
-  const outcomeMarket = qualifiedOutcome ? outcome[2] : outcome[1];
-  const outcomeIndex = qualifiedOutcome ? outcome[3] : outcome[2];
+  const o1 = outcomeRaw.indexOf(':');
+  const o2 = o1 === -1 ? -1 : outcomeRaw.indexOf(':', o1 + 1);
+  const o3 = o2 === -1 ? -1 : outcomeRaw.indexOf(':', o2 + 1);
+  const o4 = o3 === -1 ? -1 : outcomeRaw.indexOf(':', o3 + 1);
+  const qualifiedOutcome = o3 !== -1 && o4 === -1 && outcomeRaw.startsWith('ob:');
+  const legacyOutcome = o2 !== -1 && o3 === -1;
+  const outcomeNetwork = qualifiedOutcome
+    ? outcomeRaw.slice(3, o2)
+    : o1 === -1
+      ? ''
+      : outcomeRaw.slice(0, o1);
+  const outcomeMarket = qualifiedOutcome
+    ? outcomeRaw.slice(o2 + 1, o3)
+    : outcomeRaw.slice(o1 + 1, o2);
+  const outcomeIndex = qualifiedOutcome ? outcomeRaw.slice(o3 + 1) : outcomeRaw.slice(o2 + 1);
   if (
     (!qualifiedOutcome && !legacyOutcome) ||
     outcomeNetwork !== networkId ||
@@ -533,7 +665,7 @@ function parseIds(params: MyriadCreateOrderParams): { marketId: number; outcomeI
   if (!Number.isSafeInteger(marketId) || marketId < 0) {
     throw validation('Myriad marketId must contain a non-negative safe integer');
   }
-  return { marketId, outcomeId: Number(outcomeIndex) as 0 | 1 };
+  return { marketId, outcomeId: outcomeIndex === '0' ? 0 : 1 };
 }
 
 function unwrap<T>(body: T | { data?: T }): T {
@@ -544,7 +676,23 @@ function unwrap<T>(body: T | { data?: T }): T {
 }
 
 function normalizeStatus(status: string | undefined): MyriadOrder['status'] {
-  switch ((status ?? '').toLowerCase()) {
+  if (!status) return 'open';
+  switch (status) {
+    case 'open':
+      return 'open';
+    case 'filled':
+      return 'filled';
+    case 'cancelled':
+    case 'canceled':
+      return 'canceled';
+    case 'rejected':
+      return 'rejected';
+    case 'pending':
+      return 'pending';
+    default:
+      break;
+  }
+  switch (status.toLowerCase()) {
     case 'filled':
       return 'filled';
     case 'cancelled':
@@ -615,7 +763,7 @@ export class MyriadAccountClient {
       );
     }
     // Fail before public/RPC reads when the private request cannot authenticate.
-    resolveMyriadRequestAuth(this.#credentials);
+    const auth = resolveMyriadRequestAuth(this.#credentials);
 
     const ids = parseIds(params);
     const wallet = this.requireWallet();
@@ -633,16 +781,18 @@ export class MyriadAccountClient {
       price: params.price,
       nonce: params.nonce ?? BigInt(hexlify(randomBytes(32))).toString(),
     });
-    const signed = await signMyriadOrder(this.#credentials!.privateKey, order);
+    const signed = signMyriadOrderWithWallet(wallet, order);
     const request = { order, signature: signed.signature, network_id: MYRIAD_BNB_CHAIN_ID as 56 };
-    const body = {
-      ...request,
+    const body: Record<string, unknown> = {
+      order,
+      signature: signed.signature,
+      network_id: MYRIAD_BNB_CHAIN_ID,
       time_in_force: 'GTC',
-      ...(params.clientOrderId ? { client_order_id: params.clientOrderId } : {}),
     };
+    if (params.clientOrderId) body.client_order_id = params.clientOrderId;
     const write = this.authenticatedJson<
       MyriadPlaceResponse | { data?: MyriadPlaceResponse } | null
-    >('POST', '/orders', body);
+    >('POST', '/orders', body, auth);
     // The default nonce is random, so a repeated call signs a second order.
     const raw = unwrap(await orderWrite(write, `look up order ${signed.orderHash}`));
     // An empty 2xx body does not prove the order was accepted. A real receipt may omit orderHash.
@@ -656,7 +806,7 @@ export class MyriadAccountClient {
         exchange: 'Myriad',
       });
     }
-    if (id.toLowerCase() !== signed.orderHash.toLowerCase()) {
+    if (!sameAsciiIgnoreCase(id, signed.orderHash)) {
       throw new NetworkError({
         status: 0,
         code: 'INVALID_RESPONSE',
@@ -702,21 +852,21 @@ export class MyriadAccountClient {
   /** Cancel an open order through Myriad using the original signed order payload. */
   async cancelOrder(orderId: string): Promise<MyriadOrder> {
     if (!ORDER_HASH_RE.test(orderId)) throw validation('Myriad orderId must be an order hash');
-    resolveMyriadRequestAuth(this.#credentials);
+    const auth = resolveMyriadRequestAuth(this.#credentials);
+    const orderHashLower = canonicalOrderHash(orderId);
     const cached =
-      this.orders.get(canonicalOrderHash(orderId)) ?? (await this.loadOrderForCancel(orderId));
+      this.orders.get(orderHashLower) ??
+      (await this.loadOrderForCancel(orderId, orderHashLower, auth));
     const raw = unwrap(
       await this.authenticatedJson<MyriadPlaceResponse | { data?: MyriadPlaceResponse }>(
         'DELETE',
         `/orders/${orderId}`,
         cached.request,
+        auth,
       ),
     );
     const responseId = raw.orderHash ?? orderId;
-    if (
-      responseId.toLowerCase() !== orderId.toLowerCase() ||
-      normalizeStatus(raw.status) !== 'canceled'
-    ) {
+    if (!sameAsciiIgnoreCase(responseId, orderId) || normalizeStatus(raw.status) !== 'canceled') {
       throw new NetworkError({
         status: 0,
         code: 'INVALID_RESPONSE',
@@ -726,8 +876,9 @@ export class MyriadAccountClient {
       });
     }
     // A confirmed cancel is final, so drop the signed payload (a repeat cancel reloads by id).
-    this.orders.delete(canonicalOrderHash(orderId));
-    this.orders.delete(canonicalOrderHash(responseId));
+    this.orders.delete(orderHashLower);
+    const responseHashLower = canonicalOrderHash(responseId);
+    if (responseHashLower !== orderHashLower) this.orders.delete(responseHashLower);
     // 2026-12-02: report the observed state after the venue confirms the cancel.
     this.volume.state({
       orderId: responseId,
@@ -828,11 +979,13 @@ export class MyriadAccountClient {
     const collateral = String(
       managerInterface.decodeFunctionResult('getMarketCollateral', collateralResult)[0],
     );
-    if (!isAddress(collateral)) throw validation('Myriad manager returned an invalid collateral');
-    const decimalsResult = await this.ethCall(
-      getAddress(collateral),
-      erc20Interface.encodeFunctionData('decimals'),
-    );
+    let checksummedCollateral: string;
+    try {
+      checksummedCollateral = getAddress(collateral);
+    } catch {
+      throw validation('Myriad manager returned an invalid collateral');
+    }
+    const decimalsResult = await this.ethCall(checksummedCollateral, ERC20_DECIMALS_CALLDATA);
     const decimals = Number(erc20Interface.decodeFunctionResult('decimals', decimalsResult)[0]);
     if (!Number.isSafeInteger(decimals) || decimals < 0 || decimals > 255) {
       throw validation('Myriad collateral token returned invalid decimals');
@@ -881,17 +1034,21 @@ export class MyriadAccountClient {
     return response.result;
   }
 
-  private async loadOrderForCancel(orderId: string): Promise<CachedOrder> {
+  private async loadOrderForCancel(
+    orderId: string,
+    orderHashLower: string,
+    auth: MyriadRequestAuth,
+  ): Promise<CachedOrder> {
     const wallet = this.requireWallet();
     const raw = unwrap(
       await this.authenticatedJson<
         MyriadStoredOrderResponse | { data?: MyriadStoredOrderResponse }
-      >('GET', `/orders/${orderId}`),
+      >('GET', `/orders/${orderId}`, undefined, auth),
     );
     const order = this.storedOrder(raw.order);
-    const { signature, orderHash } = await signMyriadOrder(this.#credentials!.privateKey, order);
+    const { signature, orderHash } = signMyriadOrderWithWallet(wallet, order);
     // The reloaded payload must hash to the requested id, or a different order would be signed and canceled.
-    if (canonicalOrderHash(orderHash) !== canonicalOrderHash(orderId)) {
+    if (canonicalOrderHash(orderHash) !== orderHashLower) {
       throw validation('Myriad order payload does not match the requested order hash');
     }
     const decimals = await this.marketDecimals(Number(order.marketId));
@@ -932,17 +1089,18 @@ export class MyriadAccountClient {
     method: 'GET' | 'POST' | 'DELETE',
     pathWithQuery: string,
     payload?: unknown,
+    resolvedAuth?: MyriadRequestAuth,
   ): Promise<T> {
-    const auth = resolveMyriadRequestAuth(this.#credentials);
+    const auth = resolvedAuth ?? resolveMyriadRequestAuth(this.#credentials);
     const rawBody = payload === undefined ? undefined : JSON.stringify(payload);
     const timestampSeconds = auth.kind === 'hmac' ? this.requestTimestampSeconds() : undefined;
-    const headers = buildMyriadRequestHeaders({
-      credentials: this.#credentials ?? {},
+    const headers = buildMyriadRequestHeadersWithAuth(
+      auth,
       method,
       pathWithQuery,
-      ...(rawBody === undefined ? {} : { rawBody }),
-      ...(timestampSeconds === undefined ? {} : { timestampSeconds }),
-    });
+      rawBody,
+      timestampSeconds,
+    );
     let response: Response;
     try {
       response = await this.fetchImpl(`${this.#baseUrl}${pathWithQuery}`, {

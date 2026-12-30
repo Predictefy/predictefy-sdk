@@ -5,6 +5,27 @@ Changes and Deprecations first, with a sunset date when one is set, or says None
 
 ## Unreleased
 
+## 1.0.0-beta.25 (2026-12-29)
+
+Requires `@predictefy/sdk` 1.0.0-beta.25.
+
+### Breaking Changes
+
+None.
+
+### Deprecations
+
+None.
+
+### Changed
+
+- Streamlined command dispatch, argument parsing, output formatting, and skill-manifest generation
+  with full CLI compatibility preserved.
+- Aligned the package README with the current 77 default / 87 total MCP tool surface.
+- Updated `@predictefy/sdk` to `1.0.0-beta.25` (including Opinion account list and error handling
+  fixes, 32-bit order salts for direct Predict.fun orders, and streamlined SDK request handling,
+  market filtering, and error formatting).
+
 ## 1.0.0-beta.24 (2026-12-29)
 
 Requires `@predictefy/sdk` 1.0.0-beta.24.

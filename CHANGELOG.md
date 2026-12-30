@@ -51,6 +51,33 @@ ranking was captured. Each event can still show more recent market counts and vo
 
 ## Change history
 
+### 2026-12-29: TypeScript SDK, CLI, MCP (1.0.0-beta.25) and Python SDK (1.0.0b25) beta release
+
+#### Breaking Changes
+
+None.
+
+#### Deprecations
+
+None.
+
+#### Other changes
+
+- TypeScript SDK: `client.accounts.opinion` now treats `null` list payloads as empty lists,
+  surfaces sanitized `errno` and `errmsg` details on rejected venue responses, and preserves
+  structured `SCREAMING_SNAKE_CASE` error codes while redacting credential-like tokens.
+- TypeScript SDK: Direct Predict.fun order submission now keeps order salts within the positive
+  32-bit integer range (1 to 2,147,483,647) required by the Predict.fun API so orders are not
+  rejected.
+- TypeScript SDK, CLI, and MCP: streamlined SDK HTTP request handling, query serialization,
+  response mapping, market filtering, error formatting, and CLI argument parsing, command
+  dispatch, and output formatting with full compatibility preserved. Aligned package READMEs,
+  guides, and MCP server-card metadata to the 77 default / 87 total MCP tool counts, with
+  `@predictefy/mcp` and Python `predictefy` released in lockstep at `1.0.0-beta.25` / `1.0.0b25`.
+- Limitless trading: hosted execution now reflects live `postOnly` order support, and the
+  Limitless guide documents Predictefy partner sub-account enrollment requirements for Base
+  wallets.
+
 ### 2026-12-29: TypeScript SDK, CLI, MCP and Python SDK beta release
 
 #### Breaking Changes

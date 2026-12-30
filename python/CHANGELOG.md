@@ -5,6 +5,23 @@ and Deprecations first, with a sunset date when one is set, or says None.
 
 ## Unreleased
 
+## 1.0.0b25 (2026-12-29)
+
+Matches `@predictefy/sdk` 1.0.0-beta.25.
+
+### Breaking Changes
+
+None.
+
+### Deprecations
+
+None.
+
+### Changed
+
+- Version-lockstep release with `@predictefy/sdk`, `@predictefy/cli`, and `@predictefy/mcp`
+  `1.0.0-beta.25` and the updated OpenAPI specification (`1.0.0-beta.25`).
+
 ## 1.0.0b24 (2026-12-29)
 
 Matches `@predictefy/sdk` 1.0.0-beta.24.

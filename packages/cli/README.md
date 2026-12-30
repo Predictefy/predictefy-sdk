@@ -12,9 +12,11 @@ Install the Predictefy Agent Skill for AI coding agents (Claude Code, Codex, Cur
 npx skills add docs.predictefy.com
 ```
 
-Predictefy provides an MCP server exposing **61 default tools**: **52 read, intelligence, and platform
-tools** across **16 served prediction-market venues** (tracking indicative price discrepancies), plus
-**9 paper tools**. Opting into **10 guardrailed execution tools** gives **71 tools** in total.
+Predictefy provides an MCP server exposing **77 default tools**: **52 read, intelligence, and platform
+tools** across **16 served prediction-market venues** (tracking indicative price discrepancies),
+**9 paper-trading tools**, and **16 Trading Agent Studio tools** (registered by default, returning
+`404` until Trading Agent Studio is enabled on the hosted API). Opting into **10 guardrailed execution
+and collateral tools** with `MCP_ENABLE_TRADE=true` gives **87 total tools**.
 Connect chat clients with `npx -y @predictefy/mcp` using a free
 API key from [portal.predictefy.com/keys](https://portal.predictefy.com/keys). Alternatively, paste
 `https://docs.predictefy.com/llms.txt` into your LLM for instant context.

@@ -5,6 +5,26 @@ Changes and Deprecations first, with a sunset date when one is set, or says None
 
 ## Unreleased
 
+## 1.0.0-beta.25 (2026-12-29)
+
+Requires `@predictefy/sdk` 1.0.0-beta.25.
+
+### Breaking Changes
+
+None.
+
+### Deprecations
+
+None.
+
+### Changed
+
+- Lockstep release at `1.0.0-beta.25`, updating `@predictefy/sdk` to `1.0.0-beta.25` (including
+  Opinion account list and error handling fixes, 32-bit order salts for direct Predict.fun
+  orders, and streamlined SDK request handling, market filtering, and error formatting).
+- Documentation, server card metadata, and support guides now reflect the published 77 default /
+  87 total MCP tool counts.
+
 ## 1.0.0-beta.24 (2026-12-29)
 
 Requires `@predictefy/sdk` 1.0.0-beta.24.

@@ -174,19 +174,32 @@ export function optionsFromEnv(env: NodeJS.ProcessEnv = process.env): Predictefy
   if (env.MCP_EXEC_BASE_URL !== undefined) options.execBaseUrl = env.MCP_EXEC_BASE_URL;
   // Optional operator host allowlist (comma-separated). Unset = any well-formed non-metadata host.
   if (env.MCP_EXEC_ALLOWED_HOSTS !== undefined) {
-    const hosts = env.MCP_EXEC_ALLOWED_HOSTS.split(',')
-      .map((h) => h.trim().toLowerCase())
-      .filter(Boolean);
+    const rawHosts = env.MCP_EXEC_ALLOWED_HOSTS;
+    const hosts: string[] = [];
+    let start = 0;
+    while (start <= rawHosts.length) {
+      const comma = rawHosts.indexOf(',', start);
+      const end = comma === -1 ? rawHosts.length : comma;
+      const item = rawHosts.slice(start, end).trim().toLowerCase();
+      if (item.length > 0) hosts.push(item);
+      if (comma === -1) break;
+      start = comma + 1;
+    }
     if (hosts.length > 0) options.execAllowedHosts = hosts;
   }
-  // Board #94: local signing needs BOTH the trade opt-in and a non-empty key in this env.
-  const evmPrivateKey = env.PREDICTEFY_EVM_PRIVATE_KEY?.trim();
-  if (options.enableTrade && evmPrivateKey) options.evmPrivateKey = evmPrivateKey;
-  // MCP-07: venue credentials need only the trade opt-in, because an externally signed submit, a
-  // refresh and an account read use them too, and no tool accepts them as an argument.
-  const venueCreds = venueCredentialEnv(env);
-  if (options.enableTrade && Object.keys(venueCreds).length > 0) {
-    options.venueCredentialEnv = venueCreds;
+  if (options.enableTrade) {
+    // Board #94: local signing needs BOTH the trade opt-in and a non-empty key in this env.
+    const evmPrivateKey = env.PREDICTEFY_EVM_PRIVATE_KEY?.trim();
+    if (evmPrivateKey) options.evmPrivateKey = evmPrivateKey;
+    // MCP-07: venue credentials need only the trade opt-in, because an externally signed submit, a
+    // refresh and an account read use them too, and no tool accepts them as an argument.
+    const venueCreds = venueCredentialEnv(env);
+    for (const key in venueCreds) {
+      if (Object.hasOwn(venueCreds, key)) {
+        options.venueCredentialEnv = venueCreds;
+        break;
+      }
+    }
   }
   options.tradingEnv = tradingEnvPresence(env);
   return options;
@@ -226,6 +239,14 @@ const READ_ONLY: ToolAnnotations = {
 };
 
 const VENUE_LIST = PRODUCT_VENUES.join(', ');
+const DEFAULT_BASE_URL_HREF = new URL(DEFAULT_BASE_URL).href;
+const URL_CREDENTIALS_RE = /([a-z][a-z0-9+.-]*:\/\/)([^/\s@"'`<>]+)@/gi;
+const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
+const RETRYABLE_TRADER_STATUSES = new Set([425, 429, 502, 503, 504]);
+const LIST_VENUES_PAYLOAD = capPayload(
+  PRODUCT_VENUES.map((venue) => ({ venue, ...VENUES[venue] })),
+);
+const IDENTITY_REDACT = (text: string): string => text;
 
 /** 2026-10-29: the page walk's three rails, fixed by the
  *  authority's rev 2 ruling. The first of 10 pages, 1,000 rows or 8,000 ms ends the scan. */
@@ -267,6 +288,392 @@ const traderWindow = z
   .enum(['day', 'week', 'month', 'all'])
   .optional()
   .describe('Ranking/feed time window (default: all).');
+const DEFAULT_OFFSET_ARG = offsetArg(DEFAULT_API_MAX_OFFSET);
+
+const priceFilterArg = z
+  .object({
+    outcome: z.enum(['yes', 'no', 'up', 'down']).describe('Which outcome side to measure.'),
+    min: z.number().optional().describe('Minimum absolute probability delta (0..1).'),
+    max: z.number().optional().describe('Maximum absolute probability delta (0..1).'),
+  })
+  .optional();
+
+const MARKET_SCREENING_SCHEMA_BEFORE_VENUE = {
+  ...closeDateFilterSchema,
+  // 2026-10-19 (terminal catalog): Market-only read controls beside the close bounds.
+  undated: z
+    .enum(['exclude', 'include', 'only'])
+    .optional()
+    .describe(
+      'exclude (default) drops undated markets under a close bound; include keeps them; ' +
+        'only returns undated markets and rejects close bounds.',
+    ),
+  ids: z
+    .string()
+    .optional()
+    .describe(
+      'Comma-separated venue-prefixed market ids, at most 80; the response keeps the ' +
+        'requested order and meta.count reports the returned match count.',
+    ),
+  updatedAfter: z
+    .string()
+    .optional()
+    .describe(
+      'Exclusive lower bound on the row write time; requires an ISO timestamp with seconds ' +
+        'and a timezone.',
+    ),
+};
+
+const MARKET_SCREENING_SCHEMA_AFTER_VENUE_BEFORE_OFFSET = {
+  query: z.string().optional().describe('Full-text search over market titles.'),
+  category: z.string().optional().describe('Category filter.'),
+  categories: z.string().optional().describe('Comma-separated canonical category slugs.'),
+  tags: z.string().optional().describe('Comma-separated canonical tag slugs.'),
+  status: statusFilter,
+  sort: z
+    .enum(marketSortValues)
+    .optional()
+    .describe('Ordering; updatedAt walks row write time ascending and requires lexical search.'),
+  searchIn: z.enum(['title', 'description', 'both']).optional().describe('Field search target.'),
+  searchMode: z.enum(['lexical', 'semantic', 'hybrid']).optional().describe('Search mode.'),
+  // 2026-10-29: REST-supported filters this tool used to drop.
+  searchMatch: z
+    .enum(['word', 'prefix'])
+    .optional()
+    .describe(
+      'word matches whole tokens; prefix matches token prefixes and requires ' +
+        'searchMode=lexical and searchIn=title or absent.',
+    ),
+  sortDir: z
+    .enum(['asc', 'desc'])
+    .optional()
+    .describe(
+      'Lexical catalog sort direction; unresolved filters cannot resume a cursor walk ' +
+        'under a changed direction.',
+    ),
+  excludeCategories: z
+    .string()
+    .optional()
+    .describe('Comma-separated canonical category slugs to drop.'),
+  excludeTags: z.string().optional().describe('Comma-separated canonical tag slugs to drop.'),
+  venues: z
+    .string()
+    .optional()
+    .describe(
+      'Comma-separated served venues; a concrete exchange path accepts only itself, so ' +
+        'use the all-venues router for more than one.',
+    ),
+  marketId: z
+    .string()
+    .optional()
+    .describe('Venue raw id, or canonical {venue}:{marketId} when its venue matches.'),
+  slug: z.string().optional().describe('Market slug filter.'),
+  eventId: z.string().optional().describe('Keep markets that belong to this event id.'),
+  rewardsOnly: z
+    .boolean()
+    .optional()
+    .describe('true keeps only markets whose venue currently pays liquidity rewards.'),
+  incentives: incentivesSchema,
+  volume24hMin: z
+    .number()
+    .optional()
+    .describe('Inclusive minimum native 24-hour volume; unavailable volume does not match.'),
+  // 2026-10-31: maximum bounds, mirrored from the minimums beside them.
+  volume24hMax: z
+    .number()
+    .optional()
+    .describe('Inclusive maximum native 24-hour volume; unavailable volume does not match.'),
+  liquidityMin: z
+    .number()
+    .optional()
+    .describe('Inclusive minimum native liquidity; unavailable liquidity does not match.'),
+  liquidityMax: z
+    .number()
+    .optional()
+    .describe('Inclusive maximum native liquidity; unavailable liquidity does not match.'),
+  priceMin: z
+    .number()
+    .optional()
+    .describe('Inclusive minimum stored yes price before the live overlay (0..1).'),
+  priceMax: z
+    .number()
+    .optional()
+    .describe(
+      'Inclusive maximum stored yes price before the live overlay (0..1); must be at least priceMin.',
+    ),
+  priceChange24hMin: z
+    .number()
+    .optional()
+    .describe(
+      'Inclusive signed minimum representative 24-hour probability delta (-1..1); ' +
+        'requires the open-market movers index.',
+    ),
+  limit: listLimit,
+};
+
+const MARKET_SCREENING_SCHEMA_AFTER_OFFSET = {
+  price: priceFilterArg.describe('Filter by outcome price (0..1).'),
+  priceChange1m: priceFilterArg.describe(
+    'Filter by outcome probability delta over past 1m (order-book tape).',
+  ),
+  priceChange5m: priceFilterArg.describe(
+    'Filter by outcome probability delta over past 5m (order-book tape).',
+  ),
+  priceChange15m: priceFilterArg.describe(
+    'Filter by outcome probability delta over past 15m (order-book tape).',
+  ),
+  priceChange1h: priceFilterArg.describe(
+    'Filter by outcome probability delta over past 1h (candle history).',
+  ),
+  priceChange6h: priceFilterArg.describe(
+    'Filter by outcome probability delta over past 6h (candle history).',
+  ),
+  priceChange24h: priceFilterArg.describe(
+    'Filter by outcome probability delta over past 24h (candle history). Always verified ' +
+      'locally on the requested outcome; with outcome=yes, no max, and movers-compatible ' +
+      'filters it also pre-filters with priceChange24hMin on the API movers list.',
+  ),
+  priceChange7d: priceFilterArg.describe(
+    'Filter by outcome probability delta over past 7d (candle/official history).',
+  ),
+  priceChange30d: priceFilterArg.describe(
+    'Filter by outcome probability delta over past 30d (candle/official history).',
+  ),
+};
+
+const DEFAULT_MARKET_SCREENING_SCHEMA = {
+  ...MARKET_SCREENING_SCHEMA_BEFORE_VENUE,
+  venue: venueOptional,
+  ...MARKET_SCREENING_SCHEMA_AFTER_VENUE_BEFORE_OFFSET,
+  offset: DEFAULT_OFFSET_ARG,
+  ...MARKET_SCREENING_SCHEMA_AFTER_OFFSET,
+};
+
+const GET_MARKET_FIELDS = {
+  marketId: z.string().optional().describe('Venue market id.'),
+  slug: z.string().optional().describe('Market slug (alternative to marketId).'),
+  // 2026-10-29: mode selectors the route already supports.
+  detailProfile: z
+    .enum(['polymarket-native-catalog-v1'])
+    .optional()
+    .describe(
+      'Opt-in Polymarket native-catalog detail profile; the server must acknowledge it ' +
+        'in meta.detailProfile or the call fails.',
+    ),
+  nativeLookupKind: z
+    .enum(['tokenId', 'conditionId'])
+    .optional()
+    .describe('Native Polymarket identity kind; requires detailProfile and nativeLookupValue.'),
+  nativeLookupValue: z
+    .string()
+    .optional()
+    .describe('Native Polymarket token id or condition id; requires nativeLookupKind.'),
+};
+
+const GET_EVENTS_FIELDS_AFTER_VENUE = {
+  query: z.string().optional().describe('Full-text search over event titles.'),
+  // 2026-10-29: the route documents q as an alias for query.
+  q: z.string().optional().describe('Alias for query; query takes precedence when both are sent.'),
+  category: z.string().optional().describe('Category filter.'),
+  categories: z.string().optional().describe('Comma-separated canonical category slugs.'),
+  tags: z.string().optional().describe('Comma-separated canonical tag slugs.'),
+  excludeCategories: z
+    .string()
+    .optional()
+    .describe('Comma-separated canonical category slugs to drop.'),
+  excludeTags: z.string().optional().describe('Comma-separated canonical tag slugs to drop.'),
+  series: z.string().optional().describe('Series filter.'),
+  venues: z
+    .string()
+    .optional()
+    .describe('Comma-separated served venues; use the all-venues router for more than one.'),
+  undated: z
+    .enum(['exclude', 'include', 'only'])
+    .optional()
+    .describe('Market close-date mode applied to member markets before grouping.'),
+  status: statusFilter,
+  sort: z
+    .enum(['volume', 'totalVolume', 'newest', 'liquidity', 'closeDate'])
+    .optional()
+    .describe(
+      'Ordering; volume ranks the summed native 24-hour member volume, totalVolume the ' +
+        'all-USD lifetime sum over members with a known value (unknown members are ' +
+        'skipped, null only when no member is known), where the deployment enables ' +
+        'event aggregates.',
+    ),
+  sortDir: z.enum(['asc', 'desc']).optional().describe('Event sort direction.'),
+  // 2026-10-31: event aggregate controls.
+  volume24hMin: z
+    .number()
+    .optional()
+    .describe(
+      'Inclusive lower bound on the known-member native event 24h sum; unknown members ' +
+        'are skipped, so a partial event can match, and an event with no known member ' +
+        'never matches. Enabled per deployment.',
+    ),
+  volume24hMax: z
+    .number()
+    .optional()
+    .describe(
+      'Inclusive upper bound on the complete native event 24h volume; it needs every ' +
+        'member value, so an event with any unknown member never matches. Enabled per ' +
+        'deployment by event aggregates.',
+    ),
+  eventAggregates: z
+    .boolean()
+    .optional()
+    .describe(
+      'Attach aggregates to each event without another marker. Honored only where the ' +
+        'deployment enables event aggregates; ignored elsewhere.',
+    ),
+  marketsLimit: z
+    .number()
+    .int()
+    .min(1)
+    .max(100)
+    .optional()
+    .describe('Child markets per event, 1 to 100; the server default is 20.'),
+  // 2026-10-29: declared only to refuse them loudly.
+  searchProfile: z
+    .enum(['event-keyword-full-v1'])
+    .optional()
+    .describe('Refused: the bounded event keyword profile is not exposed by this server.'),
+  topicProfile: z
+    .enum(['event-native-topic-v1'])
+    .optional()
+    .describe('Refused: the bounded native-topic profile is not exposed by this server.'),
+  topic: z
+    .enum(['iran', 'geopolitics'])
+    .optional()
+    .describe('Refused: native topics require topicProfile, which this server does not expose.'),
+  searchMatch: z
+    .enum(['word'])
+    .optional()
+    .describe('Refused: profile-only matching control, not exposed on the plain event list.'),
+  searchMode: z
+    .enum(['lexical'])
+    .optional()
+    .describe('Refused: profile-only search mode, not exposed on the plain event list.'),
+  limit: listLimit,
+};
+
+const GET_EVENT_FIELDS = {
+  eventId: z.string().optional().describe('Venue event id.'),
+  slug: z.string().optional().describe('Event slug (alternative to eventId).'),
+  // 2026-10-29: the route's opt-in native detail profile.
+  detailProfile: z
+    .enum(['polymarket-native-catalog-v1'])
+    .optional()
+    .describe(
+      'Opt-in Polymarket native-catalog detail profile; the server must acknowledge it ' +
+        'in meta.detailProfile or the call fails.',
+    ),
+};
+
+const GET_ORDERBOOK_FIELDS = {
+  outcomeId: z.string().describe('Unified outcome id (from market.outcomes[].outcomeId).'),
+  // 2026-10-29: the archive selectors the route supports.
+  at: z
+    .string()
+    .optional()
+    .describe('Latest persisted snapshot at or before this ISO timestamp; exclusive with since.'),
+  since: z
+    .string()
+    .optional()
+    .describe('First persisted snapshot at or after this ISO timestamp; enables a range.'),
+  until: z.string().optional().describe('Inclusive end of the snapshot range; requires since.'),
+  side: z
+    .enum(['bids', 'asks'])
+    .optional()
+    .describe('Keep only this book side; requires at or since/until.'),
+  marketId: z
+    .string()
+    .optional()
+    .describe(
+      'Market that lists the outcome; needed when outcomeId is only an index inside one ' +
+        'market. Requires at or since/until.',
+    ),
+  limit: listLimit,
+};
+
+const GET_OHLCV_FIELDS = {
+  outcomeId: z.string().describe('Unified outcome id the candle series belongs to.'),
+  marketId: z.string().optional().describe('Optional narrowing to one market.'),
+  start: z.string().optional().describe('Range start (ISO timestamp).'),
+  end: z.string().optional().describe('Range end (ISO timestamp).'),
+  limit: z
+    .number()
+    .optional()
+    .describe(`Max candles to return (server-side cap: ${MAX_OHLCV_LIMIT}).`),
+};
+
+const GET_TRADES_FIELDS = {
+  outcomeId: z.string().describe('Unified outcome id.'),
+  // 2026-10-29: the tape's own time window.
+  start: z
+    .string()
+    .optional()
+    .describe('ISO timestamp, epoch ms, or Date lower bound on the recent tape.'),
+  end: z
+    .string()
+    .optional()
+    .describe('ISO timestamp, epoch ms, or Date upper bound on the recent tape.'),
+  marketId: z
+    .string()
+    .optional()
+    .describe('Market that lists the outcome, when the outcome id is ambiguous.'),
+  limit: listLimit,
+  cursor: z
+    .string()
+    .optional()
+    .describe('Archive cursor from the prior page. Repeat the same start and end.'),
+};
+
+const GET_MARKET_TRADERS_FIELDS = {
+  marketId: z.string().describe('Venue market id.'),
+  limit: listLimit,
+  cursor: z.string().optional().describe('Opaque keyset cursor from the prior page.'),
+};
+
+const GET_MARKET_HOLDERS_FIELDS = {
+  marketId: z.string().describe('Venue market id.'),
+  limit: listLimit,
+};
+
+const GET_LEADERBOARD_FIELDS = {
+  by: z.enum(['profit', 'volume', 'score']).describe('Leaderboard ranking metric.'),
+  window: traderWindow,
+  limit: listLimit,
+};
+
+const GET_WALLET_PROFILE_FIELDS = {
+  address: z.string().describe('Venue wallet address or trader account identifier.'),
+};
+
+const GET_SMART_MONEY_FIELDS = {
+  minScore: z
+    .number()
+    .int()
+    .min(0)
+    .max(100)
+    .optional()
+    .describe(
+      'Minimum trade score (integer from 0 to 100); filters trade score, not wallet score.',
+    ),
+  market: z.string().optional().describe('Market id filter.'),
+  wallet: z.string().optional().describe('Wallet address filter.'),
+  category: z.string().optional().describe('Trader category filter, such as whale.'),
+  // 2026-10-29: declared only to refuse it loudly.
+  tags: z
+    .string()
+    .optional()
+    .describe(
+      'Refused: /v1/traders/smart-money has no tag filter. Use category, or narrow with market.',
+    ),
+  window: traderWindow,
+  limit: listLimit,
+  cursor: z.string().optional().describe('Opaque keyset cursor from the prior page.'),
+};
 
 interface TraderEnvelope<T> {
   success: true;
@@ -299,7 +706,7 @@ export function withAmbientSignal(
  *  while any other path, query, hash, credential, port or origin still counts as custom. */
 function isHostedReadsUrl(readsUrl: string): boolean {
   try {
-    return new URL(readsUrl).href === new URL(DEFAULT_BASE_URL).href;
+    return new URL(readsUrl).href === DEFAULT_BASE_URL_HREF;
   } catch {
     return false;
   }
@@ -307,19 +714,24 @@ function isHostedReadsUrl(readsUrl: string): boolean {
 
 /** Redact embedded URL userinfo credentials (e.g. https://user:pass@host) while keeping host/path. */
 export function redactUrlCredentials(text: string): string {
-  return text.replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s@"'`<>]+)@/gi, '$1[redacted]@');
+  if (!text.includes('@') || !text.includes('://')) return text;
+  return text.replace(URL_CREDENTIALS_RE, '$1[redacted]@');
 }
 
 /** Format a CLI startup failure for stderr without leaking API keys, private keys, venue
  *  credentials, Bearer tokens, or URL credentials. */
 export function formatStartupError(err: unknown, env: NodeJS.ProcessEnv = {}): string {
-  const secrets = [
-    env.PREDICTEFY_API_KEY?.trim(),
-    env.PREDICTEFY_EVM_PRIVATE_KEY?.trim(),
-    ...secretValues(venueCredentialEnv(env)),
-  ].filter((value): value is string => typeof value === 'string' && value.length > 0);
-  const redact = secretRedactor(secrets);
-  return redact(redactUrlCredentials(formatToolError(err)));
+  const formatted = redactUrlCredentials(formatToolError(err));
+  const secrets: string[] = [];
+  const apiKey = env.PREDICTEFY_API_KEY?.trim();
+  if (apiKey) secrets.push(apiKey);
+  const evmKey = env.PREDICTEFY_EVM_PRIVATE_KEY?.trim();
+  if (evmKey) secrets.push(evmKey);
+  for (const value of secretValues(venueCredentialEnv(env))) {
+    if (value.length > 0) secrets.push(value);
+  }
+  if (secrets.length === 0) return formatted;
+  return secretRedactor(secrets)(formatted);
 }
 
 /** Bounded UTF-8 JSON reader for traderGet, preventing unbounded response buffering. */
@@ -333,15 +745,29 @@ async function readBoundedJson(response: Response, signal?: AbortSignal): Promis
   };
   signal?.addEventListener('abort', cancel, { once: true });
   try {
-    const decoder = new TextDecoder('utf-8', { fatal: true });
     let bytes = 0;
+    let firstChunk: Uint8Array | undefined;
+    let decoder: typeof UTF8_DECODER | undefined;
     let text = '';
     while (!signal?.aborted) {
       const { done, value } = await reader.read();
-      if (done) return JSON.parse(text + decoder.decode());
+      if (done) {
+        if (decoder !== undefined) return JSON.parse(text + decoder.decode());
+        if (firstChunk !== undefined) return JSON.parse(UTF8_DECODER.decode(firstChunk));
+        return undefined;
+      }
       bytes += value.byteLength;
       if (bytes > MAX_TRADER_RESPONSE_BYTES) break;
-      text += decoder.decode(value, { stream: true });
+      if (firstChunk === undefined && decoder === undefined) {
+        firstChunk = value;
+      } else {
+        if (decoder === undefined) {
+          decoder = new TextDecoder('utf-8', { fatal: true });
+          text = decoder.decode(firstChunk, { stream: true });
+          firstChunk = undefined;
+        }
+        text += decoder.decode(value, { stream: true });
+      }
     }
     cancel();
   } catch {
@@ -353,11 +779,35 @@ async function readBoundedJson(response: Response, signal?: AbortSignal): Promis
   return undefined;
 }
 
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    // Exact Unicode General_Category=Control (\p{Cc}): C0 (0x00..0x1F), DEL (0x7F), C1 (0x80..0x9F).
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return true;
+  }
+  return false;
+}
+
+function isTrimmed(value: string): boolean {
+  const len = value.length;
+  if (len === 0) return true;
+  const first = value.charCodeAt(0);
+  const last = value.charCodeAt(len - 1);
+  if (first > 0x20 && first < 0x7f && last > 0x20 && last < 0x7f) return true;
+  return value === value.trim();
+}
+
 /** One id in a trader route. encodeURIComponent keeps `.` and `..`, so the URL parser would send the
  *  Bearer key to a sibling route, and an empty id would hit a list route. The SDK applies the same
  *  rule to its own paths, but traderGet does not go through the SDK. */
 function traderPathId(value: string, field: string): string {
-  if (/^\.{0,2}$/.test(value) || value !== value.trim() || /\p{Cc}/u.test(value)) {
+  if (
+    value.length === 0 ||
+    value === '.' ||
+    value === '..' ||
+    !isTrimmed(value) ||
+    hasControlChar(value)
+  ) {
     throw new PredictefyError({
       status: 400,
       code: 'INVALID_PATH_SEGMENT',
@@ -412,10 +862,11 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
       throw new Error(redactInit(redactUrlCredentials(formatToolError(err))));
     }
   }
+  const configuredSecretValues = enableTrade ? secretValues(options.venueCredentialEnv) : [];
   const redactConfigured =
     localSigning?.redact ??
-    secretRedactor(enableTrade ? secretValues(options.venueCredentialEnv) : []);
-  const redactApiKey = secretRedactor(apiKey ? [apiKey] : []);
+    (configuredSecretValues.length > 0 ? secretRedactor(configuredSecretValues) : IDENTITY_REDACT);
+  const redactApiKey = apiKey ? secretRedactor([apiKey]) : IDENTITY_REDACT;
   // Ambient abort signal for the ACTIVE tool call (AsyncLocalStorage flows
   // through the SDK's awaits): a timed-out call must tear down its in-flight
   // fetch and any pending 429 retry sleep, never leave work running behind an
@@ -447,10 +898,11 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
     title: `Predictefy ${describeMode({ readOnly, enableTrade })}`,
     version: VERSION,
   });
-  const sanitizeError = (err: unknown): string =>
-    redactConfigured(
-      redactApiKey(redactSecret(redactUrlCredentials(formatToolError(err)), apiKey)),
-    );
+  const sanitizeError = (err: unknown): string => {
+    let text = redactUrlCredentials(formatToolError(err));
+    if (apiKey) text = redactApiKey(redactSecret(text, apiKey));
+    return redactConfigured(text);
+  };
   // 2026-10-29: the class guard lives here, before any tool
   // registers. A write must never run after silently discarding an instruction.
   guardToolSchemas(server, sanitizeError);
@@ -530,28 +982,36 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
     );
   }
 
+  const traderHeaders: Record<string, string> = {
+    accept: 'application/json',
+    'user-agent': USER_AGENT,
+    ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}),
+  };
+
   /** GET the trader routes until the parallel SDK verbs land. The response and
    *  error envelopes match the SDK funnel used by every existing tool. */
   async function traderGet<T>(
     path: string,
-    query: Record<string, string | number | undefined> = {},
+    query?: Record<string, string | number | undefined>,
   ): Promise<TraderEnvelope<T>> {
-    const search = new URLSearchParams();
-    for (const [key, value] of Object.entries(query)) {
-      if (value !== undefined) search.set(key, String(value));
+    let suffix = '';
+    if (query !== undefined) {
+      let search: URLSearchParams | undefined;
+      for (const key in query) {
+        if (!Object.hasOwn(query, key)) continue;
+        const value = query[key];
+        if (value === undefined) continue;
+        if (search === undefined) search = new URLSearchParams();
+        search.set(key, String(value));
+      }
+      if (search !== undefined) suffix = `?${search.toString()}`;
     }
-    const suffix = search.size > 0 ? `?${search.toString()}` : '';
-    const headers: Record<string, string> = {
-      accept: 'application/json',
-      'user-agent': USER_AGENT,
-    };
-    if (apiKey) headers.authorization = `Bearer ${apiKey}`;
 
     let response: Response;
     try {
       response = await signalFetch(`${readsBaseUrl}${path}${suffix}`, {
         method: 'GET',
-        headers,
+        headers: { ...traderHeaders },
         redirect: 'error',
       });
     } catch (error) {
@@ -599,12 +1059,15 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
       retryable:
         typeof detail?.retryable === 'boolean'
           ? detail.retryable
-          : [425, 429, 502, 503, 504].includes(response.status),
+          : RETRYABLE_TRADER_STATUSES.has(response.status),
       requestId: typeof detail?.requestId === 'string' ? detail.requestId : null,
       exchange: typeof detail?.exchange === 'string' ? detail.exchange : null,
     });
-    if (typeof detail?.reason === 'string' && detail.reason.trim() !== '') {
-      (error as PredictefyError & { reason?: string }).reason = detail.reason.trim();
+    if (typeof detail?.reason === 'string') {
+      const trimmedReason = detail.reason.trim();
+      if (trimmedReason !== '') {
+        (error as PredictefyError & { reason?: string }).reason = trimmedReason;
+      }
     }
     throw error;
   }
@@ -676,156 +1139,21 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
         'list and any call naming it answers EXCHANGE_NOT_AVAILABLE.',
       annotations: READ_ONLY,
     },
-    async () =>
-      run(async () => capPayload(PRODUCT_VENUES.map((venue) => ({ venue, ...VENUES[venue] })))),
+    async () => run(async () => LIST_VENUES_PAYLOAD),
   );
 
-  const priceFilterArg = z
-    .object({
-      outcome: z.enum(['yes', 'no', 'up', 'down']).describe('Which outcome side to measure.'),
-      min: z.number().optional().describe('Minimum absolute probability delta (0..1).'),
-      max: z.number().optional().describe('Maximum absolute probability delta (0..1).'),
-    })
-    .optional();
-
-  const marketScreeningSchema = {
-    ...closeDateFilterSchema,
-    // 2026-10-19 (terminal catalog): Market-only read controls beside the close bounds.
-    undated: z
-      .enum(['exclude', 'include', 'only'])
-      .optional()
-      .describe(
-        'exclude (default) drops undated markets under a close bound; include keeps them; ' +
-          'only returns undated markets and rejects close bounds.',
-      ),
-    ids: z
-      .string()
-      .optional()
-      .describe(
-        'Comma-separated venue-prefixed market ids, at most 80; the response keeps the ' +
-          'requested order and meta.count reports the returned match count.',
-      ),
-    updatedAfter: z
-      .string()
-      .optional()
-      .describe(
-        'Exclusive lower bound on the row write time; requires an ISO timestamp with seconds ' +
-          'and a timezone.',
-      ),
-    venue: venueOptional,
-    query: z.string().optional().describe('Full-text search over market titles.'),
-    category: z.string().optional().describe('Category filter.'),
-    categories: z.string().optional().describe('Comma-separated canonical category slugs.'),
-    tags: z.string().optional().describe('Comma-separated canonical tag slugs.'),
-    status: statusFilter,
-    sort: z
-      .enum(marketSortValues)
-      .optional()
-      .describe('Ordering; updatedAt walks row write time ascending and requires lexical search.'),
-    searchIn: z.enum(['title', 'description', 'both']).optional().describe('Field search target.'),
-    searchMode: z.enum(['lexical', 'semantic', 'hybrid']).optional().describe('Search mode.'),
-    // 2026-10-29: REST-supported filters this tool used to drop.
-    searchMatch: z
-      .enum(['word', 'prefix'])
-      .optional()
-      .describe(
-        'word matches whole tokens; prefix matches token prefixes and requires ' +
-          'searchMode=lexical and searchIn=title or absent.',
-      ),
-    sortDir: z
-      .enum(['asc', 'desc'])
-      .optional()
-      .describe(
-        'Lexical catalog sort direction; unresolved filters cannot resume a cursor walk ' +
-          'under a changed direction.',
-      ),
-    excludeCategories: z
-      .string()
-      .optional()
-      .describe('Comma-separated canonical category slugs to drop.'),
-    excludeTags: z.string().optional().describe('Comma-separated canonical tag slugs to drop.'),
-    venues: z
-      .string()
-      .optional()
-      .describe(
-        'Comma-separated served venues; a concrete exchange path accepts only itself, so ' +
-          'use the all-venues router for more than one.',
-      ),
-    marketId: z
-      .string()
-      .optional()
-      .describe('Venue raw id, or canonical {venue}:{marketId} when its venue matches.'),
-    slug: z.string().optional().describe('Market slug filter.'),
-    eventId: z.string().optional().describe('Keep markets that belong to this event id.'),
-    rewardsOnly: z
-      .boolean()
-      .optional()
-      .describe('true keeps only markets whose venue currently pays liquidity rewards.'),
-    incentives: incentivesSchema,
-    volume24hMin: z
-      .number()
-      .optional()
-      .describe('Inclusive minimum native 24-hour volume; unavailable volume does not match.'),
-    // 2026-10-31: maximum bounds, mirrored from the minimums beside them.
-    volume24hMax: z
-      .number()
-      .optional()
-      .describe('Inclusive maximum native 24-hour volume; unavailable volume does not match.'),
-    liquidityMin: z
-      .number()
-      .optional()
-      .describe('Inclusive minimum native liquidity; unavailable liquidity does not match.'),
-    liquidityMax: z
-      .number()
-      .optional()
-      .describe('Inclusive maximum native liquidity; unavailable liquidity does not match.'),
-    priceMin: z
-      .number()
-      .optional()
-      .describe('Inclusive minimum stored yes price before the live overlay (0..1).'),
-    priceMax: z
-      .number()
-      .optional()
-      .describe(
-        'Inclusive maximum stored yes price before the live overlay (0..1); must be at least priceMin.',
-      ),
-    priceChange24hMin: z
-      .number()
-      .optional()
-      .describe(
-        'Inclusive signed minimum representative 24-hour probability delta (-1..1); ' +
-          'requires the open-market movers index.',
-      ),
-    limit: listLimit,
-    offset: offsetArg(apiMaxOffset),
-    price: priceFilterArg.describe('Filter by outcome price (0..1).'),
-    priceChange1m: priceFilterArg.describe(
-      'Filter by outcome probability delta over past 1m (order-book tape).',
-    ),
-    priceChange5m: priceFilterArg.describe(
-      'Filter by outcome probability delta over past 5m (order-book tape).',
-    ),
-    priceChange15m: priceFilterArg.describe(
-      'Filter by outcome probability delta over past 15m (order-book tape).',
-    ),
-    priceChange1h: priceFilterArg.describe(
-      'Filter by outcome probability delta over past 1h (candle history).',
-    ),
-    priceChange6h: priceFilterArg.describe(
-      'Filter by outcome probability delta over past 6h (candle history).',
-    ),
-    priceChange24h: priceFilterArg.describe(
-      'Filter by outcome probability delta over past 24h (candle history). Always verified ' +
-        'locally on the requested outcome; with outcome=yes, no max, and movers-compatible ' +
-        'filters it also pre-filters with priceChange24hMin on the API movers list.',
-    ),
-    priceChange7d: priceFilterArg.describe(
-      'Filter by outcome probability delta over past 7d (candle/official history).',
-    ),
-    priceChange30d: priceFilterArg.describe(
-      'Filter by outcome probability delta over past 30d (candle/official history).',
-    ),
-  };
+  const customOffsetArg =
+    apiMaxOffset === DEFAULT_API_MAX_OFFSET ? DEFAULT_OFFSET_ARG : offsetArg(apiMaxOffset);
+  const marketScreeningSchema =
+    apiMaxOffset === DEFAULT_API_MAX_OFFSET
+      ? DEFAULT_MARKET_SCREENING_SCHEMA
+      : {
+          ...MARKET_SCREENING_SCHEMA_BEFORE_VENUE,
+          venue: venueOptional,
+          ...MARKET_SCREENING_SCHEMA_AFTER_VENUE_BEFORE_OFFSET,
+          offset: customOffsetArg,
+          ...MARKET_SCREENING_SCHEMA_AFTER_OFFSET,
+        };
 
   const runMarketScreen = async (
     args: {
@@ -901,7 +1229,14 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
     const priceChange24hMin = tighterMin(args.priceChange24hMin, yesChange24h?.min);
     // 2026-10-29: one request builder, so a budget refetch is
     // identical to the first call except for `limit`. The walk moves the offset per page.
+    // Pre-split CSV filters and incentives once so multi-page walks and refetches do not redo them.
     const offset = clampOffset(args.offset, apiMaxOffset);
+    const categories = args.categories?.split(',');
+    const tags = args.tags?.split(',');
+    const excludeCategories = args.excludeCategories?.split(',');
+    const excludeTags = args.excludeTags?.split(',');
+    const venues = args.venues?.split(',');
+    const incentives = incentivesFilter(args.incentives);
     const fetchMarketsFor = (pageLimit: number | undefined, pageOffset = offset) =>
       exchange.fetchMarkets({
         closeAfter: args.closeAfter,
@@ -912,8 +1247,8 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
         updatedAfter: args.updatedAfter,
         query: args.query,
         category: args.category,
-        categories: args.categories?.split(','),
-        tags: args.tags?.split(','),
+        categories,
+        tags,
         status: args.status,
         sort: args.sort,
         searchIn: args.searchIn,
@@ -921,14 +1256,14 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
         // 2026-10-29: 5a filters, forwarded unchanged.
         searchMatch: args.searchMatch,
         sortDir: args.sortDir,
-        excludeCategories: args.excludeCategories?.split(','),
-        excludeTags: args.excludeTags?.split(','),
-        venues: args.venues?.split(','),
+        excludeCategories,
+        excludeTags,
+        venues,
         marketId: args.marketId,
         slug: args.slug,
         eventId: args.eventId,
         rewardsOnly: args.rewardsOnly,
-        incentives: incentivesFilter(args.incentives),
+        incentives,
         volume24hMin: args.volume24hMin,
         // 2026-10-31: the REST maximum bounds are forwarded unchanged too.
         volume24hMax: args.volume24hMax,
@@ -946,17 +1281,43 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
     // priceChange24h always stays in local criteria so outcome='yes' requires a literal YES
     // outcome and never admits non-binary representative outcomes.
     const criteria: MarketFilterCriteria = {};
-    if (args.price !== undefined && yesPrice === undefined) criteria.price = args.price;
+    let hasLocalCriteria = false;
+    if (args.price !== undefined && yesPrice === undefined) {
+      criteria.price = args.price;
+      hasLocalCriteria = true;
+    }
     if (args.priceChange24h !== undefined) {
       criteria.priceChange24h = args.priceChange24h;
+      hasLocalCriteria = true;
     }
-    if (args.priceChange1m) criteria.priceChange1m = args.priceChange1m;
-    if (args.priceChange5m) criteria.priceChange5m = args.priceChange5m;
-    if (args.priceChange15m) criteria.priceChange15m = args.priceChange15m;
-    if (args.priceChange1h) criteria.priceChange1h = args.priceChange1h;
-    if (args.priceChange6h) criteria.priceChange6h = args.priceChange6h;
-    if (args.priceChange7d) criteria.priceChange7d = args.priceChange7d;
-    if (args.priceChange30d) criteria.priceChange30d = args.priceChange30d;
+    if (args.priceChange1m) {
+      criteria.priceChange1m = args.priceChange1m;
+      hasLocalCriteria = true;
+    }
+    if (args.priceChange5m) {
+      criteria.priceChange5m = args.priceChange5m;
+      hasLocalCriteria = true;
+    }
+    if (args.priceChange15m) {
+      criteria.priceChange15m = args.priceChange15m;
+      hasLocalCriteria = true;
+    }
+    if (args.priceChange1h) {
+      criteria.priceChange1h = args.priceChange1h;
+      hasLocalCriteria = true;
+    }
+    if (args.priceChange6h) {
+      criteria.priceChange6h = args.priceChange6h;
+      hasLocalCriteria = true;
+    }
+    if (args.priceChange7d) {
+      criteria.priceChange7d = args.priceChange7d;
+      hasLocalCriteria = true;
+    }
+    if (args.priceChange30d) {
+      criteria.priceChange30d = args.priceChange30d;
+      hasLocalCriteria = true;
+    }
 
     /** 2026-10-29: the bounded page walk. It stops at the match
      *  target, the end of the catalog, 10 pages, 1,000 scanned rows or 8,000 ms, whichever
@@ -983,7 +1344,7 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
         // Same filters and order as the first page; only the offset and page size move.
         const page = await fetchMarketsFor(pageSize, nextOffset);
         pagesScanned += 1;
-        const rows = [...page];
+        const pageLen = page.length;
         const currentGeneration = extractPageGeneration(page.meta);
         if (pagesScanned === 1) {
           baselineGeneration = currentGeneration;
@@ -992,7 +1353,7 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
           }
         } else {
           const mismatch = detectPageGenerationMismatch(baselineGeneration, currentGeneration, {
-            currentRowCount: rows.length,
+            currentRowCount: pageLen,
           });
           if (mismatch !== null) {
             throw new PredictefyError({
@@ -1010,26 +1371,45 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
           unfilteredTotal = page.page.total;
         }
         const room = LOCAL_FILTER_SCAN_CAP.maxRows - rowsScanned;
-        const scanned = rows.length <= room ? rows : rows.slice(0, room);
-        const matching = new Set<unknown>(filterMarkets(scanned, criteria));
+        const scanned = pageLen <= room ? page : page.slice(0, room);
+        const filtered = filterMarkets(scanned, criteria);
+        const matchCount = filtered.length;
         let examined = 0;
-        for (const row of scanned) {
-          examined += 1;
-          if (!matching.has(row)) continue;
-          const key = marketIdentityKey(row);
-          if (key !== undefined) {
-            if (seen.has(key)) continue;
-            seen.add(key);
+        if (matchCount === 0) {
+          examined = scanned.length;
+        } else {
+          // filterMarkets returns an in-order subsequence of references from scanned.
+          let matchIdx = 0;
+          for (let i = 0; i < scanned.length; i += 1) {
+            const row = scanned[i];
+            examined += 1;
+            if (row !== filtered[matchIdx]) continue;
+            matchIdx += 1;
+            const key = marketIdentityKey(row);
+            if (key !== undefined) {
+              if (seen.has(key)) {
+                if (matchIdx === matchCount) {
+                  examined = scanned.length;
+                  break;
+                }
+                continue;
+              }
+              seen.add(key);
+            }
+            matched.push(row);
+            if (matched.length >= matchLimit) break;
+            if (matchIdx === matchCount) {
+              examined = scanned.length;
+              break;
+            }
           }
-          matched.push(row);
-          if (matched.length >= matchLimit) break;
         }
         rowsScanned += examined;
         nextOffset += examined;
         // Only an explicit hasMore can authorize another request.
         // 2026-10-29: a final page that was
         // cut short still has unexamined rows, so it is exhausted only when all rows were seen.
-        if (examined === 0 || (page.page?.hasMore !== true && examined === rows.length)) {
+        if (examined === 0 || (page.page?.hasMore !== true && examined === pageLen)) {
           exhausted = true;
           break;
         }
@@ -1062,7 +1442,7 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
       };
     };
 
-    if (Object.keys(criteria).length > 0) {
+    if (hasLocalCriteria) {
       // 2026-10-29: the walk's answer passes through the class 01
       // byte-budget helper, so an oversized match set is refetched at a fitting match count.
       return fetchPageWithinBudget(
@@ -1146,26 +1526,7 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
         "detailProfile='polymarket-native-catalog-v1' and takes no marketId or slug.",
       inputSchema: {
         venue: venueRequired,
-        marketId: z.string().optional().describe('Venue market id.'),
-        slug: z.string().optional().describe('Market slug (alternative to marketId).'),
-        // 2026-10-29: mode selectors the route already supports.
-        detailProfile: z
-          .enum(['polymarket-native-catalog-v1'])
-          .optional()
-          .describe(
-            'Opt-in Polymarket native-catalog detail profile; the server must acknowledge it ' +
-              'in meta.detailProfile or the call fails.',
-          ),
-        nativeLookupKind: z
-          .enum(['tokenId', 'conditionId'])
-          .optional()
-          .describe(
-            'Native Polymarket identity kind; requires detailProfile and nativeLookupValue.',
-          ),
-        nativeLookupValue: z
-          .string()
-          .optional()
-          .describe('Native Polymarket token id or condition id; requires nativeLookupKind.'),
+        ...GET_MARKET_FIELDS,
       },
       annotations: READ_ONLY,
     },
@@ -1227,96 +1588,8 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
       inputSchema: {
         ...closeDateFilterSchema,
         venue: venueOptional,
-        query: z.string().optional().describe('Full-text search over event titles.'),
-        // 2026-10-29: the route documents q as an alias for query.
-        q: z
-          .string()
-          .optional()
-          .describe('Alias for query; query takes precedence when both are sent.'),
-        category: z.string().optional().describe('Category filter.'),
-        categories: z.string().optional().describe('Comma-separated canonical category slugs.'),
-        tags: z.string().optional().describe('Comma-separated canonical tag slugs.'),
-        excludeCategories: z
-          .string()
-          .optional()
-          .describe('Comma-separated canonical category slugs to drop.'),
-        excludeTags: z.string().optional().describe('Comma-separated canonical tag slugs to drop.'),
-        series: z.string().optional().describe('Series filter.'),
-        venues: z
-          .string()
-          .optional()
-          .describe('Comma-separated served venues; use the all-venues router for more than one.'),
-        undated: z
-          .enum(['exclude', 'include', 'only'])
-          .optional()
-          .describe('Market close-date mode applied to member markets before grouping.'),
-        status: statusFilter,
-        sort: z
-          .enum(['volume', 'totalVolume', 'newest', 'liquidity', 'closeDate'])
-          .optional()
-          .describe(
-            'Ordering; volume ranks the summed native 24-hour member volume, totalVolume the ' +
-              'all-USD lifetime sum over members with a known value (unknown members are ' +
-              'skipped, null only when no member is known), where the deployment enables ' +
-              'event aggregates.',
-          ),
-        sortDir: z.enum(['asc', 'desc']).optional().describe('Event sort direction.'),
-        // 2026-10-31: event aggregate controls.
-        volume24hMin: z
-          .number()
-          .optional()
-          .describe(
-            'Inclusive lower bound on the known-member native event 24h sum; unknown members ' +
-              'are skipped, so a partial event can match, and an event with no known member ' +
-              'never matches. Enabled per deployment.',
-          ),
-        volume24hMax: z
-          .number()
-          .optional()
-          .describe(
-            'Inclusive upper bound on the complete native event 24h volume; it needs every ' +
-              'member value, so an event with any unknown member never matches. Enabled per ' +
-              'deployment by event aggregates.',
-          ),
-        eventAggregates: z
-          .boolean()
-          .optional()
-          .describe(
-            'Attach aggregates to each event without another marker. Honored only where the ' +
-              'deployment enables event aggregates; ignored elsewhere.',
-          ),
-        marketsLimit: z
-          .number()
-          .int()
-          .min(1)
-          .max(100)
-          .optional()
-          .describe('Child markets per event, 1 to 100; the server default is 20.'),
-        // 2026-10-29: declared only to refuse them loudly.
-        searchProfile: z
-          .enum(['event-keyword-full-v1'])
-          .optional()
-          .describe('Refused: the bounded event keyword profile is not exposed by this server.'),
-        topicProfile: z
-          .enum(['event-native-topic-v1'])
-          .optional()
-          .describe('Refused: the bounded native-topic profile is not exposed by this server.'),
-        topic: z
-          .enum(['iran', 'geopolitics'])
-          .optional()
-          .describe(
-            'Refused: native topics require topicProfile, which this server does not expose.',
-          ),
-        searchMatch: z
-          .enum(['word'])
-          .optional()
-          .describe('Refused: profile-only matching control, not exposed on the plain event list.'),
-        searchMode: z
-          .enum(['lexical'])
-          .optional()
-          .describe('Refused: profile-only search mode, not exposed on the plain event list.'),
-        limit: listLimit,
-        offset: offsetArg(apiMaxOffset),
+        ...GET_EVENTS_FIELDS_AFTER_VENUE,
+        offset: customOffsetArg,
         cursor: cursorArg,
       },
       annotations: READ_ONLY,
@@ -1375,16 +1648,7 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
       description: 'Fetch one event (with its markets) by venue + eventId (or slug).',
       inputSchema: {
         venue: venueRequired,
-        eventId: z.string().optional().describe('Venue event id.'),
-        slug: z.string().optional().describe('Event slug (alternative to eventId).'),
-        // 2026-10-29: the route's opt-in native detail profile.
-        detailProfile: z
-          .enum(['polymarket-native-catalog-v1'])
-          .optional()
-          .describe(
-            'Opt-in Polymarket native-catalog detail profile; the server must acknowledge it ' +
-              'in meta.detailProfile or the call fails.',
-          ),
+        ...GET_EVENT_FIELDS,
       },
       annotations: READ_ONLY,
     },
@@ -1420,34 +1684,7 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
         '`until` for a snapshot range; `side` keeps one book side and requires an archive selector.',
       inputSchema: {
         venue: venueRequired,
-        outcomeId: z.string().describe('Unified outcome id (from market.outcomes[].outcomeId).'),
-        // 2026-10-29: the archive selectors the route supports.
-        at: z
-          .string()
-          .optional()
-          .describe(
-            'Latest persisted snapshot at or before this ISO timestamp; exclusive with since.',
-          ),
-        since: z
-          .string()
-          .optional()
-          .describe('First persisted snapshot at or after this ISO timestamp; enables a range.'),
-        until: z
-          .string()
-          .optional()
-          .describe('Inclusive end of the snapshot range; requires since.'),
-        side: z
-          .enum(['bids', 'asks'])
-          .optional()
-          .describe('Keep only this book side; requires at or since/until.'),
-        marketId: z
-          .string()
-          .optional()
-          .describe(
-            'Market that lists the outcome; needed when outcomeId is only an index inside one ' +
-              'market. Requires at or since/until.',
-          ),
-        limit: listLimit,
+        ...GET_ORDERBOOK_FIELDS,
       },
       annotations: READ_ONLY,
     },
@@ -1508,15 +1745,12 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
         '1m/1h/1d resolution, optionally bounded by start/end.',
       inputSchema: {
         venue: venueRequired,
-        outcomeId: z.string().describe('Unified outcome id the candle series belongs to.'),
-        marketId: z.string().optional().describe('Optional narrowing to one market.'),
+        outcomeId: GET_OHLCV_FIELDS.outcomeId,
+        marketId: GET_OHLCV_FIELDS.marketId,
         resolution: z.enum(['1m', '1h', '1d']).describe('Candle resolution.'),
-        start: z.string().optional().describe('Range start (ISO timestamp).'),
-        end: z.string().optional().describe('Range end (ISO timestamp).'),
-        limit: z
-          .number()
-          .optional()
-          .describe(`Max candles to return (server-side cap: ${MAX_OHLCV_LIMIT}).`),
+        start: GET_OHLCV_FIELDS.start,
+        end: GET_OHLCV_FIELDS.end,
+        limit: GET_OHLCV_FIELDS.limit,
       },
       annotations: READ_ONLY,
     },
@@ -1549,25 +1783,7 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
         TOP_CURSOR_SENTENCE,
       inputSchema: {
         venue: venueRequired,
-        outcomeId: z.string().describe('Unified outcome id.'),
-        // 2026-10-29: the tape's own time window.
-        start: z
-          .string()
-          .optional()
-          .describe('ISO timestamp, epoch ms, or Date lower bound on the recent tape.'),
-        end: z
-          .string()
-          .optional()
-          .describe('ISO timestamp, epoch ms, or Date upper bound on the recent tape.'),
-        marketId: z
-          .string()
-          .optional()
-          .describe('Market that lists the outcome, when the outcome id is ambiguous.'),
-        limit: listLimit,
-        cursor: z
-          .string()
-          .optional()
-          .describe('Archive cursor from the prior page. Repeat the same start and end.'),
+        ...GET_TRADES_FIELDS,
       },
       annotations: READ_ONLY,
     },
@@ -1604,9 +1820,7 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
         TOP_CURSOR_SENTENCE,
       inputSchema: {
         venue: venueRequired,
-        marketId: z.string().describe('Venue market id.'),
-        limit: listLimit,
-        cursor: z.string().optional().describe('Opaque keyset cursor from the prior page.'),
+        ...GET_MARKET_TRADERS_FIELDS,
       },
       annotations: READ_ONLY,
     },
@@ -1636,8 +1850,7 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
         NO_CURSOR_SENTENCE,
       inputSchema: {
         venue: venueRequired,
-        marketId: z.string().describe('Venue market id.'),
-        limit: listLimit,
+        ...GET_MARKET_HOLDERS_FIELDS,
       },
       annotations: READ_ONLY,
     },
@@ -1667,9 +1880,7 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
         NO_CURSOR_SENTENCE,
       inputSchema: {
         venue: venueOptional,
-        by: z.enum(['profit', 'volume', 'score']).describe('Leaderboard ranking metric.'),
-        window: traderWindow,
-        limit: listLimit,
+        ...GET_LEADERBOARD_FIELDS,
       },
       annotations: READ_ONLY,
     },
@@ -1703,7 +1914,7 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
         'breakdown, category, and provenance when available.',
       inputSchema: {
         venue: venueRequired,
-        address: z.string().describe('Venue wallet address or trader account identifier.'),
+        ...GET_WALLET_PROFILE_FIELDS,
       },
       annotations: READ_ONLY,
     },
@@ -1728,28 +1939,7 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
         TOP_CURSOR_SENTENCE,
       inputSchema: {
         venue: venueOptional,
-        minScore: z
-          .number()
-          .int()
-          .min(0)
-          .max(100)
-          .optional()
-          .describe(
-            'Minimum trade score (integer from 0 to 100); filters trade score, not wallet score.',
-          ),
-        market: z.string().optional().describe('Market id filter.'),
-        wallet: z.string().optional().describe('Wallet address filter.'),
-        category: z.string().optional().describe('Trader category filter, such as whale.'),
-        // 2026-10-29: declared only to refuse it loudly.
-        tags: z
-          .string()
-          .optional()
-          .describe(
-            'Refused: /v1/traders/smart-money has no tag filter. Use category, or narrow with market.',
-          ),
-        window: traderWindow,
-        limit: listLimit,
-        cursor: z.string().optional().describe('Opaque keyset cursor from the prior page.'),
+        ...GET_SMART_MONEY_FIELDS,
       },
       annotations: READ_ONLY,
     },

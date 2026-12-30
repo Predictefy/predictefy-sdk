@@ -144,6 +144,18 @@ function accountResult(page: AccountPage): PageResult {
   return result as PageResult;
 }
 
+const EMPTY_EXTRA: Record<string, unknown> = Object.freeze({});
+
+const stringifyPageResult = (result: PageResult): string => JSON.stringify(result);
+
+function needFeedSymbol(kind: string, symbol: string | undefined): string {
+  return requireNonBlank(symbol, 'symbol', `kind=${kind} needs a symbol.`);
+}
+
+function needFeedPair(kind: string, pair: string | undefined): string {
+  return requireNonBlank(pair, 'pair', `kind=${kind} needs an oracle pair.`);
+}
+
 /** Serialize an account list page under the shared response byte budget. An oversized page is
  *  fetched AGAIN at the largest fitting limit, so its cursor never skips rows. */
 function accountPayload(
@@ -154,7 +166,7 @@ function accountPayload(
   return fetchPageWithinBudget(
     async (limit) => accountResult(await fetchPage(limit)),
     requestedLimit,
-    (result) => JSON.stringify(result),
+    stringifyPageResult,
     MAX_RESPONSE_BYTES,
     tool,
   );
@@ -414,53 +426,66 @@ export function registerDataTools(server: McpServer, deps: DataToolDeps): void {
         // cannot honor it, never dropped in silence.
         // 2026-10-31: the 24h bounds are market or event controls.
         // Every other kind refuses them, and eventAggregates is event-list only.
-        if (args.kind !== 'markets' && args.kind !== 'events') {
+        if (
+          args.kind !== 'markets' &&
+          args.kind !== 'events' &&
+          (args.volume24hMin !== undefined || args.volume24hMax !== undefined)
+        ) {
           rejectUnsupported('get_catalog_metadata', args.kind, 'kind=markets or kind=events', {
             volume24hMin: args.volume24hMin,
             volume24hMax: args.volume24hMax,
           });
         }
-        if (args.kind !== 'events') {
+        if (args.kind !== 'events' && args.eventAggregates !== undefined) {
           rejectUnsupported('get_catalog_metadata', args.kind, 'kind=events', {
             eventAggregates: args.eventAggregates,
           });
         }
         if (args.kind !== 'markets') {
-          rejectUnsupported('get_catalog_metadata', args.kind, 'kind=markets', {
-            incentives: args.incentives,
-          });
-          rejectUnsupported('get_catalog_metadata', args.kind, 'kind=markets or kind=events', {
-            marketId: args.marketId,
-            slug: args.slug,
-            searchIn: args.searchIn,
-            searchMode: args.searchMode,
-            searchMatch: args.searchMatch,
-            rewardsOnly: args.rewardsOnly,
-            liquidityMin: args.liquidityMin,
-            liquidityMax: args.liquidityMax,
-            priceMin: args.priceMin,
-            priceMax: args.priceMax,
-            priceChange24hMin: args.priceChange24hMin,
-          });
+          if (args.incentives !== undefined) {
+            rejectUnsupported('get_catalog_metadata', args.kind, 'kind=markets', {
+              incentives: args.incentives,
+            });
+          }
+          if (
+            args.marketId !== undefined ||
+            args.slug !== undefined ||
+            args.searchIn !== undefined ||
+            args.searchMode !== undefined ||
+            args.searchMatch !== undefined ||
+            args.rewardsOnly !== undefined ||
+            args.liquidityMin !== undefined ||
+            args.liquidityMax !== undefined ||
+            args.priceMin !== undefined ||
+            args.priceMax !== undefined ||
+            args.priceChange24hMin !== undefined
+          ) {
+            rejectUnsupported('get_catalog_metadata', args.kind, 'kind=markets or kind=events', {
+              marketId: args.marketId,
+              slug: args.slug,
+              searchIn: args.searchIn,
+              searchMode: args.searchMode,
+              searchMatch: args.searchMatch,
+              rewardsOnly: args.rewardsOnly,
+              liquidityMin: args.liquidityMin,
+              liquidityMax: args.liquidityMax,
+              priceMin: args.priceMin,
+              priceMax: args.priceMax,
+              priceChange24hMin: args.priceChange24hMin,
+            });
+          }
         }
-        if (args.kind === 'series') {
+        if (args.kind === 'series' && (args.sortDir !== undefined || args.venues !== undefined)) {
           rejectUnsupported('get_catalog_metadata', 'series', 'kind=markets or kind=events', {
             sortDir: args.sortDir,
             venues: args.venues,
           });
         }
-        if (args.kind === 'markets') {
+        if (args.kind === 'markets' && args.series !== undefined) {
           rejectUnsupported('get_catalog_metadata', 'markets', 'kind=series or kind=events', {
             series: args.series,
           });
         }
-        // 2026-10-19 (terminal catalog): An ids batch defaults to one row per id on the server,
-        // so an omitted limit stays omitted instead of falling back to the 20-row page default.
-        const ids = args.ids?.split(',');
-        const limit =
-          args.limit === undefined && ids !== undefined
-            ? undefined
-            : clampLimit(args.limit, MAX_LIST_LIMIT, 20);
         if (args.kind === 'capabilities') {
           if (args.venue === undefined) {
             throw new Error('kind=capabilities needs a venue (the router has no capability map).');
@@ -484,42 +509,52 @@ export function registerDataTools(server: McpServer, deps: DataToolDeps): void {
         // 2026-10-29: one param set per kind, so a declared filter
         // reaches the route the selected kind actually calls.
         const offset = clampOffset(args.offset, deps.apiMaxOffset);
-        const common = {
-          query: args.query,
-          category: args.category,
-          status: args.status,
-          cursor: args.cursor,
-          limit,
-          offset,
-        };
-        const taxonomy = {
-          categories: args.categories?.split(','),
-          excludeCategories: args.excludeCategories?.split(','),
-          tags: args.tags?.split(','),
-          excludeTags: args.excludeTags?.split(','),
-        };
+        const categories = args.categories?.split(',');
+        const excludeCategories = args.excludeCategories?.split(',');
+        const tags = args.tags?.split(',');
+        const excludeTags = args.excludeTags?.split(',');
         // 2026-10-29: the same page, refetched at a fitting limit.
         if (args.kind === 'series') {
+          const seriesLimit = clampLimit(args.limit, MAX_LIST_LIMIT, 20);
+          const seriesParams = {
+            query: args.query,
+            category: args.category,
+            status: args.status,
+            cursor: args.cursor,
+            limit: seriesLimit,
+            offset,
+            categories,
+            excludeCategories,
+            tags,
+            excludeTags,
+            q: args.q,
+            series: args.series,
+            // The series route validates its narrower EventSort subset.
+            sort: args.sort as EventSort | undefined,
+          };
           return pagePayload(
             (pageLimit) =>
-              exchange.fetchSeries({
-                ...common,
-                ...taxonomy,
-                q: args.q,
-                series: args.series,
-                // The series route validates its narrower EventSort subset.
-                sort: args.sort as EventSort | undefined,
-                limit: pageLimit,
-              }),
-            clampLimit(args.limit, MAX_LIST_LIMIT, 20),
+              exchange.fetchSeries(
+                pageLimit === seriesLimit ? seriesParams : { ...seriesParams, limit: pageLimit },
+              ),
+            seriesLimit,
             'get_catalog_metadata',
           );
         }
         // The *Paginated aliases the REST surface documents; they preserve the page envelope.
         if (args.kind === 'events') {
+          const limit = clampLimit(args.limit, MAX_LIST_LIMIT, 20);
           const page = await exchange.fetchEventsPaginated({
-            ...common,
-            ...taxonomy,
+            query: args.query,
+            category: args.category,
+            status: args.status,
+            cursor: args.cursor,
+            limit,
+            offset,
+            categories,
+            excludeCategories,
+            tags,
+            excludeTags,
             q: args.q,
             series: args.series,
             venues: args.venues?.split(','),
@@ -539,44 +574,59 @@ export function registerDataTools(server: McpServer, deps: DataToolDeps): void {
             maxOffset: deps.apiMaxOffset,
           });
         }
+        // 2026-10-19 (terminal catalog): An ids batch defaults to one row per id on the server,
+        // so an omitted limit stays omitted instead of falling back to the 20-row page default.
+        const ids = args.ids?.split(',');
+        const limit =
+          args.limit === undefined && ids !== undefined
+            ? undefined
+            : clampLimit(args.limit, MAX_LIST_LIMIT, 20);
+        // Hoist parsed list/incentive params once so budget refetches do not re-split or re-spread.
+        const marketParams = {
+          query: args.query ?? args.q,
+          category: args.category,
+          status: args.status,
+          cursor: args.cursor,
+          limit,
+          offset,
+          categories,
+          excludeCategories,
+          tags,
+          excludeTags,
+          venues: args.venues?.split(','),
+          marketId: args.marketId,
+          slug: args.slug,
+          searchIn: args.searchIn,
+          searchMode: args.searchMode,
+          searchMatch: args.searchMatch,
+          sort: args.sort,
+          sortDir: args.sortDir,
+          rewardsOnly: args.rewardsOnly,
+          incentives: incentivesFilter(args.incentives),
+          volume24hMin: args.volume24hMin,
+          // 2026-10-31: the REST maximum bounds are forwarded unchanged too.
+          volume24hMax: args.volume24hMax,
+          liquidityMin: args.liquidityMin,
+          liquidityMax: args.liquidityMax,
+          priceMin: args.priceMin,
+          priceMax: args.priceMax,
+          priceChange24hMin: args.priceChange24hMin,
+          closeAfter: args.closeAfter,
+          closeBefore: args.closeBefore,
+          // 2026-10-19 (terminal catalog): Market-only controls, serialized by the SDK.
+          undated: args.undated,
+          ids,
+          updatedAfter: args.updatedAfter,
+        };
         // 2026-10-29: the same page, refetched at a fitting limit. An
         // ids batch with no limit keeps that omitted limit on the FIRST call only.
         let fetches = 0;
         return pagePayload(
           (pageLimit) => {
             fetches += 1;
-            return exchange.fetchMarketsPaginated({
-              ...common,
-              ...taxonomy,
-              // 2026-10-30: REST honors q on market lists. Fold it into
-              // the search text here, with query winning, like parseFetchMarketsQuery.
-              query: args.query ?? args.q,
-              venues: args.venues?.split(','),
-              marketId: args.marketId,
-              slug: args.slug,
-              searchIn: args.searchIn,
-              searchMode: args.searchMode,
-              searchMatch: args.searchMatch,
-              sort: args.sort,
-              sortDir: args.sortDir,
-              rewardsOnly: args.rewardsOnly,
-              incentives: incentivesFilter(args.incentives),
-              volume24hMin: args.volume24hMin,
-              // 2026-10-31: the REST maximum bounds are forwarded unchanged too.
-              volume24hMax: args.volume24hMax,
-              liquidityMin: args.liquidityMin,
-              liquidityMax: args.liquidityMax,
-              priceMin: args.priceMin,
-              priceMax: args.priceMax,
-              priceChange24hMin: args.priceChange24hMin,
-              closeAfter: args.closeAfter,
-              closeBefore: args.closeBefore,
-              limit: fetches === 1 ? limit : pageLimit,
-              // 2026-10-19 (terminal catalog): Market-only controls, serialized by the SDK.
-              undated: args.undated,
-              ids,
-              updatedAfter: args.updatedAfter,
-            });
+            return exchange.fetchMarketsPaginated(
+              fetches === 1 ? marketParams : { ...marketParams, limit: pageLimit },
+            );
           },
           limit ?? ids?.length ?? 0,
           'get_catalog_metadata',
@@ -607,16 +657,19 @@ export function registerDataTools(server: McpServer, deps: DataToolDeps): void {
       deps.run(async () => {
         const ids = csvList(args.outcomeIds);
         if (ids === undefined) throw new Error('outcomeIds must list at least one outcome id.');
-        // Cap the fan-out like every other list tool — the model's ask is a suggestion.
-        const capped = ids.slice(0, MAX_LIST_LIMIT);
+        // Cap the fan-out like every other list tool: the model's ask is a suggestion.
+        const capped = ids.length > MAX_LIST_LIMIT ? ids.slice(0, MAX_LIST_LIMIT) : ids;
         const books = await venueClient(args.venue).fetchOrderBooks(capped);
-        return capPayload(books, {
-          requested: ids.length,
-          fetched: capped.length,
-          ...(capped.length < ids.length
-            ? { note: `outcomeIds was capped to the first ${MAX_LIST_LIMIT} ids.` }
-            : {}),
-        });
+        return capPayload(
+          books,
+          capped.length < ids.length
+            ? {
+                requested: ids.length,
+                fetched: capped.length,
+                note: `outcomeIds was capped to the first ${MAX_LIST_LIMIT} ids.`,
+              }
+            : { requested: ids.length, fetched: capped.length },
+        );
       }),
   );
 
@@ -839,7 +892,12 @@ export function registerDataTools(server: McpServer, deps: DataToolDeps): void {
         const feeds = deps.api.feeds;
         // Only three feeds verbs forward a limit; the rest have no upstream paging, so a
         // silently dropped limit would read as an applied cap that never existed.
-        if (!['ohlcv', 'oracle-history', 'historical-prices'].includes(args.kind)) {
+        if (
+          args.limit !== undefined &&
+          args.kind !== 'ohlcv' &&
+          args.kind !== 'oracle-history' &&
+          args.kind !== 'historical-prices'
+        ) {
           rejectUnsupported(
             'get_feed_data',
             args.kind,
@@ -850,22 +908,20 @@ export function registerDataTools(server: McpServer, deps: DataToolDeps): void {
         if (args.kind === 'list')
           return capCompleteSet(
             await feeds.list(),
-            {},
+            EMPTY_EXTRA,
             'Pick a narrower `kind` or read one feed at a time.',
           );
         const feed = requirePathSegment(args.feed, 'feed', {
           forbidSlash: true,
           missingMessage: `kind=${args.kind} needs a feed id.`,
         });
-        const needsSymbol = (): string =>
-          requireNonBlank(args.symbol, 'symbol', `kind=${args.kind} needs a symbol.`);
-        const needsPair = (): string =>
-          requireNonBlank(args.pair, 'pair', `kind=${args.kind} needs an oracle pair.`);
         switch (args.kind) {
           case 'markets':
             return capPayload(await feeds.loadMarkets(feed));
           case 'ticker':
-            return capPayload(await feeds.fetchTicker({ feed, symbol: needsSymbol() }));
+            return capPayload(
+              await feeds.fetchTicker({ feed, symbol: needFeedSymbol(args.kind, args.symbol) }),
+            );
           case 'tickers':
             return capPayload(await feeds.fetchTickers({ feed, symbols: csvList(args.symbols) }));
           case 'ohlcv':
@@ -875,27 +931,29 @@ export function registerDataTools(server: McpServer, deps: DataToolDeps): void {
             return capCompleteSet(
               await feeds.fetchOHLCV({
                 feed,
-                symbol: needsSymbol(),
+                symbol: needFeedSymbol(args.kind, args.symbol),
                 timeframe: args.timeframe,
                 since: args.since,
                 limit: clampLimit(args.limit, MAX_OHLCV_LIMIT, 500),
               }),
-              {},
+              EMPTY_EXTRA,
               'Narrow `symbol` or `timeframe`, or lower `limit`, then repeat.',
             );
           case 'orderbook':
             // Always a typed 501 from the server; the tool surfaces it rather than pretending.
             return capPayload(await feeds.feedFetchOrderBook({ feed, symbol: args.symbol }));
           case 'oracle-round':
-            return capPayload(await feeds.fetchOracleRound({ feed, pair: needsPair() }));
+            return capPayload(
+              await feeds.fetchOracleRound({ feed, pair: needFeedPair(args.kind, args.pair) }),
+            );
           case 'oracle-history':
             return capCompleteSet(
               await feeds.fetchOracleHistory({
                 feed,
-                pair: needsPair(),
+                pair: needFeedPair(args.kind, args.pair),
                 limit: clampLimit(args.limit, MAX_LIST_LIMIT, 50),
               }),
-              {},
+              EMPTY_EXTRA,
               'Narrow `pair` or lower `limit`, then repeat.',
             );
           default:
@@ -921,13 +979,13 @@ export function registerDataTools(server: McpServer, deps: DataToolDeps): void {
             return capCompleteSet(
               await feeds.fetchHistoricalPrices({
                 feed,
-                symbol: needsSymbol(),
+                symbol: needFeedSymbol(args.kind, args.symbol),
                 fromTimestamp: args.fromTimestamp,
                 untilTimestamp: args.untilTimestamp,
                 maxSize: clampLimit(args.limit, MAX_LIST_LIMIT, 50),
                 order: args.order,
               }),
-              {},
+              EMPTY_EXTRA,
               'Narrow `symbol`, `fromTimestamp` or `untilTimestamp`, or lower `limit`, then repeat.',
             );
         }
@@ -999,36 +1057,40 @@ export function registerDataTools(server: McpServer, deps: DataToolDeps): void {
         if (args.kind === 'snapshot') {
           return capPayload(await account.fetchSnapshot({ venue: args.venue, accountId }));
         }
+        const initialLimit = clampLimit(args.limit, MAX_LIST_LIMIT, 50);
         const params = {
           venue: args.venue,
           accountId,
-          limit: clampLimit(args.limit, MAX_LIST_LIMIT, 50),
+          limit: initialLimit,
           cursor: args.cursor,
         };
         // 2026-10-29: the same page, refetched at a fitting limit.
         switch (args.kind) {
           case 'balances':
             return accountPayload(
-              (limit) => account.fetchBalances({ ...params, limit }),
-              params.limit,
+              (limit) =>
+                account.fetchBalances(limit === initialLimit ? params : { ...params, limit }),
+              initialLimit,
               'get_account',
             );
           case 'positions':
             return accountPayload(
-              (limit) => account.fetchPositions({ ...params, limit }),
-              params.limit,
+              (limit) =>
+                account.fetchPositions(limit === initialLimit ? params : { ...params, limit }),
+              initialLimit,
               'get_account',
             );
           case 'open-orders':
             return accountPayload(
-              (limit) => account.fetchOpenOrders({ ...params, limit }),
-              params.limit,
+              (limit) =>
+                account.fetchOpenOrders(limit === initialLimit ? params : { ...params, limit }),
+              initialLimit,
               'get_account',
             );
           default:
             return accountPayload(
-              (limit) => account.fetchFills({ ...params, limit }),
-              params.limit,
+              (limit) => account.fetchFills(limit === initialLimit ? params : { ...params, limit }),
+              initialLimit,
               'get_account',
             );
         }
@@ -1074,18 +1136,27 @@ export function registerDataTools(server: McpServer, deps: DataToolDeps): void {
         if (args.kind === 'requirements') {
           if (args.venue === undefined) throw new Error('kind=requirements needs a venue.');
           assertVenue(args.venue);
-          rejectUnsupported('get_funding', 'requirements', 'kind=bridge-status', {
-            txHash: args.txHash,
-            fromChain: args.fromChain,
-            toChain: args.toChain,
-            bridge: args.bridge,
-          });
+          if (
+            args.txHash !== undefined ||
+            args.fromChain !== undefined ||
+            args.toChain !== undefined ||
+            args.bridge !== undefined
+          ) {
+            rejectUnsupported('get_funding', 'requirements', 'kind=bridge-status', {
+              txHash: args.txHash,
+              fromChain: args.fromChain,
+              toChain: args.toChain,
+              bridge: args.bridge,
+            });
+          }
           return capPayload(await funding.getRequirements({ venue: args.venue }));
         }
         const txHash = requireNonBlank(args.txHash, 'txHash', 'kind=bridge-status needs a txHash.');
-        rejectUnsupported('get_funding', 'bridge-status', 'kind=requirements', {
-          venue: args.venue,
-        });
+        if (args.venue !== undefined) {
+          rejectUnsupported('get_funding', 'bridge-status', 'kind=requirements', {
+            venue: args.venue,
+          });
+        }
         return capPayload(
           await funding.getBridgeStatus({
             txHash,

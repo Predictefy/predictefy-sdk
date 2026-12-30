@@ -49,7 +49,7 @@ import {
   respectsLimit,
   type IntentDecimal,
 } from './lossless-decimal.js';
-import { buildQuery, resolveFetch } from './shared.js';
+import { buildQuery, resolveFetch, venueTransportReason } from './shared.js';
 import { VenueVolumeSink, type VenueVolumeOptions } from './volume-sink.js';
 import { sdkVolumeAmount } from '../volume-observations.js';
 
@@ -204,16 +204,16 @@ export interface OpinionOrderData extends Record<string, unknown> {
 }
 
 interface OpinionEnvelope<T> {
-  code?: number;
-  errno?: number;
-  msg?: string;
-  errmsg?: string;
+  code?: unknown;
+  errno?: unknown;
+  msg?: unknown;
+  errmsg?: unknown;
   result?: T;
 }
 
 interface OpinionOrderList {
   total?: number;
-  list?: OpinionOrderData[];
+  list?: OpinionOrderData[] | null;
 }
 
 interface OpinionOrderDetail {
@@ -993,11 +993,64 @@ function opinionWirePrice(orderType: number, price: string): string {
   return orderType === 1 ? '0' : price;
 }
 
-function unwrapOpinionEnvelope<T>(raw: unknown, label: string): T {
+function opinionEnvelopeCode(body: OpinionEnvelope<unknown>): number | null {
+  const { errno, code, errmsg, msg } = body;
+  if (errno !== undefined && code !== undefined && errno !== code) return null;
+  if (errmsg !== undefined && typeof errmsg !== 'string') return null;
+  if (msg !== undefined && typeof msg !== 'string') return null;
+  const value = errno === undefined ? code : errno;
+  return typeof value === 'number' && Number.isSafeInteger(value) ? value : null;
+}
+
+// A code alias alone, a server failure, or a reply carrying order data cannot rule out placement.
+function isDefinitiveOpinionRefusal(body: Record<string, unknown> | null): boolean {
+  if (!body || body.errno === undefined) return false;
+  const errno = opinionEnvelopeCode(body);
+  if (errno === null || errno === 0 || (errno >= 500 && errno <= 599)) return false;
+  if (body.result == null) return true;
+  const result = asRecord(body.result);
+  return result !== null && Object.keys(result).length === 0;
+}
+
+function opinionEnvelopeDetail(body: OpinionEnvelope<unknown> | null, apiKey: string): string {
+  if (!body) return '';
+  // Display values never determine whether it is safe to resubmit an order.
+  let code = '';
+  for (const value of [body.errno, body.code]) {
+    if (typeof value !== 'string' && !Number.isFinite(value)) continue;
+    const text = String(value).trim();
+    if (text && text !== '0') {
+      code = text;
+      break;
+    }
+  }
+  const reason = [body.errmsg, body.msg].find(
+    (value): value is string => typeof value === 'string' && value.trim().length > 0,
+  );
+  const detail = (code ? `(errno ${code})` : '') + (reason ? `: ${reason}` : '');
+  if (!detail) return '';
+  return (code ? ' ' : '') + venueTransportReason(detail, OPINION_OPENAPI_URL, { apikey: apiKey });
+}
+
+function opinionEnvelopeError(
+  label: string,
+  body: OpinionEnvelope<unknown> | null,
+  apiKey: string,
+): NetworkError {
+  const detail = opinionEnvelopeDetail(body, apiKey);
+  return invalidResponse(`Opinion ${label} response was unsuccessful${detail || ' or incomplete'}`);
+}
+
+function unwrapOpinionEnvelope<T>(raw: unknown, label: string, apiKey: string): T {
   const response = asRecord(raw) as OpinionEnvelope<T> | null;
-  const code = response?.errno ?? response?.code;
-  if (!response || code !== 0 || response.result === undefined) {
-    throw invalidResponse(`Opinion ${label} response was unsuccessful or incomplete`);
+  if (
+    !response ||
+    opinionEnvelopeCode(response) !== 0 ||
+    (typeof response.errmsg === 'string' && response.errmsg.trim()) ||
+    response.result === undefined ||
+    !asRecord(response.result)
+  ) {
+    throw opinionEnvelopeError(label, response, apiKey);
   }
   return response.result;
 }
@@ -1106,14 +1159,13 @@ export class OpinionAccountClient {
     } catch (error) {
       throw outcomeUnknown(error, built.executionId, sentClientOrderId) ?? error;
     }
-    const response = asRecord(raw) as OpinionEnvelope<OpinionOrderDetail> | null;
-    const responseCode = response?.errno ?? response?.code;
-    if (typeof responseCode === 'number' && responseCode !== 0) {
-      throw invalidResponse('Opinion order-create response was unsuccessful or incomplete');
+    const response = asRecord(raw);
+    if (isDefinitiveOpinionRefusal(response)) {
+      throw opinionEnvelopeError('order-create', response, apiKey);
     }
     let order: AccountOpenOrderRow;
     try {
-      const result = unwrapOpinionEnvelope<OpinionOrderDetail>(raw, 'order-create');
+      const result = unwrapOpinionEnvelope<OpinionOrderDetail>(raw, 'order-create', apiKey);
       if (!result.orderData) {
         throw invalidResponse('Opinion order-create response omitted orderData');
       }
@@ -1206,7 +1258,7 @@ export class OpinionAccountClient {
       `${OPINION_ORDER_PATH}/${encodeURIComponent(id)}`,
       apiKey,
     );
-    const result = unwrapOpinionEnvelope<OpinionOrderDetail>(raw, 'order-detail');
+    const result = unwrapOpinionEnvelope<OpinionOrderDetail>(raw, 'order-detail', apiKey);
     if (!result.orderData) throw invalidResponse('Opinion order detail omitted orderData');
     const normalized = normalizeOpinionOrder(result.orderData);
     if (!normalized || normalized.orderId !== id) {
@@ -1223,7 +1275,7 @@ export class OpinionAccountClient {
     const id = this.requireOrderId(orderId);
     const apiKey = this.accountApiKey(account, 'cancel an order');
     const raw = await this.venueJson('POST', OPINION_CANCEL_PATH, apiKey, { orderId: id });
-    const result = unwrapOpinionEnvelope<OpinionCancelDetail>(raw, 'order-cancel');
+    const result = unwrapOpinionEnvelope<OpinionCancelDetail>(raw, 'order-cancel', apiKey);
     if (typeof result.result !== 'boolean') {
       throw invalidResponse('Opinion order-cancel response omitted its result boolean');
     }
@@ -1269,17 +1321,18 @@ export class OpinionAccountClient {
         },
         apiKey,
       );
-      const total = result.total;
+      const { total, list } = result;
+      if (total === 0 && list === null) return rows;
       if (
-        !Array.isArray(result.list) ||
+        !Array.isArray(list) ||
         typeof total !== 'number' ||
-        !Number.isInteger(total) ||
+        !Number.isSafeInteger(total) ||
         total < 0
       ) {
         throw invalidResponse('Opinion order list omitted required total or list fields');
       }
-      rows.push(...normalizeOpinionOrders(result.list));
-      if (result.list.length < OPINION_ORDER_PAGE_SIZE || rows.length >= total) return rows;
+      rows.push(...normalizeOpinionOrders(list));
+      if (list.length < OPINION_ORDER_PAGE_SIZE || rows.length >= total) return rows;
     }
     throw invalidResponse(
       `Opinion order list exceeded the ${OPINION_ORDER_MAX_PAGES}-page safety bound`,
@@ -1293,7 +1346,7 @@ export class OpinionAccountClient {
   ): Promise<T> {
     const query = buildQuery(params);
     const raw = await this.venueJson('GET', `${path}${query ? `?${query}` : ''}`, apiKey);
-    return unwrapOpinionEnvelope<T>(raw, 'owner-order');
+    return unwrapOpinionEnvelope<T>(raw, 'owner-order', apiKey);
   }
 
   private async marketTokenMapping(marketId: number): Promise<OpinionMarketTokenMapping> {
@@ -1310,7 +1363,7 @@ export class OpinionAccountClient {
       `${OPINION_MARKET_PATH}/${encodeURIComponent(String(marketId))}`,
       apiKey,
     );
-    const result = unwrapOpinionEnvelope<{ data?: unknown }>(raw, 'market-detail');
+    const result = unwrapOpinionEnvelope<{ data?: unknown }>(raw, 'market-detail', apiKey);
     const mapping = parseOpinionMarketTokenMapping(result.data);
     if (!mapping) {
       throw invalidResponse('Opinion market-detail response omitted valid market token data');
@@ -1407,10 +1460,23 @@ export class OpinionAccountClient {
     }
     if (response.ok) return raw;
 
+    const body = asRecord(raw);
+    const detail = opinionEnvelopeDetail(body, apiKey);
+    const message = `Opinion OpenAPI request failed with HTTP ${response.status}${detail}`;
+    // A client error must not turn an ambiguous order envelope into a definitive refusal.
+    if (
+      method === 'POST' &&
+      path === OPINION_ORDER_PATH &&
+      response.status < 500 &&
+      body &&
+      !isDefinitiveOpinionRefusal(body)
+    ) {
+      throw invalidResponse(message);
+    }
     throw new NetworkError({
       status: response.status,
       code: 'VENUE_HTTP_ERROR',
-      message: `Opinion OpenAPI request failed with HTTP ${response.status}`,
+      message,
       retryable: response.status === 429 || response.status >= 500,
       exchange: 'opinion',
     });
@@ -1760,25 +1826,9 @@ function validateOpinionTradingMethod(data: Record<string, unknown>): void {
 }
 
 function validateOpinionEnvelopeCodes(body: Record<string, unknown>): number {
-  const hasErrno = body.errno !== undefined;
-  const hasCode = body.code !== undefined;
-  directCheck(hasErrno || hasCode);
-  let errnoVal: number | undefined;
-  if (hasErrno) {
-    directCheck(typeof body.errno === 'number' && Number.isSafeInteger(body.errno));
-    errnoVal = body.errno;
-  }
-  let codeVal: number | undefined;
-  if (hasCode) {
-    directCheck(typeof body.code === 'number' && Number.isSafeInteger(body.code));
-    codeVal = body.code;
-  }
-  if (errnoVal !== undefined && codeVal !== undefined) {
-    directCheck(errnoVal === codeVal);
-  }
-  if (body.errmsg !== undefined) directCheck(typeof body.errmsg === 'string');
-  if (body.msg !== undefined) directCheck(typeof body.msg === 'string');
-  return errnoVal ?? codeVal!;
+  const code = opinionEnvelopeCode(body);
+  directCheck(code !== null);
+  return code;
 }
 
 function parseOpinionTrades(
@@ -1910,9 +1960,7 @@ function parseDirectOpinionOrderReceipt(
 ): OrderResult {
   const envelopeCode = validateOpinionEnvelopeCodes(body);
   if (envelopeCode !== 0) {
-    // The venue refused the order. A server error code, or a code beside an order, proves nothing.
-    directCheck(envelopeCode < 500 || envelopeCode > 599);
-    directCheck(body.result == null || Object.keys(body.result).length === 0);
+    directCheck(isDefinitiveOpinionRefusal(body));
     return { accepted: false };
   }
   directCheck(!refused);

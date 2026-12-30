@@ -107,8 +107,29 @@ const RESPONSE_TIMEOUT_CODES: ReadonlySet<string> = new Set([
 /** Redirect-refusal wording across runtimes (undici, node-fetch, spec 'manual' mode). */
 const REDIRECT_MESSAGE = /unexpected redirect|redirect mode is set to error|manual redirect/i;
 
-const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
-const WEEKDAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+const MONTH_MAP: ReadonlyMap<string, number> = new Map([
+  ['jan', 0],
+  ['feb', 1],
+  ['mar', 2],
+  ['apr', 3],
+  ['may', 4],
+  ['jun', 5],
+  ['jul', 6],
+  ['aug', 7],
+  ['sep', 8],
+  ['oct', 9],
+  ['nov', 10],
+  ['dec', 11],
+]);
+const WEEKDAY_MAP: ReadonlyMap<string, number> = new Map([
+  ['sun', 0],
+  ['mon', 1],
+  ['tue', 2],
+  ['wed', 3],
+  ['thu', 4],
+  ['fri', 5],
+  ['sat', 6],
+]);
 const WEEKDAY_SHORT = '(?<wd>Mon|Tue|Wed|Thu|Fri|Sat|Sun)';
 const WEEKDAY_LONG = '(?<wd>Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)';
 const MONTH = '(?<mon>[A-Za-z]{3})';
@@ -127,12 +148,21 @@ const HTTP_DATE_FORMATS: readonly RegExp[] = [
  *  `now` anchors RFC 850's two-digit year: per RFC 9110 section 5.6.7 a timestamp that appears
  *  more than 50 years ahead means the most recent year in the past with those last two digits. */
 function parseHttpDate(value: string, now: number): number {
-  const parts = HTTP_DATE_FORMATS.map((format) => format.exec(value)?.groups).find(Boolean);
+  let parts: Record<string, string> | undefined;
+  for (let i = 0; i < HTTP_DATE_FORMATS.length; i++) {
+    const match = HTTP_DATE_FORMATS[i]!.exec(value);
+    if (match?.groups) {
+      parts = match.groups;
+      break;
+    }
+  }
   if (!parts) return NaN;
-  const weekday = WEEKDAYS.indexOf((parts['wd'] ?? '').slice(0, 3).toLowerCase());
-  const month = MONTHS.indexOf((parts['mon'] ?? '').toLowerCase());
+  const weekday = WEEKDAY_MAP.get((parts['wd'] ?? '').slice(0, 3).toLowerCase()) ?? -1;
+  const month = MONTH_MAP.get((parts['mon'] ?? '').toLowerCase()) ?? -1;
   const day = Number(parts['day']);
-  const [hour, minute, second] = [Number(parts['h']), Number(parts['mi']), Number(parts['s'])];
+  const hour = Number(parts['h']);
+  const minute = Number(parts['mi']);
+  const second = Number(parts['s']);
   if (weekday < 0 || month < 0 || day < 1 || hour > 23 || minute > 59 || second > 60) return NaN;
   const yr = parts['yr'] ?? '';
   let year = Number(yr);
@@ -171,13 +201,33 @@ function parseHttpDate(value: string, now: number): number {
   return Date.UTC(year, month, day, hour, minute, second);
 }
 
+function isAsciiWhitespace(code: number): boolean {
+  return code === 0x20 || (code >= 0x09 && code <= 0x0d);
+}
+
+function isAsciiDigits(value: string): boolean {
+  if (value.length === 0) return false;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 48 || code > 57) return false;
+  }
+  return true;
+}
+
 /** Parse a Retry-After header (RFC 9110 section 10.2.3: delta-seconds or HTTP-date) into a
  *  clamped ms delay. Anything that is neither falls back to the default wait. `now` is the
  *  clock, injectable so tests can pin it. */
 export function parseRetryAfter(header: string | null, now: number = Date.now()): number {
-  const trimmed = header?.trim() ?? '';
+  if (!header) return DEFAULT_RETRY_AFTER_MS;
+  const first = header.charCodeAt(0);
+  const last = header.charCodeAt(header.length - 1);
+  const trimmed =
+    first < 128 && last < 128 && !isAsciiWhitespace(first) && !isAsciiWhitespace(last)
+      ? header
+      : header.trim();
+  if (trimmed.length === 0) return DEFAULT_RETRY_AFTER_MS;
   // delta-seconds is digits only: Number() would also accept '0x10', '1e1', '+2' and '' (as 0).
-  if (/^\d+$/.test(trimmed)) return clampDelay(Number(trimmed) * 1000);
+  if (isAsciiDigits(trimmed)) return clampDelay(Number(trimmed) * 1000);
   const date = parseHttpDate(trimmed, now);
   if (Number.isFinite(date)) return clampDelay(date - now);
   return DEFAULT_RETRY_AFTER_MS;
@@ -187,7 +237,49 @@ function clampDelay(ms: number): number {
   return Math.min(Math.max(ms, 0), MAX_RETRY_AFTER_MS);
 }
 
-/** Serialize params: skip undefined/null, Date → ISO, everything else → String. */
+/** Lookup table matching WHATWG application/x-www-form-urlencoded ASCII serialization.
+ *  Empty string means the byte stays unencoded. */
+const FORM_ENCODE_TABLE: readonly string[] = Array.from({ length: 128 }, (_, code) => {
+  if (code === 0x20) return '+';
+  if (
+    code === 0x2a ||
+    code === 0x2d ||
+    code === 0x2e ||
+    code === 0x5f ||
+    (code >= 0x30 && code <= 0x39) ||
+    (code >= 0x41 && code <= 0x5a) ||
+    (code >= 0x61 && code <= 0x7a)
+  ) {
+    return '';
+  }
+  return `%${code.toString(16).toUpperCase().padStart(2, '0')}`;
+});
+
+function encodeFormComponent(value: string): string {
+  let out = '';
+  let lastSafe = 0;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 128) {
+      // Delegate non-ASCII and lone surrogates to URLSearchParams for exact WHATWG parity.
+      return new URLSearchParams([['x', value]]).toString().slice(2);
+    }
+    const replacement = FORM_ENCODE_TABLE[code]!;
+    if (replacement !== '') {
+      if (i > lastSafe) out += value.slice(lastSafe, i);
+      out += replacement;
+      lastSafe = i + 1;
+    }
+  }
+  if (lastSafe === 0) return value;
+  return lastSafe < value.length ? out + value.slice(lastSafe) : out;
+}
+
+function isObjectRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+/** Serialize params: skip undefined/null, Date -> ISO, everything else -> String. */
 /** Judges a bare (envelope-free) body for an HTTP status. */
 export type BareBodyClassifier = (
   body: unknown,
@@ -213,37 +305,68 @@ export function serializeQueryScalar(key: string, value: unknown): string {
 }
 
 function buildQuery(query: object | undefined): string {
-  if (!query) return '';
-  const search = new URLSearchParams();
-  for (const [key, value] of Object.entries(query)) {
+  if (!isObjectRecord(query)) return '';
+  let out = '';
+  for (const key in query) {
+    if (!Object.hasOwn(query, key)) continue;
+    const value = query[key];
     if (value === undefined || value === null) continue;
+    let serialized: string;
     if (Array.isArray(value)) {
-      search.set(key, value.map((item) => serializeQueryScalar(key, item)).join(','));
-      continue;
+      serialized = '';
+      for (let i = 0; i < value.length; i++) {
+        if (i > 0) serialized += ',';
+        serialized += serializeQueryScalar(key, value[i]);
+      }
+    } else {
+      serialized = serializeQueryScalar(key, value);
     }
-    search.set(key, serializeQueryScalar(key, value));
+    if (out.length > 0) out += '&';
+    out += `${encodeFormComponent(key)}=${encodeFormComponent(serialized)}`;
   }
-  return search.toString();
+  return out;
+}
+
+function encodeBodyReplacer(this: Record<string, unknown>, key: string, value: unknown): unknown {
+  // `value` has already been through toJSON (an invalid Date is null there), so read the raw.
+  const raw = this[key];
+  if (
+    (typeof raw === 'number' && !Number.isFinite(raw)) ||
+    (raw instanceof Date && Number.isNaN(raw.getTime()))
+  ) {
+    throw new ValidationError({
+      status: 400,
+      code: 'INVALID_BODY_PARAM',
+      message: `body field ${key} must be a finite number or a valid Date`,
+      retryable: false,
+    });
+  }
+  return value;
 }
 
 /** #12: JSON.stringify writes NaN, Infinity and an invalid Date as null, which a route can read
  *  as "not set" and so drop the caller's price, size or bound. Refuse them before any request. */
 function encodeBody(body: unknown): string {
-  return JSON.stringify(body, function (this: Record<string, unknown>, key, value: unknown) {
-    // `value` has already been through toJSON (an invalid Date is null there), so read the raw.
-    const raw = this[key];
-    if (
-      (typeof raw === 'number' && !Number.isFinite(raw)) ||
-      (raw instanceof Date && Number.isNaN(raw.getTime()))
-    ) {
-      throw new ValidationError({
-        status: 400,
-        code: 'INVALID_BODY_PARAM',
-        message: `body field ${key} must be a finite number or a valid Date`,
-        retryable: false,
-      });
-    }
-    return value;
+  return JSON.stringify(body, encodeBodyReplacer);
+}
+
+function isTrimPadded(value: string): boolean {
+  const len = value.length;
+  if (len === 0) return false;
+  const first = value.charCodeAt(0);
+  const last = value.charCodeAt(len - 1);
+  if (first < 128 && last < 128) {
+    return isAsciiWhitespace(first) || isAsciiWhitespace(last);
+  }
+  return value.trim() !== value;
+}
+
+function throwInvalidPathSegment(): never {
+  throw new ValidationError({
+    status: 400,
+    code: 'INVALID_PATH_SEGMENT',
+    message: 'request path has an empty, blank, padded or dot (. or ..) segment; check the ids',
+    retryable: false,
   });
 }
 
@@ -253,42 +376,84 @@ function encodeBody(body: unknown): string {
  *  An empty, blank or padded segment (an id of '', '  ' or ' x') instead hits a list route or an
  *  unmatched one. Each segment is checked decoded, as the URL parser sees it (`%2e` is a dot). */
 function assertSafePath(path: string): void {
-  const segments = path.split('/');
-  // A path is absolute ('/v1/...'), so the first segment is the empty string before that slash.
-  const bad =
-    segments[0] !== '' ||
-    segments.slice(1).some((segment) => {
+  const len = path.length;
+  if (len === 0) return;
+  // A path is absolute ('/v1/...'), so the first character must be '/'.
+  if (path.charCodeAt(0) !== 47) throwInvalidPathSegment();
+  let start = 1;
+  for (;;) {
+    const slash = path.indexOf('/', start);
+    const end = slash === -1 ? len : slash;
+    if (end === start) throwInvalidPathSegment();
+    const pct = path.indexOf('%', start);
+    if (pct !== -1 && pct < end) {
       let decoded: string;
       try {
-        decoded = decodeURIComponent(segment);
+        decoded = decodeURIComponent(path.slice(start, end));
       } catch {
-        return true; // a malformed escape is not a segment any route matches
+        throwInvalidPathSegment(); // a malformed escape is not a segment any route matches
       }
-      return decoded === '.' || decoded === '..' || decoded.trim() !== decoded || decoded === '';
-    });
-  if (bad) {
-    throw new ValidationError({
-      status: 400,
-      code: 'INVALID_PATH_SEGMENT',
-      message: 'request path has an empty, blank, padded or dot (. or ..) segment; check the ids',
-      retryable: false,
-    });
+      if (decoded === '' || decoded === '.' || decoded === '..' || isTrimPadded(decoded)) {
+        throwInvalidPathSegment();
+      }
+    } else {
+      const segLen = end - start;
+      if (
+        (segLen === 1 && path.charCodeAt(start) === 46) ||
+        (segLen === 2 && path.charCodeAt(start) === 46 && path.charCodeAt(start + 1) === 46)
+      ) {
+        throwInvalidPathSegment();
+      }
+      const first = path.charCodeAt(start);
+      const last = path.charCodeAt(end - 1);
+      if (first < 128 && last < 128) {
+        if (isAsciiWhitespace(first) || isAsciiWhitespace(last)) throwInvalidPathSegment();
+      } else {
+        const segment = path.slice(start, end);
+        if (segment.trim() !== segment) throwInvalidPathSegment();
+      }
+    }
+    if (slash === -1) return;
+    start = slash + 1;
   }
+}
+
+function isValidHeaderValue(raw: string): boolean {
+  const value = typeof raw === 'string' ? raw : String(raw);
+  let hasCrLf = false;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code === 0x0d || code === 0x0a) {
+      hasCrLf = true;
+    } else if ((code < 0x20 && code !== 0x09) || code === 0x7f || code > 0xff) {
+      return false;
+    }
+  }
+  if (!hasCrLf) return true;
+  const trimmed = value.trim();
+  for (let i = 0; i < trimmed.length; i++) {
+    const code = trimmed.charCodeAt(i);
+    if (code === 0x0d || code === 0x0a) return false;
+  }
+  return true;
+}
+
+function throwInvalidHeaderValue(name: string): never {
+  throw new ValidationError({
+    status: 400,
+    code: 'INVALID_HEADER_VALUE',
+    message: `the ${name} header value contains a line break or a character HTTP cannot send`,
+    retryable: false,
+  });
 }
 
 /** Refuse a header value fetch cannot send. fetch's own error quotes the value (the API key) and
  *  looks like a dropped connection, so an order that was never sent would read as "may have been
  *  placed". Only the header is named. Outer whitespace is fine, because fetch trims it. */
 export function assertHeaderValues(headers: Record<string, string>): void {
-  for (const [name, value] of Object.entries(headers)) {
-    if (/[^\t\n\r\x20-\x7e\x80-\xff]/.test(value) || /[\r\n]/.test(String(value).trim())) {
-      throw new ValidationError({
-        status: 400,
-        code: 'INVALID_HEADER_VALUE',
-        message: `the ${name} header value contains a line break or a character HTTP cannot send`,
-        retryable: false,
-      });
-    }
+  for (const name in headers) {
+    if (!Object.hasOwn(headers, name)) continue;
+    if (!isValidHeaderValue(headers[name]!)) throwInvalidHeaderValue(name);
   }
 }
 
@@ -300,7 +465,8 @@ export class RequestDeadline {
   timedOut = false;
   private readonly timeout: AbortSignal;
   private readonly expired: Promise<never>;
-  private expire: (reason: unknown) => void = () => {};
+  private expire!: (reason: unknown) => void;
+  private readonly onCallerAbort: (() => void) | undefined;
 
   constructor(
     ms: number,
@@ -310,8 +476,14 @@ export class RequestDeadline {
     this.expired.catch(() => {}); // nothing may be racing it when the deadline passes
     this.timeout = AbortSignal.timeout(Math.ceil(ms)); // Node refuses a fractional delay
     this.timeout.addEventListener('abort', this.onTimeout, { once: true });
-    if (caller?.aborted) this.onCallerAbort();
-    else caller?.addEventListener('abort', this.onCallerAbort, { once: true });
+    if (caller) {
+      if (caller.aborted) {
+        this.controller.abort(caller.reason);
+      } else {
+        this.onCallerAbort = () => this.controller.abort(caller.reason);
+        caller.addEventListener('abort', this.onCallerAbort, { once: true });
+      }
+    }
   }
 
   /** Settle by the deadline even when a custom fetch ignores its signal. */
@@ -321,7 +493,7 @@ export class RequestDeadline {
 
   clear(): void {
     this.timeout.removeEventListener('abort', this.onTimeout);
-    this.caller?.removeEventListener('abort', this.onCallerAbort);
+    if (this.onCallerAbort) this.caller?.removeEventListener('abort', this.onCallerAbort);
   }
 
   private readonly onTimeout = (): void => {
@@ -329,8 +501,6 @@ export class RequestDeadline {
     this.controller.abort(this.timeout.reason);
     this.expire(this.timeout.reason);
   };
-
-  private readonly onCallerAbort = (): void => this.controller.abort(this.caller?.reason);
 }
 
 export class HttpClient {
@@ -339,22 +509,29 @@ export class HttpClient {
    *  `JSON.stringify`, `Object.keys` and spread cannot reach it, so a client printed while
    *  debugging never carries the key into a log, an issue or an agent transcript. */
   readonly #apiKey: string | undefined;
+  readonly #authHeader: string | undefined;
+  readonly #authHeaderValid: boolean;
   private readonly retryOn429: boolean;
   private readonly fetchFn: typeof fetch;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly retryBodyDeadlineMs: number;
   private readonly userAgent: string;
+  private readonly userAgentValid: boolean;
   private readonly timeoutMs: number;
 
   constructor(opts: HttpClientOptions) {
     this.#baseUrl = opts.baseUrl.replace(/\/+$/, '');
     this.#apiKey = opts.apiKey;
+    this.#authHeader = opts.apiKey ? `Bearer ${opts.apiKey}` : undefined;
+    this.#authHeaderValid =
+      this.#authHeader === undefined ? true : isValidHeaderValue(this.#authHeader);
     this.retryOn429 = opts.retryOn429 ?? true;
     this.retryBodyDeadlineMs = opts.retryBodyDeadlineMs ?? RETRY_BODY_DEADLINE_MS;
     // Wrap the global so an unbound reference stays safe on every runtime.
     this.fetchFn = opts.fetchFn ?? ((input, init) => globalThis.fetch(input, init));
     this.sleep = opts.sleep ?? sleepUntilAborted;
     this.userAgent = opts.userAgent ?? DEFAULT_USER_AGENT;
+    this.userAgentValid = isValidHeaderValue(this.userAgent);
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     if (!(this.timeoutMs > 0 && this.timeoutMs <= MAX_TIMER_MS)) {
       throw new ValidationError({
@@ -402,17 +579,44 @@ export class HttpClient {
     // double a write or a credit debit. Those opt in explicitly per request.
     const retryOnTransportFailure = opts.retryOnTransportFailure ?? method === 'GET';
     assertSafePath(path);
-    const qs = buildQuery(opts.query);
-    const url = `${this.#baseUrl}${path}${qs ? `?${qs}` : ''}`;
-    const headers: Record<string, string> = { accept: 'application/json', ...opts.headers };
-    if (this.#apiKey) headers.authorization = `Bearer ${this.#apiKey}`;
-    // A caller's own User-Agent wins in ANY case: a plain object keeps 'User-Agent' and
-    // 'user-agent' as two keys, and fetch would join them into one unparseable value. A
-    // browser may drop this header silently when sending; this plain-object write cannot throw.
-    if (!Object.keys(headers).some((name) => name.toLowerCase() === 'user-agent')) {
-      headers['user-agent'] = this.userAgent;
+    const qs = opts.query !== undefined ? buildQuery(opts.query) : '';
+    const url = qs ? `${this.#baseUrl}${path}?${qs}` : `${this.#baseUrl}${path}`;
+    let headers: Record<string, string>;
+    if (opts.headers === undefined) {
+      if (!this.#authHeaderValid) throwInvalidHeaderValue('authorization');
+      if (!this.userAgentValid) throwInvalidHeaderValue('user-agent');
+      headers =
+        this.#authHeader !== undefined
+          ? {
+              accept: 'application/json',
+              authorization: this.#authHeader,
+              'user-agent': this.userAgent,
+            }
+          : {
+              accept: 'application/json',
+              'user-agent': this.userAgent,
+            };
+    } else {
+      headers = { accept: 'application/json' };
+      let hasUserAgent = false;
+      for (const name in opts.headers) {
+        if (!Object.hasOwn(opts.headers, name)) continue;
+        if (
+          !hasUserAgent &&
+          name.length === 10 &&
+          (name === 'user-agent' || name.toLowerCase() === 'user-agent')
+        ) {
+          hasUserAgent = true;
+        }
+        headers[name] = opts.headers[name]!;
+      }
+      if (this.#authHeader !== undefined) headers.authorization = this.#authHeader;
+      // A caller's own User-Agent wins in ANY case: a plain object keeps 'User-Agent' and
+      // 'user-agent' as two keys, and fetch would join them into one unparseable value. A
+      // browser may drop this header silently when sending; this plain-object write cannot throw.
+      if (!hasUserAgent) headers['user-agent'] = this.userAgent;
+      assertHeaderValues(headers);
     }
-    assertHeaderValues(headers);
     // `redirect: 'error'`: this request carries the Bearer key, and a followed redirect could
     // hand it to another host. fetch rejects instead (see isRedirectError).
     const init: RequestInit = { method, headers, redirect: 'error' };
@@ -639,7 +843,7 @@ export class HttpClient {
       const kind = bareBody(body, res.status);
       if (res.ok && kind === 'ok') return { success: true, data: body as T };
       if (!res.ok && kind === 'unavailable') {
-        throw mapApiError(res.status, responseErrorDetail(undefined, this.#apiKey, res), {});
+        throw mapApiError(res.status, responseErrorDetail(undefined, this.#apiKey, res));
       }
       throw new NetworkError({
         status: res.status,
@@ -669,7 +873,9 @@ export class HttpClient {
     throw mapApiError(
       res.status,
       defaultRetryable5xx && res.status >= 500 ? { retryable: true, ...detail } : detail,
-      res.status === 429 ? { retryAfterMs: parseRetryAfter(res.headers.get('retry-after')) } : {},
+      res.status === 429
+        ? { retryAfterMs: parseRetryAfter(res.headers.get('retry-after')) }
+        : undefined,
     );
   }
 }

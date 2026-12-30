@@ -145,16 +145,26 @@ const LOCAL_FILL_UNITS: Readonly<
  * "." and ".." would name another route. HttpClient refuses those and blank segments too, but only
  * here does the error say which parameter is wrong.
  */
+const NON_NEG_INT_RE = /^(0|[1-9]\d*)$/;
+const EVM_ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
+
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function invalidListResponse(message: string): NetworkError {
+  return new NetworkError({ status: 200, code: 'INVALID_RESPONSE', message, retryable: false });
+}
+
 function pathId(value: unknown, name: string): string {
-  if (
-    typeof value === 'string' &&
-    !value.includes('\0') &&
-    !['', '.', '..'].includes(value.trim())
-  ) {
-    try {
-      return encodeURIComponent(value);
-    } catch {
-      // Malformed UTF-16 gets the same typed refusal below.
+  if (typeof value === 'string' && !value.includes('\0')) {
+    const trimmed = value.trim();
+    if (trimmed.length > 0 && trimmed !== '.' && trimmed !== '..') {
+      try {
+        return encodeURIComponent(value);
+      } catch {
+        // Malformed UTF-16 gets the same typed refusal below.
+      }
     }
   }
   throw new ValidationError({
@@ -183,8 +193,7 @@ function smarketsCurrency(row: AccountFillRow): string | null {
 }
 
 /** Smarkets commission is in the account currency; every other local fee field is unknown. */
-function localFillFees(venue: LocalFillVenue, row: AccountFillRow): SdkVolumeFee[] {
-  const currency = venue === 'smarkets' ? smarketsCurrency(row) : null;
+function localFillFees(currency: string | null, row: AccountFillRow): SdkVolumeFee[] {
   if (currency === null || row.fee === null) return [];
   const amount = sdkVolumeAmount(row.fee, currency, currency);
   return amount
@@ -195,8 +204,9 @@ function localFillFees(venue: LocalFillVenue, row: AccountFillRow): SdkVolumeFee
 /** Map one normalized owner fill into the shared fill shape, using venue amounts only. */
 function localFillObservation(venue: LocalFillVenue, row: AccountFillRow): SdkVolumeObservedFill {
   const units = LOCAL_FILL_UNITS[venue];
-  const quantityUnit = venue === 'smarkets' ? smarketsCurrency(row) : units.quantityUnit;
-  const quantityAsset = venue === 'smarkets' ? quantityUnit : units.quantityAsset;
+  const smarketsCur = venue === 'smarkets' ? smarketsCurrency(row) : null;
+  const quantityUnit = venue === 'smarkets' ? smarketsCur : units.quantityUnit;
+  const quantityAsset = venue === 'smarkets' ? smarketsCur : units.quantityAsset;
   return {
     fillId: row.fillId,
     orderId: row.orderId,
@@ -205,7 +215,7 @@ function localFillObservation(venue: LocalFillVenue, row: AccountFillRow): SdkVo
     quantity: quantityUnit ? sdkVolumeAmount(row.size, quantityUnit, quantityAsset) : null,
     price: sdkVolumeAmount(row.price, units.priceUnit, units.priceAsset),
     consideration: null,
-    fees: localFillFees(venue, row),
+    fees: localFillFees(smarketsCur, row),
     metricFamily: units.metricFamily,
     stake: null,
     liability: null,
@@ -268,30 +278,26 @@ export class AccountClient {
         meta?: unknown;
         totalCount?: unknown;
       };
-      const isRecord = (v: unknown): v is Record<string, unknown> =>
-        typeof v === 'object' && v !== null && !Array.isArray(v);
-      const invalid = (message: string): NetworkError =>
-        new NetworkError({ status: 200, code: 'INVALID_RESPONSE', message, retryable: false });
       if (!Array.isArray(env.data)) {
-        throw invalid('unexpected list response body from API');
+        throw invalidListResponse('unexpected list response body from API');
       }
-      if (env.meta !== undefined && !isRecord(env.meta)) {
-        throw invalid('unexpected list response body from API');
+      if (env.meta !== undefined && !isPlainRecord(env.meta)) {
+        throw invalidListResponse('unexpected list response body from API');
       }
-      if (env.page !== undefined && !isRecord(env.page)) {
-        throw invalid('unexpected list response body from API');
+      if (env.page !== undefined && !isPlainRecord(env.page)) {
+        throw invalidListResponse('unexpected list response body from API');
       }
-      const rawCursor =
-        env.nextCursor ?? (env.page as { nextCursor?: unknown } | undefined)?.nextCursor;
+      const rawCursor = env.nextCursor ?? (env.page ? env.page.nextCursor : undefined);
       if (rawCursor !== undefined && rawCursor !== null && typeof rawCursor !== 'string') {
-        throw invalid('unexpected nextCursor cursor in API response');
+        throw invalidListResponse('unexpected nextCursor cursor in API response');
       }
-      return {
+      const result: AccountListResult<T> = {
         rows: env.data as T[],
         nextCursor: rawCursor ?? null,
         meta: env.meta as AccountListMeta | undefined,
-        ...(validCount(env.totalCount) ? { totalCount: env.totalCount } : {}),
       };
+      if (validCount(env.totalCount)) result.totalCount = env.totalCount;
+      return result;
     });
   }
 
@@ -376,7 +382,7 @@ export class AccountClient {
 
   private geminiOffset(cursor: string | undefined): number | undefined {
     if (cursor === undefined) return undefined;
-    if (!/^(0|[1-9]\d*)$/.test(cursor)) {
+    if (!NON_NEG_INT_RE.test(cursor)) {
       throw new ValidationError({
         status: 400,
         code: 'VALIDATION_ERROR',
@@ -413,12 +419,13 @@ export class AccountClient {
 
   private localResult<T>(raw: unknown, rows: T[], totalCount?: number): AccountListResult<T> {
     const record = asRecord(raw);
-    return {
+    const result: AccountListResult<T> = {
       rows,
       nextCursor: record ? this.nextCursor(record) : null,
       meta: { asOf: null, provenance: OWNER_PROVENANCE, cached: false },
-      ...(totalCount === undefined ? {} : { totalCount }),
     };
+    if (totalCount !== undefined) result.totalCount = totalCount;
+    return result;
   }
 
   private geminiLocalResult<T>(
@@ -445,12 +452,13 @@ export class AccountClient {
         ? String(nextOffset)
         : null;
 
-    return {
+    const result: AccountListResult<T> = {
       rows,
       nextCursor,
       meta: { asOf: null, provenance: OWNER_PROVENANCE, cached: false },
-      ...(total !== undefined ? { totalCount: total } : {}),
     };
+    if (total !== undefined) result.totalCount = total;
+    return result;
   }
 
   private localUnsupported(venue: SdkOwnerAccountVenue, resource: AccountResource): never {
@@ -675,9 +683,11 @@ export class AccountClient {
    */
   private reportGeminiOrderStates(rows: AccountFillRow[]): void {
     if (!this.volumeReporter || !this.volumeAccountAlias) return;
-    for (const row of rows) {
-      const order = (row.raw ?? {}) as Record<string, unknown>;
-      const status = typeof order.status === 'string' ? order.status.toLowerCase() : '';
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i]!;
+      const order = asRecord(row.raw);
+      const rawStatus = order?.status;
+      const status = typeof rawStatus === 'string' ? rawStatus.toLowerCase() : '';
       // normalizeGeminiFills keeps only orders with a positive filled quantity.
       const orderState: SdkVolumeOrderStateValue =
         status === 'filled'
@@ -687,31 +697,48 @@ export class AccountClient {
             : status === 'open' || status === 'active'
               ? 'partially_filled'
               : 'unknown';
-      reportOrderState(this.volumeReporter, {
-        venueId: 'gemini-titan',
-        accountAlias: this.volumeAccountAlias,
-        orderId: row.orderId,
-        orderState,
-        instrumentId: row.marketId,
-        outcomeId: row.outcomeId,
-        ...(typeof order.updatedAt === 'string' ? { reportedAt: order.updatedAt } : {}),
-      });
+      const updatedAt = order?.updatedAt;
+      if (typeof updatedAt === 'string') {
+        reportOrderState(this.volumeReporter, {
+          venueId: 'gemini-titan',
+          accountAlias: this.volumeAccountAlias,
+          orderId: row.orderId,
+          orderState,
+          instrumentId: row.marketId,
+          outcomeId: row.outcomeId,
+          reportedAt: updatedAt,
+        });
+      } else {
+        reportOrderState(this.volumeReporter, {
+          venueId: 'gemini-titan',
+          accountAlias: this.volumeAccountAlias,
+          orderId: row.orderId,
+          orderState,
+          instrumentId: row.marketId,
+          outcomeId: row.outcomeId,
+        });
+      }
     }
   }
 
   /** Report owner fills; an absent reporter or alias makes this a no-op. */
   private reportLocalFills(venue: LocalFillVenue, rows: AccountFillRow[]): void {
-    if (!this.volumeReporter || !this.volumeAccountAlias || !rows.length) return;
+    if (!this.volumeReporter || !this.volumeAccountAlias || rows.length === 0) return;
+    const fills = new Array<SdkVolumeObservedFill>(rows.length);
+    for (let i = 0; i < rows.length; i += 1) {
+      fills[i] = localFillObservation(venue, rows[i]!);
+    }
     reportObservedFills(this.volumeReporter, {
       venueId: venue,
       accountAlias: this.volumeAccountAlias,
-      fills: rows.map((row) => localFillObservation(venue, row)),
+      fills,
     });
   }
 
-  private async snapshotResource<T>(
+  private async countedSnapshotResource<T>(
     fetchResource: () => Promise<AccountListResult<T>>,
-  ): Promise<AccountResourceResult<T[]>> {
+  ): Promise<CountedResource<T>> {
+    // Like the hosted snapshot: one page of a longer list is not the total, so it stays null.
     try {
       const result = await fetchResource();
       return {
@@ -719,6 +746,7 @@ export class AccountClient {
         data: result.rows,
         asOf: result.meta?.asOf ?? null,
         provenance: result.meta?.provenance ?? OWNER_PROVENANCE,
+        totalCount: result.nextCursor === null ? result.rows.length : null,
       };
     } catch (error) {
       if (error instanceof PredictefyError && error.code === 'VENUE_CREDENTIALS_REQUIRED') {
@@ -728,6 +756,7 @@ export class AccountClient {
           asOf: null,
           provenance: null,
           reason: error.message,
+          totalCount: null,
         };
       }
       if (error instanceof NotSupportedError) {
@@ -737,6 +766,7 @@ export class AccountClient {
           asOf: null,
           provenance: null,
           reason: error.message,
+          totalCount: null,
         };
       }
       return {
@@ -746,21 +776,9 @@ export class AccountClient {
         provenance: null,
         reason:
           error instanceof PredictefyError ? error.message : 'Local venue account read failed',
+        totalCount: null,
       };
     }
-  }
-
-  private async countedSnapshotResource<T>(
-    fetchResource: () => Promise<AccountListResult<T>>,
-  ): Promise<CountedResource<T>> {
-    // Like the hosted snapshot: one page of a longer list is not the total, so it stays null.
-    let totalCount: number | null = null;
-    const resource = await this.snapshotResource(async () => {
-      const result = await fetchResource();
-      totalCount = result.nextCursor === null ? result.rows.length : null;
-      return result;
-    });
-    return { ...resource, totalCount };
   }
 
   private async fetchLocalSnapshot(
@@ -812,8 +830,7 @@ export class AccountClient {
     // 2026-10-09: Configured hosted-public paths require an EVM wallet address.
     if (
       localVenue &&
-      (SDK_SNAPSHOT_ROUTES[localVenue] === 'local' ||
-        !/^0x[0-9a-fA-F]{40}$/.test(params.accountId)) &&
+      (SDK_SNAPSHOT_ROUTES[localVenue] === 'local' || !EVM_ADDRESS_RE.test(params.accountId)) &&
       (sentinelRouted || this.isConfigured(localVenue))
     ) {
       this.requireOwnerAccountId(localVenue, params.accountId);

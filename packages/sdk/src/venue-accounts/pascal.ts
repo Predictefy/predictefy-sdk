@@ -35,34 +35,89 @@ export const PASCAL_MAX_CLOCK_SKEW_MS = 5_000;
 export const PASCAL_OFFCHAIN_FIELDS_DIGEST_HEX =
   'dcaf53738f1d5f06164660498a75888e7f0c78ed5f1bc17be1dd1cb3ccf53ce3';
 
+const PASCAL_OFFCHAIN_FIELDS_DIGEST_BYTES = Buffer.from(PASCAL_OFFCHAIN_FIELDS_DIGEST_HEX, 'hex');
+const BASE64_CANONICAL_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const MICROS_RE = /^(\d+)(?:\.(\d{1,6}))?$/;
+const DECIMAL_ENDPOINT_RE = /^[+-]?(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/i;
+const NONZERO_DIGIT_RE = /[1-9]/;
+const MICROS_SCALE: readonly bigint[] = [1_000_000n, 100_000n, 10_000n, 1_000n, 100n, 10n, 1n];
+const PASCAL_AUTH_KEYS: readonly string[] = [
+  'client_ts_ms',
+  'recv_window_ms',
+  'owner',
+  'signer',
+  'signature',
+];
+const PASCAL_PLACE_REQUEST_KEYS: readonly string[] = [
+  'client_order_id',
+  'symbol',
+  'side',
+  'price',
+  'size',
+  'tif',
+  'post_only',
+  'reduce_only',
+  'allow_missing_replace',
+  'replace_with_open_size',
+  'auth',
+];
+const PASCAL_PLACE_REQUEST_KEYS_WITH_EXPIRY: readonly string[] = [
+  'client_order_id',
+  'symbol',
+  'side',
+  'price',
+  'size',
+  'tif',
+  'post_only',
+  'reduce_only',
+  'allow_missing_replace',
+  'replace_with_open_size',
+  'expires_ts_ms',
+  'auth',
+];
+const PASCAL_CANCEL_REQUEST_KEYS: readonly string[] = ['client_order_id', 'auth'];
+const PASCAL_ARTIFACT_KEYS: readonly string[] = [
+  'venue',
+  'buildVersion',
+  'permitVersion',
+  'deploymentId',
+  'commandType',
+  'permit',
+  'message',
+  'envelope',
+  'request',
+];
+
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
-const BASE58_MAP: Record<string, number> = {};
+const BASE58_CODES = new Int8Array(128).fill(-1);
 for (let i = 0; i < BASE58_ALPHABET.length; i++) {
-  BASE58_MAP[BASE58_ALPHABET[i]!] = i;
+  BASE58_CODES[BASE58_ALPHABET.charCodeAt(i)] = i;
 }
 
-function decodeBase58(str: string): Uint8Array {
-  if (!str) return new Uint8Array(0);
-  const bytes = [0];
-  for (let i = 0; i < str.length; i++) {
-    const c = str[i]!;
-    const val = BASE58_MAP[c];
-    if (val === undefined) throw new Error('invalid base58 character');
+function decodeBase58(str: string): Uint8Array<ArrayBuffer> {
+  const len = str.length;
+  if (len === 0) return new Uint8Array(new ArrayBuffer(0));
+  let leadingOnes = 0;
+  while (leadingOnes < len && str.charCodeAt(leadingOnes) === 49) leadingOnes++;
+  if (leadingOnes === len) return new Uint8Array(new ArrayBuffer(leadingOnes + 1));
+  const capacity = Math.ceil((len - leadingOnes) * 0.733) + 2;
+  const buf = new Uint8Array(capacity);
+  let high = capacity;
+  for (let i = leadingOnes; i < len; i++) {
+    const code = str.charCodeAt(i);
+    const val = code < 128 ? BASE58_CODES[code]! : -1;
+    if (val < 0) throw new Error('invalid base58 character');
     let carry = val;
-    for (let j = 0; j < bytes.length; j++) {
-      carry += bytes[j]! * 58;
-      bytes[j] = carry & 0xff;
+    for (let j = capacity - 1; j >= high || carry > 0; j--) {
+      carry += buf[j]! * 58;
+      buf[j] = carry & 0xff;
       carry >>= 8;
-    }
-    while (carry > 0) {
-      bytes.push(carry & 0xff);
-      carry >>= 8;
+      if (j < high) high = j;
     }
   }
-  for (let i = 0; i < str.length && str[i] === '1'; i++) {
-    bytes.push(0);
-  }
-  return new Uint8Array(bytes.reverse());
+  const out = new Uint8Array(new ArrayBuffer(leadingOnes + (capacity - high)));
+  out.set(buf.subarray(high), leadingOnes);
+  return out;
 }
 
 export type PascalPermitSigner = (permit: Uint8Array) => Promise<string> | string;
@@ -176,8 +231,19 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+function trimFast(value: string): string {
+  const len = value.length;
+  if (len === 0) return value;
+  const first = value.charCodeAt(0);
+  const last = value.charCodeAt(len - 1);
+  if (first > 32 && first < 127 && last > 32 && last < 127) return value;
+  return value.trim();
+}
+
 function stringValue(value: unknown): string | null {
-  return typeof value === 'string' && value.trim() ? value.trim() : null;
+  if (typeof value !== 'string') return null;
+  const trimmed = trimFast(value);
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 /** The first reply item, only when it states a known answer: 'success' accepts and 'error' refuses.
@@ -204,15 +270,22 @@ function exactKeys(
   allowed: readonly string[],
   label: string,
 ): void {
-  const actual = Object.keys(value).sort();
-  const expected = [...allowed].sort();
-  if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+  let count = 0;
+  for (const key in value) {
+    if (Object.hasOwn(value, key)) count++;
+  }
+  if (count !== allowed.length) {
     throw invalidServerOrder(`${label} has unexpected or missing fields`);
+  }
+  for (let i = 0; i < allowed.length; i++) {
+    if (!Object.prototype.propertyIsEnumerable.call(value, allowed[i]!)) {
+      throw invalidServerOrder(`${label} has unexpected or missing fields`);
+    }
   }
 }
 
 function strictBase64(value: string): Buffer {
-  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) {
+  if (!BASE64_CANONICAL_RE.test(value)) {
     throw invalidServerOrder('permit must be canonical base64');
   }
   const bytes = Buffer.from(value, 'base64');
@@ -221,8 +294,8 @@ function strictBase64(value: string): Buffer {
   return bytes;
 }
 
-function publicKeyBytes(value: string, field: string): Uint8Array {
-  let bytes: Uint8Array;
+function publicKeyBytes(value: string, field: string): Uint8Array<ArrayBuffer> {
+  let bytes: Uint8Array<ArrayBuffer>;
   try {
     bytes = decodeBase58(value);
   } catch {
@@ -234,7 +307,7 @@ function publicKeyBytes(value: string, field: string): Uint8Array {
 
 async function verifyEd25519(
   message: Uint8Array,
-  signature: Uint8Array,
+  signature: Uint8Array<ArrayBuffer>,
   signerBase58: string,
 ): Promise<void> {
   const subtle = globalThis.crypto?.subtle;
@@ -242,17 +315,12 @@ async function verifyEd25519(
   try {
     const key = await subtle.importKey(
       'raw',
-      new Uint8Array(publicKeyBytes(signerBase58, 'signer')),
+      publicKeyBytes(signerBase58, 'signer'),
       { name: 'Ed25519' },
       false,
       ['verify'],
     );
-    const valid = await subtle.verify(
-      { name: 'Ed25519' },
-      key,
-      new Uint8Array(signature),
-      new Uint8Array(message),
-    );
+    const valid = await subtle.verify({ name: 'Ed25519' }, key, signature, new Uint8Array(message));
     if (!valid) throw new Error('signature mismatch');
   } catch {
     throw invalidServerOrder('signature does not match the declared signer');
@@ -262,7 +330,7 @@ async function verifyEd25519(
 function u64(value: unknown, field: string): bigint {
   // BigInt('') and BigInt('  ') are both 0n, so a blank envelope field would otherwise pass as a
   // legitimate zero timestamp and skip every freshness bound below.
-  if (typeof value === 'string' && !value.trim()) {
+  if (typeof value === 'string' && trimFast(value).length === 0) {
     throw invalidServerOrder(`${field} must be an unsigned 64-bit integer`);
   }
   try {
@@ -275,10 +343,11 @@ function u64(value: unknown, field: string): bigint {
 }
 
 function micros(value: unknown, field: string): bigint {
-  const text = typeof value === 'number' || typeof value === 'string' ? String(value) : '';
-  const match = /^(\d+)(?:\.(\d{1,6}))?$/.exec(text);
+  const text = typeof value === 'string' ? value : typeof value === 'number' ? String(value) : '';
+  const match = MICROS_RE.exec(text);
   if (!match) throw invalidServerOrder(`${field} must be a decimal with at most 6 places`);
-  return BigInt(match[1]!) * 1_000_000n + BigInt((match[2] ?? '').padEnd(6, '0'));
+  const frac = match[2];
+  return BigInt(match[1]!) * 1_000_000n + (frac ? BigInt(frac) * MICROS_SCALE[frac.length]! : 0n);
 }
 
 function booleanValue(value: unknown, field: string): boolean {
@@ -320,8 +389,8 @@ function writeHeader(
   permit[2] = PASCAL_PRODUCTION_DEPLOYMENT_ID;
   permit.writeUInt32LE(recvWindow, 4);
   permit.writeBigUInt64LE(clientTs, 8);
-  Buffer.from(publicKeyBytes(expectedOwner, 'owner')).copy(permit, 16);
-  Buffer.from(publicKeyBytes(expectedSigner, 'signer')).copy(permit, 48);
+  permit.set(publicKeyBytes(expectedOwner, 'owner'), 16);
+  permit.set(publicKeyBytes(expectedSigner, 'signer'), 48);
 }
 
 function assertAuth(
@@ -330,11 +399,7 @@ function assertAuth(
 ): void {
   const auth = asRecord(request.auth);
   if (!auth) throw invalidServerOrder('request.auth is required');
-  exactKeys(
-    auth,
-    ['client_ts_ms', 'recv_window_ms', 'owner', 'signer', 'signature'],
-    'request.auth',
-  );
+  exactKeys(auth, PASCAL_AUTH_KEYS, 'request.auth');
   if (
     String(auth.client_ts_ms) !== envelope.client_ts_ms ||
     String(auth.recv_window_ms) !== envelope.recv_window_ms ||
@@ -358,20 +423,7 @@ function encodeExpectedPlace(
   const hasExpiry = request.expires_ts_ms !== undefined;
   exactKeys(
     request,
-    [
-      'client_order_id',
-      'symbol',
-      'side',
-      'price',
-      'size',
-      'tif',
-      'post_only',
-      'reduce_only',
-      'allow_missing_replace',
-      'replace_with_open_size',
-      ...(hasExpiry ? ['expires_ts_ms'] : []),
-      'auth',
-    ],
+    hasExpiry ? PASCAL_PLACE_REQUEST_KEYS_WITH_EXPIRY : PASCAL_PLACE_REQUEST_KEYS,
     'place request',
   );
   assertAuth(request, envelope);
@@ -421,12 +473,12 @@ function encodeExpectedPlace(
   permit.writeBigUInt64LE(u64(request.client_order_id, 'client_order_id'), 96);
   permit.writeBigUInt64LE(UINT64_MAX, 104);
   permit.writeBigUInt64LE(expiresAt, 112);
-  const symbol = Buffer.from(expected.symbol, 'utf8');
-  if (symbol.length === 0 || symbol.length > 32 || symbol.includes(0)) {
+  const symbolLen = Buffer.byteLength(expected.symbol, 'utf8');
+  if (symbolLen === 0 || symbolLen > 32 || expected.symbol.includes('\0')) {
     throw invalidServerOrder('symbol must be 1..32 non-NUL UTF-8 bytes');
   }
-  symbol.copy(permit, 152);
-  Buffer.from(PASCAL_OFFCHAIN_FIELDS_DIGEST_HEX, 'hex').copy(permit, 188);
+  permit.write(expected.symbol, 152, symbolLen, 'utf8');
+  PASCAL_OFFCHAIN_FIELDS_DIGEST_BYTES.copy(permit, 188);
   permit[221] = nativeSide === 'BID' ? 0 : 1;
   permit[222] = 0;
   permit[223] = tif === 'GTC' ? 0 : tif === 'GTT' ? 1 : 2;
@@ -441,7 +493,7 @@ function encodeExpectedCancel(
   expectedOwner: string,
   expectedNowMs: number,
 ): Buffer {
-  exactKeys(request, ['client_order_id', 'auth'], 'cancel request');
+  exactKeys(request, PASCAL_CANCEL_REQUEST_KEYS, 'cancel request');
   assertAuth(request, envelope);
   const expectedSigner = stringValue(expected.signer);
   if (!expectedSigner) throw invalidServerOrder('expected signer is required');
@@ -463,30 +515,15 @@ function encodeExpectedCancel(
   return permit;
 }
 
-export function validatePascalServerPermit(
+function validatePascalServerPermitInternal(
   unsigned: unknown,
   expectedOwner: string,
   expectedParams: PascalDirectCreateOrderParams | PascalDirectCancelParams,
-  /** Caller's own clock. Required — freshness cannot be checked without it. */
   expectedNowMs: number,
-): PascalBuildOrder {
+): { artifact: PascalBuildOrder; permitBytes: Buffer } {
   const payload = asRecord(unsigned);
   if (!payload) throw invalidServerOrder('must be an object');
-  exactKeys(
-    payload,
-    [
-      'venue',
-      'buildVersion',
-      'permitVersion',
-      'deploymentId',
-      'commandType',
-      'permit',
-      'message',
-      'envelope',
-      'request',
-    ],
-    'artifact',
-  );
+  exactKeys(payload, PASCAL_ARTIFACT_KEYS, 'artifact');
   if (payload.venue !== 'pascal') throw invalidServerOrder('venue must be pascal');
   if (payload.buildVersion !== PASCAL_SERVER_BUILD_VERSION) {
     throw invalidServerOrder(`must use buildVersion ${PASCAL_SERVER_BUILD_VERSION}`);
@@ -546,7 +583,18 @@ export function validatePascalServerPermit(
   if (payload.message !== permit.toString('hex')) {
     throw invalidServerOrder('message hex does not match permit bytes');
   }
-  return artifact;
+  return { artifact, permitBytes: permit };
+}
+
+export function validatePascalServerPermit(
+  unsigned: unknown,
+  expectedOwner: string,
+  expectedParams: PascalDirectCreateOrderParams | PascalDirectCancelParams,
+  /** Caller's own clock. Required - freshness cannot be checked without it. */
+  expectedNowMs: number,
+): PascalBuildOrder {
+  return validatePascalServerPermitInternal(unsigned, expectedOwner, expectedParams, expectedNowMs)
+    .artifact;
 }
 
 export async function signPascalServerPermit(
@@ -554,23 +602,26 @@ export async function signPascalServerPermit(
   signer: PascalPermitSigner,
   expectedOwner: string,
   expectedParams: PascalDirectCreateOrderParams | PascalDirectCancelParams,
-  /** Caller's own clock. Required — freshness cannot be checked without it. */
+  /** Caller's own clock. Required - freshness cannot be checked without it. */
   expectedNowMs: number,
 ): Promise<{ signature: string; permit: Uint8Array; artifact: PascalBuildOrder }> {
-  const validated = validatePascalServerPermit(
+  const { artifact: validated, permitBytes } = validatePascalServerPermitInternal(
     unsigned,
     expectedOwner,
     expectedParams,
     expectedNowMs,
   );
-  const permitBytes = strictBase64(validated.permit);
   const signature = await signer(permitBytes);
-  if (typeof signature !== 'string' || !signature.trim()) {
+  if (typeof signature !== 'string') {
     throw invalidServerOrder('signer returned an empty signature');
   }
-  let decodedSig: Uint8Array;
+  const trimmedSig = trimFast(signature);
+  if (trimmedSig.length === 0) {
+    throw invalidServerOrder('signer returned an empty signature');
+  }
+  let decodedSig: Uint8Array<ArrayBuffer>;
   try {
-    decodedSig = decodeBase58(signature.trim());
+    decodedSig = decodeBase58(trimmedSig);
   } catch {
     throw invalidServerOrder('signer returned an invalid base58 signature');
   }
@@ -580,7 +631,7 @@ export async function signPascalServerPermit(
     );
   }
   await verifyEd25519(permitBytes, decodedSig, validated.envelope.signer);
-  return { signature: signature.trim(), permit: permitBytes, artifact: validated };
+  return { signature: trimmedSig, permit: permitBytes, artifact: validated };
 }
 
 const MIN_UTC_MS = -62_135_596_800_000; // 0001-01-01T00:00:00.000Z
@@ -598,7 +649,7 @@ function isoFromMillis(ms: number | null): string | null {
 // it onto (for example "253402300799999.001" parses to exactly 253402300799999). Fractional
 // digits are checked as text so no precision is lost; hex and other non-decimal forms are exact.
 function decimalStringPastEndpoint(text: string, endpoint: number): boolean {
-  const match = /^[+-]?(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/i.exec(text);
+  const match = DECIMAL_ENDPOINT_RE.exec(text);
   if (!match) return false;
   const [, intDigits = '', fracDigits = '', exponent = '0'] = match;
   const point = intDigits.length + Number(exponent);
@@ -607,22 +658,22 @@ function decimalStringPastEndpoint(text: string, endpoint: number): boolean {
   const digits = intDigits + fracDigits;
   const whole = BigInt(digits.slice(0, point).padEnd(point, '0') || '0');
   const limit = BigInt(Math.abs(endpoint));
-  return whole > limit || (whole === limit && /[1-9]/.test(digits.slice(point)));
+  return whole > limit || (whole === limit && NONZERO_DIGIT_RE.test(digits.slice(point)));
 }
 
 // Milliseconds from a venue timestamp field. A string whose exact value overshoots an inclusive
 // endpoint but rounds onto it in float64 is moved one ms outside, so the bounds check rejects it.
 function pascalMillis(value: unknown): number | null {
-  if (typeof value === 'string' && value.trim() === '') return null;
-  const ms = finiteNumber(value);
-  if (
-    typeof value === 'string' &&
-    (ms === MAX_UTC_MS || ms === MIN_UTC_MS) &&
-    decimalStringPastEndpoint(value.trim(), ms)
-  ) {
-    return ms === MAX_UTC_MS ? ms + 1 : ms - 1;
+  if (typeof value === 'string') {
+    const trimmed = trimFast(value);
+    if (trimmed.length === 0) return null;
+    const ms = finiteNumber(trimmed);
+    if ((ms === MAX_UTC_MS || ms === MIN_UTC_MS) && decimalStringPastEndpoint(trimmed, ms)) {
+      return ms === MAX_UTC_MS ? ms + 1 : ms - 1;
+    }
+    return ms;
   }
-  return ms;
+  return finiteNumber(value);
 }
 
 export function normalizePascalOrder(
@@ -1033,9 +1084,12 @@ export class PascalAccountClient {
     );
 
     const orders = Array.isArray(raw?.data?.orders) ? raw.data.orders : [];
-    return orders
-      .map((o) => normalizePascalOrder(o, owner))
-      .filter((o): o is AccountOpenOrderRow => o !== null);
+    const normalized: AccountOpenOrderRow[] = [];
+    for (let i = 0; i < orders.length; i++) {
+      const row = normalizePascalOrder(orders[i], owner);
+      if (row !== null) normalized.push(row);
+    }
+    return normalized;
   }
 
   async fetchAccountFills(owner: string, symbol: string, limit = 100): Promise<unknown[]> {
@@ -1053,16 +1107,16 @@ export class PascalAccountClient {
       { symbols: [symbol], events: [], games: [] },
     );
     const list = Array.isArray(raw?.data) ? raw.data : [];
-    const match = list.map(asRecord).find((m) => m?.symbol === symbol);
-    if (!match) {
-      throw new PredictefyError({
-        status: 404,
-        code: 'MARKET_NOT_FOUND',
-        message: `Pascal market ${symbol} not found`,
-        retryable: false,
-        exchange: 'pascal',
-      });
+    for (let i = 0; i < list.length; i++) {
+      const rec = asRecord(list[i]);
+      if (rec?.symbol === symbol) return rec;
     }
-    return match;
+    throw new PredictefyError({
+      status: 404,
+      code: 'MARKET_NOT_FOUND',
+      message: `Pascal market ${symbol} not found`,
+      retryable: false,
+      exchange: 'pascal',
+    });
   }
 }

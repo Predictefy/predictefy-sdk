@@ -42,6 +42,11 @@ const POLYMARKET_US_MIN_PRICE = 0.01;
 const POLYMARKET_US_MAX_PRICE = 0.99;
 const POLYMARKET_US_TICK_SIZE = 0.001;
 const POLYMARKET_US_PRICE_DECIMALS = 3;
+const POLYMARKET_US_PRICE_SCALE = 1_000;
+const SURROGATE_RE = /\p{Cs}/u;
+const MIN_ORDER_SIZE_RE = /^\d+(?:\.\d+)?$/;
+const TICK_SIZE_RE = /^0+\.\d{1,3}0*$/;
+const API_KEY_ID_RE = /^[!-~]{1,256}$/;
 
 // PKCS8 DER prefix for a raw 32-byte Ed25519 seed (OID 1.3.101.112 + OCTET STRING).
 const ED25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
@@ -126,7 +131,7 @@ function limitAmount(
   tickSize = POLYMARKET_US_TICK_SIZE,
 ): WireAmount {
   validatePriceBounds(price);
-  const scale = 10 ** POLYMARKET_US_PRICE_DECIMALS;
+  const scale = POLYMARKET_US_PRICE_SCALE;
   const step = Math.round(tickSize * scale);
   if (!Number.isSafeInteger(step) || step <= 0 || step >= scale || step / scale !== tickSize) {
     throw validation('Polymarket US tick size must be a positive multiple of 0.001 below 1');
@@ -164,16 +169,31 @@ function resolveIntent(
   if (params.side !== 'buy' && params.side !== 'sell') {
     throw validation('Polymarket US order side must be buy or sell');
   }
+  const outcomeId = params.outcomeId;
   let isShort: boolean;
-  if (params.outcomeId === `${slug}:long`) isShort = false;
-  else if (params.outcomeId === `${slug}:short`) isShort = true;
-  else throw validation('Polymarket US outcomeId must be "<marketId>:long" or "<marketId>:short"');
+  if (
+    typeof outcomeId === 'string' &&
+    outcomeId.startsWith(slug) &&
+    outcomeId.charCodeAt(slug.length) === 58
+  ) {
+    const suffixLen = outcomeId.length - slug.length;
+    if (suffixLen === 5 && outcomeId.endsWith(':long')) {
+      isShort = false;
+    } else if (suffixLen === 6 && outcomeId.endsWith(':short')) {
+      isShort = true;
+    } else {
+      throw validation('Polymarket US outcomeId must be "<marketId>:long" or "<marketId>:short"');
+    }
+  } else {
+    throw validation('Polymarket US outcomeId must be "<marketId>:long" or "<marketId>:short"');
+  }
 
   let intent: PolymarketUsOrderIntent;
-  if (params.side === 'buy' && !isShort) intent = 'ORDER_INTENT_BUY_LONG';
-  else if (params.side === 'sell' && !isShort) intent = 'ORDER_INTENT_SELL_LONG';
-  else if (params.side === 'buy' && isShort) intent = 'ORDER_INTENT_BUY_SHORT';
-  else intent = 'ORDER_INTENT_SELL_SHORT';
+  if (params.side === 'buy') {
+    intent = isShort ? 'ORDER_INTENT_BUY_SHORT' : 'ORDER_INTENT_BUY_LONG';
+  } else {
+    intent = isShort ? 'ORDER_INTENT_SELL_SHORT' : 'ORDER_INTENT_SELL_LONG';
+  }
   return { slug, intent };
 }
 
@@ -206,7 +226,9 @@ function ed25519PrivateKey(secretKey: string, strict = false): KeyObject {
       );
     }
     if (strict) directCheck(decoded.toString('base64') === secretKey);
-    der = Buffer.concat([ED25519_PKCS8_PREFIX, decoded.subarray(0, 32)]);
+    der = Buffer.allocUnsafe(48);
+    ED25519_PKCS8_PREFIX.copy(der, 0);
+    decoded.copy(der, 16, 0, 32);
     const key = createPrivateKey({ key: der, format: 'der', type: 'pkcs8' });
     // Rust also verifies the public half of a supplied keypair.
     if (strict && decoded.length === 64) {
@@ -253,6 +275,26 @@ function mapOrderStatus(state: string | undefined): PolymarketUsOrder['status'] 
   }
 }
 
+function buildPolymarketUsAuthHeadersWithKey(
+  keyId: string,
+  signingKey: KeyObject,
+  method: string,
+  path: string,
+  timestamp: number,
+): Record<string, string> {
+  if (!Number.isSafeInteger(timestamp) || timestamp < 0) {
+    throw validation('Polymarket US timestamp must be a non-negative integer in milliseconds');
+  }
+  const ts = String(timestamp);
+  const message = Buffer.from(`${ts}${method}${path}`, 'utf8');
+  const signature = edSign(null, message, signingKey).toString('base64');
+  return {
+    'X-PM-Access-Key': keyId,
+    'X-PM-Timestamp': ts,
+    'X-PM-Signature': signature,
+  };
+}
+
 /**
  * Build the exact Polymarket US request-auth headers. Ported byte-for-byte from the official
  * client: message = `${timestamp}${METHOD}${pathname}`, Ed25519-signed with the base64 secret
@@ -266,17 +308,13 @@ export function buildPolymarketUsAuthHeaders(
   path: string,
   timestamp: number,
 ): Record<string, string> {
-  if (!Number.isSafeInteger(timestamp) || timestamp < 0) {
-    throw validation('Polymarket US timestamp must be a non-negative integer in milliseconds');
-  }
-  const ts = String(timestamp);
-  const message = Buffer.from(`${ts}${method}${path}`, 'utf8');
-  const signature = edSign(null, message, ed25519PrivateKey(secretKey)).toString('base64');
-  return {
-    'X-PM-Access-Key': keyId,
-    'X-PM-Timestamp': ts,
-    'X-PM-Signature': signature,
-  };
+  return buildPolymarketUsAuthHeadersWithKey(
+    keyId,
+    ed25519PrivateKey(secretKey),
+    method,
+    path,
+    timestamp,
+  );
 }
 
 /** Client-side Ed25519 signer and venue-direct REST trader for Polymarket US limit orders. */
@@ -285,6 +323,9 @@ export class PolymarketUsAccountClient {
   readonly #credentials?: PolymarketUsVenueCredentials;
   private readonly fetchImpl: typeof fetch;
   readonly #baseUrl: string;
+  readonly #origin: string;
+  #signingKey?: KeyObject;
+  #signingSecretKey?: string;
   private readonly clock: () => number;
   private readonly maxCachedOrders: number;
   // orderId -> marketSlug. Cancel needs the slug, which cancelOrder(orderId) does not carry.
@@ -317,6 +358,7 @@ export class PolymarketUsAccountClient {
     this.fetchImpl = resolveFetch(opts.fetchImpl);
     // Refuse plain HTTP and URL credentials before a signed header can be sent to that origin.
     this.#baseUrl = accountBaseUrl(opts.baseUrl ?? DEFAULT_POLYMARKET_US_API_URL);
+    this.#origin = new URL(this.#baseUrl).origin;
     this.clock = opts.clock ?? Date.now;
   }
 
@@ -467,19 +509,44 @@ export class PolymarketUsAccountClient {
     body?: unknown,
   ): Promise<T> {
     // Sign the exact pathname we fetch, matching the official client (query excluded).
-    const url = new URL(path, this.#baseUrl);
-    const headers = {
+    let urlString: string;
+    let pathname: string;
+    if (
+      path.startsWith('/') &&
+      !path.includes('?') &&
+      !path.includes('#') &&
+      !path.includes('/.') &&
+      !path.includes('\\')
+    ) {
+      urlString = `${this.#origin}${path}`;
+      pathname = path;
+    } else {
+      const url = new URL(path, this.#baseUrl);
+      urlString = url.toString();
+      pathname = url.pathname;
+    }
+    const currentSecret = credentials.secretKey;
+    let signingKey = this.#signingKey;
+    if (!signingKey || this.#signingSecretKey !== currentSecret) {
+      signingKey = ed25519PrivateKey(currentSecret);
+      this.#signingKey = signingKey;
+      this.#signingSecretKey = currentSecret;
+    }
+    const authHeaders = buildPolymarketUsAuthHeadersWithKey(
+      credentials.keyId,
+      signingKey,
+      method,
+      pathname,
+      this.clock(),
+    );
+    const headers: Record<string, string> = {
       accept: 'application/json',
       'content-type': 'application/json',
-      ...buildPolymarketUsAuthHeaders(
-        credentials.keyId,
-        credentials.secretKey,
-        method,
-        url.pathname,
-        this.clock(),
-      ),
+      'X-PM-Access-Key': authHeaders['X-PM-Access-Key']!,
+      'X-PM-Timestamp': authHeaders['X-PM-Timestamp']!,
+      'X-PM-Signature': authHeaders['X-PM-Signature']!,
     };
-    return fetchVenueJson<T>(this.fetchImpl, url.toString(), {
+    return fetchVenueJson<T>(this.fetchImpl, urlString, {
       method,
       headers,
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
@@ -516,12 +583,19 @@ export class PolymarketUsAccountClient {
     const order = this.ordersById.get(orderId);
     if (!entry || !order) return undefined;
 
-    this.cacheOrder(orderId, entry.slug, order);
+    if (entry !== this.newestCachedOrder) {
+      this.cacheOrder(orderId, entry.slug, order);
+    }
     return { slug: entry.slug, order };
   }
 
   private cacheOrder(orderId: string, slug: string, order: PolymarketUsOrder): void {
     const cached = this.slugByOrderId.get(orderId);
+    if (cached === this.newestCachedOrder && cached !== undefined) {
+      cached.slug = slug;
+      this.ordersById.set(orderId, order);
+      return;
+    }
     if (cached) {
       this.removeCachedOrder(cached);
     } else if (this.slugByOrderId.size === this.maxCachedOrders && this.oldestCachedOrder) {
@@ -609,12 +683,13 @@ export interface PolymarketUsDirectAdapterOptions {
 }
 
 function directId(value: unknown): value is string {
-  return validId(value) && value !== '.' && value !== '..' && !/\p{Cs}/u.test(value);
+  return validId(value) && value !== '.' && value !== '..' && !SURROGATE_RE.test(value);
 }
 
 function directOrigin(raw = DEFAULT_POLYMARKET_US_API_URL): string {
   const url = new URL(raw);
-  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  const host = url.hostname;
+  const loopback = host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
   directCheck(url.protocol === 'https:' || (loopback && url.protocol === 'http:'));
   directCheck(raw === url.origin || raw === url.origin + '/');
   return url.origin;
@@ -639,12 +714,12 @@ function directLimitBody(
       Number.isSafeInteger(order.size) &&
       order.size > 0 &&
       typeof spec.minOrderSize === 'string' &&
-      /^\d+(?:\.\d+)?$/.test(spec.minOrderSize) &&
-      Number(spec.minOrderSize) > 0 &&
-      order.size >= Number(spec.minOrderSize) &&
+      MIN_ORDER_SIZE_RE.test(spec.minOrderSize) &&
       typeof spec.tickSize === 'string' &&
-      /^0+\.\d{1,3}0*$/.test(spec.tickSize),
+      TICK_SIZE_RE.test(spec.tickSize),
   );
+  const minOrderSize = Number(spec.minOrderSize);
+  directCheck(minOrderSize > 0 && order.size >= minOrderSize);
   const { slug, intent } = resolveIntent(order);
   const price = limitAmount(intent, order.price, Number(spec.tickSize));
   return limitBody(slug, intent, price, order.size, tif);
@@ -654,8 +729,9 @@ function fillPrice(amount: unknown, intent: PolymarketUsOrderIntent | undefined)
   directCheck(directRecord(amount) && (amount.currency === undefined || amount.currency === 'USD'));
   directCheck(intent !== undefined);
   const longPrice = directQuantity(amount.value);
+  const userPrice = fromLongSidePrice(intent, longPrice);
   // Remove float drift from the complement so a short fill at 0.9 records 0.1.
-  return Number(fromLongSidePrice(intent, longPrice).toFixed(15));
+  return isLongIntent(intent) ? Number(userPrice.toFixed(15)) : userPrice;
 }
 
 function parseDirectOrder(body: Record<string, unknown>): { result: OrderResult; slug?: string } {
@@ -664,12 +740,14 @@ function parseDirectOrder(body: Record<string, unknown>): { result: OrderResult;
   // An envelope cannot override the state or quantities in an order snapshot.
   if (order !== body || executions.length) {
     directCheck(!executions.length || order === body);
-    directCheck(
-      Object.keys(body).every((key) => ['id', 'order', 'marketSlug', 'executions'].includes(key)),
-    );
+    for (const key in body) {
+      if (!Object.hasOwn(body, key)) continue;
+      directCheck(key === 'id' || key === 'order' || key === 'marketSlug' || key === 'executions');
+    }
   }
-  const fills: Fill[] = [];
-  const fillIds = new Set<string>();
+  let fills: Fill[] | undefined;
+  let firstFillId: string | undefined;
+  let fillIds: Set<string> | undefined;
   let id: string | undefined;
   let slug: string | undefined;
   let intent: PolymarketUsOrderIntent | undefined;
@@ -708,16 +786,26 @@ function parseDirectOrder(body: Record<string, unknown>): { result: OrderResult;
   identify(body);
   if (order !== body) identify(order);
   let snapshot = order;
-  for (const execution of executions) {
+  for (let i = 0; i < executions.length; i++) {
+    const execution = executions[i];
     directCheck(directRecord(execution) && directRecord(execution.order));
     snapshot = execution.order;
     identify(snapshot);
     const { type } = execution;
     const size = execution.lastShares === undefined ? 0 : directQuantity(execution.lastShares);
     if (type === 'EXECUTION_TYPE_FILL' || type === 'EXECUTION_TYPE_PARTIAL_FILL') {
-      directCheck(size > 0 && directId(execution.id) && !fillIds.has(execution.id));
-      fillIds.add(execution.id);
+      directCheck(size > 0 && directId(execution.id));
+      if (firstFillId === undefined) {
+        firstFillId = execution.id;
+      } else if (fillIds === undefined) {
+        directCheck(execution.id !== firstFillId);
+        fillIds = new Set([firstFillId, execution.id]);
+      } else {
+        directCheck(!fillIds.has(execution.id));
+        fillIds.add(execution.id);
+      }
       filled += size;
+      fills ??= [];
       fills.push({ fillId: execution.id, size, price: fillPrice(execution.lastPx, intent) });
     } else {
       directCheck(
@@ -751,7 +839,7 @@ function parseDirectOrder(body: Record<string, unknown>): { result: OrderResult;
       (state === undefined || state === 'ORDER_STATE_REJECTED') &&
         size === 0 &&
         !remaining &&
-        !fills.length &&
+        (!fills || fills.length === 0) &&
         (!executions.length || rejected),
     );
     directCheck(snapshot.avgPx === undefined && snapshot.lastShares === undefined);
@@ -788,7 +876,7 @@ function parseDirectOrder(body: Record<string, unknown>): { result: OrderResult;
   }
 
   const result: OrderResult = { accepted: true, venueOrderId: id };
-  if (fills.length) {
+  if (fills && fills.length > 0) {
     result.fills = fills;
   } else if (size > 0) {
     // A limit price alone is not evidence of the execution price.
@@ -828,7 +916,7 @@ export class PolymarketUsDirectAdapter implements VenueDirectAdapter {
           tif === 'TIME_IN_FORCE_FILL_OR_KILL',
       );
       this.#tif = tif;
-      directCheck(validId(apiKeyId) && /^[!-~]{1,256}$/.test(apiKeyId));
+      directCheck(validId(apiKeyId) && API_KEY_ID_RE.test(apiKeyId));
       this.#keyId = apiKeyId;
       if (signer !== undefined) {
         directCheck(typeof signer.signRequest === 'function');
@@ -851,11 +939,13 @@ export class PolymarketUsDirectAdapter implements VenueDirectAdapter {
   #request(path: string, body: object, timestamp = this.#now()) {
     directCheck(Number.isSafeInteger(timestamp) && timestamp >= 0);
     const method = 'POST' as const;
-    const pathname = path.split('?', 1)[0]!;
+    const queryIdx = path.indexOf('?');
+    const pathname = queryIdx === -1 ? path : path.slice(0, queryIdx);
+    const ts = String(timestamp);
     let signature: string;
     if (this.#native) {
       const result = this.#native.signRequest(timestamp, method, pathname);
-      directCheck(result.accessKey === this.#keyId && result.timestamp === String(timestamp));
+      directCheck(result.accessKey === this.#keyId && result.timestamp === ts);
       signature = result.signature;
       directCheck(
         typeof signature === 'string' &&
@@ -864,14 +954,14 @@ export class PolymarketUsDirectAdapter implements VenueDirectAdapter {
           Buffer.from(signature, 'base64').toString('base64') === signature,
       );
     } else {
-      const message = Buffer.from(`${timestamp}${method}${pathname}`);
+      const message = Buffer.from(`${ts}${method}${pathname}`);
       signature = edSign(null, message, this.#privateKey!).toString('base64');
     }
     const headers = {
       accept: 'application/json',
       'content-type': 'application/json',
       'X-PM-Access-Key': this.#keyId,
-      'X-PM-Timestamp': String(timestamp),
+      'X-PM-Timestamp': ts,
       'X-PM-Signature': signature,
     };
     return { method, path, headers, body: JSON.stringify(body) };
@@ -905,9 +995,18 @@ export class PolymarketUsDirectAdapter implements VenueDirectAdapter {
   }
 
   #prune(now: number) {
-    while (this.#pending.length && now - this.#pending[0]!.signedAtMs > this.#pendingSlugTtlMs) {
-      this.#pending.shift();
-      if (this.#unmatchedReceipts) this.#unmatchedReceipts--;
+    const pending = this.#pending;
+    let expired = 0;
+    while (
+      expired < pending.length &&
+      now - pending[expired]!.signedAtMs > this.#pendingSlugTtlMs
+    ) {
+      expired++;
+    }
+    if (expired > 0) {
+      pending.splice(0, expired);
+      this.#unmatchedReceipts =
+        expired >= this.#unmatchedReceipts ? 0 : this.#unmatchedReceipts - expired;
     }
     if (this.#droppedAtMs !== undefined && now - this.#droppedAtMs > this.#pendingSlugTtlMs) {
       this.#droppedAtMs = undefined;
@@ -920,13 +1019,25 @@ export class PolymarketUsDirectAdapter implements VenueDirectAdapter {
     if (!pending.length) return known;
     this.#prune(this.#now());
     if (known !== undefined) {
-      const match = pending.findIndex(
-        ({ id, slug }) => slug === known && (!order || id === order.id),
-      );
+      let match = -1;
+      for (let i = 0; i < pending.length; i++) {
+        const entry = pending[i]!;
+        if (entry.slug === known && (!order || entry.id === order.id)) {
+          match = i;
+          break;
+        }
+      }
       if (match >= 0) pending.splice(match, 1);
     } else if (this.#droppedAtMs === undefined && pending.length) {
       const candidate = pending[0]!.slug;
-      if (pending.every(({ slug }) => slug === candidate)) {
+      let allMatch = true;
+      for (let i = 1; i < pending.length; i++) {
+        if (pending[i]!.slug !== candidate) {
+          allMatch = false;
+          break;
+        }
+      }
+      if (allMatch) {
         pending.shift();
         known = candidate;
       } else {
@@ -975,7 +1086,11 @@ export class PolymarketUsDirectAdapter implements VenueDirectAdapter {
 
   parseCancel(response: VenueResponse) {
     try {
-      return Object.keys(directReceipt(response)).length === 0;
+      const body = directReceipt(response);
+      for (const key in body) {
+        if (Object.hasOwn(body, key)) return false;
+      }
+      return true;
     } catch {
       return false;
     }

@@ -59,7 +59,7 @@ const PRICE_CHANGE_FIELDS = [
 ] as const;
 type PriceChangeField = (typeof PRICE_CHANGE_FIELDS)[number];
 
-const MARKET_KEYS = new Set<keyof MarketFilterCriteria>([
+const MARKET_KEYS: ReadonlySet<string> = new Set<keyof MarketFilterCriteria>([
   'text',
   'searchIn',
   'volume24h',
@@ -74,7 +74,7 @@ const MARKET_KEYS = new Set<keyof MarketFilterCriteria>([
   'price',
   ...PRICE_CHANGE_FIELDS,
 ]);
-const EVENT_KEYS = new Set<keyof EventFilterCriteria>([
+const EVENT_KEYS: ReadonlySet<string> = new Set<keyof EventFilterCriteria>([
   'text',
   'searchIn',
   'category',
@@ -92,12 +92,17 @@ const MARKET_SEARCH_FIELDS = new Set<MarketSearchField>([
   'outcomes',
 ]);
 const EVENT_SEARCH_FIELDS = new Set<EventSearchField>(['title', 'description', 'category', 'tags']);
-const PRICE_OUTCOMES = new Set<PriceOutcome>(['yes', 'no', 'up', 'down']);
+function isPriceOutcome(v: unknown): v is PriceOutcome {
+  return v === 'yes' || v === 'no' || v === 'up' || v === 'down';
+}
 const PRICE_FILTER_KEYS = new Set(['outcome', 'min', 'max']);
 const RANGE_KEYS = new Set(['min', 'max']);
 const DATE_RANGE_KEYS = new Set(['before', 'after']);
+const DATE_RANGE_BOUNDS = ['before', 'after'] as const;
+const EMPTY_PRICE_CHANGES: readonly (readonly [PriceChangeField, PriceFilter])[] = [];
+const MAX_ASCII_TAG_LIST = 8;
 
-// ── validation ─────────────────────────────────────────────────────────────────
+// -- validation ----------------------------------------------------------------
 // Every parse* helper rejects malformed input LOUDLY (FilterCriteriaError; the hosted reads
 // shim maps it back to HTTP 400 VALIDATION_ERROR). The filter itself never sees an
 // unvalidated value, so it can be a straight port.
@@ -111,8 +116,10 @@ function rejectUnknownKeys(
   allowed: ReadonlySet<string>,
   name: string,
 ): void {
-  for (const key of Object.keys(v)) {
-    if (!allowed.has(key)) throw new FilterCriteriaError(`unknown ${name} filter field: ${key}`);
+  for (const key in v) {
+    if (Object.hasOwn(v, key) && !allowed.has(key)) {
+      throw new FilterCriteriaError(`unknown ${name} filter field: ${key}`);
+    }
   }
 }
 
@@ -137,8 +144,13 @@ function parseRange(v: unknown, name: string): RangeFilter {
 }
 
 function parseStringArray(v: unknown, name: string): string[] {
-  if (!Array.isArray(v) || v.some((s) => typeof s !== 'string')) {
+  if (!Array.isArray(v)) {
     throw new FilterCriteriaError(`${name} must be an array of strings`);
+  }
+  for (let i = 0; i < v.length; i++) {
+    if (typeof v[i] !== 'string') {
+      throw new FilterCriteriaError(`${name} must be an array of strings`);
+    }
   }
   return v as string[];
 }
@@ -146,11 +158,23 @@ function parseStringArray(v: unknown, name: string): string[] {
 function parsePriceFilter(v: unknown, name: string): PriceFilter {
   if (!isPlainObject(v)) throw new FilterCriteriaError(`${name} must be an object`);
   rejectUnknownKeys(v, PRICE_FILTER_KEYS, name);
-  if (typeof v.outcome !== 'string' || !PRICE_OUTCOMES.has(v.outcome as PriceOutcome)) {
+  if (!isPriceOutcome(v.outcome)) {
     throw new FilterCriteriaError(`${name}.outcome must be one of yes|no|up|down`);
   }
-  const range = parseRange({ min: v.min, max: v.max }, name);
-  return { outcome: v.outcome as PriceOutcome, ...range };
+  const out: PriceFilter = { outcome: v.outcome };
+  if (v.min !== undefined) {
+    if (typeof v.min !== 'number' || !Number.isFinite(v.min)) {
+      throw new FilterCriteriaError(`${name}.min must be a number`);
+    }
+    out.min = v.min;
+  }
+  if (v.max !== undefined) {
+    if (typeof v.max !== 'number' || !Number.isFinite(v.max)) {
+      throw new FilterCriteriaError(`${name}.max must be a number`);
+    }
+    out.max = v.max;
+  }
+  return out;
 }
 
 /** Reject the reference FUNCTION/lambda form (impossible over HTTP) and unknown keys. */
@@ -170,8 +194,8 @@ function assertSerializableCriteriaShape(raw: unknown): Record<string, unknown> 
 export function parseMarketCriteria(raw: unknown): string | MarketFilterCriteria {
   if (typeof raw === 'string') return raw;
   const obj = assertSerializableCriteriaShape(raw);
-  for (const key of Object.keys(obj)) {
-    if (!MARKET_KEYS.has(key as keyof MarketFilterCriteria)) {
+  for (const key in obj) {
+    if (Object.hasOwn(obj, key) && !MARKET_KEYS.has(key)) {
       throw new FilterCriteriaError(`unknown market filter field: ${key}`);
     }
   }
@@ -182,7 +206,8 @@ export function parseMarketCriteria(raw: unknown): string | MarketFilterCriteria
   }
   if (obj.searchIn !== undefined) {
     const fields = parseStringArray(obj.searchIn, 'searchIn');
-    for (const f of fields) {
+    for (let i = 0; i < fields.length; i++) {
+      const f = fields[i]!;
       if (!MARKET_SEARCH_FIELDS.has(f as MarketSearchField)) {
         throw new FilterCriteriaError(`invalid searchIn field: ${f}`);
       }
@@ -199,7 +224,8 @@ export function parseMarketCriteria(raw: unknown): string | MarketFilterCriteria
     }
     rejectUnknownKeys(obj.resolutionDate, DATE_RANGE_KEYS, 'resolutionDate');
     const rd: { before?: string | number; after?: string | number } = {};
-    for (const bound of ['before', 'after'] as const) {
+    for (let i = 0; i < DATE_RANGE_BOUNDS.length; i++) {
+      const bound = DATE_RANGE_BOUNDS[i]!;
       const val = obj.resolutionDate[bound];
       if (val === undefined) continue;
       if (typeof val !== 'string' && typeof val !== 'number') {
@@ -228,7 +254,8 @@ export function parseMarketCriteria(raw: unknown): string | MarketFilterCriteria
     c.canonicalTags = parseStringArray(obj.canonicalTags, 'canonicalTags');
   }
   if (obj.price !== undefined) c.price = parsePriceFilter(obj.price, 'price');
-  for (const field of PRICE_CHANGE_FIELDS) {
+  for (let i = 0; i < PRICE_CHANGE_FIELDS.length; i++) {
+    const field = PRICE_CHANGE_FIELDS[i]!;
     if (obj[field] !== undefined) c[field] = parsePriceFilter(obj[field], field);
   }
   return c;
@@ -238,8 +265,8 @@ export function parseMarketCriteria(raw: unknown): string | MarketFilterCriteria
 export function parseEventCriteria(raw: unknown): string | EventFilterCriteria {
   if (typeof raw === 'string') return raw;
   const obj = assertSerializableCriteriaShape(raw);
-  for (const key of Object.keys(obj)) {
-    if (!EVENT_KEYS.has(key as keyof EventFilterCriteria)) {
+  for (const key in obj) {
+    if (Object.hasOwn(obj, key) && !EVENT_KEYS.has(key)) {
       throw new FilterCriteriaError(`unknown event filter field: ${key}`);
     }
   }
@@ -250,7 +277,8 @@ export function parseEventCriteria(raw: unknown): string | EventFilterCriteria {
   }
   if (obj.searchIn !== undefined) {
     const fields = parseStringArray(obj.searchIn, 'searchIn');
-    for (const f of fields) {
+    for (let i = 0; i < fields.length; i++) {
+      const f = fields[i]!;
       if (!EVENT_SEARCH_FIELDS.has(f as EventSearchField)) {
         throw new FilterCriteriaError(`invalid searchIn field: ${f}`);
       }
@@ -290,9 +318,9 @@ function num(v: unknown, dflt = 0): number {
 function knownNum(v: unknown): number | null {
   return typeof v === 'number' && Number.isFinite(v) ? v : null;
 }
-/** ISO string or epoch ms → epoch ms (NaN if unparseable). */
+/** ISO string or epoch ms -> epoch ms (NaN if unparseable). */
 function toEpoch(v: string | number): number {
-  return typeof v === 'number' ? v : Date.parse(v);
+  return typeof v === 'number' ? v : parseEpoch(v);
 }
 function withinRange(value: number, range: RangeFilter): boolean {
   if (range.min !== undefined && value < range.min) return false;
@@ -325,17 +353,27 @@ interface TextQuery {
   q: string;
   /** Scan without allocating: `q` is non-empty, pure ASCII and at most MAX_SCAN_QUERY long. */
   scan: boolean;
+  first: number;
+  firstUpper: number;
 }
 
 /** The scan below costs query length times text length at worst. Longer queries use the native
  *  search, so a hosted caller cannot send a query that makes the scan quadratic. */
 const MAX_SCAN_QUERY = 64;
 
+function isAsciiString(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    if (s.charCodeAt(i) >= 128) return false;
+  }
+  return true;
+}
+
 function compileText(text: string): TextQuery {
   const q = text.toLowerCase();
-  let scan = q.length > 0 && q.length <= MAX_SCAN_QUERY;
-  for (let i = 0; scan && i < q.length; i++) scan = q.charCodeAt(i) < 128;
-  return { q, scan };
+  const scan = q.length > 0 && q.length <= MAX_SCAN_QUERY && isAsciiString(q);
+  const first = scan ? q.charCodeAt(0) : 0;
+  const firstUpper = first >= 97 && first <= 122 ? first - 32 : first;
+  return { q, scan, first, firstUpper };
 }
 
 /** Lowercase an ASCII char code; every other code is returned unchanged. */
@@ -347,18 +385,25 @@ function foldAscii(code: number): number {
 function lowerIncludes(v: unknown, text: TextQuery): boolean {
   if (typeof v !== 'string') return false;
   const { q } = text;
-  if (q === '') return true;
+  const qLen = q.length;
+  if (qLen === 0) return true;
   if (!text.scan) return v.toLowerCase().includes(q);
-  const first = q.charCodeAt(0);
-  for (let i = 0; i < v.length; i++) {
+  const maxStart = v.length - qLen;
+  if (maxStart < 0) return false;
+  const { first, firstUpper } = text;
+  for (let i = 0; i <= maxStart; i++) {
     const code = v.charCodeAt(i);
     // Unicode lowercasing can produce ASCII (the Kelvin sign becomes "k"), so defer to it.
     if (code >= 128) return v.toLowerCase().includes(q);
-    if (foldAscii(code) !== first) continue;
+    if (code !== first && code !== firstUpper) continue;
     let j = 1;
-    // Past the end of `v`, charCodeAt is NaN, which never equals a query code.
-    while (j < q.length && foldAscii(v.charCodeAt(i + j)) === q.charCodeAt(j)) j++;
-    if (j === q.length) return true;
+    while (j < qLen) {
+      const next = v.charCodeAt(i + j);
+      if (next >= 128) return v.toLowerCase().includes(q);
+      if (foldAscii(next) !== q.charCodeAt(j)) break;
+      j++;
+    }
+    if (j === qLen) return true;
   }
   return false;
 }
@@ -377,17 +422,80 @@ function someLabelLowerIncludes(v: unknown, text: TextQuery): boolean {
   }
   return false;
 }
-/** True when any string in the array `v` (lowercased when `lower`) is in `wanted`. */
-function someStringIn(v: unknown, wanted: ReadonlySet<string>, lower: boolean): boolean {
+
+/** Case-insensitive tag criteria compiled once per filter call. */
+interface CompiledTags {
+  readonly set: ReadonlySet<string>;
+  /** Populated when all criteria tags are pure ASCII and size <= MAX_ASCII_TAG_LIST, enabling
+   *  zero-allocation matching against mixed-case ASCII item tags. */
+  readonly asciiList: readonly string[] | null;
+}
+
+function compileTags(rawTags: readonly string[] | undefined): CompiledTags | null {
+  if (!rawTags || rawTags.length === 0) return null;
+  const set = new Set<string>();
+  let allAscii = true;
+  for (let i = 0; i < rawTags.length; i++) {
+    const lower = rawTags[i]!.toLowerCase();
+    if (allAscii && !isAsciiString(lower)) allAscii = false;
+    set.add(lower);
+  }
+  const asciiList = allAscii && set.size <= MAX_ASCII_TAG_LIST ? [...set] : null;
+  return { set, asciiList };
+}
+
+function equalsAsciiLower(s: string, lowerTarget: string): boolean {
+  if (s.length !== lowerTarget.length) return false;
+  for (let i = 0; i < s.length; i++) {
+    if (foldAscii(s.charCodeAt(i)) !== lowerTarget.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+/** True when any string in the array `v` matches `tags` case-insensitively without per-item
+ *  `.toLowerCase()` allocations on ASCII tags. */
+function someStringInLower(v: unknown, tags: CompiledTags): boolean {
   if (!Array.isArray(v)) return false;
+  const { set, asciiList } = tags;
   for (let i = 0; i < v.length; i++) {
     const s: unknown = v[i];
-    if (typeof s === 'string' && wanted.has(lower ? s.toLowerCase() : s)) return true;
+    if (typeof s !== 'string') continue;
+    let hasUpper = false;
+    let nonAscii = false;
+    for (let k = 0; k < s.length; k++) {
+      const code = s.charCodeAt(k);
+      if (code >= 128) {
+        nonAscii = true;
+        break;
+      }
+      if (code >= 65 && code <= 90) hasUpper = true;
+    }
+    if (nonAscii) {
+      if (set.has(s.toLowerCase())) return true;
+    } else if (!hasUpper) {
+      if (set.has(s)) return true;
+    } else if (asciiList !== null) {
+      for (let t = 0; t < asciiList.length; t++) {
+        if (equalsAsciiLower(s, asciiList[t]!)) return true;
+      }
+    } else if (set.has(s.toLowerCase())) {
+      return true;
+    }
   }
   return false;
 }
 
-// ── resolution dates ──────────────────────────────────────────────────────────────
+/** True when any string in the array `v` is an exact member of `wanted`. */
+function someStringInExact(v: unknown, wanted: ReadonlySet<string>): boolean {
+  if (!Array.isArray(v)) return false;
+  for (let i = 0; i < v.length; i++) {
+    const s: unknown = v[i];
+    if (typeof s === 'string' && wanted.has(s)) return true;
+  }
+  return false;
+}
+
+// -- resolution dates ----------------------------------------------------------
 
 /** The digits of s[from, to) as a number, or NaN when any char is not 0-9. */
 function digits(s: string, from: number, to: number): number {
@@ -408,15 +516,16 @@ function daysInUtcMonth(year: number, month: number): number {
 /** Date.parse(s), with an arithmetic path for a real `YYYY-MM-DDTHH:mm:ss(.sss)?Z` instant.
  *  Anything else (other formats, rollover days, hour 24, "TBD") goes to Date.parse itself. */
 function parseEpoch(s: string): number {
-  const hasMs = s.length === 24;
+  const len = s.length;
+  const hasMs = len === 24;
   if (
-    (hasMs ? s[19] === '.' : s.length === 20) &&
-    s[4] === '-' &&
-    s[7] === '-' &&
-    s[10] === 'T' &&
-    s[13] === ':' &&
-    s[16] === ':' &&
-    s[s.length - 1] === 'Z'
+    (hasMs ? s.charCodeAt(19) === 46 : len === 20) &&
+    s.charCodeAt(4) === 45 &&
+    s.charCodeAt(7) === 45 &&
+    s.charCodeAt(10) === 84 &&
+    s.charCodeAt(13) === 58 &&
+    s.charCodeAt(16) === 58 &&
+    s.charCodeAt(len - 1) === 90
   ) {
     const year = digits(s, 0, 4);
     const month = digits(s, 5, 7);
@@ -443,7 +552,7 @@ function parseEpoch(s: string): number {
   return Date.parse(s);
 }
 
-// ── compiled criteria ─────────────────────────────────────────────────────────────
+// -- compiled criteria ---------------------------------------------------------
 // filterMarkets/filterEvents compile the criteria ONCE per call (lowercasing, the searchIn
 // default, the tag sets, the resolutionDate epochs, the present price-change fields), so the
 // per-item predicate does no repeated criteria work across up to MAX_FILTER_ITEMS items.
@@ -458,8 +567,8 @@ interface CompiledCommon {
   inTags: boolean;
   inOutcomes: boolean;
   category: string | undefined;
-  /** Lowercased criteria tags (any-of, case-insensitive), or null when absent/empty. */
-  tags: ReadonlySet<string> | null;
+  /** Compiled criteria tags (any-of, case-insensitive), or null when absent/empty. */
+  tags: CompiledTags | null;
   canonicalCategory: string | undefined;
   /** Criteria canonical tags (any-of, exact), or null when absent/empty. */
   canonicalTags: ReadonlySet<string> | null;
@@ -467,21 +576,38 @@ interface CompiledCommon {
 
 function compileCommon(
   criteria: MarketFilterCriteria | EventFilterCriteria,
-  searchIn: readonly string[],
+  allowOutcomes: boolean,
 ): CompiledCommon {
-  const fields = new Set(searchIn);
+  const text = criteria.text ? compileText(criteria.text) : null;
+  let inTitle = false;
+  let inDescription = false;
+  let inCategory = false;
+  let inTags = false;
+  let inOutcomes = false;
+  if (text !== null) {
+    const searchIn = criteria.searchIn;
+    if (searchIn === undefined) {
+      inTitle = true;
+    } else {
+      for (let i = 0; i < searchIn.length; i++) {
+        const field = searchIn[i];
+        if (field === 'title') inTitle = true;
+        else if (field === 'description') inDescription = true;
+        else if (field === 'category') inCategory = true;
+        else if (field === 'tags') inTags = true;
+        else if (allowOutcomes && field === 'outcomes') inOutcomes = true;
+      }
+    }
+  }
   return {
-    text: criteria.text ? compileText(criteria.text) : null,
-    inTitle: fields.has('title'),
-    inDescription: fields.has('description'),
-    inCategory: fields.has('category'),
-    inTags: fields.has('tags'),
-    inOutcomes: fields.has('outcomes'),
+    text,
+    inTitle,
+    inDescription,
+    inCategory,
+    inTags,
+    inOutcomes,
     category: criteria.category || undefined,
-    tags:
-      criteria.tags && criteria.tags.length > 0
-        ? new Set(criteria.tags.map((t) => t.toLowerCase()))
-        : null,
+    tags: compileTags(criteria.tags),
     canonicalCategory: criteria.canonicalCategory,
     canonicalTags:
       criteria.canonicalTags && criteria.canonicalTags.length > 0
@@ -502,17 +628,17 @@ function matchesText(item: Record<string, unknown>, c: CompiledCommon, text: Tex
 }
 
 function matchesCommon(item: Record<string, unknown>, c: CompiledCommon): boolean {
-  if (c.text !== null && !matchesText(item, c, c.text)) return false;
   if (c.category && item.category !== c.category) return false;
-  if (c.tags && !someStringIn(item.tags, c.tags, true)) return false;
   if (c.canonicalCategory !== undefined && item.canonicalCategory !== c.canonicalCategory) {
     return false;
   }
-  if (c.canonicalTags && !someStringIn(item.canonicalTags, c.canonicalTags, false)) return false;
+  if (c.canonicalTags && !someStringInExact(item.canonicalTags, c.canonicalTags)) return false;
+  if (c.tags && !someStringInLower(item.tags, c.tags)) return false;
+  if (c.text !== null && !matchesText(item, c, c.text)) return false;
   return true;
 }
 
-// ── the predicates (verbatim reference semantics; see BaseExchange.ts:1236 / 1396) ────
+// -- the predicates (verbatim reference semantics; see BaseExchange.ts:1236 / 1396) --
 
 interface CompiledMarket {
   common: CompiledCommon;
@@ -529,13 +655,17 @@ interface CompiledMarket {
 
 function compileMarket(criteria: MarketFilterCriteria): CompiledMarket {
   const rd = criteria.resolutionDate;
-  const priceChanges: Array<readonly [PriceChangeField, PriceFilter]> = [];
-  for (const field of PRICE_CHANGE_FIELDS) {
+  let priceChanges: Array<readonly [PriceChangeField, PriceFilter]> | undefined;
+  for (let i = 0; i < PRICE_CHANGE_FIELDS.length; i++) {
+    const field = PRICE_CHANGE_FIELDS[i]!;
     const range = criteria[field];
-    if (range) priceChanges.push([field, range]);
+    if (range) {
+      priceChanges ??= [];
+      priceChanges.push([field, range]);
+    }
   }
   return {
-    common: compileCommon(criteria, criteria.searchIn ?? ['title']),
+    common: compileCommon(criteria, true),
     volume24h: criteria.volume24h,
     volume: criteria.volume,
     liquidity: criteria.liquidity,
@@ -547,13 +677,20 @@ function compileMarket(criteria: MarketFilterCriteria): CompiledMarket {
         }
       : null,
     price: criteria.price,
-    priceChanges,
+    priceChanges: priceChanges ?? EMPTY_PRICE_CHANGES,
   };
 }
 
 function marketMatches(item: unknown, c: CompiledMarket): boolean {
   if (!isPlainObject(item)) return false; // a non-object can carry no fields to match
-  if (!matchesCommon(item, c.common)) return false;
+  const common = c.common;
+  if (common.category && item.category !== common.category) return false;
+  if (
+    common.canonicalCategory !== undefined &&
+    item.canonicalCategory !== common.canonicalCategory
+  ) {
+    return false;
+  }
   if (c.volume24h) {
     const volume24h = knownNum(item.volume24h);
     if (volume24h === null || !withinRange(volume24h, c.volume24h)) return false;
@@ -564,6 +701,18 @@ function marketMatches(item: unknown, c: CompiledMarket): boolean {
     if (liquidity === null || !withinRange(liquidity, c.liquidity)) return false;
   }
   if (c.openInterest && !withinRange(num(item.openInterest), c.openInterest)) return false;
+  if (c.price) {
+    const price = outcomePrice(item, c.price.outcome);
+    if (price === null) return false; // the reference: `if (!outcome) return false`
+    if (c.price.min !== undefined && price < c.price.min) return false;
+    if (c.price.max !== undefined && price > c.price.max) return false;
+  }
+  for (let i = 0; i < c.priceChanges.length; i++) {
+    const entry = c.priceChanges[i]!;
+    const change = outcomePriceChange(item, entry[1].outcome, entry[0]);
+    // An absent reference is unknown, never a fabricated zero match.
+    if (change === undefined || !withinRange(change, entry[1])) return false;
+  }
   if (c.resolution) {
     const resDate = str(item.resolutionDate);
     if (!resDate) return false; // the reference: a missing resolutionDate never matches a date filter
@@ -574,17 +723,11 @@ function marketMatches(item: unknown, c: CompiledMarket): boolean {
     if (c.resolution.before !== undefined && res >= c.resolution.before) return false;
     if (c.resolution.after !== undefined && res <= c.resolution.after) return false;
   }
-  if (c.price) {
-    const price = outcomePrice(item, c.price.outcome);
-    if (price === null) return false; // the reference: `if (!outcome) return false`
-    if (c.price.min !== undefined && price < c.price.min) return false;
-    if (c.price.max !== undefined && price > c.price.max) return false;
+  if (common.canonicalTags && !someStringInExact(item.canonicalTags, common.canonicalTags)) {
+    return false;
   }
-  for (const [field, range] of c.priceChanges) {
-    const change = outcomePriceChange(item, range.outcome, field);
-    // An absent reference is unknown, never a fabricated zero match.
-    if (change === undefined || !withinRange(change, range)) return false;
-  }
+  if (common.tags && !someStringInLower(item.tags, common.tags)) return false;
+  if (common.text !== null && !matchesText(item, common, common.text)) return false;
   return true;
 }
 
@@ -650,7 +793,7 @@ export function filterEvents(items: unknown[], criteria: string | EventFilterCri
   if (typeof criteria === 'string') return filterByTitle(items, criteria);
   const compiled: CompiledEvent = {
     // Events have no outcomes field to search, as in the reference predicate.
-    common: { ...compileCommon(criteria, criteria.searchIn ?? ['title']), inOutcomes: false },
+    common: compileCommon(criteria, false),
     marketCount: criteria.marketCount,
     totalVolume: criteria.totalVolume,
   };

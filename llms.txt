@@ -561,7 +561,7 @@ errors (`UnauthorizedError`, `InsufficientCreditsError`, `NotSupportedError`,
 `RateLimitedError`, `PlatformUnavailableError`), and sends
 execution to a separate `execBaseUrl`, which is `https://exec.predictefy.com` by default on the hosted API. The Python client (`pip install --pre predictefy`) needs Python 3.10+. Its REST client is synchronous,
 `AsyncPredictefyStream` adds async WebSocket streams, and it has three runtime dependencies (`httpx`, `websockets`, `orjson`),
-with snake_case method names (`client.polymarket.fetch_markets(…)`). The MCP server (`npx -y @predictefy/mcp`) exposes 61 tools by default: 52 read/intelligence/platform tools plus 9 paper tools for simulated orders. The 10 execution/collateral tools are off by default; set `MCP_ENABLE_TRADE=true` or `1` to enable them (71 tools in total). Unset or `MCP_ENABLE_TRADE=false` disables those tools. No tool both builds and submits an order.
+with snake_case method names (`client.polymarket.fetch_markets(…)`). The MCP server (`npx -y @predictefy/mcp`) exposes 77 tools by default: 52 read/intelligence/platform tools, 9 paper tools for simulated orders, and 16 Trading Agent Studio tools. The 10 execution/collateral tools are off by default; set `MCP_ENABLE_TRADE=true` or `1` to enable them (87 tools in total). Unset or `MCP_ENABLE_TRADE=false` disables those tools. No tool both builds and submits an order.
 
 The REST API needs none of these packages — the HTTP endpoints work with only an API key.
 
@@ -590,7 +590,7 @@ Predictefy's contract is capability-honest. Preserve that when you summarize:
 - [API reference](https://docs.predictefy.com/api/): the complete endpoint contract, generated from the OpenAPI spec.
 - [TypeScript SDK](https://docs.predictefy.com/guides/sdk/): typed client surface and error classes.
 - [Python SDK](https://docs.predictefy.com/guides/python-sdk/): synchronous client and CLI.
-- [MCP server](https://docs.predictefy.com/guides/mcp/): the 61 default tools (52 read/intelligence/platform plus 9 paper tools), 10 execution/collateral tools (71 tools in total), and their guardrails.
+- [MCP server](https://docs.predictefy.com/guides/mcp/): the 77 default tools (52 read/intelligence/platform, 9 paper, and 16 Trading Agent Studio tools), 10 execution/collateral tools (87 tools in total), and their guardrails.
 - [Trading & execution](https://docs.predictefy.com/guides/trading/): signing flow, per-venue status, spend caps.
 - [Accounts & funding](https://docs.predictefy.com/guides/accounts/): account reads, credential boundary, bridge helpers.
 - [Historical data](https://docs.predictefy.com/guides/history/): OHLCV parameters, candle provenance, coverage depth.

@@ -16,11 +16,34 @@ import {
   MAX_RESPONSE_BYTES,
   capPayload,
   fetchPageWithinBudget,
+  fitsByteBudget,
   withAttachedArrayMeta,
   type PageResult,
 } from './guardrails.js';
 
 const VENUE_LIST = PRODUCT_VENUES.join(', ');
+const ASCII_CONTROL_RE = /[\x00-\x1f\x7f]/;
+const SLASH_RE = /[/\\]/;
+const DECIMAL_STRING_RE = /^(?:\d+(?:\.\d*)?|\.\d+)$/;
+const POSITIVE_BASE_UNIT_RE = /^0*[1-9]\d*$/;
+
+function decimalDigitCount(n: number): number {
+  if (n < 10) return 1;
+  if (n < 100) return 2;
+  if (n < 1_000) return 3;
+  if (n < 10_000) return 4;
+  return String(n).length;
+}
+
+/** Fast trim that avoids allocating or scanning when boundary chars are printable non-space ASCII. */
+function trimFast(value: string): string {
+  const len = value.length;
+  if (len === 0) return value;
+  const first = value.charCodeAt(0);
+  const last = value.charCodeAt(len - 1);
+  if (first > 0x20 && first < 0x7f && last > 0x20 && last < 0x7f) return value;
+  return value.trim();
+}
 
 /** 2026-10-29: the raw shape behind an input schema.
  *  Every read tool registers a raw shape today; a Zod object is accepted too. */
@@ -34,13 +57,10 @@ function readSchemaShape(inputSchema: unknown): z.ZodRawShape {
   return inputSchema as z.ZodRawShape;
 }
 
-/** 2026-10-29: one strict schema for a tool. An undeclared
- *  argument becomes InvalidParams that names it and lists the arguments the tool accepts.
- *  z.strictObject is used instead of .strict(): only its error map can carry the accepted
- *  list, and it still advertises additionalProperties: false in the JSON schema. */
-function strictToolSchema(inputSchema: unknown): z.ZodObject<z.ZodRawShape> {
-  const shape = readSchemaShape(inputSchema);
-  const accepted = Object.keys(shape);
+function strictToolSchemaFromShape(
+  shape: z.ZodRawShape,
+  accepted: readonly string[],
+): z.ZodObject<z.ZodRawShape> {
   const acceptedText = accepted.length === 0 ? 'none' : accepted.join(', ');
   return z.strictObject(shape, {
     error: (issue) => {
@@ -58,6 +78,7 @@ function strictToolSchema(inputSchema: unknown): z.ZodObject<z.ZodRawShape> {
 export const MAX_TOOL_STRING_ARG_LENGTH = 65_536;
 const MAX_TOOL_ARG_DEPTH = 32;
 export const MAX_TOOL_ARG_NODES = 10_000;
+const NODE_LIMIT_ERROR = `Invalid tool arguments: exceeded maximum node count (${MAX_TOOL_ARG_NODES}).`;
 
 interface WalkFrame {
   current: object;
@@ -81,32 +102,37 @@ function formatWalkPath(parent: WalkFrame | null, segment?: string): string {
   return parts.join('');
 }
 
-function hasLoneSurrogate(value: string): boolean {
-  for (let i = 0; i < value.length; i += 1) {
+type UnsafeStringKind = 'length' | 'nul' | 'surrogate';
+
+function findUnsafeStringKind(value: string): UnsafeStringKind | null {
+  const len = value.length;
+  if (len > MAX_TOOL_STRING_ARG_LENGTH) return 'length';
+  let hasLoneSurrogate = false;
+  for (let i = 0; i < len; i += 1) {
     const code = value.charCodeAt(i);
-    if (code >= 0xd800 && code <= 0xdbff) {
-      if (i + 1 >= value.length) return true;
-      const next = value.charCodeAt(i + 1);
-      if (next < 0xdc00 || next > 0xdfff) return true;
-      i += 1;
-    } else if (code >= 0xdc00 && code <= 0xdfff) {
-      return true;
+    if (code === 0) return 'nul';
+    if (code >= 0xd800 && code <= 0xdfff) {
+      if (code <= 0xdbff && i + 1 < len) {
+        const next = value.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          i += 1;
+          continue;
+        }
+      }
+      hasLoneSurrogate = true;
     }
   }
-  return false;
+  return hasLoneSurrogate ? 'surrogate' : null;
 }
 
-function checkSafeString(value: string, getPath: () => string): string | null {
-  if (value.length > MAX_TOOL_STRING_ARG_LENGTH) {
-    return `Invalid tool argument at ${getPath()}: exceeds maximum length of ${MAX_TOOL_STRING_ARG_LENGTH} characters.`;
+function formatUnsafeStringError(kind: UnsafeStringKind, path: string): string {
+  if (kind === 'length') {
+    return `Invalid tool argument at ${path}: exceeds maximum length of ${MAX_TOOL_STRING_ARG_LENGTH} characters.`;
   }
-  if (value.includes('\0')) {
-    return `Invalid tool argument at ${getPath()}: NUL bytes are not allowed.`;
+  if (kind === 'nul') {
+    return `Invalid tool argument at ${path}: NUL bytes are not allowed.`;
   }
-  if (hasLoneSurrogate(value)) {
-    return `Invalid tool argument at ${getPath()}: lone UTF-16 surrogates are not allowed.`;
-  }
-  return null;
+  return `Invalid tool argument at ${path}: lone UTF-16 surrogates are not allowed.`;
 }
 
 /** Walk parsed tool arguments iteratively to refuse NUL bytes, lone UTF-16 surrogates,
@@ -118,16 +144,86 @@ export function findUnsafeToolArg(
 ): string | null {
   if (value === undefined || value === null) return null;
   if (typeof value === 'string') {
-    return checkSafeString(value, () => 'arguments');
+    const kind = findUnsafeStringKind(value);
+    return kind === null ? null : formatUnsafeStringError(kind, 'arguments');
   }
-  if (typeof value !== 'object') return null;
+  if (typeof value !== 'object' || ArrayBuffer.isView(value)) return null;
 
   const allowedTopLevelKeys = options?.allowedTopLevelKeys;
-  const seen = new WeakSet<object>();
-  const stack: WalkFrame[] = [{ current: value, parent: null, segment: 'arguments', depth: 0 }];
   let totalNodes = 1;
-  const nodeLimitError = (): string =>
-    `Invalid tool arguments: exceeded maximum node count (${MAX_TOOL_ARG_NODES}).`;
+  let seen: WeakSet<object> | undefined;
+  let stack: WalkFrame[] | undefined;
+  let rootFrame: WalkFrame | undefined;
+
+  const queueNested = (child: object, segment: string): void => {
+    if (stack === undefined) {
+      seen = new WeakSet<object>();
+      seen.add(value);
+      rootFrame = { current: value, parent: null, segment: 'arguments', depth: 0 };
+      stack = [];
+    }
+    stack.push({
+      current: child,
+      parent: rootFrame!,
+      segment,
+      depth: 1,
+    });
+  };
+
+  // Root-level fast pass: avoids WeakSet/stack/WalkFrame allocations on flat tool args.
+  if (Array.isArray(value)) {
+    if (totalNodes + value.length > MAX_TOOL_ARG_NODES) return NODE_LIMIT_ERROR;
+    for (let i = value.length - 1; i >= 0; i -= 1) {
+      if (!Object.hasOwn(value, i)) continue;
+      totalNodes += 1;
+      if (totalNodes > MAX_TOOL_ARG_NODES) return NODE_LIMIT_ERROR;
+      const child: unknown = value[i];
+      if (typeof child === 'string') {
+        const kind = findUnsafeStringKind(child);
+        if (kind !== null) return formatUnsafeStringError(kind, `arguments[${i}]`);
+      } else if (typeof child === 'object' && child !== null) {
+        queueNested(child, `[${i}]`);
+      }
+    }
+  } else {
+    let keyIndex = 0;
+    for (const key in value) {
+      if (!Object.hasOwn(value, key)) continue;
+      totalNodes += 1;
+      if (totalNodes > MAX_TOOL_ARG_NODES) return NODE_LIMIT_ERROR;
+      const currentKeyIndex = keyIndex;
+      keyIndex += 1;
+      const keyKind = findUnsafeStringKind(key);
+      if (keyKind !== null) {
+        const seg =
+          allowedTopLevelKeys !== undefined && allowedTopLevelKeys.has(key)
+            ? key
+            : `[key#${currentKeyIndex}]`;
+        const path = seg.startsWith('[') ? `arguments${seg} key` : `${seg} key`;
+        return formatUnsafeStringError(keyKind, path);
+      }
+      const child: unknown = Reflect.get(value, key);
+      if (typeof child === 'string') {
+        const kind = findUnsafeStringKind(child);
+        if (kind !== null) {
+          const seg =
+            allowedTopLevelKeys !== undefined && allowedTopLevelKeys.has(key)
+              ? key
+              : `[key#${currentKeyIndex}]`;
+          const path = seg.startsWith('[') ? `arguments${seg}` : seg;
+          return formatUnsafeStringError(kind, path);
+        }
+      } else if (typeof child === 'object' && child !== null) {
+        const seg =
+          allowedTopLevelKeys !== undefined && allowedTopLevelKeys.has(key)
+            ? key
+            : `[key#${currentKeyIndex}]`;
+        queueNested(child, seg);
+      }
+    }
+  }
+
+  if (stack === undefined) return null;
 
   while (stack.length > 0) {
     const frame = stack.pop()!;
@@ -135,22 +231,20 @@ export function findUnsafeToolArg(
     if (depth >= MAX_TOOL_ARG_DEPTH) {
       return `Invalid tool argument at ${formatWalkPath(frame)}: exceeded maximum nesting depth (${MAX_TOOL_ARG_DEPTH}).`;
     }
-    if (seen.has(current)) {
+    if (seen!.has(current)) {
       return `Invalid tool argument at ${formatWalkPath(frame)}: cyclic object references are not allowed.`;
     }
-    seen.add(current);
+    seen!.add(current);
     if (Array.isArray(current)) {
-      if (totalNodes + current.length > MAX_TOOL_ARG_NODES) {
-        return nodeLimitError();
-      }
+      if (totalNodes + current.length > MAX_TOOL_ARG_NODES) return NODE_LIMIT_ERROR;
       for (let i = current.length - 1; i >= 0; i -= 1) {
         if (!Object.hasOwn(current, i)) continue;
         totalNodes += 1;
-        if (totalNodes > MAX_TOOL_ARG_NODES) return nodeLimitError();
+        if (totalNodes > MAX_TOOL_ARG_NODES) return NODE_LIMIT_ERROR;
         const child: unknown = current[i];
         if (typeof child === 'string') {
-          const violation = checkSafeString(child, () => formatWalkPath(frame, `[${i}]`));
-          if (violation !== null) return violation;
+          const kind = findUnsafeStringKind(child);
+          if (kind !== null) return formatUnsafeStringError(kind, formatWalkPath(frame, `[${i}]`));
         } else if (typeof child === 'object' && child !== null) {
           stack.push({
             current: child,
@@ -165,25 +259,29 @@ export function findUnsafeToolArg(
     if (ArrayBuffer.isView(current)) continue;
     let keyIndex = 0;
     for (const key in current) {
-      if (!Object.prototype.hasOwnProperty.call(current, key)) continue;
+      if (!Object.hasOwn(current, key)) continue;
       totalNodes += 1;
-      if (totalNodes > MAX_TOOL_ARG_NODES) return nodeLimitError();
+      if (totalNodes > MAX_TOOL_ARG_NODES) return NODE_LIMIT_ERROR;
       const currentKeyIndex = keyIndex;
       keyIndex += 1;
-      const isAllowedTopLevel =
-        depth === 0 && allowedTopLevelKeys !== undefined && allowedTopLevelKeys.has(key);
-      const segmentFor = (): string => (isAllowedTopLevel ? key : `[key#${currentKeyIndex}]`);
-      const keyViolation = checkSafeString(key, () => `${formatWalkPath(frame, segmentFor())} key`);
-      if (keyViolation !== null) return keyViolation;
-      const child = (current as Record<string, unknown>)[key];
+      const keyKind = findUnsafeStringKind(key);
+      if (keyKind !== null) {
+        return formatUnsafeStringError(
+          keyKind,
+          `${formatWalkPath(frame, `[key#${currentKeyIndex}]`)} key`,
+        );
+      }
+      const child: unknown = Reflect.get(current, key);
       if (typeof child === 'string') {
-        const violation = checkSafeString(child, () => formatWalkPath(frame, segmentFor()));
-        if (violation !== null) return violation;
+        const kind = findUnsafeStringKind(child);
+        if (kind !== null) {
+          return formatUnsafeStringError(kind, formatWalkPath(frame, `[key#${currentKeyIndex}]`));
+        }
       } else if (typeof child === 'object' && child !== null) {
         stack.push({
           current: child,
           parent: frame,
-          segment: segmentFor(),
+          segment: `[key#${currentKeyIndex}]`,
           depth: depth + 1,
         });
       }
@@ -208,14 +306,16 @@ export function guardToolSchemas(
   const target = server as unknown as { registerTool: Register };
   const register = target.registerTool.bind(server);
   target.registerTool = (name, config, callback) => {
-    const allowedTopLevelKeys = new Set(Object.keys(readSchemaShape(config.inputSchema)));
+    const shape = readSchemaShape(config.inputSchema);
+    const accepted = Object.keys(shape);
+    const argGuardOptions = { allowedTopLevelKeys: new Set(accepted) };
     return register(
       name,
       config.annotations?.readOnlyHint === true || !(config.inputSchema instanceof z.ZodObject)
-        ? { ...config, inputSchema: strictToolSchema(config.inputSchema) }
+        ? { ...config, inputSchema: strictToolSchemaFromShape(shape, accepted) }
         : config,
       (...args: never[]) => {
-        const violation = findUnsafeToolArg(args[0], { allowedTopLevelKeys });
+        const violation = findUnsafeToolArg(args[0], argGuardOptions);
         if (violation !== null) {
           return {
             isError: true,
@@ -381,28 +481,52 @@ export function capCompleteSet(
   const resolvedExtra = withAttachedArrayMeta(data, extra);
   const total = data.length;
   const full = JSON.stringify({ ...resolvedExtra, data });
-  if (Buffer.byteLength(full, 'utf8') <= MAX_RESPONSE_BYTES) return full;
-  const envelope = (slice: unknown[]): string =>
+  if (fitsByteBudget(full, MAX_RESPONSE_BYTES)) return full;
+  // A caller-supplied total (such as an API page total) is kept; only the page count is a fallback.
+  const reportedTotal = typeof resolvedExtra.total === 'number' ? resolvedExtra.total : total;
+  const buildShell = (shown: number): string =>
     JSON.stringify({
       ...resolvedExtra,
       truncated: true,
-      truncatedNote: `showing ${slice.length} of ${total} items (${MAX_RESPONSE_BYTES}-byte response budget)`,
-      returned: slice.length,
-      // A caller-supplied total (such as an API page total) is kept; only the page count is a fallback.
-      total: typeof resolvedExtra.total === 'number' ? resolvedExtra.total : total,
+      truncatedNote: `showing ${shown} of ${total} items (${MAX_RESPONSE_BYTES}-byte response budget)`,
+      returned: shown,
+      total: reportedTotal,
       narrowHint,
-      data: slice,
+      data: [],
     });
-  let lo = 0;
-  let hi = total;
-  while (lo < hi) {
-    const mid = Math.ceil((lo + hi) / 2);
-    if (Buffer.byteLength(envelope(data.slice(0, mid)), 'utf8') <= MAX_RESPONSE_BYTES) lo = mid;
-    else hi = mid - 1;
+  const shell1 = buildShell(1);
+  const shell1Bytes = Buffer.byteLength(shell1, 'utf8');
+  if (total > 0 && shell1Bytes <= MAX_RESPONSE_BYTES) {
+    const serializedItems: string[] = [];
+    let itemsBytes = 0;
+    for (let i = 0; i < total; i += 1) {
+      const serialized = JSON.stringify(data[i]) ?? 'null';
+      const nextItemsBytes = itemsBytes + Buffer.byteLength(serialized, 'utf8') + (i > 0 ? 1 : 0);
+      // `shown` appears twice: once in truncatedNote and once in `returned`.
+      const digitDelta = 2 * (decimalDigitCount(i + 1) - 1);
+      if (shell1Bytes + digitDelta + nextItemsBytes > MAX_RESPONSE_BYTES) break;
+      itemsBytes = nextItemsBytes;
+      serializedItems.push(serialized);
+    }
+    const kept = serializedItems.length;
+    if (kept > 0) {
+      if (!Object.hasOwn(resolvedExtra, 'data')) {
+        const shell = kept === 1 ? shell1 : buildShell(kept);
+        return `${shell.slice(0, -2)}${serializedItems.join(',')}]}`;
+      }
+      return JSON.stringify({
+        ...resolvedExtra,
+        truncated: true,
+        truncatedNote: `showing ${kept} of ${total} items (${MAX_RESPONSE_BYTES}-byte response budget)`,
+        returned: kept,
+        total: reportedTotal,
+        narrowHint,
+        data: data.slice(0, kept),
+      });
+    }
   }
   // Even one row does not fit: keep today's marked preview with no invented counts.
-  if (lo === 0) return capPayload(data, resolvedExtra);
-  return envelope(data.slice(0, lo));
+  return capPayload(data, resolvedExtra);
 }
 
 /** The API's default direct-offset cap (reads the API's maximum offset setting); PREDICTEFY_API_MAX_OFFSET sets
@@ -415,10 +539,9 @@ export function eventsPayload(
   input: PageOf<UnifiedEvent> | UnifiedEvent,
   offset = 0,
   includeNextCursor = false,
-  request: { cursor?: string; maxOffset?: number } = {},
+  request?: { cursor?: string; maxOffset?: number },
 ): string {
   const isPage = Array.isArray(input);
-  const events = isPage ? [...input] : [input];
   const extra: Record<string, unknown> = {};
   const page = isPage ? input.page : undefined;
   if (isPage && input.meta !== undefined) extra.meta = input.meta;
@@ -426,26 +549,27 @@ export function eventsPayload(
   if (isPage && includeNextCursor && input.nextCursor !== undefined) {
     extra.nextCursor = input.nextCursor;
   }
-  const fits = (text: string): boolean => Buffer.byteLength(text, 'utf8') <= MAX_RESPONSE_BYTES;
-  const full = JSON.stringify({ ...extra, data: isPage ? events : input });
-  if (fits(full)) return full;
+  const full = JSON.stringify({ ...extra, data: input });
+  if (fitsByteBudget(full, MAX_RESPONSE_BYTES)) return full;
 
+  const events: readonly UnifiedEvent[] = isPage ? input : [input];
+  const cursor = request?.cursor;
   // 2026-10-09: Replay cursor pages at a smaller limit to avoid the offset cap.
   // A cursor's absolute position must come from the upstream page, not the request offset.
   const pageOffset =
     typeof page?.offset === 'number' && Number.isFinite(page.offset)
       ? page.offset
-      : request.cursor === undefined
+      : cursor === undefined
         ? offset
         : NaN;
   const pageWithoutCursor = { ...page };
   delete pageWithoutCursor.nextCursor;
   let includeMarketIds = true;
   // 2026-10-09 (round 8): the configured cap replaces the hard-coded 10,000 in checks and notes.
-  const maxOffset = request.maxOffset ?? DEFAULT_API_MAX_OFFSET;
+  const maxOffset = request?.maxOffset ?? DEFAULT_API_MAX_OFFSET;
   const maxOffsetText = maxOffset.toLocaleString('en-US');
 
-  function envelope(rows: UnifiedEvent[], marketCap?: number): string {
+  function envelope(rows: readonly UnifiedEvent[], marketCap?: number): string {
     const dropped = isPage && rows.length < events.length;
     const resumeOffset = pageOffset + rows.length;
     const canResumeOffset =
@@ -455,8 +579,7 @@ export function eventsPayload(
     const canReplayOffset =
       Number.isSafeInteger(pageOffset) &&
       pageOffset >= 0 &&
-      (request.cursor === undefined || pageOffset <= maxOffset);
-    const envelopeExtra = { ...extra };
+      (cursor === undefined || pageOffset <= maxOffset);
     let note = `showing ${rows.length} of ${events.length} items (${MAX_RESPONSE_BYTES}-byte response budget)`;
     if (marketCap !== undefined) {
       note += `; markets capped at ${marketCap} per event (marketsShown of marketsTotal)`;
@@ -464,15 +587,15 @@ export function eventsPayload(
         ? '; the omitted market ids are in omittedMarketIds, readable one at a time with get_market'
         : '; omitted market ids are not listed because they exceed the response byte budget';
     }
+    let envelopeExtra = extra;
     if (dropped) {
+      envelopeExtra = { ...extra };
       delete envelopeExtra.nextCursor;
       envelopeExtra.page = {
         ...pageWithoutCursor,
         hasMore: true,
         returned: rows.length,
-        ...(request.cursor !== undefined
-          ? { resumeCursor: request.cursor, resumeLimit: rows.length }
-          : {}),
+        ...(cursor !== undefined ? { resumeCursor: cursor, resumeLimit: rows.length } : {}),
         // 2026-10-09 (round 10): both page kinds offer replay fields beside resumeOffset,
         // because the API's real cap can reject the continuation but accept the page's start.
         // A cursor page's start came from a signed cursor, so offer it only within the cap.
@@ -482,7 +605,7 @@ export function eventsPayload(
       // 2026-10-09: offsets are positions in a snapshot that ingest refreshes,
       // so no note promises the shown rows back; agents dedupe replayed rows by venue and id
       // (event ids are venue-native: the hosted reads service map-unified keeps them and adds sourceExchange).
-      if (request.cursor !== undefined) {
+      if (cursor !== undefined) {
         // 2026-10-09 (round 10): MCP cursors use ttlMs: 0, but signing-key rotation can invalidate them.
         note += `; repeat this call with the same cursor and limit=${rows.length} and the same filters to walk on: the cursor's position is an offset into the snapshot's row set, so a catalog refresh can make the replay repeat, skip or omit rows without an error; process every replayed event whose sourceExchange and id pair has not been processed anywhere in this walk, earlier pages and retries included (ids are venue-native, so the same id can name different events on two venues; a refresh can move an event from an earlier page into the replay), then continue from the replay's nextCursor`;
         note += canResumeOffset
@@ -514,27 +637,44 @@ export function eventsPayload(
     });
   }
 
-  function prefixLength(rows: UnifiedEvent[], marketCap?: number): number {
+  function bestPrefix(
+    rows: readonly UnifiedEvent[],
+    marketCap?: number,
+  ): { count: number; text: string | undefined } {
     // A full page has different continuation metadata, so check it before searching prefixes.
-    if (fits(envelope(rows, marketCap))) return rows.length;
+    const fullCandidate = envelope(rows, marketCap);
+    if (fitsByteBudget(fullCandidate, MAX_RESPONSE_BYTES)) {
+      return { count: rows.length, text: fullCandidate };
+    }
     let lo = 0;
     let hi = rows.length - 1;
+    let bestText: string | undefined;
     // 2026-10-09 (round 11): crossing the cap shortens the note, so search each side separately.
     const capCrossing = maxOffset - pageOffset + 1;
     if (Number.isSafeInteger(capCrossing) && capCrossing > 1 && capCrossing <= hi) {
-      if (fits(envelope(rows.slice(0, capCrossing), marketCap))) lo = capCrossing;
-      else hi = capCrossing - 1;
+      const crossingText = envelope(rows.slice(0, capCrossing), marketCap);
+      if (fitsByteBudget(crossingText, MAX_RESPONSE_BYTES)) {
+        lo = capCrossing;
+        bestText = crossingText;
+      } else {
+        hi = capCrossing - 1;
+      }
     }
     while (lo < hi) {
       const mid = Math.ceil((lo + hi) / 2);
-      if (fits(envelope(rows.slice(0, mid), marketCap))) lo = mid;
-      else hi = mid - 1;
+      const candidate = envelope(rows.slice(0, mid), marketCap);
+      if (fitsByteBudget(candidate, MAX_RESPONSE_BYTES)) {
+        lo = mid;
+        bestText = candidate;
+      } else {
+        hi = mid - 1;
+      }
     }
-    return lo;
+    return { count: lo, text: bestText };
   }
 
-  const wholeCount = prefixLength(events);
-  if (wholeCount > 0) return envelope(events.slice(0, wholeCount));
+  const whole = bestPrefix(events);
+  if (whole.count > 0 && whole.text !== undefined) return whole.text;
 
   function shape(
     event: UnifiedEvent,
@@ -558,17 +698,27 @@ export function eventsPayload(
   }
 
   const first = events[0];
+  let bestMarketCapText: string | undefined;
   // 2026-10-09 (round 11): a longer shaped prefix can fit even when the first row alone cannot.
-  const fitsMarketCap = (marketCap: number): boolean =>
-    prefixLength(
+  const fitsMarketCap = (marketCap: number): boolean => {
+    const fitted = bestPrefix(
       events.map((event) => shape(event, marketCap)),
       marketCap,
-    ) > 0;
+    );
+    if (fitted.count > 0 && fitted.text !== undefined) {
+      bestMarketCapText = fitted.text;
+      return true;
+    }
+    return false;
+  };
   // 2026-10-08 review R3-2: IDs share the budget; omit them explicitly if even cap zero fails.
-  if (first !== undefined && !fitsMarketCap(0)) {
+  let capZeroFits = first !== undefined && fitsMarketCap(0);
+  if (first !== undefined && !capZeroFits) {
     includeMarketIds = false;
+    bestMarketCapText = undefined;
+    capZeroFits = fitsMarketCap(0);
   }
-  if (first === undefined || !fitsMarketCap(0)) {
+  if (first === undefined || !capZeroFits) {
     throw new Error(
       'Event identity and page metadata exceed the response byte budget; narrow the query.',
     );
@@ -582,19 +732,27 @@ export function eventsPayload(
     if (fitsMarketCap(mid)) lo = mid;
     else hi = mid - 1;
   }
-  const shaped = events.map((event) => shape(event, lo));
-  return envelope(shaped.slice(0, prefixLength(shaped, lo)), lo);
+  return bestMarketCapText!;
 }
 
 /** Split a comma-separated arg into a trimmed list, or undefined when absent/empty.
  *  MCP inputs are flat scalars by preference, so csv is the ergonomic array form. */
 export function csvList(value: string | undefined): string[] | undefined {
-  if (value === undefined) return undefined;
-  const items = value
-    .split(',')
-    .map((item) => item.trim())
-    .filter(Boolean);
-  return items.length > 0 ? items : undefined;
+  if (value === undefined || value.length === 0) return undefined;
+  let items: string[] | undefined;
+  let start = 0;
+  while (start <= value.length) {
+    const comma = value.indexOf(',', start);
+    const end = comma === -1 ? value.length : comma;
+    const trimmed = trimFast(value.slice(start, end));
+    if (trimmed.length > 0) {
+      if (items === undefined) items = [trimmed];
+      else items.push(trimmed);
+    }
+    if (comma === -1) break;
+    start = comma + 1;
+  }
+  return items;
 }
 
 /** Require a non-blank string argument without silently rewriting its value. */
@@ -603,7 +761,7 @@ export function requireNonBlank(
   field: string,
   missingMessage?: string,
 ): string {
-  if (typeof value !== 'string' || value.trim() === '') {
+  if (typeof value !== 'string' || trimFast(value) === '') {
     throw new Error(missingMessage ?? `${field} must be a non-blank string.`);
   }
   return value;
@@ -614,19 +772,24 @@ export function requireNonBlank(
 export function requirePathSegment(
   value: string | undefined,
   field: string,
-  opts: { forbidSlash?: boolean; missingMessage?: string } = {},
+  opts?: { forbidSlash?: boolean; missingMessage?: string },
 ): string {
-  const text = requireNonBlank(value, field, opts.missingMessage);
-  const bare = text.trim();
-  if (bare === '.' || bare === '..' || /[\x00-\x1f\x7f]/.test(text)) {
+  if (typeof value !== 'string') {
+    throw new Error(opts?.missingMessage ?? `${field} must be a non-blank string.`);
+  }
+  const bare = trimFast(value);
+  if (bare === '') {
+    throw new Error(opts?.missingMessage ?? `${field} must be a non-blank string.`);
+  }
+  if (bare === '.' || bare === '..' || ASCII_CONTROL_RE.test(value)) {
     throw new Error(
       `${field} must be a single path segment (no dot segment or control characters).`,
     );
   }
-  if (opts.forbidSlash && /[/\\]/.test(text)) {
+  if (opts?.forbidSlash && SLASH_RE.test(value)) {
     throw new Error(`${field} must not contain a slash.`);
   }
-  return text;
+  return value;
 }
 
 /** Validate a positive finite decimal string (e.g. funding amount) without rewriting precision. */
@@ -635,20 +798,25 @@ export function requirePositiveDecimalString(
   field: string,
   missingMessage?: string,
 ): string {
-  const text = requireNonBlank(value, field, missingMessage);
-  if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(text)) {
+  if (typeof value !== 'string') {
+    throw new Error(missingMessage ?? `${field} must be a non-blank string.`);
+  }
+  if (!DECIMAL_STRING_RE.test(value)) {
+    if (trimFast(value) === '') {
+      throw new Error(missingMessage ?? `${field} must be a non-blank string.`);
+    }
     throw new Error(`${field} must be a positive finite decimal string.`);
   }
-  const num = Number(text);
+  const num = Number(value);
   if (!Number.isFinite(num) || num <= 0) {
     throw new Error(`${field} must be a positive finite decimal string.`);
   }
-  return text;
+  return value;
 }
 
 /** Validate a non-negative finite decimal string (e.g. slippage). */
 export function requireNonNegativeDecimalString(value: string, field: string): string {
-  if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(value)) {
+  if (!DECIMAL_STRING_RE.test(value)) {
     throw new Error(`${field} must be a non-negative finite decimal string.`);
   }
   const num = Number(value);
@@ -664,18 +832,26 @@ export function requirePositiveBaseUnitString(
   field: string,
   missingMessage?: string,
 ): string {
-  const text = requireNonBlank(value, field, missingMessage);
-  if (!/^0*[1-9]\d*$/.test(text)) {
+  if (typeof value !== 'string') {
+    throw new Error(missingMessage ?? `${field} must be a non-blank string.`);
+  }
+  if (!POSITIVE_BASE_UNIT_RE.test(value)) {
+    if (trimFast(value) === '') {
+      throw new Error(missingMessage ?? `${field} must be a non-blank string.`);
+    }
     throw new Error(`${field} must be a positive integer base-unit string.`);
   }
-  return text;
+  return value;
 }
 
 /** Require at least one non-blank anchor from a set of alternatives, with an agent-readable error. */
 export function requireAnchor(tool: string, fields: Record<string, string | undefined>): void {
-  if (Object.values(fields).every((value) => value === undefined || value.trim() === '')) {
-    throw new Error(`${tool} needs one of: ${Object.keys(fields).join(' or ')}.`);
+  for (const key in fields) {
+    if (!Object.hasOwn(fields, key)) continue;
+    const value = fields[key];
+    if (value !== undefined && trimFast(value) !== '') return;
   }
+  throw new Error(`${tool} needs one of: ${Object.keys(fields).join(' or ')}.`);
 }
 
 /** REFUSE params the selected `kind` cannot honor, naming them and where they DO work.
@@ -688,10 +864,14 @@ export function rejectUnsupported(
   worksOn: string,
   candidates: Record<string, unknown>,
 ): void {
-  const offending = Object.entries(candidates)
-    .filter(([, value]) => value !== undefined)
-    .map(([key]) => key);
-  if (offending.length === 0) return;
+  let offending: string[] | undefined;
+  for (const key in candidates) {
+    if (Object.hasOwn(candidates, key) && candidates[key] !== undefined) {
+      if (offending === undefined) offending = [key];
+      else offending.push(key);
+    }
+  }
+  if (offending === undefined) return;
   // Inflect for a single offender — "eventId … they are supported by" reads as a bug report.
   const one = offending.length === 1;
   throw new Error(

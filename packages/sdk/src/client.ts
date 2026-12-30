@@ -440,61 +440,151 @@ function unwrapArrayWithMeta<T, M>(env: SuccessEnvelope<T[], M>): T[] & { meta?:
 // 2026-10-05: The exact forms reads `parseCloseBounds` accepts.
 const CLOSE_INSTANT_RE =
   /^(\d{4})-(\d{2})-(\d{2})(?:[Tt](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?([Zz]|([+-])(\d{2}):(\d{2})))?$/;
+const MIN_VALID_EPOCH_MS = -62_135_596_800_000; // 0001-01-01T00:00:00.000Z
+const MAX_VALID_EPOCH_MS = 253_402_300_799_999; // 9999-12-31T23:59:59.999Z
+const MS_PER_400_YEARS = 12_622_780_800_000; // 146097 * 86_400_000
+const DAYS_IN_MONTH = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+function parseAsciiDigits(raw: string, start: number, len: number): number {
+  let out = 0;
+  for (let i = 0; i < len; i++) {
+    const code = raw.charCodeAt(start + i) - 48;
+    if (code < 0 || code > 9) return -1;
+    out = out * 10 + code;
+  }
+  return out;
+}
+
+function isAsciiSignedInt(raw: string): boolean {
+  const len = raw.length;
+  if (len === 0) return false;
+  let i = raw.charCodeAt(0) === 45 ? 1 : 0;
+  if (i === len) return false;
+  for (; i < len; i++) {
+    const code = raw.charCodeAt(i);
+    if (code < 48 || code > 57) return false;
+  }
+  return true;
+}
+
+function parseFractionMs(frac: string | undefined): number {
+  if (frac === undefined || frac.length === 0) return 0;
+  const c0 = frac.charCodeAt(0) - 48;
+  const c1 = frac.length > 1 ? frac.charCodeAt(1) - 48 : 0;
+  const c2 = frac.length > 2 ? frac.charCodeAt(2) - 48 : 0;
+  return c0 * 100 + c1 * 10 + c2;
+}
+
+function utcEpochMs(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  second: number,
+  millisecond: number,
+): number | undefined {
+  if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) return undefined;
+  const maxDay =
+    month === 2 && ((year % 4 === 0 && year % 100 !== 0) || year % 400 === 0)
+      ? 29
+      : DAYS_IN_MONTH[month]!;
+  if (day < 1 || day > maxDay) return undefined;
+  return year >= 100
+    ? Date.UTC(year, month - 1, day, hour, minute, second, millisecond)
+    : Date.UTC(year + 400, month - 1, day, hour, minute, second, millisecond) - MS_PER_400_YEARS;
+}
 
 /** 2026-10-05: Read a close instant the way the reads server does: integer epoch milliseconds,
  *  YYYY-MM-DD as UTC midnight, or RFC 3339 with extra fraction digits truncated to milliseconds.
  *  Undefined means a value the server would answer 400 for (or a date form it never serves). */
 function closeInstantMs(raw: string): number | undefined {
-  let epoch: number;
-  if (/^-?\d+$/.test(raw)) {
-    epoch = Number(raw);
+  const len = raw.length;
+  let epoch: number | undefined;
+  // Fast paths for canonical UTC ISO and YYYY-MM-DD forms avoid RegExp and Date allocations.
+  if (
+    len === 24 &&
+    raw.charCodeAt(4) === 45 &&
+    raw.charCodeAt(7) === 45 &&
+    (raw.charCodeAt(10) === 84 || raw.charCodeAt(10) === 116) &&
+    raw.charCodeAt(13) === 58 &&
+    raw.charCodeAt(16) === 58 &&
+    raw.charCodeAt(19) === 46 &&
+    (raw.charCodeAt(23) === 90 || raw.charCodeAt(23) === 122)
+  ) {
+    const year = parseAsciiDigits(raw, 0, 4);
+    const month = parseAsciiDigits(raw, 5, 2);
+    const day = parseAsciiDigits(raw, 8, 2);
+    const hour = parseAsciiDigits(raw, 11, 2);
+    const minute = parseAsciiDigits(raw, 14, 2);
+    const second = parseAsciiDigits(raw, 17, 2);
+    const ms = parseAsciiDigits(raw, 20, 3);
+    if (year >= 0 && month >= 0 && day >= 0 && hour >= 0 && minute >= 0 && second >= 0 && ms >= 0) {
+      epoch = utcEpochMs(year, month, day, hour, minute, second, ms);
+    } else {
+      return undefined;
+    }
+  } else if (
+    len === 20 &&
+    raw.charCodeAt(4) === 45 &&
+    raw.charCodeAt(7) === 45 &&
+    (raw.charCodeAt(10) === 84 || raw.charCodeAt(10) === 116) &&
+    raw.charCodeAt(13) === 58 &&
+    raw.charCodeAt(16) === 58 &&
+    (raw.charCodeAt(19) === 90 || raw.charCodeAt(19) === 122)
+  ) {
+    const year = parseAsciiDigits(raw, 0, 4);
+    const month = parseAsciiDigits(raw, 5, 2);
+    const day = parseAsciiDigits(raw, 8, 2);
+    const hour = parseAsciiDigits(raw, 11, 2);
+    const minute = parseAsciiDigits(raw, 14, 2);
+    const second = parseAsciiDigits(raw, 17, 2);
+    if (year >= 0 && month >= 0 && day >= 0 && hour >= 0 && minute >= 0 && second >= 0) {
+      epoch = utcEpochMs(year, month, day, hour, minute, second, 0);
+    } else {
+      return undefined;
+    }
+  } else if (len === 10 && raw.charCodeAt(4) === 45 && raw.charCodeAt(7) === 45) {
+    const year = parseAsciiDigits(raw, 0, 4);
+    const month = parseAsciiDigits(raw, 5, 2);
+    const day = parseAsciiDigits(raw, 8, 2);
+    if (year >= 0 && month >= 0 && day >= 0) {
+      epoch = utcEpochMs(year, month, day, 0, 0, 0, 0);
+    } else {
+      return undefined;
+    }
+  } else if (isAsciiSignedInt(raw)) {
+    const parsed = Number(raw);
     // The server refuses likely epoch seconds or compact dates instead of reading them.
-    if (epoch >= 0 && epoch < 100_000_000_000) return undefined;
+    if (parsed >= 0 && parsed < 100_000_000_000) return undefined;
+    epoch = parsed;
   } else {
     const parts = CLOSE_INSTANT_RE.exec(raw);
     if (!parts) return undefined;
     const year = Number(parts[1]);
     const month = Number(parts[2]);
     const day = Number(parts[3]);
-    const hour = Number(parts[4] ?? 0);
-    const minute = Number(parts[5] ?? 0);
-    const second = Number(parts[6] ?? 0);
-    const millisecond = Number((parts[7] ?? '').padEnd(3, '0').slice(0, 3));
-    const offsetHour = Number(parts[10] ?? 0);
-    const offsetMinute = Number(parts[11] ?? 0);
-    const local = new Date(0);
-    local.setUTCFullYear(year, month - 1, day);
-    local.setUTCHours(hour, minute, second, millisecond);
-    if (
-      local.getUTCFullYear() !== year ||
-      local.getUTCMonth() !== month - 1 ||
-      local.getUTCDate() !== day ||
-      local.getUTCHours() !== hour ||
-      local.getUTCMinutes() !== minute ||
-      local.getUTCSeconds() !== second ||
-      offsetHour > 23 ||
-      offsetMinute > 59
-    ) {
-      return undefined;
-    }
+    const hour = parts[4] === undefined ? 0 : Number(parts[4]);
+    const minute = parts[5] === undefined ? 0 : Number(parts[5]);
+    const second = parts[6] === undefined ? 0 : Number(parts[6]);
+    const millisecond = parseFractionMs(parts[7]);
+    const offsetHour = parts[10] === undefined ? 0 : Number(parts[10]);
+    const offsetMinute = parts[11] === undefined ? 0 : Number(parts[11]);
+    if (offsetHour > 23 || offsetMinute > 59) return undefined;
+    const baseMs = utcEpochMs(year, month, day, hour, minute, second, millisecond);
+    if (baseMs === undefined) return undefined;
     const offset = (offsetHour * 60 + offsetMinute) * 60_000;
-    epoch = local.getTime() + (parts[9] === '-' ? offset : -offset);
+    epoch = baseMs + (parts[9] === '-' ? offset : -offset);
   }
-  const date = new Date(epoch);
-  if (!Number.isFinite(date.getTime())) return undefined;
-  const year = date.getUTCFullYear();
-  return year >= 1 && year <= 9999 ? date.getTime() : undefined;
-}
-
-/** 2026-10-05: The bound as sent (http.ts: Date as toISOString(), anything else String()). */
-function sentBound(value: string | number | Date): string {
-  return value instanceof Date ? value.toISOString() : String(value);
-}
-
-/** 2026-10-05: The sent bound read the way the reads server reads it. */
-function closeBoundMs(value: string | number | Date | undefined): number | undefined {
-  if (value === undefined || value === null) return undefined;
-  return closeInstantMs(sentBound(value));
+  if (
+    epoch === undefined ||
+    !Number.isFinite(epoch) ||
+    epoch < MIN_VALID_EPOCH_MS ||
+    epoch > MAX_VALID_EPOCH_MS
+  ) {
+    return undefined;
+  }
+  return epoch;
 }
 
 /** An older server may ignore the query; only its exact acknowledgement admits the record. */
@@ -517,13 +607,69 @@ function assertNativeDetailProfile(
 
 // Python str.strip() and re \s include four extra separators and differ from JS \s.
 const EVENT_NON_WHITESPACE = /[^\p{White_Space}\u001c-\u001f]+/gu;
+const EVENT_HAS_NON_WHITESPACE = /[^\p{White_Space}\u001c-\u001f]/u;
 
-function resolveEventKeyword({ query, q }: FetchEventsParams): string | undefined {
-  const normalize = (raw: unknown) =>
-    typeof raw === 'string' ? raw.match(EVENT_NON_WHITESPACE)?.join(' ').toLowerCase() : undefined;
-  if (query == null) return normalize(q);
-  const keyword = normalize(query);
-  return q == null || normalize(q) === keyword ? keyword : undefined;
+function isAsciiEventWhitespace(code: number): boolean {
+  return code === 0x20 || (code >= 0x09 && code <= 0x0d) || (code >= 0x1c && code <= 0x1f);
+}
+
+function normalizeEventKeyword(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const len = raw.length;
+  if (len === 0) return undefined;
+  let alreadyNormalized = true;
+  let inWord = false;
+  let hasWord = false;
+  for (let i = 0; i < len; i++) {
+    const code = raw.charCodeAt(i);
+    if (code >= 0x80) {
+      return raw.match(EVENT_NON_WHITESPACE)?.join(' ').toLowerCase();
+    }
+    if (isAsciiEventWhitespace(code)) {
+      if (!inWord || code !== 0x20 || i === len - 1) alreadyNormalized = false;
+      inWord = false;
+    } else {
+      if (code >= 65 && code <= 90) alreadyNormalized = false;
+      inWord = true;
+      hasWord = true;
+    }
+  }
+  if (!hasWord) return undefined;
+  if (alreadyNormalized) return raw;
+  let out = '';
+  let start = -1;
+  for (let i = 0; i < len; i++) {
+    const code = raw.charCodeAt(i);
+    if (isAsciiEventWhitespace(code)) {
+      if (start !== -1) {
+        const token = raw.slice(start, i).toLowerCase();
+        out = out.length === 0 ? token : `${out} ${token}`;
+        start = -1;
+      }
+    } else if (start === -1) {
+      start = i;
+    }
+  }
+  if (start !== -1) {
+    const token = raw.slice(start).toLowerCase();
+    out = out.length === 0 ? token : `${out} ${token}`;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function resolveEventKeyword(params: FetchEventsParams | null | undefined): string | undefined {
+  if (params == null) return undefined;
+  const { query, q } = params;
+  if (query == null) return normalizeEventKeyword(q);
+  const keyword = normalizeEventKeyword(query);
+  return q == null || normalizeEventKeyword(q) === keyword ? keyword : undefined;
+}
+
+function hasEventNonWhitespace(raw: string): boolean {
+  if (raw.length === 0) return false;
+  const c0 = raw.charCodeAt(0);
+  if (c0 > 0x20 && c0 < 0x7f) return true;
+  return EVENT_HAS_NON_WHITESPACE.test(raw);
 }
 
 function hasInvalidEventSummary(event: UnifiedEvent): boolean {
@@ -533,23 +679,23 @@ function hasInvalidEventSummary(event: UnifiedEvent): boolean {
     summary?.scope !== 'eligible-members-v1' ||
     summary.membershipComplete !== true ||
     typeof firstMarketId !== 'string' ||
-    firstMarketId.search(EVENT_NON_WHITESPACE) === -1 ||
+    !hasEventNonWhitespace(firstMarketId) ||
     summary.representativeMarketId !== firstMarketId
   );
 }
 
-function assertNativeIdentityLookup(
-  query: FetchMarketParams,
+function assertNativeIdentityLookupValues(
+  kind: FetchMarketParams['nativeLookupKind'],
+  rawValue: FetchMarketParams['nativeLookupValue'],
   meta: ResponseMeta | undefined,
   market: UnifiedMarket,
 ): void {
-  if (query.nativeLookupKind == null && query.nativeLookupValue == null) return;
-  const kind = query.nativeLookupKind;
+  if (kind == null && rawValue == null) return;
   const value =
-    typeof query.nativeLookupValue === 'string'
+    typeof rawValue === 'string'
       ? kind === 'conditionId'
-        ? query.nativeLookupValue.toLowerCase()
-        : query.nativeLookupValue
+        ? rawValue.toLowerCase()
+        : rawValue
       : undefined;
   const ack = meta?.nativeLookup;
   if (
@@ -571,113 +717,154 @@ function assertNativeIdentityLookup(
   }
 }
 
-/** 2026-10-06 (review round 9): The params with closeAfter/closeBefore replaced by the exact
- *  strings http.ts sends (Date as toISOString(), anything else String()), copied before the
- *  request, so a Date or params object the caller changes in flight cannot move the check.
- *  A NaN, infinite or invalid Date bound is refused here, because http.ts only sees the text. */
-function freezeCloseBounds<T extends Pick<FetchMarketsParams, 'closeAfter' | 'closeBefore'>>(
-  params: T,
-): T {
-  // 2026-10-11 (API close-bound echo, round 5): An explicit null params object spreads to {},
-  // so it sends an empty query and is checked as an unbounded request.
-  const frozen = { ...params };
-  if (frozen.closeAfter !== undefined && frozen.closeAfter !== null) {
-    frozen.closeAfter = serializeQueryScalar('closeAfter', frozen.closeAfter);
+interface PreparedCloseBounds<T> {
+  query: T | undefined;
+  afterRaw: string | undefined;
+  beforeRaw: string | undefined;
+  keepUndated: boolean;
+}
+
+/** 2026-10-06 (review round 9): When closeAfter/closeBefore are present, replace them on a
+ *  shallow copy with the exact strings http.ts sends (Date as toISOString(), anything else
+ *  String()) before the request, so caller mutation in flight cannot move the check. When
+ *  neither bound is set, skip the copy because http.ts serializes synchronously before await. */
+function prepareCloseBounds<
+  T extends Pick<FetchMarketsParams, 'closeAfter' | 'closeBefore' | 'undated'>,
+>(params: T | null | undefined, defaultUndatedInclude = false): PreparedCloseBounds<T> {
+  if (params == null) {
+    return { query: undefined, afterRaw: undefined, beforeRaw: undefined, keepUndated: false };
   }
-  if (frozen.closeBefore !== undefined && frozen.closeBefore !== null) {
-    frozen.closeBefore = serializeQueryScalar('closeBefore', frozen.closeBefore);
+  const hasAfter = params.closeAfter !== undefined && params.closeAfter !== null;
+  const hasBefore = params.closeBefore !== undefined && params.closeBefore !== null;
+  const needsUndatedDefault = defaultUndatedInclude && params.undated == null;
+  const keepUndated = needsUndatedDefault || params.undated === 'include';
+  if (!hasAfter && !hasBefore) {
+    return {
+      query: needsUndatedDefault ? { ...params, undated: 'include' } : params,
+      afterRaw: undefined,
+      beforeRaw: undefined,
+      keepUndated,
+    };
   }
-  return frozen;
+  const afterRaw = hasAfter ? serializeQueryScalar('closeAfter', params.closeAfter) : undefined;
+  const beforeRaw = hasBefore ? serializeQueryScalar('closeBefore', params.closeBefore) : undefined;
+  const frozen: T = needsUndatedDefault ? { ...params, undated: 'include' } : { ...params };
+  if (afterRaw !== undefined) frozen.closeAfter = afterRaw;
+  if (beforeRaw !== undefined) frozen.closeBefore = beforeRaw;
+  return { query: frozen, afterRaw, beforeRaw, keepUndated };
+}
+
+function throwUnparseableCloseBound(name: 'closeAfter' | 'closeBefore', raw: string): never {
+  throw new PredictefyError({
+    status: 0,
+    code: 'CLOSE_BOUNDS_IGNORED',
+    message:
+      'the server ignored closeAfter/closeBefore: a current server answers 400 to ' +
+      `${name}=${raw}, so a 200 page can only come from a server that did not ` +
+      "apply it (or this client is older than the server's accepted forms; update the " +
+      'client); refusing the page',
+    retryable: false,
+  });
+}
+
+function assertCloseBoundEcho(
+  name: 'closeAfter' | 'closeBefore',
+  sent: boolean,
+  ms: number | undefined,
+  meta: ResponseMeta | undefined,
+): void {
+  if (!sent && meta != null && Object.prototype.hasOwnProperty.call(meta, name)) {
+    throw new PredictefyError({
+      status: 0,
+      code: 'CLOSE_BOUNDS_IGNORED',
+      message: `the server returned an unexpected meta.${name} echo for an unsent bound; refusing the page`,
+      retryable: false,
+    });
+  }
+  if (ms !== undefined && meta?.[name] !== new Date(ms).toISOString()) {
+    throw new PredictefyError({
+      status: 0,
+      code: 'CLOSE_BOUNDS_IGNORED',
+      message:
+        `the server returned a missing or mismatched meta.${name} echo for ${name}; ` +
+        'refusing the page',
+      retryable: false,
+    });
+  }
+}
+
+function assertCloseBoundsMeta(
+  afterRaw: string | undefined,
+  beforeRaw: string | undefined,
+  meta: ResponseMeta | undefined,
+): { after: number | undefined; before: number | undefined } {
+  const after = afterRaw === undefined ? undefined : closeInstantMs(afterRaw);
+  const before = beforeRaw === undefined ? undefined : closeInstantMs(beforeRaw);
+  if (afterRaw !== undefined && after === undefined) {
+    throwUnparseableCloseBound('closeAfter', afterRaw);
+  }
+  if (beforeRaw !== undefined && before === undefined) {
+    throwUnparseableCloseBound('closeBefore', beforeRaw);
+  }
+  assertCloseBoundEcho('closeAfter', afterRaw !== undefined, after, meta);
+  assertCloseBoundEcho('closeBefore', beforeRaw !== undefined, before, meta);
+  return { after, before };
+}
+
+function checkMarketCloseBound(
+  market: Partial<UnifiedMarket> | null | undefined,
+  after: number | undefined,
+  before: number | undefined,
+  keepUndated: boolean,
+): void {
+  const served: unknown = market?.resolutionDate;
+  const ms = typeof served === 'string' ? closeInstantMs(served) : undefined;
+  const ignored =
+    (served === undefined && !keepUndated) ||
+    (served === null && !keepUndated) ||
+    (ms !== undefined &&
+      ((after !== undefined && ms <= after) || (before !== undefined && ms >= before)));
+  if (ignored) {
+    throw new PredictefyError({
+      status: 0,
+      code: 'CLOSE_BOUNDS_IGNORED',
+      message:
+        `the server ignored closeAfter/closeBefore: market ${String(market?.marketId)} ` +
+        `(resolutionDate ${JSON.stringify(served ?? null)}) is outside the requested ` +
+        'exclusive window; refusing the page',
+      retryable: false,
+    });
+  }
 }
 
 /**
- * 2026-10-05: Refuse a page from a reads server that ignored closeAfter/closeBefore. An older
- * reads image drops unknown query parameters and answers 200 with an unfiltered page. Under
- * bounds a current server serves only markets whose close date is strictly inside the window
- * (and never one without a close date), and `resolutionDate` is that same close date. So one
- * served market (or event member) with no resolutionDate, or one outside the exclusive window,
- * proves the bounds were ignored. A date the client cannot read never refuses a page; a sent
- * bound the client cannot read always refuses a 200 page.
- * 2026-10-19 (terminal catalog): undated=include keeps a market with no stored close date, so
- * the row check skips the missing-date refusal in that mode; dated rows are still checked.
+ * 2026-10-05: Refuse a page from a reads server that ignored closeAfter/closeBefore.
+ * Verifies echo headers first, then validates every market row without flattening intermediate arrays.
  */
-function assertCloseBoundsApplied(
-  params: Pick<FetchMarketsParams, 'closeAfter' | 'closeBefore' | 'undated'>,
+function assertMarketsCloseBounds(
+  bounds: PreparedCloseBounds<FetchMarketsParams>,
   meta: ResponseMeta | undefined,
-  readMarkets: () => readonly UnifiedMarket[],
+  markets: ReadonlyArray<Partial<UnifiedMarket> | null | undefined>,
 ): void {
-  // 2026-10-11 (API close-bound echo, round 5): Unsent bounds still require absent echoes.
-  const sent = (value: unknown) => value !== undefined && value !== null;
-  const after = closeBoundMs(params.closeAfter);
-  const before = closeBoundMs(params.closeBefore);
-  // 2026-10-05: A current server answers 400 to a bound the client cannot read (epoch seconds,
-  // a date-time without an offset), so any 200 page under it, even an empty one, came from a
-  // server that did not apply it. Refuse before the row loop.
-  for (const [name, ms] of [
-    ['closeAfter', after],
-    ['closeBefore', before],
-  ] as const) {
-    const value = params[name];
-    if (value !== undefined && value !== null && ms === undefined) {
-      throw new PredictefyError({
-        status: 0,
-        code: 'CLOSE_BOUNDS_IGNORED',
-        message:
-          'the server ignored closeAfter/closeBefore: a current server answers 400 to ' +
-          `${name}=${sentBound(value)}, so a 200 page can only come from a server that did not ` +
-          "apply it (or this client is older than the server's accepted forms; update the " +
-          'client); refusing the page',
-        retryable: false,
-      });
-    }
+  const { after, before } = assertCloseBoundsMeta(bounds.afterRaw, bounds.beforeRaw, meta);
+  if (bounds.afterRaw === undefined && bounds.beforeRaw === undefined) return;
+  for (let i = 0; i < markets.length; i++) {
+    checkMarketCloseBound(markets[i], after, before, bounds.keepUndated);
   }
-  // 2026-10-10: Require the applied bound even when rows cannot prove filtering.
-  for (const [name, ms] of [
-    ['closeAfter', after],
-    ['closeBefore', before],
-  ] as const) {
-    if (!sent(params[name]) && meta != null && Object.prototype.hasOwnProperty.call(meta, name)) {
-      throw new PredictefyError({
-        status: 0,
-        code: 'CLOSE_BOUNDS_IGNORED',
-        message: `the server returned an unexpected meta.${name} echo for an unsent bound; refusing the page`,
-        retryable: false,
-      });
-    }
-    if (ms !== undefined && meta?.[name] !== new Date(ms).toISOString()) {
-      throw new PredictefyError({
-        status: 0,
-        code: 'CLOSE_BOUNDS_IGNORED',
-        message:
-          `the server returned a missing or mismatched meta.${name} echo for ${name}; ` +
-          'refusing the page',
-        retryable: false,
-      });
-    }
-  }
-  if (!sent(params.closeAfter) && !sent(params.closeBefore)) return;
-  // 2026-10-19 (terminal catalog): undated=include serves undated rows beside dated ones.
-  const keepUndated = params.undated === 'include';
-  // 2026-10-10: Read event members only after their page's echoes are verified.
-  // A malformed (null) row cannot prove a close date either, so it is read as undated.
-  for (const market of readMarkets() as ReadonlyArray<Partial<UnifiedMarket> | null>) {
-    const served: unknown = market?.resolutionDate;
-    const ms = typeof served === 'string' ? closeInstantMs(served) : undefined;
-    const ignored =
-      (served === undefined && !keepUndated) ||
-      (served === null && !keepUndated) ||
-      (ms !== undefined &&
-        ((after !== undefined && ms <= after) || (before !== undefined && ms >= before)));
-    if (ignored) {
-      throw new PredictefyError({
-        status: 0,
-        code: 'CLOSE_BOUNDS_IGNORED',
-        message:
-          `the server ignored closeAfter/closeBefore: market ${String(market?.marketId)} ` +
-          `(resolutionDate ${JSON.stringify(served ?? null)}) is outside the requested ` +
-          'exclusive window; refusing the page',
-        retryable: false,
-      });
+}
+
+function assertEventsCloseBounds(
+  bounds: PreparedCloseBounds<FetchEventsParams>,
+  meta: ResponseMeta | undefined,
+  events: ReadonlyArray<UnifiedEvent>,
+): void {
+  const { after, before } = assertCloseBoundsMeta(bounds.afterRaw, bounds.beforeRaw, meta);
+  if (bounds.afterRaw === undefined && bounds.beforeRaw === undefined) return;
+  for (let i = 0; i < events.length; i++) {
+    const members = events[i]?.markets;
+    if (!Array.isArray(members)) continue;
+    for (let j = 0; j < members.length; j++) {
+      checkMarketCloseBound(members[j], after, before, bounds.keepUndated);
     }
   }
 }
@@ -710,21 +897,45 @@ function sportsPage<T>(env: SuccessEnvelope<T[], SportsScreenMeta>): SportsPageO
   return out;
 }
 
+function formatSportsAvgWeights(value: unknown): string {
+  if (typeof value !== 'object' || value === null) return '';
+  let out = '';
+  for (const [venue, weight] of Object.entries(value)) {
+    const serialized = serializeQueryScalar('avgWeights', weight);
+    out = out.length === 0 ? `${venue}:${serialized}` : `${out},${venue}:${serialized}`;
+  }
+  return out;
+}
+
 // WHY (2026-09-23, L12): REST expects CSV lists and weight pairs; buildQuery handles Dates.
-function sportsQuery(params: object): Record<string, unknown> {
-  const query: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(params) as [string, unknown][]) {
-    if (['status', 'venues', 'avgVenues'].includes(key) && Array.isArray(value)) {
+function sportsQuery(params: object): object {
+  let query: Record<string, unknown> | undefined;
+  const entries = Object.entries(params);
+  for (let i = 0; i < entries.length; i++) {
+    const [key, value] = entries[i]!;
+    if ((key === 'status' || key === 'venues' || key === 'avgVenues') && Array.isArray(value)) {
+      if (query === undefined) {
+        query = {};
+        for (let j = 0; j < i; j++) {
+          const [prevKey, prevVal] = entries[j]!;
+          query[prevKey] = prevVal;
+        }
+      }
       query[key] = value.join(',');
     } else if (key === 'avgWeights' && value != null) {
-      query[key] = Object.entries(value as Record<string, number>)
-        .map(([venue, weight]) => `${venue}:${serializeQueryScalar(key, weight)}`)
-        .join(',');
-    } else {
+      if (query === undefined) {
+        query = {};
+        for (let j = 0; j < i; j++) {
+          const [prevKey, prevVal] = entries[j]!;
+          query[prevKey] = prevVal;
+        }
+      }
+      query[key] = formatSportsAvgWeights(value);
+    } else if (query !== undefined) {
       query[key] = value;
     }
   }
-  return query;
+  return query ?? params;
 }
 
 const SPORTS_CATALOG_MAX_LIMIT = 200;
@@ -732,7 +943,7 @@ const SPORTS_CATALOG_MAX_LIMIT = 200;
 const MAX_TIMER_MS = 2_147_483_647;
 
 // WHY: The catalog routes cap limit at 1..200, so a bad value fails here instead of costing a call.
-function sportsCatalogQuery(params: { limit?: number }, method: string): Record<string, unknown> {
+function sportsCatalogQuery(params: { limit?: number }, method: string): object {
   const { limit } = params;
   const valid =
     limit === undefined ||
@@ -752,6 +963,10 @@ function execResult<T extends object>(data: T, warnings: string[] | undefined): 
   return warnings === undefined ? data : { ...data, warnings };
 }
 
+const BYTE_TO_HEX: readonly string[] = Array.from({ length: 256 }, (_, i) =>
+  i.toString(16).padStart(2, '0'),
+);
+
 function idempotencyKey(): string {
   const cryptoObj = globalThis.crypto as
     | { randomUUID?: () => string; getRandomValues?: (array: Uint8Array) => Uint8Array }
@@ -762,11 +977,14 @@ function idempotencyKey(): string {
   else for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
   bytes[6] = (bytes[6]! & 0x0f) | 0x40;
   bytes[8] = (bytes[8]! & 0x3f) | 0x80;
-  const hex = [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(
-    16,
-    20,
-  )}-${hex.slice(20)}`;
+  return (
+    `${BYTE_TO_HEX[bytes[0]!]!}${BYTE_TO_HEX[bytes[1]!]!}${BYTE_TO_HEX[bytes[2]!]!}${BYTE_TO_HEX[bytes[3]!]!}-` +
+    `${BYTE_TO_HEX[bytes[4]!]!}${BYTE_TO_HEX[bytes[5]!]!}-` +
+    `${BYTE_TO_HEX[bytes[6]!]!}${BYTE_TO_HEX[bytes[7]!]!}-` +
+    `${BYTE_TO_HEX[bytes[8]!]!}${BYTE_TO_HEX[bytes[9]!]!}-` +
+    `${BYTE_TO_HEX[bytes[10]!]!}${BYTE_TO_HEX[bytes[11]!]!}${BYTE_TO_HEX[bytes[12]!]!}` +
+    `${BYTE_TO_HEX[bytes[13]!]!}${BYTE_TO_HEX[bytes[14]!]!}${BYTE_TO_HEX[bytes[15]!]!}`
+  );
 }
 
 /** Guard for the calls whose key is REQUIRED and never minted. A plain-JavaScript caller can
@@ -828,14 +1046,16 @@ function signedBody(signed: unknown): Record<string, unknown> {
 
 /** The Limitless market slug stored on an execution's unsigned artifact, when present. */
 function limitlessMarketSlug(unsigned: unknown): string | null {
-  const value = (unsigned as { marketSlug?: unknown } | null)?.marketSlug;
-  return typeof value === 'string' && value.trim() ? value.trim() : null;
+  if (!isPlainObject(unsigned) || typeof unsigned.marketSlug !== 'string') return null;
+  const trimmed = unsigned.marketSlug.trim();
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 /** The bound owner wallet stored beside a Limitless order. One batch intent must be ONE wallet. */
 function limitlessOwner(unsigned: unknown): string | null {
-  const value = (unsigned as { owner?: unknown } | null)?.owner;
-  return typeof value === 'string' && value.trim() ? value.trim().toLowerCase() : null;
+  if (!isPlainObject(unsigned) || typeof unsigned.owner !== 'string') return null;
+  const trimmed = unsigned.owner.trim();
+  return trimmed.length > 0 ? trimmed.toLowerCase() : null;
 }
 
 /** Default batch-cancel key suffix: 128 bits of a digest over the venue, the market scope and
@@ -938,13 +1158,21 @@ function hyperliquidRecord(value: unknown, label: string): Record<string, unknow
   return value as Record<string, unknown>;
 }
 
+const HL_ORDER_TYPE_KEYS: ReadonlySet<string> = new Set(['limit', 'trigger']);
+const HL_LIMIT_KEYS: ReadonlySet<string> = new Set(['tif']);
+const HL_TRIGGER_KEYS: ReadonlySet<string> = new Set(['isMarket', 'triggerPx', 'tpsl']);
+const HL_ACTION_KEYS: ReadonlySet<string> = new Set(['type', 'orders', 'grouping']);
+const HL_ORDER_KEYS: ReadonlySet<string> = new Set(['a', 'b', 'p', 's', 'r', 't', 'c']);
+
 function requireOnlyKeys(
   value: Record<string, unknown>,
-  allowed: readonly string[],
+  allowed: ReadonlySet<string>,
   label: string,
 ): void {
-  if (Object.keys(value).some((key) => !allowed.includes(key))) {
-    throw invalidHyperliquidFundingPlan(`Hyperliquid ${label} contains an unsupported field`);
+  for (const key in value) {
+    if (Object.hasOwn(value, key) && !allowed.has(key)) {
+      throw invalidHyperliquidFundingPlan(`Hyperliquid ${label} contains an unsupported field`);
+    }
   }
 }
 
@@ -954,7 +1182,7 @@ type ValidatedHyperliquidOrderType =
 
 function validateOrderType(value: unknown): ValidatedHyperliquidOrderType {
   const orderType = hyperliquidRecord(value, 'order type');
-  requireOnlyKeys(orderType, ['limit', 'trigger'], 'order type');
+  requireOnlyKeys(orderType, HL_ORDER_TYPE_KEYS, 'order type');
   const hasLimit = Object.prototype.hasOwnProperty.call(orderType, 'limit');
   const hasTrigger = Object.prototype.hasOwnProperty.call(orderType, 'trigger');
   if (hasLimit === hasTrigger) {
@@ -962,14 +1190,14 @@ function validateOrderType(value: unknown): ValidatedHyperliquidOrderType {
   }
   if (hasLimit) {
     const limit = hyperliquidRecord(orderType.limit, 'limit order type');
-    requireOnlyKeys(limit, ['tif'], 'limit order type');
+    requireOnlyKeys(limit, HL_LIMIT_KEYS, 'limit order type');
     if (limit.tif !== 'Alo' && limit.tif !== 'Ioc' && limit.tif !== 'Gtc') {
       throw invalidHyperliquidFundingPlan('Hyperliquid limit order tif is invalid');
     }
     return { limit: { tif: limit.tif } };
   }
   const trigger = hyperliquidRecord(orderType.trigger, 'trigger order type');
-  requireOnlyKeys(trigger, ['isMarket', 'triggerPx', 'tpsl'], 'trigger order type');
+  requireOnlyKeys(trigger, HL_TRIGGER_KEYS, 'trigger order type');
   if (
     typeof trigger.isMarket !== 'boolean' ||
     typeof trigger.triggerPx !== 'string' ||
@@ -1141,7 +1369,7 @@ function validatedHyperliquidOrder(
     );
   }
   const action = hyperliquidRecord(payload.action, 'unsigned order action');
-  requireOnlyKeys(action, ['type', 'orders', 'grouping'], 'unsigned order action');
+  requireOnlyKeys(action, HL_ACTION_KEYS, 'unsigned order action');
   if (
     action.type !== 'order' ||
     action.grouping !== 'na' ||
@@ -1151,7 +1379,7 @@ function validatedHyperliquidOrder(
     throw invalidHyperliquidFundingPlan('Hyperliquid unsigned order action shape is invalid');
   }
   const order = hyperliquidRecord(action.orders[0], 'unsigned order');
-  requireOnlyKeys(order, ['a', 'b', 'p', 's', 'r', 't', 'c'], 'unsigned order');
+  requireOnlyKeys(order, HL_ORDER_KEYS, 'unsigned order');
   if (
     !Number.isSafeInteger(order.a) ||
     Number(order.a) < 0 ||
@@ -1212,23 +1440,34 @@ function validatedHyperliquidOrder(
 
 type HyperliquidSpotCollateral = { ledger: 'spot'; destinationDex: null };
 
-function hyperliquidSpotCollateral(built: ExecutionDTO): HyperliquidSpotCollateral {
-  const descriptor = (value: unknown, label: string): Record<string, unknown> => {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
-      throw invalidExecutionBuild(`Hyperliquid ${label} is missing or invalid`, 'hyperliquid');
-    }
-    const record = value as Record<string, unknown>;
-    if (Object.keys(record).some((key) => key !== 'ledger' && key !== 'destinationDex')) {
+function validateHyperliquidCollateralDescriptor(
+  value: unknown,
+  label: string,
+): Record<string, unknown> {
+  if (!isPlainObject(value)) {
+    throw invalidExecutionBuild(`Hyperliquid ${label} is missing or invalid`, 'hyperliquid');
+  }
+  for (const key in value) {
+    if (Object.hasOwn(value, key) && key !== 'ledger' && key !== 'destinationDex') {
       throw invalidExecutionBuild(
         `Hyperliquid ${label} contains an unsupported field`,
         'hyperliquid',
       );
     }
-    return record;
-  };
-  const response = descriptor(built.collateral, 'build collateral descriptor');
+  }
+  return value;
+}
+
+function hyperliquidSpotCollateral(built: ExecutionDTO): HyperliquidSpotCollateral {
+  const response = validateHyperliquidCollateralDescriptor(
+    built.collateral,
+    'build collateral descriptor',
+  );
   const unsigned = hyperliquidRecord(built.unsigned, 'unsigned order payload');
-  const embedded = descriptor(unsigned.collateral, 'unsigned collateral descriptor');
+  const embedded = validateHyperliquidCollateralDescriptor(
+    unsigned.collateral,
+    'unsigned collateral descriptor',
+  );
   if (
     response.ledger !== 'spot' ||
     response.destinationDex !== null ||
@@ -1257,6 +1496,8 @@ function isClientDirectAcknowledgment(order: ExecutionDTO): boolean {
  *  It uses `execBaseUrl`, not the reads API origin. The SDK never accepts raw
  *  private keys: `createOrder`/`cancelOrder` call your signer callback client-side. */
 export class ExecClient {
+  readonly #venuePrefixes = new Map<string, string>();
+
   constructor(private readonly http: HttpClient) {}
 
   /** GET /v1/exec/venues — armed venues from the isolated execution service.
@@ -1266,7 +1507,12 @@ export class ExecClient {
   }
 
   private path(venue: string, suffix: string): string {
-    return `/v1/exec/${encodeURIComponent(venue)}${suffix}`;
+    let prefix = this.#venuePrefixes.get(venue);
+    if (prefix === undefined) {
+      prefix = `/v1/exec/${encodeURIComponent(venue)}`;
+      if (this.#venuePrefixes.size < 64) this.#venuePrefixes.set(venue, prefix);
+    }
+    return `${prefix}${suffix}`;
   }
 
   private async post<T extends object>(
@@ -1286,9 +1532,13 @@ export class ExecClient {
     key: string | undefined,
     extraHeaders?: Record<string, string>,
   ): Promise<ExecResult<T>> {
+    const headers: Record<string, string> =
+      extraHeaders === undefined
+        ? { 'idempotency-key': key ?? idempotencyKey() }
+        : { 'idempotency-key': key ?? idempotencyKey(), ...extraHeaders };
     const response = await this.http.request<T>('POST', this.path(venue, suffix), {
       body,
-      headers: { 'idempotency-key': key ?? idempotencyKey(), ...extraHeaders },
+      headers,
     });
     return execResult(response.data, response.warnings);
   }
@@ -1639,9 +1889,12 @@ export class ExecClient {
           continue;
         }
         const key = limitlessOwner(order.unsigned) ?? '';
-        const ids = groups.get(key) ?? [];
+        let ids = groups.get(key);
+        if (ids === undefined) {
+          ids = [];
+          groups.set(key, ids);
+        }
         ids.push(order.executionId);
-        groups.set(key, ids);
       }
       for (const ids of groups.values()) {
         for (let index = 0; index < ids.length; index += 20) {
@@ -1718,7 +1971,7 @@ export class ExecClient {
         { venue: params.venue, cursor, limit: params.limit ?? 100 },
         batches.length > 0,
       );
-      const eligible: ExecutionDTO[] = [];
+      const eligibleIds: string[] = [];
       for (const order of page) {
         if (params.marketId !== undefined && order.marketId !== params.marketId) continue;
         // A client-direct ack cannot prove venue ownership (two accounts may share one owner), so
@@ -1734,12 +1987,11 @@ export class ExecClient {
           skipped.push(order.executionId);
           continue;
         }
-        eligible.push(order);
+        eligibleIds.push(order.executionId);
       }
-      for (let index = 0; index < eligible.length; index += 20) {
-        const chunk = eligible.slice(index, index + 20);
+      for (let index = 0; index < eligibleIds.length; index += 20) {
+        const executionIds = eligibleIds.slice(index, index + 20);
         batchIndex += 1;
-        const executionIds = chunk.map((order) => order.executionId);
         const digest = batchCancelKeyDigest(params.venue, params.marketId ?? null, executionIds);
         const key: ExecWriteKey = {
           value: `${baseKey}:${batchIndex}:${digest}`,
@@ -1822,10 +2074,12 @@ export class ExecClient {
     /** Echoed in the described body so it matches the submit Core will relay. */
     subaccount?: number;
   }): Promise<ExecCallerAuthRequest> {
-    const query = {
-      ...(params.purpose === undefined ? {} : { purpose: params.purpose }),
-      ...(params.subaccount === undefined ? {} : { subaccount: params.subaccount }),
-    };
+    let query: { purpose?: 'submit' | 'refresh'; subaccount?: number } | undefined;
+    if (params.purpose !== undefined || params.subaccount !== undefined) {
+      query = {};
+      if (params.purpose !== undefined) query.purpose = params.purpose;
+      if (params.subaccount !== undefined) query.subaccount = params.subaccount;
+    }
     return (
       await this.http.request<ExecCallerAuthRequest>(
         'GET',
@@ -1833,7 +2087,7 @@ export class ExecClient {
           params.venue,
           `/orders/${encodeURIComponent(params.executionId)}/caller-auth-request`,
         ),
-        Object.keys(query).length === 0 ? {} : { query },
+        query === undefined ? undefined : { query },
       )
     ).data;
   }
@@ -2114,13 +2368,15 @@ export class ExecClient {
     params: ConditionalListParams = {},
   ): Promise<PageOf<ConditionalOrder>> {
     const { status, fireMode, signal, ...rest } = params;
+    const query = {
+      ...rest,
+      fireMode,
+      status: Array.isArray(status) ? status.join(',') : status,
+    };
     const response = await this.http.request<ConditionalOrder[], ConditionalListMeta>(
       'GET',
       '/v1/exec/conditional',
-      {
-        query: { ...rest, fireMode, status: Array.isArray(status) ? status.join(',') : status },
-        ...(signal === undefined ? {} : { signal }),
-      },
+      signal === undefined ? { query } : { query, signal },
     );
     // Narrowed here as well: a server that does not yet honor the query parameter returns
     // every mode, and a caller who ASKED for one mode must never be handed another.
@@ -2216,14 +2472,13 @@ export class ExecClient {
         if (stopped()) return;
         let page: PageOf<ConditionalOrder>;
         try {
-          page = await this.listConditionalOrders({
+          const listParams: ConditionalListParams = {
             status: 'triggered',
             fireMode: 'client',
-            // Carried down so a stop cancels the request on the wire and skips the 429
-            // backoff, instead of the loop issuing one more poll after shutdown.
-            ...(signal === undefined ? {} : { signal }),
-            ...(cursor === undefined ? {} : { cursor }),
-          });
+          };
+          if (signal !== undefined) listParams.signal = signal;
+          if (cursor !== undefined) listParams.cursor = cursor;
+          page = await this.listConditionalOrders(listParams);
         } catch (error) {
           // A stop that cancelled the request (or cut its backoff short) is the caller's own
           // doing, not a poll failure worth reporting.
@@ -2286,32 +2541,39 @@ function assertPollOptions(pollMs: number, maxPages: number): void {
 
 /** All normalized verbs for one exchange (`router` is served narrowed — see RouterClient). */
 export class ExchangeClient {
+  private readonly apiPrefix: string;
+  private readonly traderPrefix: string;
+
   constructor(
     private readonly http: HttpClient,
     /** The path segment: a venue id or 'router'. */
     readonly name: string,
-  ) {}
+  ) {
+    const encoded = encodeURIComponent(name);
+    this.apiPrefix = `/api/${encoded}/`;
+    this.traderPrefix = `/v1/traders/${encoded}`;
+  }
 
   private path(verb: string): string {
-    return `/api/${encodeURIComponent(this.name)}/${verb}`;
+    return `${this.apiPrefix}${verb}`;
   }
 
   private traderPath(suffix: string): string {
-    return `/v1/traders/${encodeURIComponent(this.name)}${suffix}`;
+    return `${this.traderPrefix}${suffix}`;
   }
 
   /** GET /api/{exchange}/fetchMarkets — a page of catalog markets. */
   async fetchMarkets(params: FetchMarketsParams = {}): Promise<PageOf<UnifiedMarket>> {
-    // 2026-10-06: Send and check one frozen copy, so the wire and the check cannot diverge.
-    const query = freezeCloseBounds(params);
+    // 2026-10-06: Send and check one frozen copy when bounds are set, so wire and check match.
+    const bounds = prepareCloseBounds(params);
     const page = unwrapList(
       await this.http.request<UnifiedMarket[]>('GET', this.path('fetchMarkets'), {
-        query,
+        query: bounds.query,
       }),
     );
     // 2026-10-05: Under close bounds, a page from a server that ignored them throws
     // CLOSE_BOUNDS_IGNORED. The alias and iterateMarkets delegate here, so they inherit it.
-    assertCloseBoundsApplied(query, page.meta, () => page);
+    assertMarketsCloseBounds(bounds, page.meta, page);
     return page;
   }
 
@@ -2353,13 +2615,21 @@ export class ExchangeClient {
 
   /** GET /api/{exchange}/fetchMarket — one market by ID, slug, or explicit native identity. */
   async fetchMarket(params: FetchMarketParams | string): Promise<UnifiedMarket> {
-    const query: FetchMarketParams =
-      typeof params === 'string' ? { marketId: params } : { ...params };
+    const isString = typeof params === 'string';
+    const detailProfile = isString ? undefined : params?.detailProfile;
+    const nativeLookupKind = isString ? undefined : params?.nativeLookupKind;
+    const nativeLookupValue = isString ? undefined : params?.nativeLookupValue;
+    const query: FetchMarketParams = isString ? { marketId: params } : params;
     const envelope = await this.http.request<UnifiedMarket>('GET', this.path('fetchMarket'), {
       query,
     });
-    assertNativeDetailProfile(query.detailProfile, envelope.meta);
-    assertNativeIdentityLookup(query, envelope.meta, envelope.data);
+    assertNativeDetailProfile(detailProfile, envelope.meta);
+    assertNativeIdentityLookupValues(
+      nativeLookupKind,
+      nativeLookupValue,
+      envelope.meta,
+      envelope.data,
+    );
     return envelope.data;
   }
 
@@ -2367,38 +2637,35 @@ export class ExchangeClient {
   async fetchEvents(params: FetchEventsParams = {}): Promise<PageOf<UnifiedEvent>> {
     const profile = params?.searchProfile === 'event-keyword-full-v1';
     const topicProfile = params?.topicProfile === 'event-native-topic-v1';
-    // 2026-10-06: Send and check one frozen copy, so the wire and the check cannot diverge.
-    const query = freezeCloseBounds(
-      profile || topicProfile ? { ...params, undated: params.undated ?? 'include' } : params,
-    );
+    const expectedKeyword = profile ? resolveEventKeyword(params) : undefined;
+    const expectedTopic = topicProfile ? params?.topic : undefined;
+    // 2026-10-06: Send and check one frozen copy when bounds/defaults need rewriting.
+    const bounds = prepareCloseBounds(params, profile || topicProfile);
     const envelope = await this.http.request<UnifiedEvent[]>('GET', this.path('fetchEvents'), {
-      query,
+      query: bounds.query,
     });
     const page = unwrapList(envelope);
     // 2026-10-05: Under close bounds, a page from a server that ignored them throws
     // CLOSE_BOUNDS_IGNORED. The server filters member markets before grouping, so every
     // member must pass; the alias delegates here.
-    assertCloseBoundsApplied(query, page.meta, () => page.flatMap((event) => event.markets ?? []));
+    assertEventsCloseBounds(bounds, page.meta, page);
     if (profile) {
-      const expected: Partial<ResponseMeta> = {
-        searchProfile: 'event-keyword-full-v1',
-        searchCorpus: 'member-question-title-v1',
-        searchMode: 'lexical',
-        searchMatch: 'word',
-        query: resolveEventKeyword(query),
-        searchSynonymsRevision: 'search-synonyms-v1',
-        aggregateScope: 'eligible-members-v1',
-        aggregatePolicy: 'all-known-compatible-units-v1',
-        representativePolicy: 'full-group-price-volume-liquidity-v1',
-        sort: 'volume',
-        sortDir: 'desc',
-        undated: 'include',
-        pagination: 'mutable-offset',
-      };
+      const meta = page.meta;
       if (
-        Object.entries(expected).some(
-          ([key, value]) => value === undefined || page.meta?.[key as keyof ResponseMeta] !== value,
-        ) ||
+        expectedKeyword === undefined ||
+        meta?.searchProfile !== 'event-keyword-full-v1' ||
+        meta.searchCorpus !== 'member-question-title-v1' ||
+        meta.searchMode !== 'lexical' ||
+        meta.searchMatch !== 'word' ||
+        meta.query !== expectedKeyword ||
+        meta.searchSynonymsRevision !== 'search-synonyms-v1' ||
+        meta.aggregateScope !== 'eligible-members-v1' ||
+        meta.aggregatePolicy !== 'all-known-compatible-units-v1' ||
+        meta.representativePolicy !== 'full-group-price-volume-liquidity-v1' ||
+        meta.sort !== 'volume' ||
+        meta.sortDir !== 'desc' ||
+        meta.undated !== 'include' ||
+        meta.pagination !== 'mutable-offset' ||
         page.nextCursor != null ||
         page.page?.nextCursor != null ||
         page.some(hasInvalidEventSummary)
@@ -2413,23 +2680,20 @@ export class ExchangeClient {
       }
     }
     if (topicProfile) {
-      const expected: Partial<ResponseMeta> = {
-        topicProfile: 'event-native-topic-v1',
-        topic: query.topic,
-        topicCorpus: 'member-native-category-tags-v1',
-        topicMatch: 'ascii-case-whitespace-whole-field-v1',
-        aggregateScope: 'eligible-members-v1',
-        aggregatePolicy: 'all-known-compatible-units-v1',
-        representativePolicy: 'full-group-price-volume-liquidity-v1',
-        sort: 'volume',
-        sortDir: 'desc',
-        undated: 'include',
-        pagination: 'mutable-offset',
-      };
+      const meta = page.meta;
       if (
-        Object.entries(expected).some(
-          ([key, value]) => value === undefined || page.meta?.[key as keyof ResponseMeta] !== value,
-        ) ||
+        expectedTopic === undefined ||
+        meta?.topicProfile !== 'event-native-topic-v1' ||
+        meta.topic !== expectedTopic ||
+        meta.topicCorpus !== 'member-native-category-tags-v1' ||
+        meta.topicMatch !== 'ascii-case-whitespace-whole-field-v1' ||
+        meta.aggregateScope !== 'eligible-members-v1' ||
+        meta.aggregatePolicy !== 'all-known-compatible-units-v1' ||
+        meta.representativePolicy !== 'full-group-price-volume-liquidity-v1' ||
+        meta.sort !== 'volume' ||
+        meta.sortDir !== 'desc' ||
+        meta.undated !== 'include' ||
+        meta.pagination !== 'mutable-offset' ||
         envelope.nextCursor !== null ||
         envelope.page?.nextCursor !== null ||
         !Number.isSafeInteger(page.page?.total) ||
@@ -2455,11 +2719,13 @@ export class ExchangeClient {
 
   /** GET /api/{exchange}/fetchEvent — one event by eventId (string form) or slug. */
   async fetchEvent(params: FetchEventParams | string): Promise<UnifiedEvent> {
-    const query = typeof params === 'string' ? { eventId: params } : { ...params };
+    const isString = typeof params === 'string';
+    const detailProfile = isString ? undefined : params?.detailProfile;
+    const query = isString ? { eventId: params } : params;
     const envelope = await this.http.request<UnifiedEvent>('GET', this.path('fetchEvent'), {
       query,
     });
-    assertNativeDetailProfile(query.detailProfile, envelope.meta);
+    assertNativeDetailProfile(detailProfile, envelope.meta);
     return envelope.data;
   }
 
@@ -2782,16 +3048,22 @@ export class ExchangeClient {
     const params: FetchMatchedMarketClustersParams = direct
       ? { market: marketOrParams as UnifiedMarket }
       : (marketOrParams as FetchMatchedMarketClustersParams);
-    const { market, ...filters } = params;
-    const marketId =
-      filters.marketId ??
-      (market?.sourceExchange ? `${market.sourceExchange}:${market.marketId}` : market?.marketId);
-    const slug = filters.slug ?? (marketId === undefined ? market?.slug : undefined);
+    let query: object;
+    if (params.market === undefined) {
+      query = params;
+    } else {
+      const { market, ...filters } = params;
+      const marketId =
+        filters.marketId ??
+        (market.sourceExchange ? `${market.sourceExchange}:${market.marketId}` : market.marketId);
+      const slug = filters.slug ?? (marketId === undefined ? market.slug : undefined);
+      query = { ...filters, marketId, slug };
+    }
     return unwrapList(
       await this.http.request<MatchedMarketCluster[]>(
         'GET',
         this.path('fetchMatchedMarketClusters'),
-        { query: { ...filters, marketId, slug } },
+        { query },
       ),
     );
   }
@@ -2808,16 +3080,22 @@ export class ExchangeClient {
     const params: FetchMatchedEventClustersParams = direct
       ? { event: eventOrParams as UnifiedEvent }
       : (eventOrParams as FetchMatchedEventClustersParams);
-    const { event, ...filters } = params;
-    const eventId =
-      filters.eventId ??
-      (event?.sourceExchange ? `${event.sourceExchange}:${event.id}` : event?.id);
-    const slug = filters.slug ?? (eventId === undefined ? event?.slug : undefined);
+    let query: object;
+    if (params.event === undefined) {
+      query = params;
+    } else {
+      const { event, ...filters } = params;
+      const eventId =
+        filters.eventId ??
+        (event.sourceExchange ? `${event.sourceExchange}:${event.id}` : event.id);
+      const slug = filters.slug ?? (eventId === undefined ? event.slug : undefined);
+      query = { ...filters, eventId, slug };
+    }
     return unwrapList(
       await this.http.request<MatchedEventCluster[]>(
         'GET',
         this.path('fetchMatchedEventClusters'),
-        { query: { ...filters, eventId, slug } },
+        { query },
       ),
     );
   }
@@ -3107,10 +3385,17 @@ export class BillingClient {
  *  behind the data-feeds switch. Separate from prediction-market venues; the watch*
  *  streaming path is Predictefy.watchFeedTicker. */
 export class FeedsClient {
+  readonly #feedPrefixes = new Map<string, string>();
+
   constructor(private readonly http: HttpClient) {}
 
   private path(feed: string, verb: string): string {
-    return `/api/feeds/${encodeURIComponent(feed)}/${verb}`;
+    let prefix = this.#feedPrefixes.get(feed);
+    if (prefix === undefined) {
+      prefix = `/api/feeds/${encodeURIComponent(feed)}/`;
+      if (this.#feedPrefixes.size < 32) this.#feedPrefixes.set(feed, prefix);
+    }
+    return `${prefix}${verb}`;
   }
 
   /** GET /api/feeds — the static feed directory (names + honest capability maps). */
@@ -3263,10 +3548,20 @@ function streamName(name: string): string {
   return typeof name === 'string' ? name.toLowerCase() : name;
 }
 
-/** Venue and feed names match in any case: the server lowercases them in every frame, so an exact
- *  comparison would drop every update for a caller who wrote 'Polymarket'. */
-function sameKey(received: unknown, requested: string): received is string {
-  return typeof received === 'string' && received.toLowerCase() === requested.toLowerCase();
+/** Fast case-insensitive match when `requestedLower` is already lowercased via streamName().
+ *  Avoids calling `.toLowerCase()` on every incoming lowercase server frame. */
+function sameLowerKey(received: unknown, requestedLower: string): received is string {
+  if (typeof received !== 'string') return false;
+  return received === requestedLower || received.toLowerCase() === requestedLower;
+}
+
+function parseStreamJson(event: { data?: unknown } | undefined): unknown {
+  if (!event || typeof event.data !== 'string') return null;
+  try {
+    return JSON.parse(event.data);
+  } catch {
+    return null; // ignore non-JSON frames
+  }
 }
 
 /** Parse a raw stream frame into an OrderBookUpdate iff it is a snapshot/update
@@ -3274,23 +3569,17 @@ function sameKey(received: unknown, requested: string): received is string {
  *  Returns null for acks, errors, non-JSON, and other subscriptions' frames. */
 function parseBookFrame(
   event: { data?: unknown } | undefined,
-  venue: string,
+  venueLower: string,
   marketId?: string,
 ): OrderBookUpdate | null {
   const update = parseAnyBookFrame(event);
-  if (!update || !sameKey(update.venue, venue)) return null;
+  if (!update || !sameLowerKey(update.venue, venueLower)) return null;
   if (marketId !== undefined && update.marketId !== marketId) return null;
   return update;
 }
 
 function parseAnyBookFrame(event: { data?: unknown } | undefined): OrderBookUpdate | null {
-  if (!event || typeof event.data !== 'string') return null;
-  let msg: unknown;
-  try {
-    msg = JSON.parse(event.data);
-  } catch {
-    return null; // ignore non-JSON frames
-  }
+  const msg = parseStreamJson(event);
   if (msg === null) return null;
   const m = msg as { type?: string; venue?: string; marketId?: string; data?: OrderBook };
   if (m.type !== 'snapshot' && m.type !== 'update') return null; // acks/errors are not books
@@ -3303,16 +3592,10 @@ function parseAnyBookFrame(event: { data?: unknown } | undefined): OrderBookUpda
  *  statuses, and other subscriptions' frames on the shared socket. */
 function parseTradeFrame(
   event: { data?: unknown } | undefined,
-  venue: string,
+  venueLower: string,
   marketId: string,
 ): TradeUpdate | null {
-  if (!event || typeof event.data !== 'string') return null;
-  let msg: unknown;
-  try {
-    msg = JSON.parse(event.data);
-  } catch {
-    return null; // ignore non-JSON frames
-  }
+  const msg = parseStreamJson(event);
   if (msg === null) return null;
   const m = msg as {
     type?: string;
@@ -3326,7 +3609,7 @@ function parseTradeFrame(
     dropReason?: unknown;
   };
   if (m.type !== 'trade') return null; // acks/errors/books are not trades
-  if (!sameKey(m.venue, venue) || m.marketId !== marketId || !m.data) return null;
+  if (!sameLowerKey(m.venue, venueLower) || m.marketId !== marketId || !m.data) return null;
   // Native trades omit `status` and count as confirmed, so a bad status must reject the frame.
   if (
     m.status !== undefined &&
@@ -3336,20 +3619,24 @@ function parseTradeFrame(
   ) {
     return null;
   }
-  return {
+  const hasProvenance = m.provenance === 'chain-scan' || m.provenance === 'mempool';
+  const hasStatus = m.status !== undefined;
+  const hasSeenAt = typeof m.seenAt === 'string';
+  const hasBlockNumber = typeof m.blockNumber === 'number';
+  const hasDropReason = m.dropReason === 'timeout' || m.dropReason === 'reverted';
+  if (!hasProvenance && !hasStatus && !hasSeenAt && !hasBlockNumber && !hasDropReason) {
+    return { venue: m.venue, marketId: m.marketId, trade: m.data };
+  }
+  const out: Omit<TradeUpdate, 'trade'> & { trade?: StreamTrade } = {
     venue: m.venue,
     marketId: m.marketId,
-    ...(m.provenance === 'chain-scan' || m.provenance === 'mempool'
-      ? { provenance: m.provenance }
-      : {}),
-    ...(m.status !== undefined ? { status: m.status } : {}),
-    ...(typeof m.seenAt === 'string' ? { seenAt: m.seenAt } : {}),
-    ...(typeof m.blockNumber === 'number' ? { blockNumber: m.blockNumber } : {}),
-    ...(m.dropReason === 'timeout' || m.dropReason === 'reverted'
-      ? { dropReason: m.dropReason }
-      : {}),
-    trade: m.data,
   };
+  if (m.provenance === 'chain-scan' || m.provenance === 'mempool') out.provenance = m.provenance;
+  if (m.status !== undefined) out.status = m.status;
+  if (typeof m.seenAt === 'string') out.seenAt = m.seenAt;
+  if (typeof m.blockNumber === 'number') out.blockNumber = m.blockNumber;
+  if (m.dropReason === 'timeout' || m.dropReason === 'reverted') out.dropReason = m.dropReason;
+  return Object.assign(out, { trade: m.data });
 }
 
 /** Whether a trade belongs to the requested status. Only mempool frames carry a status. 'pending'
@@ -3369,16 +3656,10 @@ function matchesTradeStatus(
  *  subscriptions' frames on the shared socket. */
 function parsePriceFrame(
   event: { data?: unknown } | undefined,
-  venue: string,
+  venueLower: string,
   marketId: string,
 ): PriceUpdate | null {
-  if (!event || typeof event.data !== 'string') return null;
-  let msg: unknown;
-  try {
-    msg = JSON.parse(event.data);
-  } catch {
-    return null; // ignore non-JSON frames
-  }
+  const msg = parseStreamJson(event);
   if (msg === null) return null;
   const m = msg as {
     type?: string;
@@ -3388,7 +3669,7 @@ function parsePriceFrame(
     data?: StreamPriceFrame;
   };
   if (m.type !== 'price') return null; // acks/errors/books are not price frames
-  if (!sameKey(m.venue, venue) || m.marketId !== marketId) return null;
+  if (!sameLowerKey(m.venue, venueLower) || m.marketId !== marketId) return null;
   if (typeof m.marketAddress !== 'string' || !m.data) return null;
   return { venue: m.venue, marketId: m.marketId, marketAddress: m.marketAddress, frame: m.data };
 }
@@ -3410,31 +3691,21 @@ function streamInteger(value: unknown): value is number {
 }
 
 function streamArbitrageRows(value: unknown): value is ArbitrageAssessment[] {
-  return (
-    Array.isArray(value) &&
-    value.every(
-      (row) =>
-        typeof row === 'object' &&
-        row !== null &&
-        streamString((row as { clusterId?: unknown }).clusterId),
-    )
-  );
+  if (!Array.isArray(value)) return false;
+  for (let i = 0; i < value.length; i++) {
+    const row = value[i];
+    if (!isPlainObject(row) || !streamString(row.clusterId)) return false;
+  }
+  return true;
 }
 
 /** Parse legacy and v2 wire frames only after their promised envelope is complete. */
-function parseArbitrageFrame(event: { data?: unknown } | undefined): ParsedArbitrageFrame | null {
-  if (!event || typeof event.data !== 'string') return null;
-  let msg: unknown;
-  try {
-    msg = JSON.parse(event.data);
-  } catch {
-    return null; // ignore non-JSON frames
-  }
+function parseArbitrageMessage(msg: unknown): ParsedArbitrageFrame | null {
   if (msg === null) return null;
   const m = msg as { type?: string; data?: unknown };
   if (m.type !== 'arbitrage') return null; // acks/errors/books are not arb frames
-  if (typeof m.data !== 'object' || m.data === null || Array.isArray(m.data)) return null;
-  const frame = m.data as Record<string, unknown>;
+  if (!isPlainObject(m.data)) return null;
+  const frame = m.data;
   if (frame.exchange !== 'router') return null;
   if (!streamString(frame.computedAt) || !streamString(frame.publishedAt)) return null;
   if (!streamNumber(frame.intervalMs) || !streamNumber(frame.heartbeatMs)) return null;
@@ -3443,15 +3714,18 @@ function parseArbitrageFrame(event: { data?: unknown } | undefined): ParsedArbit
   if (frame.kind === 'snapshot' || frame.kind === 'delta') {
     const part = frame.part;
     if (!streamInteger(frame.seq) || frame.seq < 0) return null;
-    if (typeof part !== 'object' || part === null || Array.isArray(part)) return null;
-    const { i, n } = part as { i?: unknown; n?: unknown };
+    if (!isPlainObject(part)) return null;
+    const { i, n } = part;
     if (!streamInteger(i) || !streamInteger(n) || i < 1 || n < 1 || i > n) return null;
     if (frame.kind === 'snapshot') {
       if (!streamArbitrageRows(frame.rows)) return null;
       return { version: 'v2', frame: frame as unknown as StreamArbitrageSnapshotFrame };
     }
     if (!streamArbitrageRows(frame.upserts)) return null;
-    if (!Array.isArray(frame.removes) || !frame.removes.every(streamString)) return null;
+    if (!Array.isArray(frame.removes)) return null;
+    for (let idx = 0; idx < frame.removes.length; idx++) {
+      if (!streamString(frame.removes[idx])) return null;
+    }
     return { version: 'v2', frame: frame as unknown as StreamArbitrageDeltaFrame };
   }
 
@@ -3477,25 +3751,20 @@ function reconstructedArbitrageFrame(
   };
 }
 
-/** Parse a raw stream frame into a server error frame, or null when it is anything
- *  else. Each watcher owns its own socket, so every error on it belongs to it. */
-function parseStreamErrorFrame(event: { data?: unknown } | undefined): StreamErrorFrame | null {
-  if (!event || typeof event.data !== 'string') return null;
-  let msg: unknown;
-  try {
-    msg = JSON.parse(event.data);
-  } catch {
-    return null;
-  }
+function parseStreamErrorMessage(msg: unknown): StreamErrorFrame | null {
   if (msg === null) return null;
   const m = msg as Partial<StreamErrorFrame>;
   if (m.type !== 'error' || !streamString(m.code) || typeof m.message !== 'string') return null;
-  return {
-    type: 'error',
-    code: m.code,
-    message: m.message,
-    ...(streamString(m.channel) ? { channel: m.channel } : {}),
-  };
+  if (streamString(m.channel)) {
+    return { type: 'error', code: m.code, message: m.message, channel: m.channel };
+  }
+  return { type: 'error', code: m.code, message: m.message };
+}
+
+/** Parse a raw stream frame into a server error frame, or null when it is anything
+ *  else. Each watcher owns its own socket, so every error on it belongs to it. */
+function parseStreamErrorFrame(event: { data?: unknown } | undefined): StreamErrorFrame | null {
+  return parseStreamErrorMessage(parseStreamJson(event));
 }
 
 /** Best-effort text for a transport 'error' event: runtimes disagree on its shape
@@ -3608,7 +3877,9 @@ export class Predictefy {
    *  `Object.keys` and spread cannot reach it, so a client printed while debugging never
    *  carries the key into a log, an issue or an agent transcript. */
   readonly #apiKey?: string;
+  readonly #hasStreamAuth: boolean;
   readonly #streamUrl: string;
+  #replayTransport?: HistoryReplayTransport;
   private readonly webSocketCtor?: WebSocketCtor;
 
   constructor(options: PredictefyOptions = {}) {
@@ -3617,6 +3888,7 @@ export class Predictefy {
       options.apiKey ??
       (typeof process !== 'undefined' ? process.env.PREDICTEFY_API_KEY : undefined);
     this.#apiKey = apiKey;
+    this.#hasStreamAuth = typeof apiKey === 'string' && apiKey.trim().length > 0;
     this.retryOn429 = options.retryOn429;
     this.timeoutMs = options.timeoutMs;
     this.fetchFn = options.fetch;
@@ -3877,10 +4149,17 @@ export class Predictefy {
   async fetchDiscrepancies(
     params: DiscrepanciesParams = {},
   ): Promise<PageOf<IndicativeDiscrepancy>> {
+    if (params.expand === undefined) {
+      return unwrapList(
+        await this.http.request<IndicativeDiscrepancy[]>('GET', '/v1/discrepancies', {
+          query: params,
+        }),
+      );
+    }
     const { expand, ...query } = params;
     return unwrapList(
       await this.http.request<IndicativeDiscrepancy[]>('GET', '/v1/discrepancies', {
-        query: { ...query, expand: expand?.join(',') },
+        query: { ...query, expand: expand.join(',') },
       }),
     );
   }
@@ -3922,7 +4201,7 @@ export class Predictefy {
   async fetchSportsFacets(params: SportsFacetsParams = {}): Promise<SportsFacetsResult> {
     const { sport, competition } = params;
     const env = await this.http.request<SportsFacets, SportsMeta>('GET', '/v1/sports/facets', {
-      query: sportsQuery({ sport, competition }),
+      query: { sport, competition },
     });
     if (!isPlainObject(env.data) || !isPlainObject(env.meta)) {
       throw invalidResponseError('unexpected response body from API');
@@ -4037,7 +4316,16 @@ export class Predictefy {
       await this.http.request<SportsMarketBlock[], SportsFixtureMeta>(
         'GET',
         `/v1/sports/fixtures/${encodeURIComponent(fixtureId)}/compare`,
-        { query: sportsQuery({ marketType, period, lineTeam, venues, avgVenues, avgWeights }) },
+        {
+          query: {
+            marketType,
+            period,
+            lineTeam,
+            venues: Array.isArray(venues) ? venues.join(',') : venues,
+            avgVenues: Array.isArray(avgVenues) ? avgVenues.join(',') : avgVenues,
+            avgWeights: avgWeights != null ? formatSportsAvgWeights(avgWeights) : avgWeights,
+          },
+        },
       ),
     );
   }
@@ -4066,7 +4354,18 @@ export class Predictefy {
     const env = await this.http.request<FixturePriceHistory, WireHistoryMeta>(
       'GET',
       `/v1/sports/fixtures/${encodeURIComponent(fixtureId)}/history`,
-      { query: sportsQuery({ marketType, period, lineTeam, line, venues, from, to, interval }) },
+      {
+        query: {
+          marketType,
+          period,
+          lineTeam,
+          line,
+          venues: Array.isArray(venues) ? venues.join(',') : venues,
+          from,
+          to,
+          interval,
+        },
+      },
     );
     if (!isPlainObject(env.data) || !isPlainObject(env.meta)) {
       throw invalidResponseError('unexpected response body from API');
@@ -4266,12 +4565,13 @@ export class Predictefy {
   /** The replay path's transport: the same base URL, key, injected fetch and User-Agent as
    *  `http`. */
   private replayTransport(): HistoryReplayTransport {
-    return {
+    this.#replayTransport ??= {
       baseUrl: this.#baseUrl,
       apiKey: this.#apiKey,
       fetch: this.fetchFn,
       userAgent: this.userAgent,
     };
+    return this.#replayTransport;
   }
 
   /** @deprecated Use `client.router.fetchEventMatches` instead. */
@@ -4355,16 +4655,15 @@ export class Predictefy {
       { op: 'subscribeFeedTicker', feed, symbol },
       [{ op: 'unsubscribeFeedTicker', feed, symbol }],
       (event) => {
-        if (!event || typeof event.data !== 'string') return false;
-        let msg: unknown;
-        try {
-          msg = JSON.parse(event.data);
-        } catch {
-          return false; // ignore non-JSON frames
-        }
+        const msg = parseStreamJson(event);
         if (msg === null) return false;
         const m = msg as { type?: string; feed?: string; symbol?: string; data?: FeedTicker };
-        if (m.type !== 'feedTicker' || !sameKey(m.feed, feed) || m.symbol !== symbol || !m.data) {
+        if (
+          m.type !== 'feedTicker' ||
+          !sameLowerKey(m.feed, feed) ||
+          m.symbol !== symbol ||
+          !m.data
+        ) {
           return false;
         }
         onTicker?.(m.data);
@@ -4378,7 +4677,7 @@ export class Predictefy {
    *  socket with 4001, so opening one without a key is always a doomed socket the
    *  caller never hears about. Refuse before constructing it. */
   private requireStreamAuth(): void {
-    if (this.#apiKey && this.#apiKey.trim().length > 0) return;
+    if (this.#hasStreamAuth) return;
     throw new PredictefyError({
       status: 0,
       code: 'STREAM_AUTH_REQUIRED',
@@ -4535,9 +4834,17 @@ export class Predictefy {
     onBook?: (update: OrderBookUpdate) => void,
     options: WatchReconnectOptions = {},
   ): () => void {
-    const venues = (params.venues ?? [params.venue])
-      .filter((venue): venue is string => typeof venue === 'string' && venue.length > 0)
-      .map(streamName);
+    const rawVenues = params.venues ?? [params.venue];
+    const venues: string[] = [];
+    const wanted = new Set<string>();
+    for (let i = 0; i < rawVenues.length; i++) {
+      const raw = rawVenues[i];
+      if (typeof raw === 'string' && raw.length > 0) {
+        const lower = streamName(raw);
+        venues.push(lower);
+        wanted.add(lower);
+      }
+    }
     if (venues.length === 0) {
       throw new PredictefyError({
         status: 0,
@@ -4555,14 +4862,15 @@ export class Predictefy {
       });
     }
 
-    const wanted = new Set(venues.map((venue) => venue.toLowerCase()));
     return this.watchStream(
       'watchAllOrderBooks',
       venues.map((venue) => ({ op: 'subscribeAll', channel: 'orderbook', venue })),
       venues.map((venue) => ({ op: 'unsubscribeAll', channel: 'orderbook', venue })),
       (event) => {
         const update = parseAnyBookFrame(event);
-        if (!update || !wanted.has(update.venue.toLowerCase())) return false;
+        if (!update || (!wanted.has(update.venue) && !wanted.has(update.venue.toLowerCase()))) {
+          return false;
+        }
         onBook?.(update);
         return true;
       },
@@ -4770,11 +5078,15 @@ export class Predictefy {
     ): StreamArbitrageV2Frame[] | undefined => {
       if (lastSeq !== undefined && frame.seq <= lastSeq) return undefined;
       if (pendingLogical !== undefined && frame.seq < pendingLogical.seq) return undefined;
-      if (
+      const startsFresh =
         pendingLogical === undefined ||
         pendingLogical.seq !== frame.seq ||
-        pendingLogical.kind !== frame.kind
-      ) {
+        pendingLogical.kind !== frame.kind;
+      if (startsFresh && frame.part.n === 1) {
+        pendingLogical = undefined;
+        return [frame];
+      }
+      if (startsFresh) {
         pendingLogical = {
           seq: frame.seq,
           kind: frame.kind,
@@ -4782,11 +5094,15 @@ export class Predictefy {
           first: frame,
           parts: new Map(),
         };
-      } else if (!sameLogicalEnvelope(pendingLogical.first, frame)) {
+      } else if (
+        pendingLogical !== undefined &&
+        !sameLogicalEnvelope(pendingLogical.first, frame)
+      ) {
         pendingLogical = undefined;
         return undefined;
       }
 
+      if (pendingLogical === undefined) return undefined;
       const existing = pendingLogical.parts.get(frame.part.i);
       if (existing !== undefined) {
         if (JSON.stringify(existing) !== JSON.stringify(frame)) pendingLogical = undefined;
@@ -4799,13 +5115,16 @@ export class Predictefy {
         return undefined;
       }
 
-      const parts = Array.from({ length: pendingLogical.n }, (_, index) =>
-        pendingLogical?.parts.get(index + 1),
-      );
+      const partMap = pendingLogical.parts;
+      const total = pendingLogical.n;
       pendingLogical = undefined;
-      return parts.every((part): part is StreamArbitrageV2Frame => part !== undefined)
-        ? parts
-        : undefined;
+      const parts: StreamArbitrageV2Frame[] = [];
+      for (let i = 1; i <= total; i++) {
+        const part = partMap.get(i);
+        if (part === undefined) return undefined;
+        parts.push(part);
+      }
+      return parts;
     };
 
     const emitSurface = (source: StreamArbitrageV2Frame, rows: ArbitrageAssessment[]): void => {
@@ -4833,14 +5152,27 @@ export class Predictefy {
       }
 
       if (first.kind === 'snapshot') {
-        const snapshots = parts.filter(
-          (part): part is StreamArbitrageSnapshotFrame => part.kind === 'snapshot',
-        );
-        const rows = snapshots.flatMap((part) => part.rows);
-        const ids = rows.map((row) => row.clusterId);
-        if (snapshots.length !== parts.length || rows.length !== first.limit) return;
-        if (new Set(ids).size !== ids.length) return;
-        rowsByCluster = new Map(rows.map((row) => [row.clusterId, row]));
+        let totalRows = 0;
+        for (let i = 0; i < parts.length; i++) {
+          const part = parts[i]!;
+          if (part.kind !== 'snapshot') return;
+          totalRows += part.rows.length;
+        }
+        if (totalRows !== first.limit) return;
+        const nextMap = new Map<string, ArbitrageAssessment>();
+        const rows: ArbitrageAssessment[] = [];
+        for (let i = 0; i < parts.length; i++) {
+          const part = parts[i]!;
+          if (part.kind !== 'snapshot') return;
+          const partRows = part.rows;
+          for (let j = 0; j < partRows.length; j++) {
+            const row = partRows[j]!;
+            if (nextMap.has(row.clusterId)) return;
+            nextMap.set(row.clusterId, row);
+            rows.push(row);
+          }
+        }
+        rowsByCluster = nextMap;
         lastSeq = first.seq;
         awaitingSnapshot = false;
         emitSurface(first, rows);
@@ -4848,20 +5180,30 @@ export class Predictefy {
       }
 
       if (awaitingSnapshot || lastSeq === undefined) return;
-      const deltas = parts.filter(
-        (part): part is StreamArbitrageDeltaFrame => part.kind === 'delta',
-      );
-      if (deltas.length !== parts.length) return;
-      const next = new Map(rowsByCluster);
-      for (const clusterId of deltas.flatMap((part) => part.removes)) next.delete(clusterId);
-      for (const row of deltas.flatMap((part) => part.upserts)) next.set(row.clusterId, row);
-      if (next.size !== first.limit) {
+      for (let i = 0; i < parts.length; i++) {
+        if (parts[i]!.kind !== 'delta') return;
+      }
+      for (let i = 0; i < parts.length; i++) {
+        const part = parts[i]!;
+        if (part.kind !== 'delta') return;
+        const removes = part.removes;
+        for (let j = 0; j < removes.length; j++) rowsByCluster.delete(removes[j]!);
+      }
+      for (let i = 0; i < parts.length; i++) {
+        const part = parts[i]!;
+        if (part.kind !== 'delta') return;
+        const upserts = part.upserts;
+        for (let j = 0; j < upserts.length; j++) {
+          const row = upserts[j]!;
+          rowsByCluster.set(row.clusterId, row);
+        }
+      }
+      if (rowsByCluster.size !== first.limit) {
         awaitingSnapshot = true;
         return;
       }
-      rowsByCluster = next;
       lastSeq = first.seq;
-      emitSurface(first, [...rowsByCluster.values()]);
+      emitSurface(first, Array.from(rowsByCluster.values()));
     };
 
     const unrefTimer = (timer: ReturnType<typeof setTimeout>): void => {
@@ -5026,7 +5368,9 @@ export class Predictefy {
       );
       const onMessage = (event?: { data?: unknown }): void => {
         if (disposed || current !== connection) return;
-        const parsed = parseArbitrageFrame(event);
+        const msg = parseStreamJson(event);
+        if (msg === null) return;
+        const parsed = parseArbitrageMessage(msg);
         if (parsed) {
           if (parsed.version === 'legacy') {
             observeUpdate(connection, parsed.frame.publishedAt);
@@ -5047,7 +5391,7 @@ export class Predictefy {
           }
           return;
         }
-        const error = parseStreamErrorFrame(event);
+        const error = parseStreamErrorMessage(msg);
         if (error) options.onError?.(error);
       };
       const connection: ArbitrageConnection = { handle, onMessage };

@@ -47,10 +47,12 @@ Install the Predictefy Agent Skill for AI coding agents (Claude Code, Codex, Cur
 npx skills add docs.predictefy.com
 ```
 
-Predictefy provides an MCP server exposing **71 tools**: **61 default tools**, being **52 read, intelligence, and platform
+Predictefy provides an MCP server exposing **87 total tools**: **77 default tools**, comprising **52 read, intelligence, and platform
 tools** across **16 available prediction-market venues** (treating price gaps as indicative price
-discrepancies) plus **9 paper tools** for simulated orders, and **10 guardrailed execution tools**
-that stay off until you opt in. Connect your client in one line with
+discrepancies), **9 paper-trading tools** for simulated orders, and **16 Trading Agent Studio tools**
+(registered by default, returning `404` until Trading Agent Studio is enabled on the hosted API), plus
+**10 guardrailed execution and collateral tools** when explicitly enabled with `MCP_ENABLE_TRADE=true`.
+Connect your client in one line with
 `npx -y @predictefy/mcp` (free API key from [portal.predictefy.com/keys](https://portal.predictefy.com/keys)).
 Without tool calling, paste `https://docs.predictefy.com/llms.txt` into your LLM as an integration brief.
 
@@ -63,8 +65,8 @@ Guides:
 
 ## Quickstart
 
-> **Beta versions:** This guide covers `@predictefy/sdk@1.0.0-beta.24` and the matching
-> Python SDK, `predictefy==1.0.0b24`.
+> **Beta versions:** This guide covers `@predictefy/sdk@1.0.0-beta.25` and the matching
+> Python SDK, `predictefy==1.0.0b25`.
 
 ```ts
 import Predictefy from '@predictefy/sdk';

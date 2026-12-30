@@ -81,19 +81,93 @@ export interface TradeDoctorInput {
 
 const DOCS_ORIGIN = 'https://docs.predictefy.com';
 const API_KEYS_URL = 'https://portal.predictefy.com/keys';
+const DEFAULT_GUIDE_URL = `${DOCS_ORIGIN}/guides/trading/`;
+const VENUE_CRED_PREFIX = 'PREDICTEFY_VENUE_CRED_';
+const VENUE_CRED_PREFIX_LEN = VENUE_CRED_PREFIX.length;
+const NON_ALNUM_RE = /[^A-Z0-9]/g;
+const CAMEL_PART_RE = /_([a-z0-9])/g;
+const GUIDE_URL_RE = /^\/[a-z0-9][a-z0-9/-]*$/i;
+const SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
+const SCOPE_RE = /^[a-z][a-z0-9:_-]{0,63}$/;
+const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
+
+const BILLING_SESSION_EXTRA: Record<string, unknown> = Object.freeze({
+  instruction:
+    'Nothing has been purchased. Give the `url` to a human to open in a browser \u2014 the ' +
+    'charge only happens if they complete the Stripe flow themselves.',
+});
+const WEBHOOK_CREATE_EXTRA: Record<string, unknown> = Object.freeze({
+  instruction:
+    'The `secret` above is returned ONCE and never again \u2014 store it now. Use it to ' +
+    'verify delivery signatures.',
+});
+const WEBHOOK_ROTATE_EXTRA: Record<string, unknown> = Object.freeze({
+  instruction:
+    'The `secret` above is returned ONCE and never again; store it now. Use it to ' +
+    'verify delivery signatures.',
+});
 
 const objectOf = (value: unknown): Record<string, unknown> | undefined =>
   value !== null && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : undefined;
 
+function isPrintableAsciiNonSpace(code: number): boolean {
+  return code >= 33 && code <= 126;
+}
+
+function isNonBlankString(value: string): boolean {
+  const len = value.length;
+  if (len === 0) return false;
+  if (
+    isPrintableAsciiNonSpace(value.charCodeAt(0)) &&
+    isPrintableAsciiNonSpace(value.charCodeAt(len - 1))
+  ) {
+    return true;
+  }
+  return value.trim().length > 0;
+}
+
+function camelCaseEnvField(rawField: string): string {
+  return rawField
+    .toLowerCase()
+    .replace(CAMEL_PART_RE, (_match, character: string) => character.toUpperCase());
+}
+
+/** Pre-index env credential names once per tradeDoctorReport by stripped uppercase venue key. */
+function buildCredentialIndex(names: readonly string[]): Map<string, Set<string>> {
+  const index = new Map<string, Set<string>>();
+  for (let i = 0; i < names.length; i += 1) {
+    const name = names[i]!;
+    if (!name.startsWith(VENUE_CRED_PREFIX)) continue;
+    const sep = name.indexOf('_', VENUE_CRED_PREFIX_LEN);
+    if (sep <= VENUE_CRED_PREFIX_LEN) continue;
+    const venueKey = name.slice(VENUE_CRED_PREFIX_LEN, sep);
+    const field = camelCaseEnvField(name.slice(sep + 1));
+    let fields = index.get(venueKey);
+    if (fields === undefined) {
+      fields = new Set<string>();
+      index.set(venueKey, fields);
+    }
+    fields.add(field);
+  }
+  return index;
+}
+
 /** Read which trading variables are set (non-blank) without keeping any value. */
 export function tradingEnvPresence(env: NodeJS.ProcessEnv): TradingEnvPresence {
+  const venueCredentialNames: string[] = [];
+  for (const name in env) {
+    if (!Object.hasOwn(env, name) || !name.startsWith(VENUE_CRED_PREFIX)) continue;
+    const value = env[name];
+    if (typeof value === 'string' && isNonBlankString(value)) {
+      venueCredentialNames.push(name);
+    }
+  }
+  const rawKey = env.PREDICTEFY_EVM_PRIVATE_KEY;
   return {
-    venueCredentialNames: Object.keys(env).filter(
-      (name) => name.startsWith('PREDICTEFY_VENUE_CRED_') && Boolean(env[name]?.trim()),
-    ),
-    evmPrivateKey: Boolean(env.PREDICTEFY_EVM_PRIVATE_KEY?.trim()),
+    venueCredentialNames,
+    evmPrivateKey: typeof rawKey === 'string' && isNonBlankString(rawKey),
   };
 }
 
@@ -103,6 +177,7 @@ function credentialPresence(
   row: Record<string, unknown>,
   slug: string,
   names: readonly string[],
+  credIndex?: ReadonlyMap<string, ReadonlySet<string>>,
 ): TradeDoctorPresence | undefined {
   // The service sends null when it has no recorded requirements for a venue.
   if (row.requirements === undefined || row.requirements === null) return 'unknown';
@@ -111,60 +186,113 @@ function credentialPresence(
   const listed = requirements.credentials;
   if (listed === undefined) return 'unknown';
   if (!Array.isArray(listed)) return undefined;
-  const items = Array.from(listed, objectOf);
-  const mintsToken = items.some((item) => item?.kind === 'access_token');
+  let mintsToken = false;
   const fields: string[] = [];
-  for (const item of items) {
-    if (typeof item?.field !== 'string' || !item.field.trim()) return undefined;
-    if (typeof item.kind !== 'string' || !item.kind.trim()) return undefined;
+  let oauthFields: string[] | undefined;
+  for (let i = 0; i < listed.length; i += 1) {
+    const item = objectOf(listed[i]);
+    if (!item) return undefined;
+    if (typeof item.field !== 'string' || !isNonBlankString(item.field)) return undefined;
+    if (typeof item.kind !== 'string' || !isNonBlankString(item.kind)) return undefined;
     if (item.kind === 'wallet_signer' || item.kind === 'none') continue;
-    // The client pair only mints the access token, and submit accepts just the token.
-    if (item.kind === 'oauth_client_pair' && mintsToken) continue;
+    if (item.kind === 'access_token') {
+      mintsToken = true;
+      fields.push(item.field);
+      continue;
+    }
+    if (item.kind === 'oauth_client_pair') {
+      if (oauthFields === undefined) oauthFields = [];
+      oauthFields.push(item.field);
+      continue;
+    }
     fields.push(item.field);
   }
+  // The client pair only mints the access token, and submit accepts just the token.
+  if (!mintsToken && oauthFields !== undefined) {
+    for (let i = 0; i < oauthFields.length; i += 1) fields.push(oauthFields[i]!);
+  }
   // Caller-signed venues use a key held outside these variables, so its presence is not known.
-  if (fields.length === 0 && row.submissionAuth === 'caller-signed') return 'unknown';
-  const prefix = `PREDICTEFY_VENUE_CRED_${slug.toUpperCase().replace(/[^A-Z0-9]/g, '')}_`;
+  if (fields.length === 0) {
+    return row.submissionAuth === 'caller-signed' ? 'unknown' : 'present';
+  }
+  if (names.length === 0) return 'missing';
+  const venueKey = slug.toUpperCase().replace(NON_ALNUM_RE, '');
+  if (credIndex !== undefined) {
+    const set = credIndex.get(venueKey);
+    if (set === undefined) return 'missing';
+    for (let i = 0; i < fields.length; i += 1) {
+      if (!set.has(fields[i]!)) return 'missing';
+    }
+    return 'present';
+  }
+  const prefix = `${VENUE_CRED_PREFIX}${venueKey}_`;
+  // Fast path when only one credential field is required: avoid Set allocation.
+  if (fields.length === 1) {
+    const needed = fields[0]!;
+    for (let i = 0; i < names.length; i += 1) {
+      const name = names[i]!;
+      if (name.startsWith(prefix) && camelCaseEnvField(name.slice(prefix.length)) === needed) {
+        return 'present';
+      }
+    }
+    return 'missing';
+  }
   // Same name rule as submit: API_KEY -> apiKey.
-  const set = new Set(
-    names
-      .filter((name) => name.startsWith(prefix))
-      .map((name) =>
-        name
-          .slice(prefix.length)
-          .toLowerCase()
-          .replace(/_([a-z0-9])/g, (_match, character: string) => character.toUpperCase()),
-      ),
-  );
-  return fields.every((field) => set.has(field)) ? 'present' : 'missing';
+  const set = new Set<string>();
+  for (let i = 0; i < names.length; i += 1) {
+    const name = names[i]!;
+    if (name.startsWith(prefix)) {
+      set.add(camelCaseEnvField(name.slice(prefix.length)));
+    }
+  }
+  for (let i = 0; i < fields.length; i += 1) {
+    if (!set.has(fields[i]!)) return 'missing';
+  }
+  return 'present';
 }
 
 /** Only a plain relative docs path is used; anything else falls back to the trading guide. */
 function guideLink(row: Record<string, unknown>): string {
   const path = objectOf(row.requirements)?.guideUrl;
-  return typeof path === 'string' && /^\/[a-z0-9][a-z0-9/-]*$/i.test(path)
+  return typeof path === 'string' && GUIDE_URL_RE.test(path)
     ? `${DOCS_ORIGIN}${path}`
-    : `${DOCS_ORIGIN}/guides/trading/`;
+    : DEFAULT_GUIDE_URL;
 }
 
-/** Every reason submit refuses this venue, whatever else the setup still needs. */
-function submitBlockers(row: Record<string, unknown>): TradeDoctorBlockerCode[] {
-  const blockers: TradeDoctorBlockerCode[] = [];
-  if (row.submit === false) blockers.push('VENUE_SUBMIT_DISABLED');
-  if (objectOf(row.gating)?.artifactBounds === false) {
-    blockers.push('VENUE_ARTIFACT_BOUNDS_DISABLED');
-  }
-  return blockers;
+function resolveTradeDoctorStep(
+  armed: boolean,
+  blocker: TradeDoctorBlockerCode | undefined,
+  buildable: boolean,
+  scopesUnknown: boolean,
+  hasTradeScope: boolean,
+  geoRestricted: boolean | undefined,
+  credentials: TradeDoctorPresence,
+  signer: TradeDoctorPresence,
+): TradeDoctorStepCode {
+  if (!armed) return 'VENUE_NOT_ARMED';
+  // Before buildable: missing artifact bounds are also why such a venue cannot build.
+  if (blocker !== undefined) return blocker;
+  if (!buildable) return 'VENUE_NOT_BUILDABLE';
+  // Later steps assume a confirmed trade scope, so an unread scope list stops here.
+  if (scopesUnknown) return 'VERIFY_API_KEY_SCOPES';
+  if (!hasTradeScope) return 'ADD_TRADE_SCOPE';
+  // Only an explicit false clears this check, the same rule local signing applies.
+  if (geoRestricted !== false) return 'CHECK_VENUE_ELIGIBILITY';
+  if (credentials === 'missing') return 'SET_VENUE_CREDENTIALS';
+  if (signer === 'missing') return 'SET_WALLET_SIGNER';
+  if (credentials === 'unknown' || signer === 'unknown') return 'REVIEW_VENUE_SETUP';
+  return 'CONFIRM_APPROVALS_AND_FUNDING';
 }
 
-/** Turn one row of GET /v1/exec/venues into a doctor row; undefined when it is malformed. */
-export function evaluateTradeDoctorRow(
-  value: unknown,
+function evaluateTradeDoctorRowInternal(
+  row: Record<string, unknown>,
   input: TradeDoctorInput,
-): TradeDoctorVenue | undefined {
-  const row = objectOf(value);
-  const slug = row?.venue;
-  if (!row || typeof slug !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(slug)) {
+  scopesUnknown: boolean,
+  hasTradeScope: boolean,
+  credIndex?: ReadonlyMap<string, ReadonlySet<string>>,
+): { venue: TradeDoctorVenue; submitDisabled: boolean; boundsDisabled: boolean } | undefined {
+  const slug = row.venue;
+  if (typeof slug !== 'string' || !SLUG_RE.test(slug)) {
     return undefined;
   }
   const gating = objectOf(row.gating);
@@ -177,42 +305,58 @@ export function evaluateTradeDoctorRow(
     return undefined;
   }
   if (geoRestricted !== undefined && typeof geoRestricted !== 'boolean') return undefined;
-  const credentials = credentialPresence(row, slug, input.env.venueCredentialNames);
+  const credentials = credentialPresence(row, slug, input.env.venueCredentialNames, credIndex);
   if (credentials === undefined) return undefined;
-  const [blocker] = submitBlockers(row);
+  const submitDisabled = row.submit === false;
+  const boundsDisabled = gating.artifactBounds === false;
+  const blocker: TradeDoctorBlockerCode | undefined = submitDisabled
+    ? 'VENUE_SUBMIT_DISABLED'
+    : boundsDisabled
+      ? 'VENUE_ARTIFACT_BOUNDS_DISABLED'
+      : undefined;
   const signer: TradeDoctorPresence = !input.isLocalSigningVenue(slug)
     ? 'unknown'
     : input.env.evmPrivateKey
       ? 'present'
       : 'missing';
-  const step = (): TradeDoctorStepCode => {
-    if (!armed) return 'VENUE_NOT_ARMED';
-    // Before buildable: missing artifact bounds are also why such a venue cannot build.
-    if (blocker) return blocker;
-    if (!buildable) return 'VENUE_NOT_BUILDABLE';
-    // Later steps assume a confirmed trade scope, so an unread scope list stops here.
-    if (input.scopes === 'unknown') return 'VERIFY_API_KEY_SCOPES';
-    if (!input.scopes.includes('trade')) return 'ADD_TRADE_SCOPE';
-    // Only an explicit false clears this check, the same rule local signing applies.
-    if (geoRestricted !== false) return 'CHECK_VENUE_ELIGIBILITY';
-    if (credentials === 'missing') return 'SET_VENUE_CREDENTIALS';
-    if (signer === 'missing') return 'SET_WALLET_SIGNER';
-    if (credentials === 'unknown' || signer === 'unknown') return 'REVIEW_VENUE_SETUP';
-    return 'CONFIRM_APPROVALS_AND_FUNDING';
-  };
-  const code = step();
+  const code = resolveTradeDoctorStep(
+    armed,
+    blocker,
+    buildable,
+    scopesUnknown,
+    hasTradeScope,
+    geoRestricted,
+    credentials,
+    signer,
+  );
   const isKeyStep = code === 'VERIFY_API_KEY_SCOPES' || code === 'ADD_TRADE_SCOPE';
   return {
-    venue: slug,
-    armed,
-    buildable,
-    credentials,
-    wallet_signer: signer,
-    // Nothing here checks approvals or balances, so neither is ever reported as ready.
-    approvals: 'unknown',
-    funding: 'unknown',
-    nextStep: { code, url: isKeyStep ? API_KEYS_URL : guideLink(row) },
+    venue: {
+      venue: slug,
+      armed,
+      buildable,
+      credentials,
+      wallet_signer: signer,
+      // Nothing here checks approvals or balances, so neither is ever reported as ready.
+      approvals: 'unknown',
+      funding: 'unknown',
+      nextStep: { code, url: isKeyStep ? API_KEYS_URL : guideLink(row) },
+    },
+    submitDisabled,
+    boundsDisabled,
   };
+}
+
+/** Turn one row of GET /v1/exec/venues into a doctor row; undefined when it is malformed. */
+export function evaluateTradeDoctorRow(
+  value: unknown,
+  input: TradeDoctorInput,
+): TradeDoctorVenue | undefined {
+  const row = objectOf(value);
+  if (!row) return undefined;
+  const scopesUnknown = input.scopes === 'unknown';
+  const hasTradeScope = !scopesUnknown && input.scopes.includes('trade');
+  return evaluateTradeDoctorRowInternal(row, input, scopesUnknown, hasTradeScope)?.venue;
 }
 
 /** Fixed codes only: upstream error text is never copied into the report. */
@@ -256,14 +400,33 @@ export function tradeDoctorReport(
 ): TradeDoctorReport {
   const issues: TradeDoctorIssue[] = [];
   let scopes: string[] | 'unknown' = 'unknown';
+  let hasTradeScope = false;
   if (scopesRead.status === 'rejected') {
     issues.push({ code: issueCode('SCOPES', scopesRead.reason) });
   } else {
     const listed = objectOf(scopesRead.value)?.scopes;
-    const valid = (scope: unknown): scope is string =>
-      typeof scope === 'string' && /^[a-z][a-z0-9:_-]{0,63}$/.test(scope);
-    if (Array.isArray(listed) && Array.from(listed).every(valid)) scopes = [...listed];
-    else issues.push({ code: 'SCOPES_UNAVAILABLE' });
+    if (Array.isArray(listed)) {
+      const copied = new Array<string>(listed.length);
+      let allValid = true;
+      let tradeFound = false;
+      for (let i = 0; i < listed.length; i += 1) {
+        const scope: unknown = listed[i];
+        if (typeof scope !== 'string' || !SCOPE_RE.test(scope)) {
+          allValid = false;
+          break;
+        }
+        if (scope === 'trade') tradeFound = true;
+        copied[i] = scope;
+      }
+      if (allValid) {
+        scopes = copied;
+        hasTradeScope = tradeFound;
+      } else {
+        issues.push({ code: 'SCOPES_UNAVAILABLE' });
+      }
+    } else {
+      issues.push({ code: 'SCOPES_UNAVAILABLE' });
+    }
   }
   const venues: TradeDoctorVenue[] = [];
   if (venuesRead.status === 'rejected') {
@@ -271,30 +434,59 @@ export function tradeDoctorReport(
   } else if (!Array.isArray(venuesRead.value)) {
     issues.push({ code: 'VENUES_UNAVAILABLE' });
   } else {
-    const rows = Array.from(venuesRead.value as unknown[], objectOf);
-    for (const row of rows) {
-      const venue = evaluateTradeDoctorRow(row, { ...setup, scopes });
-      if (!row || !venue) continue;
-      venues.push(venue);
-      issues.push(...submitBlockers(row).map((code) => ({ code, venue: venue.venue })));
+    const rawRows: readonly unknown[] = venuesRead.value;
+    const scopesUnknown = scopes === 'unknown';
+    const input: TradeDoctorInput = {
+      env: setup.env,
+      isLocalSigningVenue: setup.isLocalSigningVenue,
+      scopes,
+    };
+    const credIndex =
+      rawRows.length > 0 && setup.env.venueCredentialNames.length > 0
+        ? buildCredentialIndex(setup.env.venueCredentialNames)
+        : undefined;
+    for (let i = 0; i < rawRows.length; i += 1) {
+      const row = objectOf(rawRows[i]);
+      if (!row) continue;
+      const evaluated = evaluateTradeDoctorRowInternal(
+        row,
+        input,
+        scopesUnknown,
+        hasTradeScope,
+        credIndex,
+      );
+      if (evaluated === undefined) continue;
+      venues.push(evaluated.venue);
+      if (evaluated.submitDisabled) {
+        issues.push({ code: 'VENUE_SUBMIT_DISABLED', venue: evaluated.venue.venue });
+      }
+      if (evaluated.boundsDisabled) {
+        issues.push({ code: 'VENUE_ARTIFACT_BOUNDS_DISABLED', venue: evaluated.venue.venue });
+      }
     }
-    if (venues.length < rows.length) issues.push({ code: 'VENUE_ROW_INVALID' });
+    if (venues.length < rawRows.length) issues.push({ code: 'VENUE_ROW_INVALID' });
   }
   return { scopes, venues, issues };
 }
 
 /** Validate a webhook registration target URL before previewing or sending it upstream.
  *  Never echoes the raw URL on failure so embedded credentials cannot leak into errors. */
-function requireWebhookUrl(rawUrl: string | undefined): string {
-  const text = requireNonBlank(rawUrl, 'url', 'action=create needs a url.');
-  if (text !== text.trim() || /[\x00-\x1f\x7f]/.test(text)) {
+function parseWebhookUrl(rawUrl: string | undefined): { url: string; parsed: URL } {
+  if (typeof rawUrl !== 'string') {
+    throw new Error('action=create needs a url.');
+  }
+  const trimmed = rawUrl.trim();
+  if (trimmed === '') {
+    throw new Error('action=create needs a url.');
+  }
+  if (rawUrl !== trimmed || CONTROL_CHARS_RE.test(rawUrl)) {
     throw new Error(
       'action=create url must not have leading/trailing whitespace or control chars.',
     );
   }
   let parsed: URL;
   try {
-    parsed = new URL(text);
+    parsed = new URL(rawUrl);
   } catch {
     throw new Error('action=create url must be a valid https URL.');
   }
@@ -304,16 +496,18 @@ function requireWebhookUrl(rawUrl: string | undefined): string {
   if (parsed.username || parsed.password) {
     throw new Error('action=create url must not contain embedded credentials.');
   }
-  return text;
+  return { url: rawUrl, parsed };
 }
 
 /** Strip query parameters and fragments from a validated webhook URL before echoing it
  *  in a dry-run preview, so query credentials (such as ?token=...) are never echoed. */
-function previewWebhookUrl(rawUrl: string): {
+function previewWebhookUrl(
+  rawUrl: string,
+  parsed: URL,
+): {
   url: string;
   strippedQueryOrFragment: boolean;
 } {
-  const parsed = new URL(rawUrl);
   const strippedQueryOrFragment =
     parsed.search.length > 0 ||
     parsed.hash.length > 0 ||
@@ -348,14 +542,14 @@ export function registerPlatformTools(server: McpServer, deps: PlatformToolDeps)
       annotations: READ_ONLY,
     },
     async (args) =>
-      deps.run(async () =>
-        capPayload(
-          await deps.api.fetchUsage({
-            limit: clampLimit(args.limit, MAX_LIST_LIMIT, 25),
-            ...(args.cursor === undefined ? {} : { cursor: args.cursor }),
-          }),
-        ),
-      ),
+      deps.run(async () => {
+        const limit = clampLimit(args.limit, MAX_LIST_LIMIT, 25);
+        return capPayload(
+          await deps.api.fetchUsage(
+            args.cursor === undefined ? { limit } : { limit, cursor: args.cursor },
+          ),
+        );
+      }),
   );
 
   // A pure read, so it registers before the read-only return below.
@@ -471,13 +665,13 @@ export function registerPlatformTools(server: McpServer, deps: PlatformToolDeps)
     async (args) =>
       deps.run(async () => {
         if (args.action === 'create') {
-          const url = requireWebhookUrl(args.url);
+          const { url, parsed } = parseWebhookUrl(args.url);
           const events = csvList(args.events);
           if (events === undefined) throw new Error('action=create needs at least one event name.');
           // Create writes real state AND mints a one-time secret, so it previews by default just
-          // like delete and exec_submit — an accidental call must never register a live target.
+          // like delete and exec_submit; an accidental call must never register a live target.
           if (args.confirm !== true) {
-            const preview = previewWebhookUrl(url);
+            const preview = previewWebhookUrl(url, parsed);
             return capPayload(
               { dryRun: true, willCreate: false, url: preview.url, events },
               {
@@ -491,11 +685,7 @@ export function registerPlatformTools(server: McpServer, deps: PlatformToolDeps)
             );
           }
           const created = await deps.api.webhooks.create({ url, events });
-          return capPayload(created, {
-            instruction:
-              'The `secret` above is returned ONCE and never again — store it now. Use it to ' +
-              'verify delivery signatures.',
-          });
+          return capPayload(created, WEBHOOK_CREATE_EXTRA);
         }
         const id = requirePathSegment(args.id, 'id', {
           missingMessage: `action=${args.action} needs an endpoint id.`,
@@ -514,11 +704,7 @@ export function registerPlatformTools(server: McpServer, deps: PlatformToolDeps)
             );
           }
           const rotated = await deps.api.webhooks.rotate(id);
-          return capPayload(rotated, {
-            instruction:
-              'The `secret` above is returned ONCE and never again; store it now. Use it to ' +
-              'verify delivery signatures.',
-          });
+          return capPayload(rotated, WEBHOOK_ROTATE_EXTRA);
         }
         // Deletes cascade the delivery history, so require an explicit confirmation the same
         // way exec_submit does — an accidental tool call must never destroy state.
@@ -570,11 +756,7 @@ export function registerPlatformTools(server: McpServer, deps: PlatformToolDeps)
               : await billing.checkout({
                   packId: requireNonBlank(args.packId, 'packId', 'kind=checkout needs a packId.'),
                 });
-        return capPayload(session, {
-          instruction:
-            'Nothing has been purchased. Give the `url` to a human to open in a browser — the ' +
-            'charge only happens if they complete the Stripe flow themselves.',
-        });
+        return capPayload(session, BILLING_SESSION_EXTRA);
       }),
   );
 }

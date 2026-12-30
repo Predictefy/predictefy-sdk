@@ -102,24 +102,65 @@ const MATCH_QUALITY_META_DESCRIPTION =
   '`unavailable`, or are withheld from discrepancies that require a verdict, and a later request can fill them. ' +
   'It is absent otherwise.';
 
-function hasBlankOrInvalidAsOf(row: { asOf?: string | null }): boolean {
-  if (typeof row.asOf !== 'string') return false;
-  const trimmed = row.asOf.trim();
-  return trimmed.length === 0 || !Number.isFinite(Date.parse(trimmed));
+const stringifyPageResult = (result: PageResult): string => JSON.stringify(result);
+
+const arbitrageRequestsOf = (result: PageResult): number =>
+  typeof result.pagesScanned === 'number' ? result.pagesScanned : 1;
+
+const ARBITRAGE_NOTES_DETAIL =
+  'MCP uses paged REST snapshots, so WebSocket seq is unavailable; asOf is the ' +
+  'oldest non-null row.asOf in this result. ' +
+  'legs.buyYes.asOf and legs.buyNo.asOf are the input book observation times; ' +
+  'null or absent timestamps mean unknown observations.';
+
+const ARBITRAGE_SCAN_CAP = Object.freeze({ maxPages: MAX_ARBITRAGE_WALK_PAGES });
+
+/** Verify the server echoed the exact requested venue set without redundant Set allocations. */
+function isValidPairVenuesEcho(
+  appliedPairVenues: unknown,
+  pairVenueSet: ReadonlySet<string>,
+): boolean {
+  if (!Array.isArray(appliedPairVenues) || appliedPairVenues.length < pairVenueSet.size) {
+    return false;
+  }
+  if (pairVenueSet.size === 2 && appliedPairVenues.length === 2) {
+    const first: unknown = appliedPairVenues[0];
+    const second: unknown = appliedPairVenues[1];
+    return (
+      typeof first === 'string' &&
+      typeof second === 'string' &&
+      first !== second &&
+      pairVenueSet.has(first) &&
+      pairVenueSet.has(second)
+    );
+  }
+  const seen = new Set<string>();
+  for (let i = 0; i < appliedPairVenues.length; i += 1) {
+    const venue: unknown = appliedPairVenues[i];
+    if (typeof venue !== 'string' || !pairVenueSet.has(venue)) return false;
+    seen.add(venue);
+  }
+  return seen.size === pairVenueSet.size;
 }
 
-function oldestArbitrageAsOf(rows: Array<{ asOf?: string | null }>): string | null {
-  let oldest: string | null = null;
-  for (const row of rows) {
-    if (typeof row.asOf !== 'string') continue;
-    const asOf = row.asOf.trim();
-    if (
-      asOf.length > 0 &&
-      Number.isFinite(Date.parse(asOf)) &&
-      (oldest === null || asOf < oldest)
-    ) {
-      oldest = asOf;
+/** Single-pass filter and oldest-asOf tracker: trims and parses row.asOf at most once per
+ *  kept row and stops immediately when walkLimit is reached. */
+function appendValidArbitrageRows<T extends { asOf?: string | null }>(
+  page: readonly T[],
+  rows: T[],
+  walkLimit: number,
+  oldestAsOf: string | null,
+): string | null {
+  let oldest = oldestAsOf;
+  for (let i = 0; i < page.length && rows.length < walkLimit; i += 1) {
+    const row = page[i]!;
+    const rawAsOf = row.asOf;
+    if (typeof rawAsOf === 'string') {
+      const trimmed = rawAsOf.trim();
+      if (trimmed.length === 0 || !Number.isFinite(Date.parse(trimmed))) continue;
+      if (oldest === null || trimmed < oldest) oldest = trimmed;
     }
+    rows.push(row);
   }
   return oldest;
 }
@@ -203,24 +244,35 @@ export function registerIntelTools(server: McpServer, deps: IntelToolDeps): void
         if (args.scope === 'event') {
           // Event matches take the event anchor only; the market anchor and the market-grain
           // knobs would be dropped, so an agent would read a browse page as an anchored one.
-          rejectUnsupported('get_matches', 'event', 'scope=market or scope=related', {
-            marketId: args.marketId,
-            slug: args.slug,
-            sort: args.sort,
-            relations: args.relations,
-            legacyAlias: args.legacyAlias,
-          });
+          if (
+            args.marketId !== undefined ||
+            args.slug !== undefined ||
+            args.sort !== undefined ||
+            args.relations !== undefined ||
+            args.legacyAlias !== undefined
+          ) {
+            rejectUnsupported('get_matches', 'event', 'scope=market or scope=related', {
+              marketId: args.marketId,
+              slug: args.slug,
+              sort: args.sort,
+              relations: args.relations,
+              legacyAlias: args.legacyAlias,
+            });
+          }
           // 2026-10-29: the same page, refetched at a fitting limit.
+          const eventParams = {
+            eventId: args.eventId,
+            category: args.category,
+            minSimilarity: args.minSimilarity,
+            query: args.query,
+            limit,
+            offset,
+          };
           return pagePayload(
             (pageLimit) =>
-              deps.api.fetchEventMatches({
-                eventId: args.eventId,
-                category: args.category,
-                minSimilarity: args.minSimilarity,
-                query: args.query,
-                limit: pageLimit,
-                offset,
-              }),
+              deps.api.fetchEventMatches(
+                pageLimit === limit ? eventParams : { ...eventParams, limit: pageLimit },
+              ),
             limit,
             'get_matches',
           );
@@ -233,20 +285,30 @@ export function registerIntelTools(server: McpServer, deps: IntelToolDeps): void
           });
           // fetchRelatedMarkets forwards only the anchor + relations: a similarity or keyword
           // filter passed here would vanish and the caller would trust an UNFILTERED result.
-          rejectUnsupported('get_matches', 'related', 'scope=market or scope=event', {
-            eventId: args.eventId,
-            category: args.category,
-            minSimilarity: args.minSimilarity,
-            query: args.query,
-            sort: args.sort,
-            legacyAlias: args.legacyAlias,
-          });
+          if (
+            args.eventId !== undefined ||
+            args.category !== undefined ||
+            args.minSimilarity !== undefined ||
+            args.query !== undefined ||
+            args.sort !== undefined ||
+            args.legacyAlias !== undefined
+          ) {
+            rejectUnsupported('get_matches', 'related', 'scope=market or scope=event', {
+              eventId: args.eventId,
+              category: args.category,
+              minSimilarity: args.minSimilarity,
+              query: args.query,
+              sort: args.sort,
+              legacyAlias: args.legacyAlias,
+            });
+          }
           // The SDK types the anchor as a marketId-OR-slug union; requireAnchor already
           // proved one is present, so the narrowing cast is safe.
           // 2026-10-29: the same page, refetched at a fitting limit.
+          const apiRouter = router();
           return pagePayload(
             (pageLimit) =>
-              router().fetchRelatedMarkets({
+              apiRouter.fetchRelatedMarkets({
                 marketId: args.marketId,
                 slug: args.slug,
                 relations: args.relations,
@@ -258,10 +320,13 @@ export function registerIntelTools(server: McpServer, deps: IntelToolDeps): void
           );
         }
         // scope=market (the default): the event anchor and the relation filter belong elsewhere.
-        rejectUnsupported('get_matches', 'market', 'scope=event or scope=related', {
-          eventId: args.eventId,
-          relations: args.relations,
-        });
+        if (args.eventId !== undefined || args.relations !== undefined) {
+          rejectUnsupported('get_matches', 'market', 'scope=event or scope=related', {
+            eventId: args.eventId,
+            relations: args.relations,
+          });
+        }
+        const apiRouter = router();
         const params = {
           marketId: args.marketId,
           slug: args.slug,
@@ -274,10 +339,12 @@ export function registerIntelTools(server: McpServer, deps: IntelToolDeps): void
         };
         // 2026-10-29: the same page, refetched at a fitting limit.
         return pagePayload(
-          (pageLimit) =>
-            args.legacyAlias === true
-              ? router().fetchMatches({ ...params, limit: pageLimit })
-              : router().fetchMarketMatches({ ...params, limit: pageLimit }),
+          (pageLimit) => {
+            const pageParams = pageLimit === limit ? params : { ...params, limit: pageLimit };
+            return args.legacyAlias === true
+              ? apiRouter.fetchMatches(pageParams)
+              : apiRouter.fetchMarketMatches(pageParams);
+          },
           limit,
           'get_matches',
         );
@@ -331,13 +398,19 @@ export function registerIntelTools(server: McpServer, deps: IntelToolDeps): void
     async (args) =>
       deps.run(async () => {
         // 2026-10-05: Validate and forward the same trimmed both-leg browse filter.
-        const pairVenues = csvList(args.pairVenues);
-        const pairVenueSet = new Set(pairVenues);
-        if (args.pairVenues !== undefined && pairVenueSet.size < 2) {
-          throw new Error('pairVenues requires at least two distinct venues.');
+        let pairVenues: string[] | undefined;
+        let pairVenueSet: Set<string> | undefined;
+        if (args.pairVenues !== undefined) {
+          pairVenues = csvList(args.pairVenues);
+          pairVenueSet = new Set(pairVenues);
+          if (pairVenueSet.size < 2) {
+            throw new Error('pairVenues requires at least two distinct venues.');
+          }
+          // 2026-10-05 (lead, review round 2): dark venues pass, as venues.ts requires; the server decides.
+          for (const venue of pairVenueSet) assertVenue(venue);
         }
-        // 2026-10-05 (lead, review round 2): dark venues pass, as venues.ts requires; the server decides.
-        for (const venue of pairVenues ?? []) assertVenue(venue);
+        const initialLimit = clampLimit(args.limit, MAX_LIST_LIMIT, 20);
+        const apiRouter = router();
         const params = {
           category: args.category,
           minSimilarity: args.minSimilarity,
@@ -345,39 +418,35 @@ export function registerIntelTools(server: McpServer, deps: IntelToolDeps): void
           pairVenues,
           query: args.query,
           sort: args.sort,
-          limit: clampLimit(args.limit, MAX_LIST_LIMIT, 20),
+          limit: initialLimit,
           offset: clampOffset(args.offset, deps.apiMaxOffset),
         };
         // 2026-10-29: the same page, refetched at a fitting limit. The
         // filter echo is re-checked on EVERY page, including a refetch.
         const fetchPage = async (pageLimit: number) => {
+          const pageParams = pageLimit === initialLimit ? params : { ...params, limit: pageLimit };
           const page =
             args.legacyAlias === true
-              ? await router().fetchMatchedPrices({ ...params, limit: pageLimit })
-              : await router().fetchMatchedMarkets({ ...params, limit: pageLimit });
-          // 2026-10-05: Require the full filter echo even when no rows can prove it was applied.
-          if (pairVenues) {
-            const appliedPairVenues = page.meta?.pairVenues;
-            if (
-              !Array.isArray(appliedPairVenues) ||
-              new Set(appliedPairVenues).size !== pairVenueSet.size ||
-              appliedPairVenues.some((venue) => !pairVenueSet.has(venue))
-            ) {
+              ? await apiRouter.fetchMatchedPrices(pageParams)
+              : await apiRouter.fetchMatchedMarkets(pageParams);
+          if (pairVenueSet !== undefined) {
+            // 2026-10-05: Require the full filter echo even when no rows can prove it was applied.
+            if (!isValidPairVenuesEcho(page.meta?.pairVenues, pairVenueSet)) {
               throw new Error('server ignored or narrowed pairVenues');
             }
-          }
-          // 2026-10-05: Never return unrelated pairs when the server ignores the filter.
-          if (
-            pairVenues &&
-            page.some((pair) => !pairVenueSet.has(pair.venueA) || !pairVenueSet.has(pair.venueB))
-          ) {
-            throw new Error(
-              'the server ignored pairVenues: a returned pair contains an unrequested venue.',
-            );
+            // 2026-10-05: Never return unrelated pairs when the server ignores the filter.
+            for (let i = 0; i < page.length; i += 1) {
+              const pair = page[i]!;
+              if (!pairVenueSet.has(pair.venueA) || !pairVenueSet.has(pair.venueB)) {
+                throw new Error(
+                  'the server ignored pairVenues: a returned pair contains an unrequested venue.',
+                );
+              }
+            }
           }
           return page;
         };
-        return pagePayload(fetchPage, params.limit, 'get_matched_markets');
+        return pagePayload(fetchPage, initialLimit, 'get_matched_markets');
       }),
   );
 
@@ -532,15 +601,57 @@ export function registerIntelTools(server: McpServer, deps: IntelToolDeps): void
         const offset = clampOffset(args.offset, deps.apiMaxOffset);
         if (args.kind === 'market' || args.kind === 'event') {
           // Each router view takes exactly ONE anchor grain; the other would be dropped.
-          rejectUnsupported(
-            'get_clusters',
-            args.kind,
-            'kind=canonical (clusterId) or the router view matching that anchor grain',
-            args.kind === 'market'
-              ? { clusterId: args.clusterId, eventId: args.eventId }
-              : { clusterId: args.clusterId, marketId: args.marketId },
-          );
-          const filters = {
+          if (
+            args.clusterId !== undefined ||
+            (args.kind === 'market' ? args.eventId !== undefined : args.marketId !== undefined)
+          ) {
+            rejectUnsupported(
+              'get_clusters',
+              args.kind,
+              'kind=canonical (clusterId) or the router view matching that anchor grain',
+              args.kind === 'market'
+                ? { clusterId: args.clusterId, eventId: args.eventId }
+                : { clusterId: args.clusterId, marketId: args.marketId },
+            );
+          }
+          const apiRouter = router();
+          if (args.kind === 'event') {
+            // 2026-10-19 (cluster volume): Refuse market-only ranking before any router call.
+            if (args.sort === 'volume') {
+              throw new Error('get_clusters: sort=volume is supported only with kind="market"');
+            }
+            if (args.status !== undefined) {
+              rejectUnsupported('get_clusters', 'event', 'kind=market', { status: args.status });
+            }
+            // 2026-10-29: capture the narrowed sort for the closure.
+            const eventSort = args.sort === 'spread' ? undefined : args.sort;
+            const eventParams = {
+              query: args.query,
+              category: args.category,
+              relations: args.relations,
+              minSimilarity: args.minSimilarity,
+              venues: csvList(args.venues),
+              excludeVenues: csvList(args.excludeVenues),
+              minVenues: args.minVenues,
+              hasDiscrepancy: args.hasDiscrepancy,
+              includeRawMatches: args.includeRawMatches,
+              // 2026-10-19 (cluster volume): Preserve the event route's ignored spread alias.
+              sort: eventSort,
+              limit,
+              offset,
+              eventId: args.eventId,
+              slug: args.slug,
+            };
+            return pagePayload(
+              (pageLimit) =>
+                apiRouter.fetchMatchedEventClusters(
+                  pageLimit === limit ? eventParams : { ...eventParams, limit: pageLimit },
+                ),
+              limit,
+              'get_clusters',
+            );
+          }
+          const marketParams = {
             query: args.query,
             category: args.category,
             relations: args.relations,
@@ -553,69 +664,68 @@ export function registerIntelTools(server: McpServer, deps: IntelToolDeps): void
             sort: args.sort,
             limit,
             offset,
+            status: args.status,
+            marketId: args.marketId,
+            slug: args.slug,
           };
-          if (args.kind === 'event') {
-            // 2026-10-19 (cluster volume): Refuse market-only ranking before any router call.
-            if (args.sort === 'volume') {
-              throw new Error('get_clusters: sort=volume is supported only with kind="market"');
-            }
-            rejectUnsupported('get_clusters', 'event', 'kind=market', { status: args.status });
-            // 2026-10-29: capture the narrowed sort for the closure.
-            const eventSort = args.sort === 'spread' ? undefined : args.sort;
-            return pagePayload(
-              (pageLimit) =>
-                router().fetchMatchedEventClusters({
-                  ...filters,
-                  // 2026-10-19 (cluster volume): Preserve the event route's ignored spread alias.
-                  sort: eventSort,
-                  eventId: args.eventId,
-                  slug: args.slug,
-                  limit: pageLimit,
-                }),
-              limit,
-              'get_clusters',
-            );
-          }
           return pagePayload(
             (pageLimit) =>
-              router().fetchMatchedMarketClusters({
-                ...filters,
-                status: args.status,
-                marketId: args.marketId,
-                slug: args.slug,
-                limit: pageLimit,
-              }),
+              apiRouter.fetchMatchedMarketClusters(
+                pageLimit === limit ? marketParams : { ...marketParams, limit: pageLimit },
+              ),
             limit,
             'get_clusters',
           );
         }
         // Canonical projection. /v1/clusters accepts ONLY sort/category/hasDiscrepancy/limit/
-        // offset — every richer filter belongs to the router views, so refuse rather than serve
+        // offset; every richer filter belongs to the router views, so refuse rather than serve
         // an UNFILTERED page an agent would read as filtered.
-        rejectUnsupported('get_clusters', 'canonical', 'kind=market or kind=event', {
-          status: args.status,
-          marketId: args.marketId,
-          eventId: args.eventId,
-          slug: args.slug,
-          query: args.query,
-          relations: args.relations,
-          minSimilarity: args.minSimilarity,
-          venues: args.venues,
-          excludeVenues: args.excludeVenues,
-          minVenues: args.minVenues,
-          includeRawMatches: args.includeRawMatches,
-        });
+        if (
+          args.status !== undefined ||
+          args.marketId !== undefined ||
+          args.eventId !== undefined ||
+          args.slug !== undefined ||
+          args.query !== undefined ||
+          args.relations !== undefined ||
+          args.minSimilarity !== undefined ||
+          args.venues !== undefined ||
+          args.excludeVenues !== undefined ||
+          args.minVenues !== undefined ||
+          args.includeRawMatches !== undefined
+        ) {
+          rejectUnsupported('get_clusters', 'canonical', 'kind=market or kind=event', {
+            status: args.status,
+            marketId: args.marketId,
+            eventId: args.eventId,
+            slug: args.slug,
+            query: args.query,
+            relations: args.relations,
+            minSimilarity: args.minSimilarity,
+            venues: args.venues,
+            excludeVenues: args.excludeVenues,
+            minVenues: args.minVenues,
+            includeRawMatches: args.includeRawMatches,
+          });
+        }
         if (args.clusterId !== undefined) {
           const clusterId = requirePathSegment(args.clusterId, 'clusterId');
-          // The single-cluster read takes the id alone — list filters and paging would be
+          // The single-cluster read takes the id alone; list filters and paging would be
           // dropped, so refuse them rather than return one cluster as if they had applied.
-          rejectUnsupported('get_clusters', 'canonical + clusterId', 'the clusterId-free list', {
-            sort: args.sort,
-            category: args.category,
-            hasDiscrepancy: args.hasDiscrepancy,
-            limit: args.limit,
-            offset: args.offset,
-          });
+          if (
+            args.sort !== undefined ||
+            args.category !== undefined ||
+            args.hasDiscrepancy !== undefined ||
+            args.limit !== undefined ||
+            args.offset !== undefined
+          ) {
+            rejectUnsupported('get_clusters', 'canonical + clusterId', 'the clusterId-free list', {
+              sort: args.sort,
+              category: args.category,
+              hasDiscrepancy: args.hasDiscrepancy,
+              limit: args.limit,
+              offset: args.offset,
+            });
+          }
           return capPayload(await deps.api.fetchCluster(clusterId));
         }
         // 2026-10-19 (cluster volume): The canonical list has no stored USD volume ranking.
@@ -625,17 +735,19 @@ export function registerIntelTools(server: McpServer, deps: IntelToolDeps): void
           );
         }
         // 2026-10-29: capture the narrowed sort for the closure.
-        const canonicalSort = args.sort;
+        const canonicalParams = {
+          sort: args.sort,
+          category: args.category,
+          hasDiscrepancy: args.hasDiscrepancy,
+          limit,
+          offset,
+        };
         // 2026-10-29: the same page, refetched at a fitting limit.
         return pagePayload(
           (pageLimit) =>
-            deps.api.fetchClusters({
-              sort: canonicalSort,
-              category: args.category,
-              hasDiscrepancy: args.hasDiscrepancy,
-              limit: pageLimit,
-              offset,
-            }),
+            deps.api.fetchClusters(
+              pageLimit === limit ? canonicalParams : { ...canonicalParams, limit: pageLimit },
+            ),
           limit,
           'get_clusters',
         );
@@ -719,7 +831,9 @@ export function registerIntelTools(server: McpServer, deps: IntelToolDeps): void
       deps.run(async () => {
         // 2026-10-29: honest refusal at the top, never an
         // unfiltered page. category is the alternative the route can honor.
-        rejectUnsupported('get_discrepancies', 'list', 'category', { tags: args.tags });
+        if (args.tags !== undefined) {
+          rejectUnsupported('get_discrepancies', 'list', 'category', { tags: args.tags });
+        }
         if (args.clusterId !== undefined) {
           const clusterId = requirePathSegment(args.clusterId, 'clusterId');
           if (args.size === undefined || !(Number.isFinite(args.size) && args.size > 0)) {
@@ -728,13 +842,21 @@ export function registerIntelTools(server: McpServer, deps: IntelToolDeps): void
             );
           }
           // One qualification reads one cluster, so a list filter here would be dropped silently.
-          rejectUnsupported('get_discrepancies', 'qualification', 'the clusterId-free list', {
-            category: args.category,
-            live: args.live,
-            expand_markets: args.expand_markets,
-            limit: args.limit,
-            offset: args.offset,
-          });
+          if (
+            args.category !== undefined ||
+            args.live !== undefined ||
+            args.expand_markets !== undefined ||
+            args.limit !== undefined ||
+            args.offset !== undefined
+          ) {
+            rejectUnsupported('get_discrepancies', 'qualification', 'the clusterId-free list', {
+              category: args.category,
+              live: args.live,
+              expand_markets: args.expand_markets,
+              limit: args.limit,
+              offset: args.offset,
+            });
+          }
           return capPayload(
             await deps.api.qualifyDiscrepancy({
               clusterId,
@@ -743,26 +865,32 @@ export function registerIntelTools(server: McpServer, deps: IntelToolDeps): void
             }),
           );
         }
-        rejectUnsupported('get_discrepancies', 'list', 'a qualification (clusterId plus size)', {
-          size: args.size,
-          venues: args.venues,
-        });
+        if (args.size !== undefined || args.venues !== undefined) {
+          rejectUnsupported('get_discrepancies', 'list', 'a qualification (clusterId plus size)', {
+            size: args.size,
+            venues: args.venues,
+          });
+        }
         const limit = clampLimit(
           args.limit,
           args.live ? DISCREPANCIES_LIVE_LIMIT : MAX_LIST_LIMIT,
           20,
         );
         const offset = clampOffset(args.offset, deps.apiMaxOffset);
+        const expand: Array<'markets'> | undefined = args.expand_markets ? ['markets'] : undefined;
+        const listParams = {
+          category: args.category,
+          live: args.live,
+          limit,
+          offset,
+          expand,
+        };
         // 2026-10-29: the same page, refetched at a fitting limit.
         return pagePayload(
           (pageLimit) =>
-            deps.api.fetchDiscrepancies({
-              category: args.category,
-              live: args.live,
-              limit: pageLimit,
-              offset,
-              expand: args.expand_markets ? ['markets'] : undefined,
-            }),
+            deps.api.fetchDiscrepancies(
+              pageLimit === limit ? listParams : { ...listParams, limit: pageLimit },
+            ),
           limit,
           'get_discrepancies',
         );
@@ -857,38 +985,40 @@ export function registerIntelTools(server: McpServer, deps: IntelToolDeps): void
         }
         const limit = args.limit ?? 20;
         const offset = clampOffset(args.offset, deps.apiMaxOffset);
+        const apiRouter = router();
         // 2026-10-29: one walk per fetch, so a budget refetch repeats the
         // same request with only `limit` changed (Rev 2, 01 (a)).
         const collect = async (walkLimit: number): Promise<PageResult> => {
           const rows: Awaited<ReturnType<ReturnType<typeof router>['fetchArbitrage']>> = [];
-          const seenCursors = new Set<string>(args.cursor === undefined ? [] : [args.cursor]);
+          let seenCursors: Set<string> | undefined;
           let cursor: string | undefined = args.cursor;
           let nextCursor: string | undefined;
           let pagesScanned = 0;
+          let oldestAsOf: string | null = null;
 
           // Filtering happens after candidate pagination, so an empty page can still
           // carry the cursor that leads to matching rows. The page cap ends a sparse walk.
           while (rows.length < walkLimit && pagesScanned < MAX_ARBITRAGE_WALK_PAGES) {
-            const page = await router().fetchArbitrage({
+            const remaining = walkLimit - rows.length;
+            const page = await apiRouter.fetchArbitrage({
               contracts: args.contracts,
               stake: args.stake,
               category: args.category,
               executableOnly: args.executableOnly,
               venue: args.venue,
               // WHY (2026-09-29, SPORTS-3.1): The API caps stake pages at 100, not the total walk.
-              limit:
-                args.stake === undefined
-                  ? walkLimit - rows.length
-                  : Math.min(walkLimit - rows.length, 100),
+              limit: args.stake === undefined ? remaining : Math.min(remaining, 100),
               offset: cursor === undefined ? offset : undefined,
               cursor,
               snapshotTTL: 0,
             });
             pagesScanned += 1;
-            const validRows = page.filter((row) => !hasBlankOrInvalidAsOf(row));
-            rows.push(...validRows.slice(0, walkLimit - rows.length));
+            oldestAsOf = appendValidArbitrageRows(page, rows, walkLimit, oldestAsOf);
             nextCursor = page.nextCursor;
             if (nextCursor === undefined || rows.length >= walkLimit) break;
+            if (seenCursors === undefined) {
+              seenCursors = args.cursor === undefined ? new Set<string>() : new Set([args.cursor]);
+            }
             if (seenCursors.has(nextCursor)) {
               throw new Error('get_arbitrage cursor repeated; aborting the walk');
             }
@@ -900,19 +1030,15 @@ export function registerIntelTools(server: McpServer, deps: IntelToolDeps): void
           const result: Record<string, unknown> = {
             nextCursor,
             pagesScanned,
-            // Only a walk the page cap cut short carries scanCap; continue with nextCursor.
-            ...(rows.length < walkLimit && nextCursor !== undefined
-              ? { scanCap: { maxPages: MAX_ARBITRAGE_WALK_PAGES } }
-              : {}),
-            notes: {
-              seq: null,
-              asOf: oldestArbitrageAsOf(rows),
-              detail:
-                'MCP uses paged REST snapshots, so WebSocket seq is unavailable; asOf is the ' +
-                'oldest non-null row.asOf in this result. ' +
-                'legs.buyYes.asOf and legs.buyNo.asOf are the input book observation times; ' +
-                'null or absent timestamps mean unknown observations.',
-            },
+          };
+          // Only a walk the page cap cut short carries scanCap; continue with nextCursor.
+          if (rows.length < walkLimit && nextCursor !== undefined) {
+            result.scanCap = ARBITRAGE_SCAN_CAP;
+          }
+          result.notes = {
+            seq: null,
+            asOf: oldestAsOf,
+            detail: ARBITRAGE_NOTES_DETAIL,
           };
           result.data = rows;
           return result as PageResult;
@@ -920,14 +1046,13 @@ export function registerIntelTools(server: McpServer, deps: IntelToolDeps): void
         return fetchPageWithinBudget(
           collect,
           limit,
-          (result) => JSON.stringify(result),
+          stringifyPageResult,
           MAX_RESPONSE_BYTES,
           'get_arbitrage',
           {
             // 2026-10-29: a walk is too expensive to repeat.
             maxRefetches: 0,
-            requestsOf: (result) =>
-              typeof result.pagesScanned === 'number' ? result.pagesScanned : 1,
+            requestsOf: arbitrageRequestsOf,
           },
         );
       }),

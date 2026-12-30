@@ -19,8 +19,10 @@ import {
   TypedDataEncoder,
   Wallet,
   computeAddress,
+  concat,
   getAddress,
   isAddress,
+  keccak256,
   recoverAddress,
 } from 'ethers';
 import type {
@@ -82,13 +84,43 @@ const DEFAULT_FEE_RATE_BPS = 100; // vendored client default when the profile om
 const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
 const TOKEN_ATOM = 1_000_000; // USDC + share atom scale on Base (6 decimals).
 const ATOM_BIG = BigInt(TOKEN_ATOM);
+const MAX_SAFE_INT_BIG = BigInt(Number.MAX_SAFE_INTEGER);
+const LIMITLESS_V3_SIMPLE_EXCHANGE_LOWER = LIMITLESS_V3_SIMPLE_EXCHANGE.toLowerCase();
 const SLUG_RE = /^[A-Za-z0-9._-]+$/;
 const TOKEN_ID_RE = /^\d+$/;
+const SURROGATE_RE = /\p{Cs}/u;
+const CLOSED_STATUSES_QUERY = '?statuses=MATCHED&statuses=CANCELED&statuses=UNMATCHED';
+const ALL_STATUSES_QUERY = '?statuses=LIVE&statuses=MATCHED&statuses=CANCELED&statuses=UNMATCHED';
 /** The venue's cancel reply holds only one of these messages, with no order id. */
-const CANCELED_MESSAGES: readonly unknown[] = [
+const CANCELED_MESSAGES = new Set<unknown>([
   'Order canceled successfully',
   'Delayed order canceled successfully',
+]);
+const POW10_BIGINT: readonly bigint[] = [
+  1n,
+  10n,
+  100n,
+  1_000n,
+  10_000n,
+  100_000n,
+  1_000_000n,
+  10_000_000n,
+  100_000_000n,
+  1_000_000_000n,
+  10_000_000_000n,
+  100_000_000_000n,
+  1_000_000_000_000n,
+  10_000_000_000_000n,
+  100_000_000_000_000n,
+  1_000_000_000_000_000n,
+  10_000_000_000_000_000n,
+  100_000_000_000_000_000n,
+  1_000_000_000_000_000_000n,
 ];
+
+function pow10BigInt(exp: number): bigint {
+  return exp >= 0 && exp < POW10_BIGINT.length ? POW10_BIGINT[exp]! : 10n ** BigInt(exp);
+}
 
 const orderTypes = {
   Order: [
@@ -112,6 +144,12 @@ const orderDomain = {
   chainId: LIMITLESS_BASE_CHAIN_ID,
   verifyingContract: LIMITLESS_V3_SIMPLE_EXCHANGE,
 };
+const ORDER_DOMAIN_HASH = TypedDataEncoder.hashDomain(orderDomain);
+const ORDER_ENCODER = TypedDataEncoder.from(orderTypes);
+
+function hashLimitlessOrder(message: Record<string, unknown>): string {
+  return keccak256(concat(['0x1901', ORDER_DOMAIN_HASH, ORDER_ENCODER.hash(message)]));
+}
 
 interface LimitlessOrderBuildArgs {
   owner: string;
@@ -166,6 +204,25 @@ type LimitlessScopedCredentials = LimitlessVenueCredentials & {
   scopedApiSecret: string;
 };
 
+function buildLimitlessRequestHeadersWithSecretBuf(
+  scopedApiKey: string,
+  secretBuf: Buffer,
+  method: string,
+  path: string,
+  body = '',
+  clock: () => number = Date.now,
+): Record<string, string> {
+  const timestamp = new Date(clock()).toISOString();
+  const upperMethod = method.toUpperCase();
+  const canonical = `${timestamp}\n${upperMethod}\n${path}\n${body}`;
+  const signature = createHmac('sha256', secretBuf).update(canonical).digest('base64');
+  return {
+    'lmts-api-key': scopedApiKey,
+    'lmts-timestamp': timestamp,
+    'lmts-signature': signature,
+  };
+}
+
 /** Build scoped-token HMAC headers locally; the secret itself is never put on the wire. */
 export function buildLimitlessRequestHeaders(args: {
   credentials: Pick<LimitlessScopedCredentials, 'scopedApiKey' | 'scopedApiSecret'>;
@@ -174,18 +231,14 @@ export function buildLimitlessRequestHeaders(args: {
   body?: string;
   clock?: () => number;
 }): Record<string, string> {
-  const timestamp = new Date((args.clock ?? Date.now)()).toISOString();
-  const method = args.method.toUpperCase();
-  const body = args.body ?? '';
-  const canonical = `${timestamp}\n${method}\n${args.path}\n${body}`;
-  const signature = createHmac('sha256', Buffer.from(args.credentials.scopedApiSecret, 'base64'))
-    .update(canonical)
-    .digest('base64');
-  return {
-    'lmts-api-key': args.credentials.scopedApiKey,
-    'lmts-timestamp': timestamp,
-    'lmts-signature': signature,
-  };
+  return buildLimitlessRequestHeadersWithSecretBuf(
+    args.credentials.scopedApiKey,
+    Buffer.from(args.credentials.scopedApiSecret, 'base64'),
+    args.method,
+    args.path,
+    args.body ?? '',
+    args.clock ?? Date.now,
+  );
 }
 
 function validation(message: string): ValidationError {
@@ -255,7 +308,7 @@ function priceAtoms(price: number): bigint {
 
 function toSafeNumber(atoms: bigint, label: string): number {
   if (atoms <= 0n) throw validation(`Limitless ${label} must be positive`);
-  if (atoms > BigInt(Number.MAX_SAFE_INTEGER)) throw validation(`Limitless ${label} exceeds range`);
+  if (atoms > MAX_SAFE_INT_BIG) throw validation(`Limitless ${label} exceeds range`);
   return Number(atoms);
 }
 
@@ -342,6 +395,30 @@ export function buildLimitlessOrder(args: LimitlessOrderBuildArgs): LimitlessRaw
   };
 }
 
+function signLimitlessOrderWithWallet(
+  wallet: Wallet,
+  order: LimitlessRawOrder,
+): { orderHash: string; signature: string } {
+  if (
+    (order.side !== 0 && order.side !== 1) ||
+    !Number.isSafeInteger(order.makerAmount) ||
+    order.makerAmount <= 0 ||
+    !Number.isSafeInteger(order.takerAmount) ||
+    order.takerAmount <= 0
+  ) {
+    throw validation('Limitless requires a valid side and positive integer amounts');
+  }
+  if (wallet.address !== checkedAddress(order.maker, 'maker')) {
+    throw validation('Limitless order maker does not match the signing private key');
+  }
+  const message = orderMessage(order);
+  const orderHash = hashLimitlessOrder(message);
+  return {
+    orderHash,
+    signature: wallet.signingKey.sign(orderHash).serialized,
+  };
+}
+
 /** Sign the verified v3 simple Limitless CTF Exchange domain locally; returns hash + EOA signature. */
 export async function signLimitlessOrder(
   privateKey: string,
@@ -362,14 +439,7 @@ export async function signLimitlessOrder(
   } catch {
     throw validation('Limitless privateKey is invalid');
   }
-  if (wallet.address !== checkedAddress(order.maker, 'maker')) {
-    throw validation('Limitless order maker does not match the signing private key');
-  }
-  const message = orderMessage(order);
-  return {
-    orderHash: TypedDataEncoder.hash(orderDomain, orderTypes, message),
-    signature: await wallet.signTypedData(orderDomain, orderTypes, message),
-  };
+  return signLimitlessOrderWithWallet(wallet, order);
 }
 
 /** Client-side signer and venue-direct REST client for Limitless's Base CTF order book. */
@@ -382,6 +452,9 @@ export class LimitlessAccountClient {
   private readonly salt: () => number;
   private readonly profileByAddress = new Map<string, { id: number; feeRateBps: number }>();
   #wallet?: Wallet;
+  #cachedPrivateKey?: string;
+  #scopedSecretBuf?: Buffer;
+  #cachedScopedSecret?: string;
 
   constructor(
     opts: {
@@ -435,7 +508,7 @@ export class LimitlessAccountClient {
       salt: params.salt ?? this.salt(),
       expiration: params.expiration ?? 0,
     });
-    const signed = await signLimitlessOrder(credentials.privateKey, order);
+    const signed = signLimitlessOrderWithWallet(wallet, order);
     const price = Math.round(params.price * TOKEN_ATOM) / TOKEN_ATOM; // 6dp reference (unsigned)
     const body = {
       order: { ...order, price, signature: signed.signature },
@@ -545,17 +618,17 @@ export class LimitlessAccountClient {
 
   /** Fetch the caller's live orders for one market; Limitless has no global owner-orders REST list. */
   async fetchOpenOrders(marketId?: string): Promise<AccountOpenOrderRow[]> {
-    return this.fetchMarketOrders(marketId);
+    return this.fetchMarketOrders(marketId, '');
   }
 
   /** Fetch terminal orders for one market. The REST API cannot list them across every market. */
   async fetchClosedOrders(marketId?: string): Promise<AccountOpenOrderRow[]> {
-    return this.fetchMarketOrders(marketId, ['MATCHED', 'CANCELED', 'UNMATCHED']);
+    return this.fetchMarketOrders(marketId, CLOSED_STATUSES_QUERY);
   }
 
   /** Fetch all documented statuses for one market. A missing slug remains honestly unsupported. */
   async fetchAllOrders(marketId?: string): Promise<AccountOpenOrderRow[]> {
-    return this.fetchMarketOrders(marketId, ['LIVE', 'MATCHED', 'CANCELED', 'UNMATCHED']);
+    return this.fetchMarketOrders(marketId, ALL_STATUSES_QUERY);
   }
 
   /** Fetch the caller's unpaginated portfolio trades with scoped HMAC credentials. */
@@ -616,23 +689,35 @@ export class LimitlessAccountClient {
   }
 
   private requireWallet(credentials: LimitlessTradingCredentials): Wallet {
-    if (this.#wallet) return this.#wallet;
-    let wallet: Wallet;
-    try {
-      wallet = new Wallet(normalizePrivateKey(credentials.privateKey));
-    } catch {
-      throw validation('Limitless privateKey is invalid');
+    const currentPrivateKey = credentials.privateKey;
+    let wallet = this.#cachedPrivateKey === currentPrivateKey ? this.#wallet : undefined;
+    const cacheHit = wallet !== undefined;
+    if (wallet === undefined) {
+      try {
+        wallet = new Wallet(normalizePrivateKey(currentPrivateKey));
+      } catch {
+        this.#wallet = undefined;
+        this.#cachedPrivateKey = undefined;
+        throw validation('Limitless privateKey is invalid');
+      }
     }
     if (
       credentials.walletAddress &&
       credentials.walletAddress.toLowerCase() !== wallet.address.toLowerCase()
     ) {
+      if (!cacheHit) {
+        this.#wallet = undefined;
+        this.#cachedPrivateKey = undefined;
+      }
       throw unsupported(
         'smart-wallet signing',
         'this path signs EOA orders only (maker == signer); a differing walletAddress implies a smart wallet',
       );
     }
-    this.#wallet = wallet;
+    if (!cacheHit) {
+      this.#wallet = wallet;
+      this.#cachedPrivateKey = currentPrivateKey;
+    }
     return wallet;
   }
 
@@ -655,33 +740,40 @@ export class LimitlessAccountClient {
 
   private async fetchMarketOrders(
     marketId: string | undefined,
-    statuses: Array<'LIVE' | 'MATCHED' | 'CANCELED' | 'UNMATCHED'> = [],
+    statusQuery: string,
   ): Promise<AccountOpenOrderRow[]> {
-    if (!marketId?.trim()) return this.ownerOrdersRequireSlug();
-    const slug = this.checkedSlug(marketId);
-    const path = `/markets/${encodeURIComponent(slug)}/user-orders`;
-    const query = new URLSearchParams();
-    for (const status of statuses) query.append('statuses', status);
-    const signedPath = query.size > 0 ? `${path}?${query.toString()}` : path;
+    const trimmed = marketId?.trim();
+    if (!trimmed) return this.ownerOrdersRequireSlug();
+    if (!SLUG_RE.test(trimmed)) throw validation('Limitless marketId must be a plain market slug');
+    const signedPath = `/markets/${encodeURIComponent(trimmed)}/user-orders${statusQuery}`;
     const raw = await this.read<LimitlessOwnerOrdersResponse>(signedPath);
     if (!Array.isArray(raw?.orders)) {
       throw invalidResponse('Limitless user-orders response omitted the required orders array');
     }
-    return normalizeLimitlessOpenOrders(raw as Record<string, unknown>, 'owner', slug);
+    return normalizeLimitlessOpenOrders(raw as Record<string, unknown>, 'owner', trimmed);
   }
 
   private read<T>(path: string): Promise<T> {
     const credentials = this.requireReadCredentials();
+    const currentSecret = credentials.scopedApiSecret;
+    let secretBuf = this.#cachedScopedSecret === currentSecret ? this.#scopedSecretBuf : undefined;
+    if (secretBuf === undefined) {
+      secretBuf = Buffer.from(currentSecret, 'base64');
+      this.#scopedSecretBuf = secretBuf;
+      this.#cachedScopedSecret = currentSecret;
+    }
     return fetchVenueJson<T>(this.fetchImpl, `${this.#baseUrl}${path}`, {
       method: 'GET',
       headers: {
         accept: 'application/json',
-        ...buildLimitlessRequestHeaders({
-          credentials,
-          method: 'GET',
+        ...buildLimitlessRequestHeadersWithSecretBuf(
+          credentials.scopedApiKey,
+          secretBuf,
+          'GET',
           path,
-          clock: this.clock,
-        }),
+          '',
+          this.clock,
+        ),
       },
       // Never follow a credential-bearing read to another origin.
       redirect: 'error',
@@ -708,7 +800,7 @@ export class LimitlessAccountClient {
       );
     }
     const exchange = market?.venue?.exchange;
-    if (!exchange || exchange.toLowerCase() !== LIMITLESS_V3_SIMPLE_EXCHANGE.toLowerCase()) {
+    if (!exchange || exchange.toLowerCase() !== LIMITLESS_V3_SIMPLE_EXCHANGE_LOWER) {
       throw unsupported(
         'this market',
         `only the verified v3 simple CTF Exchange domain (${LIMITLESS_V3_SIMPLE_EXCHANGE}) is armed; ` +
@@ -814,6 +906,9 @@ const FILLED_QTY_KEYS = [
   'executedSize',
 ] as const;
 const AVG_PRICE_KEYS = ['avgExecutionPrice', 'averagePrice'] as const;
+const ID_KEYS = ['id', 'orderId'] as const;
+const STATUS_KEYS = ['status', 'state'] as const;
+const REMAINING_KEYS = ['remainingQuantity', 'remainingSize'] as const;
 
 interface SignedOrderBinding {
   salt: bigint;
@@ -905,14 +1000,15 @@ type DirectSettlementStatus =
 function directLimitlessOrigin(raw = DEFAULT_LIMITLESS_BASE_URL): string {
   directCheck(typeof raw === 'string');
   const url = new URL(raw);
-  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  const host = url.hostname;
+  const loopback = host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
   directCheck(url.protocol === 'https:' || (loopback && url.protocol === 'http:'));
   directCheck(raw === url.origin || raw === url.origin + '/');
   return url.origin;
 }
 
 function directLimitlessId(value: unknown): value is string {
-  return validId(value) && value !== '.' && value !== '..' && !/\p{Cs}/u.test(value);
+  return validId(value) && value !== '.' && value !== '..' && !SURROGATE_RE.test(value);
 }
 
 function parseDirectOrderId(value: unknown): string {
@@ -1100,8 +1196,10 @@ function unwrapOrderEnvelope(body: Record<string, unknown>): {
 
 function validateConsistentOrderId(levels: readonly Record<string, unknown>[]): string | undefined {
   let resolved: string | undefined;
-  for (const level of levels) {
-    for (const key of ['id', 'orderId'] as const) {
+  for (let i = 0; i < levels.length; i += 1) {
+    const level = levels[i]!;
+    for (let k = 0; k < ID_KEYS.length; k += 1) {
+      const key = ID_KEYS[k]!;
       if (!Object.hasOwn(level, key)) continue;
       const raw = level[key];
       if (raw === undefined || raw === null || raw === '') continue;
@@ -1114,8 +1212,10 @@ function validateConsistentOrderId(levels: readonly Record<string, unknown>[]): 
 }
 
 function hasBlankOrNullOrderId(levels: readonly Record<string, unknown>[]): boolean {
-  for (const level of levels) {
-    for (const key of ['id', 'orderId'] as const) {
+  for (let i = 0; i < levels.length; i += 1) {
+    const level = levels[i]!;
+    for (let k = 0; k < ID_KEYS.length; k += 1) {
+      const key = ID_KEYS[k]!;
       if (!Object.hasOwn(level, key)) continue;
       const raw = level[key];
       if (raw !== undefined && raw !== null && raw !== '') return false;
@@ -1207,13 +1307,22 @@ function validateEchoedIdentity(
     }
     // The venue sends its own numeric id as marketId, which cannot be compared with the slug. The
     // signature does not cover the slug either, so the nested market.slug must be checked.
-    const marketId = /^\d+$/.test(String(level.marketId)) ? undefined : level.marketId;
+    const marketId = TOKEN_ID_RE.test(String(level.marketId)) ? undefined : level.marketId;
     const nestedSlug = directRecord(level.market) ? level.market.slug : undefined;
-    for (const slug of [level.marketSlug, marketId, nestedSlug]) {
-      if (slug === undefined || slug === null) continue;
-      directCheck(typeof slug === 'string' && SLUG_RE.test(slug));
-      directCheck(seenMarket === undefined || seenMarket === slug);
-      seenMarket = slug;
+    if (level.marketSlug !== undefined && level.marketSlug !== null) {
+      directCheck(typeof level.marketSlug === 'string' && SLUG_RE.test(level.marketSlug));
+      directCheck(seenMarket === undefined || seenMarket === level.marketSlug);
+      seenMarket = level.marketSlug;
+    }
+    if (marketId !== undefined && marketId !== null) {
+      directCheck(typeof marketId === 'string' && SLUG_RE.test(marketId));
+      directCheck(seenMarket === undefined || seenMarket === marketId);
+      seenMarket = marketId;
+    }
+    if (nestedSlug !== undefined && nestedSlug !== null) {
+      directCheck(typeof nestedSlug === 'string' && SLUG_RE.test(nestedSlug));
+      directCheck(seenMarket === undefined || seenMarket === nestedSlug);
+      seenMarket = nestedSlug;
     }
     if (level.tokenId !== undefined && level.tokenId !== null) {
       const tokenId = parseDirectTokenId(
@@ -1375,14 +1484,15 @@ function assertNoExecutionTxRefs(execution: Record<string, unknown> | undefined)
   );
 }
 
-function collectReportedFillQty(
+function collectScaledField(
   levels: readonly Record<string, unknown>[],
-  execution?: Record<string, unknown>,
+  execution: Record<string, unknown> | undefined,
+  keys: readonly string[],
 ): { units: bigint; scale: number } | null {
   let seen: { units: bigint; scale: number } | null = null;
-  const sources = execution ? [...levels, execution] : levels;
-  for (const source of sources) {
-    for (const key of FILLED_QTY_KEYS) {
+  const checkSource = (source: Record<string, unknown>) => {
+    for (let k = 0; k < keys.length; k += 1) {
+      const key = keys[k]!;
       if (!Object.hasOwn(source, key)) continue;
       const raw = source[key];
       if (raw === undefined || raw === null) continue;
@@ -1393,8 +1503,17 @@ function collectReportedFillQty(
         seen = parsed;
       }
     }
-  }
+  };
+  for (let i = 0; i < levels.length; i += 1) checkSource(levels[i]!);
+  if (execution) checkSource(execution);
   return seen;
+}
+
+function collectReportedFillQty(
+  levels: readonly Record<string, unknown>[],
+  execution?: Record<string, unknown>,
+): { units: bigint; scale: number } | null {
+  return collectScaledField(levels, execution, FILLED_QTY_KEYS);
 }
 
 function assertNoPositiveReportedFill(
@@ -1409,22 +1528,7 @@ function collectAvgExecutionPrice(
   levels: readonly Record<string, unknown>[],
   execution?: Record<string, unknown>,
 ): { units: bigint; scale: number } | null {
-  let seen: { units: bigint; scale: number } | null = null;
-  const sources = execution ? [...levels, execution] : levels;
-  for (const source of sources) {
-    for (const key of AVG_PRICE_KEYS) {
-      if (!Object.hasOwn(source, key)) continue;
-      const raw = source[key];
-      if (raw === undefined || raw === null) continue;
-      const parsed = parseDecimalValue(raw);
-      if (seen !== null) {
-        directCheck(compareScaled(seen, parsed) === 0);
-      } else {
-        seen = parsed;
-      }
-    }
-  }
-  return seen;
+  return collectScaledField(levels, execution, AVG_PRICE_KEYS);
 }
 
 function parseExecutionFlags(execution: Record<string, unknown> | undefined): {
@@ -1499,11 +1603,12 @@ function parseMakerMatches(
 
   let weightedNum = 0n;
   const prices: Array<{ units: bigint; scale: number }> = [];
-  for (const item of parsed) {
+  for (let i = 0; i < parsed.length; i += 1) {
+    const item = parsed[i]!;
     if (item.price !== undefined) {
       prices.push(item.price);
       if (allPriced) {
-        weightedNum += item.atoms * item.price.units * 10n ** BigInt(maxScale - item.price.scale);
+        weightedNum += item.atoms * item.price.units * pow10BigInt(maxScale - item.price.scale);
       }
     }
   }
@@ -1532,12 +1637,13 @@ function isRoundedCost(
 ): boolean {
   let low = 0n;
   let high = 0n;
-  for (const leg of legs) {
+  for (let i = 0; i < legs.length; i += 1) {
+    const leg = legs[i]!;
     const min = leg.price ?? lowest;
     const max = leg.price ?? highest;
     if (min === undefined || max === undefined) return false;
-    const maxDen = 10n ** BigInt(max.scale);
-    low += (leg.atoms * min.units) / 10n ** BigInt(min.scale);
+    const maxDen = pow10BigInt(max.scale);
+    low += (leg.atoms * min.units) / pow10BigInt(min.scale);
     high += (leg.atoms * max.units + maxDen - 1n) / maxDen;
   }
   return cash >= low && cash <= high;
@@ -1548,10 +1654,11 @@ function checkIndividualMatchPrices(
   expectation: ParsedOrderExpectation | undefined,
 ): void {
   if (!matches || !expectation) return;
-  for (const p of matches.prices) {
+  for (let i = 0; i < matches.prices.length; i += 1) {
+    const p = matches.prices[i]!;
     checkExecutionPriceWithinLimit(
       p.units,
-      10n ** BigInt(p.scale),
+      pow10BigInt(p.scale),
       expectation.side,
       expectation.limitPriceScaled,
     );
@@ -1564,7 +1671,7 @@ function isExecutionPriceWithinLimit(
   side: 0 | 1,
   limitPrice: { units: bigint; scale: number },
 ): boolean {
-  const scaleFactor = 10n ** BigInt(limitPrice.scale);
+  const scaleFactor = pow10BigInt(limitPrice.scale);
   const lhs = priceNum * scaleFactor;
   const rhs = limitPrice.units * priceDen;
   return side === 0 ? lhs <= rhs : lhs >= rhs;
@@ -1640,10 +1747,10 @@ function reconcileFillEvidence(
     if (matches?.allPriced) {
       // The stated prices agree with the cash (checked above) and carry no rounding.
       priceNum = matches.weightedNum;
-      priceDen = matches.totalAtoms * 10n ** BigInt(matches.weightedScale);
+      priceDen = matches.totalAtoms * pow10BigInt(matches.weightedScale);
     } else if (expectation) {
       const limit = expectation.limitPriceScaled;
-      const limitDen = 10n ** BigInt(limit.scale);
+      const limitDen = pow10BigInt(limit.scale);
       if (
         !isExecutionPriceWithinLimit(
           totals.usdGross,
@@ -1680,7 +1787,7 @@ function reconcileFillEvidence(
   if (matches) {
     // Limit price alone is never evidence of an execution price.
     directCheck(matches.allPriced && matches.totalAtoms > 0n);
-    const priceDen = matches.totalAtoms * 10n ** BigInt(matches.weightedScale);
+    const priceDen = matches.totalAtoms * pow10BigInt(matches.weightedScale);
     directCheck(matches.weightedNum > 0n && matches.weightedNum <= priceDen);
     if (expectation) {
       directCheck(matches.totalAtoms <= expectation.shareAtomsVal);
@@ -1714,8 +1821,8 @@ function reconcileFillEvidence(
       const remScaled = parseDecimalValue(remainingRaw);
       const scale = Math.max(filledScaled.scale, remScaled.scale);
       const sumUnits =
-        filledScaled.units * 10n ** BigInt(scale - filledScaled.scale) +
-        remScaled.units * 10n ** BigInt(scale - remScaled.scale);
+        filledScaled.units * pow10BigInt(scale - filledScaled.scale) +
+        remScaled.units * pow10BigInt(scale - remScaled.scale);
       if (expectation) {
         const cmp = compareScaled({ units: sumUnits, scale }, expectation.limitSizeScaled);
         directCheck(isCanceledOrExpired ? cmp <= 0 : cmp === 0);
@@ -1732,10 +1839,11 @@ function reconcileFillEvidence(
         compareScaled(avgScaled, { units: 1n, scale: 0 }) <= 0,
     );
     const side = expectation?.side ?? fallbackSide;
+    const avgPriceDen = pow10BigInt(avgScaled.scale);
     if (expectation && side !== undefined) {
       checkExecutionPriceWithinLimit(
         avgScaled.units,
-        10n ** BigInt(avgScaled.scale),
+        avgPriceDen,
         side,
         expectation.limitPriceScaled,
       );
@@ -1746,7 +1854,7 @@ function reconcileFillEvidence(
       Number.isFinite(size) && size > 0 && Number.isFinite(price) && price > 0 && price <= 1,
     );
     const scaledAtomsNum = filledScaled.units * ATOM_BIG;
-    const scaledAtomsDen = 10n ** BigInt(filledScaled.scale);
+    const scaledAtomsDen = pow10BigInt(filledScaled.scale);
     directCheck(scaledAtomsNum % scaledAtomsDen === 0n);
     const sizeAtoms = scaledAtomsNum / scaledAtomsDen;
     return {
@@ -1754,7 +1862,7 @@ function reconcileFillEvidence(
       size,
       price,
       priceNum: avgScaled.units,
-      priceDen: 10n ** BigInt(avgScaled.scale),
+      priceDen: avgPriceDen,
       fillId,
     };
   }
@@ -1768,8 +1876,10 @@ function collectStatuses(levels: readonly Record<string, unknown>[]): {
 } {
   let bucket: DirectOrderStatusBucket | undefined;
   let raw: string | undefined;
-  for (const level of levels) {
-    for (const key of ['status', 'state'] as const) {
+  for (let i = 0; i < levels.length; i += 1) {
+    const level = levels[i]!;
+    for (let k = 0; k < STATUS_KEYS.length; k += 1) {
+      const key = STATUS_KEYS[k]!;
       if (!Object.hasOwn(level, key) || level[key] === undefined || level[key] === null) continue;
       const parsed = parseOrderStatusBucket(level[key]);
       if (bucket !== undefined) {
@@ -1785,8 +1895,10 @@ function collectStatuses(levels: readonly Record<string, unknown>[]): {
 }
 
 function validateRemainingZero(levels: readonly Record<string, unknown>[]): void {
-  for (const level of levels) {
-    for (const key of ['remainingQuantity', 'remainingSize'] as const) {
+  for (let i = 0; i < levels.length; i += 1) {
+    const level = levels[i]!;
+    for (let k = 0; k < REMAINING_KEYS.length; k += 1) {
+      const key = REMAINING_KEYS[k]!;
       if (level[key] === undefined || level[key] === null) continue;
       const rem = parseDecimalValue(level[key]);
       directCheck(rem.units === 0n);
@@ -1994,6 +2106,7 @@ export class LimitlessDirectAdapter implements VenueDirectAdapter {
   #scopedApiKey = '';
   #scopedSecret?: Buffer;
   #key = Buffer.alloc(32);
+  #signingKey?: SigningKey;
   #native?: LimitlessNativeCtfOrderSigner;
   #owned = false;
   #closed = false;
@@ -2080,7 +2193,8 @@ export class LimitlessDirectAdapter implements VenueDirectAdapter {
           typeof options.privateKey === 'string' && PRIVATE_KEY_HEX_RE.test(options.privateKey),
         );
         this.#key.write(options.privateKey.slice(-64), 'hex');
-        const derived = getAddress(computeAddress(new SigningKey(this.#key)));
+        const signingKey = new SigningKey(this.#key);
+        const derived = getAddress(computeAddress(signingKey));
         if (expectedWallet !== undefined) directCheck(derived === expectedWallet);
         this.#owner = derived;
 
@@ -2117,6 +2231,9 @@ export class LimitlessDirectAdapter implements VenueDirectAdapter {
             }
           }
         }
+        if (!this.#native) {
+          this.#signingKey = signingKey;
+        }
       }
     } catch {
       this.close();
@@ -2131,16 +2248,14 @@ export class LimitlessDirectAdapter implements VenueDirectAdapter {
     };
     if (this.#apiKey) headers['x-api-key'] = this.#apiKey;
     if (this.#scopedApiKey && this.#scopedSecret) {
-      const scoped = buildLimitlessRequestHeaders({
-        credentials: {
-          scopedApiKey: this.#scopedApiKey,
-          scopedApiSecret: this.#scopedSecret.toString('base64'),
-        },
+      const scoped = buildLimitlessRequestHeadersWithSecretBuf(
+        this.#scopedApiKey,
+        this.#scopedSecret,
         method,
         path,
         body,
-        clock: this.#now,
-      });
+        this.#now,
+      );
       Object.assign(headers, scoped);
     }
     return headers;
@@ -2196,8 +2311,8 @@ export class LimitlessDirectAdapter implements VenueDirectAdapter {
       const tickAlignScale = Math.max(priceScaled.scale, tick.scale);
       directCheck(
         compareScaled(sizeScaled, minSize) >= 0 &&
-          (priceScaled.units * 10n ** BigInt(tickAlignScale - priceScaled.scale)) %
-            (tick.units * 10n ** BigInt(tickAlignScale - tick.scale)) ===
+          (priceScaled.units * pow10BigInt(tickAlignScale - priceScaled.scale)) %
+            (tick.units * pow10BigInt(tickAlignScale - tick.scale)) ===
             0n,
       );
 
@@ -2218,7 +2333,7 @@ export class LimitlessDirectAdapter implements VenueDirectAdapter {
         expiration: this.#expiration,
       });
       const message = orderMessage(rawOrder);
-      const digest = TypedDataEncoder.hash(orderDomain, orderTypes, message);
+      const digest = hashLimitlessOrder(message);
 
       let signature: string;
       if (this.#native) {
@@ -2251,7 +2366,9 @@ export class LimitlessDirectAdapter implements VenueDirectAdapter {
         signature = out.signature;
       } else {
         if (this.#closed) throw Error('Limitless adapter closed');
-        signature = new SigningKey(this.#key).sign(digest).serialized;
+        const signingKey = this.#signingKey;
+        directCheck(signingKey !== undefined);
+        signature = signingKey.sign(digest).serialized;
       }
 
       const price = Math.round(order.price * TOKEN_ATOM) / TOKEN_ATOM;
@@ -2324,7 +2441,7 @@ export class LimitlessDirectAdapter implements VenueDirectAdapter {
         return false;
       }
       // The message answers our own request. Fields that the reply does have must still agree.
-      const body = CANCELED_MESSAGES.includes(reply.message)
+      const body = CANCELED_MESSAGES.has(reply.message)
         ? { orderId: expectedId, canceled: true, ...reply }
         : reply;
       const { dataObj, orderObj, levels, execution, makerMatches } = unwrapOrderEnvelope(body);
@@ -2419,6 +2536,7 @@ export class LimitlessDirectAdapter implements VenueDirectAdapter {
     this.#scopedApiKey = '';
     this.#signedOrders.clear();
     this.#key.fill(0);
+    this.#signingKey = undefined;
     this.#scopedSecret?.fill(0);
     this.#scopedSecret = undefined;
     const signer = this.#native;

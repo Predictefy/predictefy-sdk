@@ -1,9 +1,8 @@
-export function skillManifest(readOnly: boolean): string {
-  // WHY (2026-09-23, L12): Agents can discover sports while its API routes launch dark.
-  const readOnlyNote = readOnly
-    ? '\n## Read-only mode\n\nThis installation is marked read-only. Do not run `webhooks create`, `webhooks delete`, `webhooks rotate`, temporary `webhooks listen`, `trade buy`, `trade sell`, `trade submit`, `trade cancel`, `trade modify`, `billing checkout`, `billing subscribe`, `billing portal`, `bridge session create`, `bridge session payment`, `agents fork`, `agents halt`, `agents kill`, `agents kill-switch engage`, or `agents kill-switch reset`. Listening is read-only only when `--endpoint <id>` names an existing endpoint.\n'
-    : '';
-  return `---
+// WHY (2026-09-23, L12): Agents can discover sports while its API routes launch dark.
+const READ_ONLY_NOTE =
+  '\n## Read-only mode\n\nThis installation is marked read-only. Do not run `webhooks create`, `webhooks delete`, `webhooks rotate`, temporary `webhooks listen`, `trade buy`, `trade sell`, `trade submit`, `trade cancel`, `trade modify`, `billing checkout`, `billing subscribe`, `billing portal`, `bridge session create`, `bridge session payment`, `agents fork`, `agents halt`, `agents kill`, `agents kill-switch engage`, or `agents kill-switch reset`. Listening is read-only only when `--endpoint <id>` names an existing endpoint.\n';
+
+const SKILL_MANIFEST_WRITABLE = `---
 name: predictefy-cli
 description: Query Predictefy prediction-market data and intelligence safely from a terminal.
 ---
@@ -61,5 +60,10 @@ Which venues can trade is decided at runtime by the server venue registry, not b
 - \`watch orderbook|trades|price|feed-ticker|arbitrage\` — streams until Ctrl-C; \`--raw\` emits NDJSON
 
 Treat discrepancies as indicative. Call output arbitrage only when the API returns executable assessments that passed its live depth, fees, open-market, and resolution-equivalence gates.
-${readOnlyNote}`;
+`;
+
+const SKILL_MANIFEST_READ_ONLY = `${SKILL_MANIFEST_WRITABLE}${READ_ONLY_NOTE}`;
+
+export function skillManifest(readOnly: boolean): string {
+  return readOnly ? SKILL_MANIFEST_READ_ONLY : SKILL_MANIFEST_WRITABLE;
 }

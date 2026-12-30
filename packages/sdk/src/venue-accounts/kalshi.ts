@@ -77,16 +77,20 @@ const TRADING_HOST_BY_READ_HOST = new Map([
 ]);
 
 const DEFAULT_KALSHI_BASE_URL = 'https://external-api.kalshi.com';
+const TRAILING_DOTS_RE = /\.+$/;
+const TRAILING_SLASHES_RE = /\/+$/;
+const KALSHI_API_KEY_RE = /^[!-~]{1,256}$/;
+const KALSHI_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 
 /** Swap a known Kalshi hostname. Any other value, such as a test server or proxy, is unchanged. */
 function swapHost(baseUrl: string, hosts: ReadonlyMap<string, string>): string {
   if (!URL.canParse(baseUrl)) return baseUrl;
   const url = new URL(baseUrl);
   // A trailing dot names the same host in DNS.
-  const host = hosts.get(url.hostname.replace(/\.+$/, ''));
+  const host = hosts.get(url.hostname.replace(TRAILING_DOTS_RE, ''));
   if (!host) return baseUrl;
   url.hostname = host;
-  return url.toString().replace(/\/+$/, '');
+  return url.toString().replace(TRAILING_SLASHES_RE, '');
 }
 
 /**
@@ -97,10 +101,11 @@ export function resolveKalshiHosts(
   baseUrl: string = DEFAULT_KALSHI_BASE_URL,
   readBaseUrl?: string,
 ): { baseUrl: string; readBaseUrl: string } {
-  const base = baseUrl.replace(/\/+$/, '');
+  const base = baseUrl.replace(TRAILING_SLASHES_RE, '');
   return {
     baseUrl: swapHost(base, TRADING_HOST_BY_READ_HOST),
-    readBaseUrl: readBaseUrl?.replace(/\/+$/, '') ?? swapHost(base, READ_HOST_BY_TRADING_HOST),
+    readBaseUrl:
+      readBaseUrl?.replace(TRAILING_SLASHES_RE, '') ?? swapHost(base, READ_HOST_BY_TRADING_HOST),
   };
 }
 
@@ -208,12 +213,20 @@ function fixedCount(value: number, label: string): string {
 
 function fixedPrice(value: number): string {
   positiveFinite(value, 'price');
-  if (value >= 1 || Number(value.toFixed(6)) !== value) {
+  if (value >= 1) {
     throw validation('Kalshi price must be below 1 with at most six decimal places');
   }
-  const [whole, decimals = ''] = value.toFixed(6).split('.');
-  const fixedDecimals = decimals.replace(/0+$/, '').padEnd(4, '0');
-  return `${whole}.${fixedDecimals}`;
+  const fixed = value.toFixed(6);
+  if (Number(fixed) !== value) {
+    throw validation('Kalshi price must be below 1 with at most six decimal places');
+  }
+  const dot = fixed.indexOf('.');
+  const minEnd = dot + 5;
+  let end = fixed.length;
+  while (end > minEnd && fixed.charCodeAt(end - 1) === 48) {
+    end -= 1;
+  }
+  return end === fixed.length ? fixed : fixed.slice(0, end);
 }
 
 function bookSide(side: 'buy' | 'sell'): 'bid' | 'ask' {
@@ -348,10 +361,12 @@ function reportPortfolioFills(
   raw: KalshiPortfolioResponse,
 ): void {
   if (!reporter || !accountAlias) return;
-  const fills = recordArray(raw, 'fills').flatMap((fill): SdkVolumeObservedFill[] => {
-    const observation = kalshiFillObservation(fill);
-    return observation ? [observation] : [];
-  });
+  const rawFills = recordArray(raw, 'fills');
+  const fills: SdkVolumeObservedFill[] = [];
+  for (let i = 0; i < rawFills.length; i += 1) {
+    const observation = kalshiFillObservation(rawFills[i]!);
+    if (observation) fills.push(observation);
+  }
   reportObservedFills(reporter, {
     venueId: 'kalshi',
     accountAlias,
@@ -364,10 +379,6 @@ function reportPortfolioFills(
 function assertOrderId(orderId: string): void {
   if (!orderId) throw validation('Kalshi orderId is required');
   if (orderId === '.' || orderId === '..') throw validation('Kalshi orderId is invalid');
-}
-
-function assertDistinct(values: string[], message: string): void {
-  if (new Set(values).size !== values.length) throw validation(message);
 }
 
 /** Refuse an absurd payload at OUR labeled ceiling. The venue publishes no cap to cite. */
@@ -456,40 +467,57 @@ function correlateEntries<T>(
   keys: string[],
   keyOf: (entry: T) => string | undefined,
 ): { matched: Array<CorrelatedEntry<T> | undefined>; unmatched: unknown[] } {
-  const matched: Array<CorrelatedEntry<T> | undefined> = keys.map(() => undefined);
-  const byKey = new Map(keys.map((key, index) => [key, index] as const));
+  const matched = new Array<CorrelatedEntry<T> | undefined>(keys.length);
+  const byKey = new Map<string, number>();
+  for (let i = 0; i < keys.length; i += 1) {
+    byKey.set(keys[i]!, i);
+  }
   const unlabeled: Array<{ position: number; entry: T }> = [];
   const unmatched: unknown[] = [];
-  entries.forEach((entry, position) => {
+  for (let position = 0; position < entries.length; position += 1) {
+    const entry = entries[position]!;
     const key = keyOf(entry);
     if (!key) {
       unlabeled.push({ position, entry });
-      return;
+      continue;
     }
     const index = byKey.get(key);
     if (index !== undefined && matched[index] === undefined) {
       matched[index] = { entry, correlation: 'echoed' };
-    } else unmatched.push(entry);
-  });
-  for (const { position, entry } of unlabeled) {
+    } else {
+      unmatched.push(entry);
+    }
+  }
+  for (let i = 0; i < unlabeled.length; i += 1) {
+    const { position, entry } = unlabeled[i]!;
     if (position < matched.length && matched[position] === undefined) {
       matched[position] = { entry, correlation: 'positional' };
-    } else unmatched.push(entry);
+    } else {
+      unmatched.push(entry);
+    }
   }
   return { matched, unmatched };
 }
 
 /**
- * Redact the caller's own credentials out of every string in a venue-authored value —
+ * Redact the caller's own credentials out of every string in a venue-authored value -
  * object KEYS included, since a venue that echoes input can put it on either side.
  */
 function redactDeep(value: unknown, redact: (text: string) => string): unknown {
   if (typeof value === 'string') return redact(value);
-  if (Array.isArray(value)) return value.map((item) => redactDeep(item, redact));
+  if (Array.isArray(value)) {
+    const out = new Array<unknown>(value.length);
+    for (let i = 0; i < value.length; i += 1) {
+      out[i] = redactDeep(value[i], redact);
+    }
+    return out;
+  }
   if (value && typeof value === 'object') {
-    return Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [redact(key), redactDeep(item, redact)]),
-    );
+    const out: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value)) {
+      out[redact(key)] = redactDeep(item, redact);
+    }
+    return out;
   }
   return value;
 }
@@ -541,6 +569,29 @@ function loadPrivateKey(pem: string): KeyObject {
   }
 }
 
+function buildKalshiRequestHeadersWithKey(
+  apiKeyId: string,
+  privateKey: KeyObject,
+  method: string,
+  path: string,
+  clock?: () => number,
+): Record<string, string> {
+  const now = (clock ?? Date.now)();
+  if (!Number.isSafeInteger(now) || now < 0) {
+    throw validation('Kalshi clock must return a non-negative integer in milliseconds');
+  }
+  const timestamp = now.toString();
+  const upperMethod = method.toUpperCase();
+  const qIndex = path.indexOf('?');
+  const pathWithoutQuery = qIndex === -1 ? path : path.slice(0, qIndex);
+  const signature = signKalshiMessage(privateKey, timestamp + upperMethod + pathWithoutQuery);
+  return {
+    'KALSHI-ACCESS-KEY': apiKeyId,
+    'KALSHI-ACCESS-TIMESTAMP': timestamp,
+    'KALSHI-ACCESS-SIGNATURE': signature,
+  };
+}
+
 /**
  * Build Kalshi auth headers with the user's RSA or Ed25519 key in-process. Credentials
  * never transit Predictefy servers; the headers are for direct Kalshi requests.
@@ -551,22 +602,13 @@ export function buildKalshiRequestHeaders(args: {
   path: string;
   clock?: () => number;
 }): Record<string, string> {
-  const now = (args.clock ?? Date.now)();
-  if (!Number.isSafeInteger(now) || now < 0) {
-    throw validation('Kalshi clock must return a non-negative integer in milliseconds');
-  }
-  const timestamp = now.toString();
-  const method = args.method.toUpperCase();
-  const pathWithoutQuery = args.path.split('?')[0] ?? args.path;
-  const signature = signKalshiMessage(
+  return buildKalshiRequestHeadersWithKey(
+    args.credentials.apiKeyId,
     loadPrivateKey(args.credentials.privateKeyPem),
-    timestamp + method + pathWithoutQuery,
+    args.method,
+    args.path,
+    args.clock,
   );
-  return {
-    'KALSHI-ACCESS-KEY': args.credentials.apiKeyId,
-    'KALSHI-ACCESS-TIMESTAMP': timestamp,
-    'KALSHI-ACCESS-SIGNATURE': signature,
-  };
 }
 
 /**
@@ -578,6 +620,10 @@ export class KalshiAccountClient {
   readonly #baseUrl: string;
   readonly #readBaseUrl: string;
   readonly #credentials?: KalshiVenueCredentials;
+  #cachedPrivateKey?: KeyObject;
+  #cachedPrivateKeyPem?: string;
+  #cachedNormalizedPem?: string;
+  #cachedNormalizedPemInput?: string;
   private readonly clock?: () => number;
   private readonly volumeReporter?: SdkVolumeReporter;
   private readonly volumeAccountAlias?: string;
@@ -772,26 +818,35 @@ export class KalshiAccountClient {
     }
     assertBatchShape(orders.length, 'batchCreateOrders');
     assertBatchFits(orders.length, KALSHI_BATCH_CREATE_TOKENS_PER_ORDER, opts);
-    // Every item is validated and shaped before the venue call, so one bad item — the
-    // withheld NO side included — can never half-submit a batch.
-    const prepared = orders.map((order) => {
+    // Every item is validated and shaped before the venue call, so one bad item - the
+    // withheld NO side included - can never half-submit a batch.
+    const bodies = new Array<Record<string, unknown>>(orders.length);
+    const clientOrderIds = new Array<string>(orders.length);
+    const seenIds = new Set<string>();
+    let allHaveClientOrderId = true;
+    for (let i = 0; i < orders.length; i += 1) {
+      const order = orders[i];
       if (!order || typeof order !== 'object') {
         throw validation('Kalshi batch orders must each be an order object');
       }
-      return this.prepareCreateOrder(order);
-    });
-    const clientOrderIds = prepared.map((item) => item.clientOrderId);
-    assertDistinct(
-      clientOrderIds,
-      'Kalshi batch orders need distinct clientOrderId values so per-item results stay attributable',
-    );
+      if (!order.clientOrderId) allHaveClientOrderId = false;
+      const item = this.prepareCreateOrder(order);
+      if (seenIds.has(item.clientOrderId)) {
+        throw validation(
+          'Kalshi batch orders need distinct clientOrderId values so per-item results stay attributable',
+        );
+      }
+      seenIds.add(item.clientOrderId);
+      bodies[i] = item.body;
+      clientOrderIds[i] = item.clientOrderId;
+    }
 
     const write = this.writeWithRedactor<KalshiBatchResponse<KalshiBatchOrderEntry>>(
       '/portfolio/events/orders/batched',
       'POST',
-      { orders: prepared.map((item) => item.body) },
+      { orders: bodies },
     );
-    const { body: raw, redact } = await (orders.every((order) => order.clientOrderId)
+    const { body: raw, redact } = await (allHaveClientOrderId
       ? write
       : orderWrite(write, `look up client order ids ${clientOrderIds.join(', ')}`));
     const { matched, unmatched } = correlateEntries(
@@ -853,7 +908,10 @@ export class KalshiAccountClient {
         protocolVersion: 'v2',
       });
     });
-    return { results, unmatched: unmatched.map((entry) => redactDeep(entry, redact)) };
+    return {
+      results,
+      unmatched: unmatched.length === 0 ? [] : unmatched.map((entry) => redactDeep(entry, redact)),
+    };
   }
 
   /**
@@ -870,13 +928,19 @@ export class KalshiAccountClient {
     }
     assertBatchShape(orderIds.length, 'batchCancelOrders');
     assertBatchFits(orderIds.length, KALSHI_BATCH_CANCEL_TOKENS_PER_ORDER, opts);
-    for (const orderId of orderIds) {
+    const cancelItems = new Array<{ order_id: string }>(orderIds.length);
+    const seenIds = new Set<string>();
+    for (let i = 0; i < orderIds.length; i += 1) {
+      const orderId = orderIds[i];
       if (typeof orderId !== 'string' || !orderId) throw validation('Kalshi orderId is required');
+      if (seenIds.has(orderId)) {
+        throw validation(
+          'Kalshi batch cancels need distinct orderIds so per-item results stay attributable',
+        );
+      }
+      seenIds.add(orderId);
+      cancelItems[i] = { order_id: orderId };
     }
-    assertDistinct(
-      orderIds,
-      'Kalshi batch cancels need distinct orderIds so per-item results stay attributable',
-    );
 
     const { body: raw, redact } = await this.writeWithRedactor<
       KalshiBatchResponse<KalshiBatchCancelEntry>
@@ -886,7 +950,7 @@ export class KalshiAccountClient {
       // Subaccount is omitted deliberately, and the spec makes omission the correct choice:
       // a subaccount-restricted API key "must omit this field or pass their locked
       // subaccount". `exchange_index` is likewise omitted and defaults to 0.
-      { orders: orderIds.map((orderId) => ({ order_id: orderId })) },
+      { orders: cancelItems },
     );
     const { matched, unmatched } = correlateEntries(
       batchEntries(raw),
@@ -933,7 +997,10 @@ export class KalshiAccountClient {
         protocolVersion: 'v2',
       });
     }
-    return { results, unmatched: unmatched.map((entry) => redactDeep(entry, redact)) };
+    return {
+      results,
+      unmatched: unmatched.length === 0 ? [] : unmatched.map((entry) => redactDeep(entry, redact)),
+    };
   }
 
   /**
@@ -981,12 +1048,13 @@ export class KalshiAccountClient {
     const credentials = this.requireCredentials();
     const path = `${KALSHI_API_PREFIX}${operationPath}`;
     const qs = buildQuery(params);
-    const headers = buildKalshiRequestHeaders({
-      credentials,
-      method: 'GET',
+    const headers = buildKalshiRequestHeadersWithKey(
+      credentials.apiKeyId,
+      this.#getPrivateKey(credentials),
+      'GET',
       path,
-      clock: this.clock,
-    });
+      this.clock,
+    );
     return fetchVenueJson<KalshiPortfolioResponse>(
       this.fetchImpl,
       `${this.#readBaseUrl}${path}${qs ? `?${qs}` : ''}`,
@@ -1027,13 +1095,14 @@ export class KalshiAccountClient {
   ): Promise<{ body: T; redact: (text: string) => string }> {
     const credentials = this.requireCredentials();
     const path = `${KALSHI_API_PREFIX}${operationPath}`;
-    const headers = buildKalshiRequestHeaders({
-      credentials,
+    const headers = buildKalshiRequestHeadersWithKey(
+      credentials.apiKeyId,
+      this.#getPrivateKey(credentials),
       method,
       path,
-      clock: this.clock,
-    });
-    const redact = this.redactor(headers);
+      this.clock,
+    );
+    const redact = this.redactor(credentials, headers);
     let response: Response;
     try {
       response = await this.fetchImpl(`${this.#baseUrl}${path}`, {
@@ -1095,16 +1164,56 @@ export class KalshiAccountClient {
     });
   }
 
+  /** Lazily parse and reuse the OpenSSL KeyObject for this client's current PEM credential. */
+  #getPrivateKey(credentials: KalshiVenueCredentials): KeyObject {
+    const currentPrivateKey = credentials.privateKeyPem;
+    if (this.#cachedPrivateKey !== undefined && this.#cachedPrivateKeyPem === currentPrivateKey) {
+      return this.#cachedPrivateKey;
+    }
+    let key: KeyObject;
+    try {
+      key = loadPrivateKey(currentPrivateKey);
+    } catch (error) {
+      this.#cachedPrivateKey = undefined;
+      this.#cachedPrivateKeyPem = undefined;
+      throw error;
+    }
+    this.#cachedPrivateKey = key;
+    this.#cachedPrivateKeyPem = currentPrivateKey;
+    return key;
+  }
+
+  #getNormalizedPem(credentials: KalshiVenueCredentials): string {
+    const currentPrivateKey = credentials.privateKeyPem;
+    if (
+      this.#cachedNormalizedPem !== undefined &&
+      this.#cachedNormalizedPemInput === currentPrivateKey
+    ) {
+      return this.#cachedNormalizedPem;
+    }
+    const normalized = normalizePem(currentPrivateKey);
+    this.#cachedNormalizedPem = normalized;
+    this.#cachedNormalizedPemInput = currentPrivateKey;
+    return normalized;
+  }
+
   /** Strip the caller's own credentials and signed request headers out of venue-authored text. */
-  private redactor(authHeaders?: Record<string, string>): (text: string) => string {
-    const credentials = this.requireCredentials();
-    const secrets = [
-      credentials.apiKeyId,
-      credentials.privateKeyPem,
-      normalizePem(credentials.privateKeyPem),
-      ...(authHeaders ? Object.values(authHeaders) : []),
-    ];
-    return (text) => redactKalshiVenueText(text, secrets);
+  private redactor(
+    credentials: KalshiVenueCredentials,
+    authHeaders?: Record<string, string>,
+  ): (text: string) => string {
+    let ordered: readonly string[] | undefined;
+    return (text) => {
+      if (ordered === undefined) {
+        ordered = prepareOrderedSecrets(
+          credentials.apiKeyId,
+          credentials.privateKeyPem,
+          this.#getNormalizedPem(credentials),
+          authHeaders,
+        );
+      }
+      return redactKalshiOrderedText(text, ordered);
+    };
   }
 
   private requireCredentials(): KalshiVenueCredentials {
@@ -1126,15 +1235,30 @@ function nonemptyText(value: unknown): string | undefined {
 const KALSHI_AUTH_HEADER_RE =
   /\b((?:x-api-(?:key|signature|timestamp)|authorization|kalshi-access-(?:key|signature|timestamp))["']?\s*[:=]\s*)(?:bearer\s+)?(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:[^\s,;}\]\[]|\[(?:redacted\])?)+)/gi;
 
+/** Prepare deduplicated secrets sorted longest-first once per request. */
+function prepareOrderedSecrets(
+  apiKeyId: string,
+  privateKeyPem: string,
+  normalizedPem: string,
+  authHeaders?: Record<string, string>,
+): readonly string[] {
+  const unique = new Set<string>();
+  if (apiKeyId) unique.add(apiKeyId);
+  if (privateKeyPem) unique.add(privateKeyPem);
+  if (normalizedPem) unique.add(normalizedPem);
+  if (authHeaders) {
+    for (const value of Object.values(authHeaders)) {
+      if (value) unique.add(value);
+    }
+  }
+  return [...unique].sort((a, b) => b.length - a.length);
+}
+
 /** Remove exact request auth values and auth-header echoes before exposing venue text. */
-function redactKalshiVenueText(text: string, secrets: readonly (string | undefined)[]): string {
+function redactKalshiOrderedText(text: string, ordered: readonly string[]): string {
   let result = text;
-  // Replace longer values first so an overlapping credential cannot leave a secret suffix.
-  const ordered = [...new Set(secrets.filter((secret): secret is string => Boolean(secret)))].sort(
-    (a, b) => b.length - a.length,
-  );
-  for (const secret of ordered) {
-    result = redactSecret(result, secret);
+  for (let i = 0; i < ordered.length; i += 1) {
+    result = redactSecret(result, ordered[i]!);
   }
   return result.replace(KALSHI_AUTH_HEADER_RE, '$1[redacted]');
 }
@@ -1181,12 +1305,12 @@ function orderBody(
   directCheck(validId(ticker));
   directCheck(Number.isSafeInteger(order.size) && price % 100n === 0n);
   const cents = Number(price / 100n);
-  const common = { ticker, client_order_id: order.id };
   if (events) {
     // The event book always quotes YES. Buying NO is an ask at the complement.
     const bid = (side === 'yes') === (order.side === 'buy');
     return JSON.stringify({
-      ...common,
+      ticker,
+      client_order_id: order.id,
       side: bid ? 'bid' : 'ask',
       count: order.size.toFixed(2),
       price: ((side === 'yes' ? cents : 100 - cents) / 100).toFixed(4),
@@ -1195,7 +1319,8 @@ function orderBody(
     });
   }
   return JSON.stringify({
-    ...common,
+    ticker,
+    client_order_id: order.id,
     action: order.side,
     side,
     type: 'limit',
@@ -1225,7 +1350,7 @@ export class KalshiDirectAdapter implements VenueDirectAdapter {
       this.#events = orderApi === 'events';
       this.#path = '/trade-api/v2/portfolio/' + (this.#events ? 'events/orders' : 'orders');
       this.#now = options.nowMs ?? Date.now;
-      directCheck(validId(apiKeyId) && /^[!-~]{1,256}$/.test(apiKeyId));
+      directCheck(validId(apiKeyId) && KALSHI_API_KEY_RE.test(apiKeyId));
       this.#keyId = apiKeyId;
       directCheck(typeof privateKeyPem === 'string' && privateKeyPem.length <= 16384);
       const pem = privateKeyPem.replaceAll('\\n', '\n');
@@ -1258,24 +1383,26 @@ export class KalshiDirectAdapter implements VenueDirectAdapter {
   #request(method: 'POST' | 'DELETE', path: string, body?: string) {
     const timestamp = this.#now();
     directCheck(Number.isSafeInteger(timestamp) && timestamp >= 0);
-    const unsignedPath = path.split('?', 1)[0]!;
+    const ts = String(timestamp);
+    const qIndex = path.indexOf('?');
+    const unsignedPath = qIndex === -1 ? path : path.slice(0, qIndex);
     let signature: string;
     if (this.#native) {
       const result = this.#native.signRequest(this.#keyId, timestamp, method, unsignedPath);
-      directCheck(result.accessKey === this.#keyId && result.timestamp === String(timestamp));
+      directCheck(result.accessKey === this.#keyId && result.timestamp === ts);
       signature = result.signature;
       directCheck(
         typeof signature === 'string' &&
-          /^[A-Za-z0-9+/]+={0,2}$/.test(signature) &&
+          KALSHI_BASE64_RE.test(signature) &&
           Buffer.from(signature, 'base64').toString('base64') === signature,
       );
     } else {
-      signature = signKalshiMessage(this.#privateKey!, String(timestamp) + method + unsignedPath);
+      signature = signKalshiMessage(this.#privateKey!, ts + method + unsignedPath);
     }
     const headers = {
       'Content-Type': 'application/json',
       'KALSHI-ACCESS-KEY': this.#keyId,
-      'KALSHI-ACCESS-TIMESTAMP': String(timestamp),
+      'KALSHI-ACCESS-TIMESTAMP': ts,
       'KALSHI-ACCESS-SIGNATURE': signature,
     };
     return { method, path, headers, body };
