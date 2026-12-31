@@ -9,11 +9,14 @@ non-finite numbers, or violated proposal invariants.
 from __future__ import annotations
 
 import math
-from typing import Any, Mapping
+from typing import Any, Literal, Mapping, Optional, TypedDict
 
 from .errors import NetworkError
 
 _PROPOSAL_STATUSES = frozenset({"proposed", "applied", "rejected", "expired", "superseded"})
+_REPLY_KINDS = frozenset({"proposal", "explanation", "clarification", "refusal"})
+_FORBIDDEN_JSON_KEYS = frozenset({"__proto__", "constructor", "prototype"})
+_MAX_JSON_DEPTH = 32
 _RISK_LEVELS = frozenset({"lower", "neutral", "higher"})
 _AGENT_MODES = frozenset({"alerts", "paper"})
 _PORT_TYPES = frozenset(
@@ -23,6 +26,11 @@ _OUTCOME_ROLES = frozenset({"yes", "no", "up", "down"})
 _CHANGE_OPS = frozenset(
     {"set_param", "set_mode", "set_venues", "add_target", "remove_target", "replace_target"}
 )
+_AUTO_PREVIEW_STATUSES = frozenset(
+    {"attached", "skipped", "invalid_draft", "budget_exhausted", "failed"}
+)
+_SETTLEMENT_STATUSES = frozenset({"settled", "void", "open", "pending"})
+_MAX_PREVIEW_WINDOW_HOURS = 168
 _MAX_SAFE_INT = 2**53 - 1
 _MAX_REVISION = 2_147_483_647
 
@@ -55,6 +63,68 @@ _DEFINITION_REQUIRED_KEYS = (
 )
 _CHANGE_REQUIRED_KEYS = ("op", "path", "label", "unit", "before", "after")
 _RISK_REQUIRED_KEYS = ("level", "exposureCents", "lossCents", "modeChange", "notes")
+
+
+class AgentPreviewBacktestMetrics(TypedDict):
+    netPnlMicros: int
+    returnBps: Optional[int]
+    winRateBps: Optional[int]
+    maxDrawdownBps: Optional[int]
+    totalFeesMicros: int
+    tradeCount: int
+
+
+class _PreviewFill(TypedDict):
+    seq: int
+    eventTs: str
+    venue: str
+    marketId: str
+    outcomeId: str
+    side: Literal["buy", "sell"]
+    priceMicros: int
+    sizeMicros: int
+    feeMicros: int
+    realizedPnlMicros: Optional[int]
+
+
+class AgentPreviewBacktestFill(_PreviewFill, total=False):
+    """One fill of an assistant preview, with its settlement and later prices when known."""
+
+    marketTitle: Optional[str]
+    reason: Optional[str]
+    settlementStatus: Optional[Literal["settled", "void", "open", "pending"]]
+    settlementPriceMicros: Optional[int]
+    markout5mPriceMicros: Optional[int]
+    markout1hPriceMicros: Optional[int]
+    markout5mBps: Optional[int]
+    markout1hBps: Optional[int]
+    closePriceMicros: Optional[int]
+
+
+class AgentPreviewBacktestResponse(TypedDict):
+    """The preview the assistant attaches. It is smaller than ``PreviewBacktestResult``."""
+
+    previewId: str
+    oosMode: Literal["continuous"]
+    windowHours: int
+    splitTsMs: Optional[int]
+    inSample: AgentPreviewBacktestMetrics
+    outOfSample: AgentPreviewBacktestMetrics
+    totalFeesMicros: int
+    coveragePctBps: int
+    truncated: bool
+    sampleFills: list[AgentPreviewBacktestFill]
+
+
+class _AutoPreviewReason(TypedDict, total=False):
+    reason: Optional[str]
+
+
+class AgentAutoPreviewOutcome(_AutoPreviewReason):
+    """Outcome of the automatic preview. ``preview`` is None unless ``status`` is ``attached``."""
+
+    status: Literal["attached", "skipped", "invalid_draft", "budget_exhausted", "failed"]
+    preview: Optional[AgentPreviewBacktestResponse]
 
 
 def _bad(status: int, message: str) -> NetworkError:
@@ -327,3 +397,134 @@ def parse_assistant_proposal_response(data: object, status: int) -> dict[str, An
     _opt_rev(proposal["appliedRevision"], "data.proposal.appliedRevision", status)
 
     return dict(root)
+
+
+def validate_safe_json_object(value: object, name: str) -> dict[str, Any]:
+    """Ensure ``value`` is a plain JSON-safe mapping with finite numbers and bounded depth."""
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{name} must be a plain JSON object")
+
+    def _check(node: object, depth: int) -> Any:
+        if depth > _MAX_JSON_DEPTH:
+            raise ValueError(f"{name} is nested too deeply")
+        if node is None or type(node) in (bool, int, str):
+            return node
+        if type(node) is float:
+            if not math.isfinite(node):
+                raise ValueError(f"{name} must not contain non-finite numbers")
+            return node
+        if isinstance(node, Mapping):
+            out: dict[str, Any] = {}
+            for key, item in node.items():
+                if type(key) is not str:
+                    raise ValueError(f"{name} keys must be strings")
+                if key in _FORBIDDEN_JSON_KEYS:
+                    raise ValueError(f"{name} contains forbidden key: {key}")
+                out[key] = _check(item, depth + 1)
+            return out
+        if isinstance(node, (list, tuple)):
+            return [_check(item, depth + 1) for item in node]
+        raise ValueError(f"{name} contains non-JSON value of type {type(node).__name__}")
+
+    return _check(value, 0)
+
+
+def parse_suggested_prompts(reply: Mapping[str, Any], status: int = 200) -> tuple[str, ...] | None:
+    """Parse optional ``suggestedPrompts`` from an assistant reply into a tuple of strings."""
+    if "suggestedPrompts" not in reply or reply["suggestedPrompts"] is None:
+        return None
+    raw = _list(reply["suggestedPrompts"], "data.reply.suggestedPrompts", status)
+    prompts = tuple(
+        _str(item, f"data.reply.suggestedPrompts[{idx}]", status) for idx, item in enumerate(raw)
+    )
+    return prompts
+
+
+def _parse_preview_fill(val: object, name: str, status: int) -> None:
+    fill = _map(val, name, status)
+    _keys(fill, tuple(_PreviewFill.__annotations__), name, status)
+    # The server cleans these texts and can leave them blank.
+    for key in ("eventTs", "venue", "marketId", "outcomeId"):
+        _str(fill[key], f"{name}.{key}", status, allow_empty=True)
+    _enum(fill["side"], frozenset({"buy", "sell"}), f"{name}.side", status)
+    _int(fill["priceMicros"], f"{name}.priceMicros", status)
+    for key in ("seq", "sizeMicros", "feeMicros"):
+        _int(fill[key], f"{name}.{key}", status, lo=0)
+    for key in ("marketTitle", "reason"):
+        _opt_str(fill.get(key), f"{name}.{key}", status, allow_empty=True)
+    if fill.get("settlementStatus") is not None:
+        _enum(fill["settlementStatus"], _SETTLEMENT_STATUSES, f"{name}.settlementStatus", status)
+    for key in (
+        "realizedPnlMicros", "settlementPriceMicros", "markout5mPriceMicros",
+        "markout1hPriceMicros", "markout5mBps", "markout1hBps", "closePriceMicros",
+    ):
+        if fill.get(key) is not None:
+            _int(fill[key], f"{name}.{key}", status)
+
+
+def _parse_auto_preview(val: object, status: int) -> None:
+    """Validate the ``autoPreview`` that ``attachAutoPreviewToDraft`` adds to the reply."""
+    name = "data.reply.autoPreview"
+    outcome = _map(val, name, status)
+    _keys(outcome, ("status", "preview"), name, status)
+    attached = _enum(outcome["status"], _AUTO_PREVIEW_STATUSES, f"{name}.status", status) == "attached"
+    _opt_str(outcome.get("reason"), f"{name}.reason", status, allow_empty=True)
+    if attached != (outcome["preview"] is not None):
+        raise _bad(status, f"Invalid assistant response: {name}.preview must be set only when attached")
+    if not attached:
+        return
+    name = f"{name}.preview"
+    preview = _map(outcome["preview"], name, status)
+    _keys(preview, tuple(AgentPreviewBacktestResponse.__annotations__), name, status)
+    _str(preview["previewId"], f"{name}.previewId", status, allow_empty=True)
+    _enum(preview["oosMode"], frozenset({"continuous"}), f"{name}.oosMode", status)
+    _int(preview["windowHours"], f"{name}.windowHours", status, lo=1, hi=_MAX_PREVIEW_WINDOW_HOURS)
+    if preview["splitTsMs"] is not None:
+        _int(preview["splitTsMs"], f"{name}.splitTsMs", status)
+    for split in ("inSample", "outOfSample"):
+        metrics = _map(preview[split], f"{name}.{split}", status)
+        _keys(metrics, tuple(AgentPreviewBacktestMetrics.__annotations__), f"{name}.{split}", status)
+        _int(metrics["netPnlMicros"], f"{name}.{split}.netPnlMicros", status)
+        for key in ("totalFeesMicros", "tradeCount"):
+            _int(metrics[key], f"{name}.{split}.{key}", status, lo=0)
+        for key in ("returnBps", "winRateBps", "maxDrawdownBps"):
+            if metrics[key] is not None:
+                _int(metrics[key], f"{name}.{split}.{key}", status)
+    _int(preview["totalFeesMicros"], f"{name}.totalFeesMicros", status, lo=0)
+    _int(preview["coveragePctBps"], f"{name}.coveragePctBps", status, lo=0, hi=10_000)
+    if type(preview["truncated"]) is not bool:
+        raise _bad(status, f"Invalid assistant response: expected boolean for {name}.truncated")
+    for idx, fill in enumerate(_list(preview["sampleFills"], f"{name}.sampleFills", status)):
+        _parse_preview_fill(fill, f"{name}.sampleFills[{idx}]", status)
+
+
+def parse_assistant_message_response(data: object, status: int) -> dict[str, Any]:
+    """Validate ``{ reply, proposal }`` from POST /assistant/messages, including TA3 fields."""
+    root = _map(data, "data", status)
+    _keys(root, ("reply", "proposal"), "data", status)
+    reply_in = _map(root["reply"], "data.reply", status)
+    _keys(reply_in, ("kind", "text"), "data.reply", status)
+    _enum(reply_in["kind"], _REPLY_KINDS, "data.reply.kind", status)
+    _str(reply_in["text"], "data.reply.text", status, allow_empty=True)
+    if "missingInputs" in reply_in and reply_in["missingInputs"] is not None:
+        _str_list(reply_in["missingInputs"], "data.reply.missingInputs", status)
+    if "issues" in reply_in and reply_in["issues"] is not None:
+        for idx, issue in enumerate(_list(reply_in["issues"], "data.reply.issues", status)):
+            _map(issue, f"data.reply.issues[{idx}]", status)
+    if "autoPreview" in reply_in and reply_in["autoPreview"] is not None:
+        _parse_auto_preview(reply_in["autoPreview"], status)
+
+    reply_out = dict(reply_in)
+    if "suggestedPrompts" in reply_in:
+        parsed_prompts = parse_suggested_prompts(reply_in, status)
+        reply_out["suggested_prompts"] = parsed_prompts
+        if parsed_prompts is not None:
+            reply_out["suggestedPrompts"] = list(parsed_prompts)
+
+    proposal = root["proposal"]
+    if proposal is not None:
+        _map(proposal, "data.proposal", status)
+
+    out = dict(root)
+    out["reply"] = reply_out
+    return out

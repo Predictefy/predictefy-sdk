@@ -43,7 +43,7 @@ Guides:
 
 ## Install
 
-> **Beta version:** This guide covers `predictefy==1.0.0b25`. Pin an exact version from PyPI
+> **Beta version:** This guide covers `predictefy==1.0.0b27`. Pin an exact version from PyPI
 > or install the local package from the repository.
 
 ```bash
@@ -448,7 +448,7 @@ with no hosted execution hop. Pass an adapter as `adapter` to `DirectSession` (f
 
 | Adapter                     | Venue           | Import path                    | Native signer (`predictefy_exec_core`)      | Fallback (`native_signer=False` or unavailable)                       | Key credentials                                                                                                                      |
 | --------------------------- | --------------- | ------------------------------ | ------------------------------------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `PolymarketDirectAdapter`   | `polymarket`    | `predictefy.direct`            | `PolymarketSigner` (Polygon `chain_id=137`) | Deterministic Python secp256k1 signing                                | `address`, `private_key_hex`, `api_key`, `api_secret`, `api_passphrase` (optional `funder`, `signature_type` 1 or 2)                 |
+| `PolymarketDirectAdapter`   | `polymarket`    | `predictefy.direct`            | `PolymarketSigner` (Polygon `chain_id=137`) | Deterministic Python secp256k1 signing                                | `address`, `private_key_hex`, `api_key`, `api_secret`, `api_passphrase` (optional `funder`, `signature_type` 1, 2, or 3; for a type 3 deposit wallet, `funder` is the deposit wallet address and `private_key_hex` is its owner key) |
 | `KalshiDirectAdapter`       | `kalshi`        | `predictefy.direct`            | `KalshiSigner` (RSA keys only)              | Optional `cryptography` (RSA-PSS); required for Ed25519 signing       | `api_key_id`, `private_key_pem` (optional `order_api`, default `"events"`)                                                           |
 | `PolymarketUsDirectAdapter` | `polymarket_us` | `predictefy.direct`            | `PolymarketUsSigner`                        | Optional `cryptography` (Ed25519)                                     | `api_key_id`, `api_secret_key`                                                                                                       |
 | `GeminiDirectAdapter`       | `gemini`        | `predictefy.direct`            | `GeminiSigner`                              | Python stdlib HMAC-SHA384                                             | `api_key`, `api_secret` (optional `account`, `time_in_force`, `maker_or_cancel`, `nonce_mode`)                                       |
@@ -463,7 +463,10 @@ All nine adapters discover the optional PyO3 native Rust signer package `predict
 to force the local fallback, or pass a prebuilt signer instance.
 
 - For `PolymarketDirectAdapter`, the default wallet signs for itself; for a proxy or Safe, supply
-  `funder` and the matching `signature_type` of 1 or 2.
+  `funder` and the matching `signature_type` of 1 or 2. For a deposit wallet on Polygon, use
+  `signature_type=3`, set `funder` to the deposit wallet address, and sign with its owner key. These
+  orders use the ERC-7739 format and are always signed in Python, so do not pass a `native_signer`
+  instance.
 - `KalshiDirectAdapter` sends orders to the event book by default. Kalshi removed the older order
   endpoints, so pass `order_api="legacy"` only for a compatible endpoint of your own. Event fills need
   the original client order ID to price NO trades.

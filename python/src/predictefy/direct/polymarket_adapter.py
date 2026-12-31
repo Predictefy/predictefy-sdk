@@ -15,6 +15,8 @@ from ..native_signer import (
     _EXCHANGES,
     _wipe,
     encode_packed_order_record,
+    polymarket_deposit_wallet_inner_digest,
+    polymarket_deposit_wallet_signature_suffix,
     polymarket_order_to_packed_record_input,
 )
 from . import _polymarket_signing as signing
@@ -324,7 +326,7 @@ class PolymarketDirectAdapter(CachedSigner):
 
     def __init__(
         self, *, address: str, private_key_hex: str, api_key: str, api_secret: str,
-        api_passphrase: str, signature_type: Literal[0, 1, 2] = 0, funder: str | None = None,
+        api_passphrase: str, signature_type: Literal[0, 1, 2, 3] = 0, funder: str | None = None,
         chain_id: int = 137, origin: str = "https://clob.polymarket.com",
         native_signer: Any = None, now_ms: Callable[[], int] | None = None,
     ) -> None:
@@ -339,7 +341,7 @@ class PolymarketDirectAdapter(CachedSigner):
     @protected("Invalid Polymarket credentials")
     def _initialize(
         self, address: str, private_key_hex: str, api_key: str, api_secret: str,
-        api_passphrase: str, signature_type: Literal[0, 1, 2], funder: str | None,
+        api_passphrase: str, signature_type: Literal[0, 1, 2, 3], funder: str | None,
         chain_id: int, native_signer: Any,
     ) -> None:
         try:
@@ -348,9 +350,10 @@ class PolymarketDirectAdapter(CachedSigner):
             self._address = signing.address(address)
             self._maker = signing.address(funder if funder is not None else address)
             self._public = signing.public_key(self._key, self._address)
-            check(_is_uint(signature_type) and signature_type <= 2 and int(self._maker, 16))
+            check(_is_uint(signature_type) and signature_type <= 3 and int(self._maker, 16))
             check((signature_type == 0) == (self._maker == self._address))
             check(_is_uint(chain_id) and chain_id > 0)
+            check(signature_type != 3 or chain_id == 137)
             self._chain_id, self._signature_type = chain_id, signature_type
             check(all(_valid_id(v, 512) for v in (api_key, api_passphrase, api_secret)))
             check(all(0x21 <= ord(c) <= 0x7E for c in api_key))
@@ -361,7 +364,10 @@ class PolymarketDirectAdapter(CachedSigner):
             self._secret = bytearray(base64.b64decode(padded, validate=True))
             check(self._secret)
             self._api_key, self._passphrase = api_key, api_passphrase
-            if chain_id == 137:
+            if signature_type == 3:
+                # Native Rust signer only supports signature types 0..2; type 3 uses ERC-7739 in Python.
+                check(native_signer is None or native_signer is False)
+            elif chain_id == 137:
                 self._load(native_signer, "PolymarketSigner", "sign_order", self._key)
                 if self._native is not None:
                     _wipe(self._key)
@@ -402,7 +408,9 @@ class PolymarketDirectAdapter(CachedSigner):
         check(type(token) is str and re.fullmatch(r"0|[1-9][0-9]{0,77}", token) and int(token) < 2**256)
         now = self._timestamp()
         message = {
-            "salt": salt, "maker": self._maker, "signer": self._address, "tokenId": token,
+            "salt": salt, "maker": self._maker,
+            "signer": self._maker if self._signature_type == 3 else self._address,
+            "tokenId": token,
             "makerAmount": cash if buy else shares, "takerAmount": shares if buy else cash,
             "side": 0 if buy else 1, "signatureType": self._signature_type, "timestamp": str(now),
             "metadata": _ZERO_HASH, "builder": _ZERO_HASH,
@@ -418,6 +426,13 @@ class PolymarketDirectAdapter(CachedSigner):
     @protected("Polymarket order signing failed")
     def _signature(self, message: dict[str, Any], contract: str) -> str:
         self._ready()
+        if self._signature_type == 3:
+            check(self._native is None and self._chain_id == 137)
+            domain = dict(_DOMAIN, chainId=self._chain_id, verifyingContract=contract)
+            hashed = polymarket_deposit_wallet_inner_digest(message, domain)
+            inner_sig = signing.sign(self._key, hashed)
+            suffix = polymarket_deposit_wallet_signature_suffix(message, domain)
+            return "0x" + inner_sig.hex() + suffix[2:]
         hashed = signing.digest(message, self._chain_id, contract)
         if self._native is None:
             return "0x" + signing.sign(self._key, hashed).hex()

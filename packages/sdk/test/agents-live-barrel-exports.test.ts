@@ -98,6 +98,12 @@ type _PortalTypeParity = [
 type _AllPortalTypesMatch = _PortalTypeParity[number] extends true ? true : never;
 const _typeParityWitness: _AllPortalTypesMatch = true;
 
+// The field must stay optional and nullable at the SDK root.
+const _termsHashWitness: AssertEqual<
+  Pick<RootLiveEligibility, 'currentTermsHash'>,
+  { currentTermsHash?: string | null }
+> = true;
+
 const EXPECTED_METHODS: readonly string[] = [
   'getEligibility',
   'recordConsent',
@@ -147,6 +153,36 @@ describe('TA1L live execution portal barrel exports', () => {
     expect(protoMethods).toEqual([...EXPECTED_METHODS].sort());
     for (const method of EXPECTED_METHODS) {
       expect(typeof Reflect.get(RootAgentsLiveClient.prototype, method)).toBe('function');
+    }
+  });
+
+  it('types and returns currentTermsHash as a string, null or omitted via the SDK root', async () => {
+    expect(_termsHashWitness).toBe(true);
+    const base: RootLiveEligibility = {
+      eligible: false,
+      planEntitled: true,
+      consentActive: false,
+      currentTermsVersion: 'v1',
+      limitsConfigured: true,
+      activeLiveRuns: 0,
+      maxLiveRuns: 1,
+      verifiedBindings: 1,
+      enabledLanes: ['core_execution'],
+      reasons: [],
+    };
+    const cases: RootLiveEligibility[] = [
+      { ...base, currentTermsHash: 'ab'.repeat(32) },
+      { ...base, currentTermsHash: null },
+      base,
+    ];
+    for (const eligibility of cases) {
+      const { fn } = fakeFetch(jsonResponse({ ok: true, data: { eligibility } }));
+      const client = new RootAgentsLiveClient({
+        baseUrl: 'https://portal.test',
+        apiKey: 'testkey',
+        fetchFn: fn,
+      });
+      expect((await client.getEligibility()).eligibility).toStrictEqual(eligibility);
     }
   });
 

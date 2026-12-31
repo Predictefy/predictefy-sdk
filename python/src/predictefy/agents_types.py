@@ -398,7 +398,7 @@ class BacktestError(TypedDict):
     message: str
 
 
-class AgentBacktest(TypedDict):
+class _RequiredAgentBacktest(TypedDict):
     id: str
     strategyId: str
     revision: int
@@ -423,6 +423,13 @@ class AgentBacktest(TypedDict):
     createdAt: str
     startedAt: Optional[str]
     endedAt: Optional[str]
+
+
+class AgentBacktest(_RequiredAgentBacktest, total=False):
+    #: From 0 to 100. ``None`` until a worker reports progress. Older API answers do not have it.
+    progressPct: Optional[float]
+    #: The recorded market time that the replay has reached. ``None`` or absent like ``progressPct``.
+    processedThroughTs: Optional[str]
 
 
 class AgentSeriesPoint(TypedDict):

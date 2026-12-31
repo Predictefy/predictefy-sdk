@@ -409,6 +409,12 @@ from ._stream_types import (
 from .stream import AsyncPredictefyStream, StreamTransport, StreamTransportClosed
 from .agents import AgentsClient, AsyncAgentsClient
 from .agents_assistant import AgentsAssistantClient, AsyncAgentsAssistantClient
+from ._agents_assistant_parsers import (
+    AgentAutoPreviewOutcome,
+    AgentPreviewBacktestFill,
+    AgentPreviewBacktestMetrics,
+    AgentPreviewBacktestResponse,
+)
 from .async_client import AsyncPredictefyClient
 
 # 2026-12-15 (#118 Stage 2): opt-in order signer behind PREDICTEFY_RUST_SIGNER_MODE (default off).
@@ -426,6 +432,19 @@ from .native_signer import (
     sign_kalshi_request,
     sign_packed_order,
     sign_polymarket_order,
+)
+from .agents_live_types import LiveRunStatus, parse_live_eligibility
+from .agents_ta3 import (
+    ClonePublicTemplateResult,
+    HaltOrFlattenResult,
+    PreviewBacktestResult,
+    PreviewBacktestSplitMetrics,
+    async_clone_public_template,
+    async_halt_live_run,
+    async_preview_backtest,
+    clone_public_template,
+    halt_live_run,
+    preview_backtest,
 )
 # Trading Agent Studio TA1L: Portal live execution clients (agents-v1.3) and wire types.
 from .agents_live_portal import (
@@ -453,6 +472,7 @@ from .agents_live_portal import (
     LiveConsent,
     LiveConsentBody,
     LiveEligibility,
+    LiveHaltBody,
     LiveHaltReason,
     LiveHttpClient,
     LiveLane,
@@ -926,6 +946,7 @@ __all__ = [
     "LiveConsent",
     "LiveConsentBody",
     "LiveEligibility",
+    "LiveHaltBody",
     "LiveHaltReason",
     "LiveHttpClient",
     "LiveLane",
@@ -946,6 +967,7 @@ __all__ = [
     "LiveRunEnvelope",
     "LiveRunOrder",
     "LiveRunOrderCounts",
+    "LiveRunStatus",
     "LiveRunUsage",
     "LiveSettings",
     "LiveStart",
@@ -960,4 +982,20 @@ __all__ = [
     "Revoked",
     "RunStarted",
     "StartLiveRunBody",
+    # Trading Agent Studio TA3: previews, template cloning, Stop-and-Flatten, and live defaultCaps parser.
+    "AgentAutoPreviewOutcome",
+    "AgentPreviewBacktestFill",
+    "AgentPreviewBacktestMetrics",
+    "AgentPreviewBacktestResponse",
+    "ClonePublicTemplateResult",
+    "HaltOrFlattenResult",
+    "PreviewBacktestResult",
+    "PreviewBacktestSplitMetrics",
+    "async_clone_public_template",
+    "async_halt_live_run",
+    "async_preview_backtest",
+    "clone_public_template",
+    "halt_live_run",
+    "parse_live_eligibility",
+    "preview_backtest",
 ]

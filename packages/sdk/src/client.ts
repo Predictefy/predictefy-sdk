@@ -3985,7 +3985,10 @@ export class Predictefy {
             venue: 'pascal',
             executionId: params.executionId,
             idempotencyKey: params.idempotencyKey,
-            body: { signer: params.signer },
+            body: {
+              signer: params.signer,
+              ...(params.recvWindowMs !== undefined ? { recvWindowMs: params.recvWindowMs } : {}),
+            },
           }),
           'pascal',
         ),

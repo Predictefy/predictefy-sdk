@@ -505,7 +505,36 @@ def test_result_types_have_exactly_the_contract_fields(name: str) -> None:
     fields = set(re.findall(r"^  (\w+)\??:", match[2], re.M))
     if match[1]:
         fields |= set(getattr(agents_types, RENAMED.get(match[1], match[1])).__annotations__)
+    if name == "Backtest":
+        # The API adds these to the contract's Backtest (BacktestProgress in agent-studio runs/types.ts).
+        fields |= {"progressPct", "processedThroughTs"}
     assert set(getattr(agents_types, RENAMED.get(name, name)).__annotations__) == fields
+
+
+@pytest.mark.parametrize("progress", [
+    {},  # an API answer from before these fields existed
+    {"progressPct": None, "processedThroughTs": None},
+    {"progressPct": 0, "processedThroughTs": None},
+    {"progressPct": 42.5, "processedThroughTs": "2026-12-01T12:00:00.000Z"},
+    {"progressPct": 100, "processedThroughTs": "2026-12-01T12:00:00.000Z"},
+])
+def test_backtest_progress_is_returned_unchanged(call: Call, progress: dict[str, Any]) -> None:
+    backtest = {"id": ID, "status": "running", **progress}
+    for method in ("create_backtest", "get_backtest", "cancel_backtest"):
+        _, args, kwargs, *_ = BY_METHOD[method]
+        result = call(recorder([], {"backtest": backtest}), method, *args, **kwargs)["backtest"]
+        assert result == backtest
+        assert result.get("progressPct") == progress.get("progressPct")
+        assert result.get("processedThroughTs") == progress.get("processedThroughTs")
+    listed = call(recorder([], {"backtests": [backtest], "page": {}}), "list_backtests", ID)
+    assert listed["backtests"] == [backtest]
+
+
+def test_backtest_progress_is_optional_and_nullable() -> None:
+    hints = get_type_hints(agents_types.AgentBacktest)
+    assert hints["progressPct"] == Optional[float]
+    assert hints["processedThroughTs"] == Optional[str]
+    assert agents_types.AgentBacktest.__optional_keys__ == {"progressPct", "processedThroughTs"}
 
 
 def test_exports_and_type_hints_resolve() -> None:

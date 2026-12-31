@@ -1128,6 +1128,9 @@ class _RequiredUnifiedEvent(TypedDict):
     volume24h: Optional[float]
     # 2026-10-19 (event volume): retain the camel-case wire key, including an explicit None.
     venueVolume24h: Optional[float]
+    # 2026-12-30 (DI1 event volume): venue-reported lifetime parent event USD volume
+    # (including closed/resolved and truncated sub-markets) when available, else None.
+    venueVolume: Optional[float]
     url: str
     canonicalCategory: Optional[str]
     canonicalTags: list[str]

@@ -112,6 +112,7 @@ describe('order writes with an unknown outcome', () => {
         tradeType: 'clob',
         marketType: 'single',
         status: 'FUNDED',
+        metadata: { fee: false },
         venue: { exchange: '0x05c748E2f4DcDe0ec9Fa8DDc40DE6b867f923fa5', adapter: null },
         tokens,
       }),

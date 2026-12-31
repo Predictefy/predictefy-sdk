@@ -238,6 +238,10 @@ export interface AgentBacktest {
   createdAt: string;
   startedAt: string | null;
   endedAt: string | null;
+  /** From 0 to 100. Null until a worker reports progress. Older API answers do not have it. */
+  progressPct?: number | null;
+  /** The recorded market time that the replay has reached. Null or absent like `progressPct`. */
+  processedThroughTs?: string | null;
 }
 
 export interface AgentBacktestSummary {
@@ -344,6 +348,12 @@ export interface AgentReadiness {
     detail: string;
   }>;
 }
+
+/**
+ * Status of a live run. `flattening` means that a Stop-and-Flatten request is selling its positions.
+ * It is separate from `AgentRun` because the `/v1/agents` specification does not have this status.
+ */
+export type LiveRunStatus = AgentRun['status'] | 'flattening';
 
 export interface AgentRun {
   id: string;

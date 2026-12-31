@@ -33,11 +33,11 @@
       "price": 0.01,
       "shares": 100,
       "side": "buy",
-      "fee": 0.07000000000000006,
+      "fee": 0.07,
       "feeModel": "verified",
       "orderMinimum": 0,
       "fixedFee": 0,
-      "orderTotal": 0.07000000000000006,
+      "orderTotal": 0.07,
       "denomination": "cash",
       "evidence": "verified"
     },
@@ -46,11 +46,11 @@
       "price": 0.01,
       "shares": 100,
       "side": "sell",
-      "fee": 0.07000000000000006,
+      "fee": 0.07,
       "feeModel": "verified",
       "orderMinimum": 0,
       "fixedFee": 0,
-      "orderTotal": 0.07000000000000006,
+      "orderTotal": 0.07,
       "denomination": "cash",
       "evidence": "verified"
     },
@@ -59,11 +59,11 @@
       "price": 0.01,
       "shares": 1000,
       "side": "buy",
-      "fee": 0.6999999999999993,
+      "fee": 0.7,
       "feeModel": "verified",
       "orderMinimum": 0,
       "fixedFee": 0,
-      "orderTotal": 0.6999999999999993,
+      "orderTotal": 0.7,
       "denomination": "cash",
       "evidence": "verified"
     },
@@ -72,11 +72,11 @@
       "price": 0.01,
       "shares": 1000,
       "side": "sell",
-      "fee": 0.6999999999999993,
+      "fee": 0.7,
       "feeModel": "verified",
       "orderMinimum": 0,
       "fixedFee": 0,
-      "orderTotal": 0.6999999999999993,
+      "orderTotal": 0.7,
       "denomination": "cash",
       "evidence": "verified"
     },
@@ -85,11 +85,11 @@
       "price": 0.25,
       "shares": 1,
       "side": "buy",
-      "fee": 0.020000000000000018,
+      "fee": 0.02,
       "feeModel": "verified",
       "orderMinimum": 0,
       "fixedFee": 0,
-      "orderTotal": 0.020000000000000018,
+      "orderTotal": 0.02,
       "denomination": "cash",
       "evidence": "verified"
     },
@@ -98,11 +98,11 @@
       "price": 0.25,
       "shares": 1,
       "side": "sell",
-      "fee": 0.020000000000000018,
+      "fee": 0.02,
       "feeModel": "verified",
       "orderMinimum": 0,
       "fixedFee": 0,
-      "orderTotal": 0.020000000000000018,
+      "orderTotal": 0.02,
       "denomination": "cash",
       "evidence": "verified"
     },
@@ -111,11 +111,11 @@
       "price": 0.25,
       "shares": 100,
       "side": "buy",
-      "fee": 1.3200000000000003,
+      "fee": 1.32,
       "feeModel": "verified",
       "orderMinimum": 0,
       "fixedFee": 0,
-      "orderTotal": 1.3200000000000003,
+      "orderTotal": 1.32,
       "denomination": "cash",
       "evidence": "verified"
     },
@@ -124,11 +124,11 @@
       "price": 0.25,
       "shares": 100,
       "side": "sell",
-      "fee": 1.3200000000000003,
+      "fee": 1.32,
       "feeModel": "verified",
       "orderMinimum": 0,
       "fixedFee": 0,
-      "orderTotal": 1.3200000000000003,
+      "orderTotal": 1.32,
       "denomination": "cash",
       "evidence": "verified"
     },
@@ -137,11 +137,11 @@
       "price": 0.25,
       "shares": 1000,
       "side": "buy",
-      "fee": 13.129999999999995,
+      "fee": 13.13,
       "feeModel": "verified",
       "orderMinimum": 0,
       "fixedFee": 0,
-      "orderTotal": 13.129999999999995,
+      "orderTotal": 13.13,
       "denomination": "cash",
       "evidence": "verified"
     },
@@ -150,11 +150,11 @@
       "price": 0.25,
       "shares": 1000,
       "side": "sell",
-      "fee": 13.129999999999995,
+      "fee": 13.13,
       "feeModel": "verified",
       "orderMinimum": 0,
       "fixedFee": 0,
-      "orderTotal": 13.129999999999995,
+      "orderTotal": 13.13,
       "denomination": "cash",
       "evidence": "verified"
     },
@@ -163,11 +163,11 @@
       "price": 0.5,
       "shares": 1,
       "side": "buy",
-      "fee": 0.020000000000000018,
+      "fee": 0.02,
       "feeModel": "verified",
       "orderMinimum": 0,
       "fixedFee": 0,
-      "orderTotal": 0.020000000000000018,
+      "orderTotal": 0.02,
       "denomination": "cash",
       "evidence": "verified"
     },
@@ -176,11 +176,11 @@
       "price": 0.5,
       "shares": 1,
       "side": "sell",
-      "fee": 0.020000000000000018,
+      "fee": 0.02,
       "feeModel": "verified",
       "orderMinimum": 0,
       "fixedFee": 0,
-      "orderTotal": 0.020000000000000018,
+      "orderTotal": 0.02,
       "denomination": "cash",
       "evidence": "verified"
     },
@@ -241,11 +241,11 @@
       "price": 0.54,
       "shares": 1,
       "side": "buy",
-      "fee": 0.020000000000000018,
+      "fee": 0.02,
       "feeModel": "verified",
       "orderMinimum": 0,
       "fixedFee": 0,
-      "orderTotal": 0.020000000000000018,
+      "orderTotal": 0.02,
       "denomination": "cash",
       "evidence": "verified"
     },
@@ -254,11 +254,11 @@
       "price": 0.54,
       "shares": 1,
       "side": "sell",
-      "fee": 0.020000000000000018,
+      "fee": 0.02,
       "feeModel": "verified",
       "orderMinimum": 0,
       "fixedFee": 0,
-      "orderTotal": 0.020000000000000018,
+      "orderTotal": 0.02,
       "denomination": "cash",
       "evidence": "verified"
     },
@@ -267,11 +267,11 @@
       "price": 0.54,
       "shares": 100,
       "side": "buy",
-      "fee": 1.740000000000002,
+      "fee": 1.74,
       "feeModel": "verified",
       "orderMinimum": 0,
       "fixedFee": 0,
-      "orderTotal": 1.740000000000002,
+      "orderTotal": 1.74,
       "denomination": "cash",
       "evidence": "verified"
     },
@@ -280,11 +280,11 @@
       "price": 0.54,
       "shares": 100,
       "side": "sell",
-      "fee": 1.740000000000002,
+      "fee": 1.74,
       "feeModel": "verified",
       "orderMinimum": 0,
       "fixedFee": 0,
-      "orderTotal": 1.740000000000002,
+      "orderTotal": 1.74,
       "denomination": "cash",
       "evidence": "verified"
     },
@@ -293,11 +293,11 @@
       "price": 0.54,
       "shares": 1000,
       "side": "buy",
-      "fee": 17.389999999999986,
+      "fee": 17.39,
       "feeModel": "verified",
       "orderMinimum": 0,
       "fixedFee": 0,
-      "orderTotal": 17.389999999999986,
+      "orderTotal": 17.39,
       "denomination": "cash",
       "evidence": "verified"
     },
@@ -306,11 +306,11 @@
       "price": 0.54,
       "shares": 1000,
       "side": "sell",
-      "fee": 17.389999999999986,
+      "fee": 17.39,
       "feeModel": "verified",
       "orderMinimum": 0,
       "fixedFee": 0,
-      "orderTotal": 17.389999999999986,
+      "orderTotal": 17.39,
       "denomination": "cash",
       "evidence": "verified"
     },
@@ -319,11 +319,11 @@
       "price": 0.99,
       "shares": 1,
       "side": "buy",
-      "fee": 0.010000000000000009,
+      "fee": 0.01,
       "feeModel": "verified",
       "orderMinimum": 0,
       "fixedFee": 0,
-      "orderTotal": 0.010000000000000009,
+      "orderTotal": 0.01,
       "denomination": "cash",
       "evidence": "verified"
     },
@@ -332,11 +332,11 @@
       "price": 0.99,
       "shares": 1,
       "side": "sell",
-      "fee": 0.010000000000000009,
+      "fee": 0.01,
       "feeModel": "verified",
       "orderMinimum": 0,
       "fixedFee": 0,
-      "orderTotal": 0.010000000000000009,
+      "orderTotal": 0.01,
       "denomination": "cash",
       "evidence": "verified"
     },
@@ -345,11 +345,11 @@
       "price": 0.99,
       "shares": 100,
       "side": "buy",
-      "fee": 0.06999999999999318,
+      "fee": 0.07,
       "feeModel": "verified",
       "orderMinimum": 0,
       "fixedFee": 0,
-      "orderTotal": 0.06999999999999318,
+      "orderTotal": 0.07,
       "denomination": "cash",
       "evidence": "verified"
     },
@@ -358,11 +358,11 @@
       "price": 0.99,
       "shares": 100,
       "side": "sell",
-      "fee": 0.06999999999999318,
+      "fee": 0.07,
       "feeModel": "verified",
       "orderMinimum": 0,
       "fixedFee": 0,
-      "orderTotal": 0.06999999999999318,
+      "orderTotal": 0.07,
       "denomination": "cash",
       "evidence": "verified"
     },
@@ -371,11 +371,11 @@
       "price": 0.99,
       "shares": 1000,
       "side": "buy",
-      "fee": 0.7000000000000455,
+      "fee": 0.7,
       "feeModel": "verified",
       "orderMinimum": 0,
       "fixedFee": 0,
-      "orderTotal": 0.7000000000000455,
+      "orderTotal": 0.7,
       "denomination": "cash",
       "evidence": "verified"
     },
@@ -384,11 +384,11 @@
       "price": 0.99,
       "shares": 1000,
       "side": "sell",
-      "fee": 0.7000000000000455,
+      "fee": 0.7,
       "feeModel": "verified",
       "orderMinimum": 0,
       "fixedFee": 0,
-      "orderTotal": 0.7000000000000455,
+      "orderTotal": 0.7,
       "denomination": "cash",
       "evidence": "verified"
     },
@@ -793,7 +793,7 @@
       "fixedFee": 0,
       "orderTotal": 0.01,
       "denomination": "cash",
-      "evidence": "verified"
+      "evidence": "estimated"
     },
     {
       "venue": "gemini",
@@ -806,7 +806,7 @@
       "fixedFee": 0,
       "orderTotal": 0.01,
       "denomination": "cash",
-      "evidence": "verified"
+      "evidence": "estimated"
     },
     {
       "venue": "gemini",
@@ -819,7 +819,7 @@
       "fixedFee": 0,
       "orderTotal": 0.07,
       "denomination": "cash",
-      "evidence": "verified"
+      "evidence": "estimated"
     },
     {
       "venue": "gemini",
@@ -832,7 +832,7 @@
       "fixedFee": 0,
       "orderTotal": 0.07,
       "denomination": "cash",
-      "evidence": "verified"
+      "evidence": "estimated"
     },
     {
       "venue": "gemini",
@@ -845,7 +845,7 @@
       "fixedFee": 0,
       "orderTotal": 0.7,
       "denomination": "cash",
-      "evidence": "verified"
+      "evidence": "estimated"
     },
     {
       "venue": "gemini",
@@ -858,7 +858,7 @@
       "fixedFee": 0,
       "orderTotal": 0.7,
       "denomination": "cash",
-      "evidence": "verified"
+      "evidence": "estimated"
     },
     {
       "venue": "gemini",
@@ -871,7 +871,7 @@
       "fixedFee": 0,
       "orderTotal": 0.02,
       "denomination": "cash",
-      "evidence": "verified"
+      "evidence": "estimated"
     },
     {
       "venue": "gemini",
@@ -884,7 +884,7 @@
       "fixedFee": 0,
       "orderTotal": 0.02,
       "denomination": "cash",
-      "evidence": "verified"
+      "evidence": "estimated"
     },
     {
       "venue": "gemini",
@@ -897,7 +897,7 @@
       "fixedFee": 0,
       "orderTotal": 1.32,
       "denomination": "cash",
-      "evidence": "verified"
+      "evidence": "estimated"
     },
     {
       "venue": "gemini",
@@ -910,7 +910,7 @@
       "fixedFee": 0,
       "orderTotal": 1.32,
       "denomination": "cash",
-      "evidence": "verified"
+      "evidence": "estimated"
     },
     {
       "venue": "gemini",
@@ -923,7 +923,7 @@
       "fixedFee": 0,
       "orderTotal": 13.13,
       "denomination": "cash",
-      "evidence": "verified"
+      "evidence": "estimated"
     },
     {
       "venue": "gemini",
@@ -936,163 +936,163 @@
       "fixedFee": 0,
       "orderTotal": 13.13,
       "denomination": "cash",
-      "evidence": "verified"
+      "evidence": "estimated"
     },
     {
       "venue": "gemini",
       "price": 0.5,
       "shares": 1,
       "side": "buy",
-      "fee": 0.02,
+      "fee": 0.03,
       "feeModel": "verified",
       "orderMinimum": 0,
       "fixedFee": 0,
-      "orderTotal": 0.02,
+      "orderTotal": 0.03,
       "denomination": "cash",
-      "evidence": "verified"
+      "evidence": "estimated"
     },
     {
       "venue": "gemini",
       "price": 0.5,
       "shares": 1,
       "side": "sell",
-      "fee": 0.02,
+      "fee": 0.03,
       "feeModel": "verified",
       "orderMinimum": 0,
       "fixedFee": 0,
-      "orderTotal": 0.02,
+      "orderTotal": 0.03,
       "denomination": "cash",
-      "evidence": "verified"
+      "evidence": "estimated"
     },
     {
       "venue": "gemini",
       "price": 0.5,
       "shares": 100,
       "side": "buy",
-      "fee": 1.75,
+      "fee": 2.5,
       "feeModel": "verified",
       "orderMinimum": 0,
       "fixedFee": 0,
-      "orderTotal": 1.75,
+      "orderTotal": 2.5,
       "denomination": "cash",
-      "evidence": "verified"
+      "evidence": "estimated"
     },
     {
       "venue": "gemini",
       "price": 0.5,
       "shares": 100,
       "side": "sell",
-      "fee": 1.75,
+      "fee": 2.5,
       "feeModel": "verified",
       "orderMinimum": 0,
       "fixedFee": 0,
-      "orderTotal": 1.75,
+      "orderTotal": 2.5,
       "denomination": "cash",
-      "evidence": "verified"
+      "evidence": "estimated"
     },
     {
       "venue": "gemini",
       "price": 0.5,
       "shares": 1000,
       "side": "buy",
-      "fee": 17.5,
+      "fee": 25,
       "feeModel": "verified",
       "orderMinimum": 0,
       "fixedFee": 0,
-      "orderTotal": 17.5,
+      "orderTotal": 25,
       "denomination": "cash",
-      "evidence": "verified"
+      "evidence": "estimated"
     },
     {
       "venue": "gemini",
       "price": 0.5,
       "shares": 1000,
       "side": "sell",
-      "fee": 17.5,
+      "fee": 25,
       "feeModel": "verified",
       "orderMinimum": 0,
       "fixedFee": 0,
-      "orderTotal": 17.5,
+      "orderTotal": 25,
       "denomination": "cash",
-      "evidence": "verified"
+      "evidence": "estimated"
     },
     {
       "venue": "gemini",
       "price": 0.54,
       "shares": 1,
       "side": "buy",
-      "fee": 0.02,
+      "fee": 0.03,
       "feeModel": "verified",
       "orderMinimum": 0,
       "fixedFee": 0,
-      "orderTotal": 0.02,
+      "orderTotal": 0.03,
       "denomination": "cash",
-      "evidence": "verified"
+      "evidence": "estimated"
     },
     {
       "venue": "gemini",
       "price": 0.54,
       "shares": 1,
       "side": "sell",
-      "fee": 0.02,
+      "fee": 0.03,
       "feeModel": "verified",
       "orderMinimum": 0,
       "fixedFee": 0,
-      "orderTotal": 0.02,
+      "orderTotal": 0.03,
       "denomination": "cash",
-      "evidence": "verified"
+      "evidence": "estimated"
     },
     {
       "venue": "gemini",
       "price": 0.54,
       "shares": 100,
       "side": "buy",
-      "fee": 1.74,
+      "fee": 2.3,
       "feeModel": "verified",
       "orderMinimum": 0,
       "fixedFee": 0,
-      "orderTotal": 1.74,
+      "orderTotal": 2.3,
       "denomination": "cash",
-      "evidence": "verified"
+      "evidence": "estimated"
     },
     {
       "venue": "gemini",
       "price": 0.54,
       "shares": 100,
       "side": "sell",
-      "fee": 1.74,
+      "fee": 2.3,
       "feeModel": "verified",
       "orderMinimum": 0,
       "fixedFee": 0,
-      "orderTotal": 1.74,
+      "orderTotal": 2.3,
       "denomination": "cash",
-      "evidence": "verified"
+      "evidence": "estimated"
     },
     {
       "venue": "gemini",
       "price": 0.54,
       "shares": 1000,
       "side": "buy",
-      "fee": 17.39,
+      "fee": 23,
       "feeModel": "verified",
       "orderMinimum": 0,
       "fixedFee": 0,
-      "orderTotal": 17.39,
+      "orderTotal": 23,
       "denomination": "cash",
-      "evidence": "verified"
+      "evidence": "estimated"
     },
     {
       "venue": "gemini",
       "price": 0.54,
       "shares": 1000,
       "side": "sell",
-      "fee": 17.39,
+      "fee": 23,
       "feeModel": "verified",
       "orderMinimum": 0,
       "fixedFee": 0,
-      "orderTotal": 17.39,
+      "orderTotal": 23,
       "denomination": "cash",
-      "evidence": "verified"
+      "evidence": "estimated"
     },
     {
       "venue": "gemini",
@@ -1105,7 +1105,7 @@
       "fixedFee": 0,
       "orderTotal": 0.01,
       "denomination": "cash",
-      "evidence": "verified"
+      "evidence": "estimated"
     },
     {
       "venue": "gemini",
@@ -1118,7 +1118,7 @@
       "fixedFee": 0,
       "orderTotal": 0.01,
       "denomination": "cash",
-      "evidence": "verified"
+      "evidence": "estimated"
     },
     {
       "venue": "gemini",
@@ -1131,7 +1131,7 @@
       "fixedFee": 0,
       "orderTotal": 0.07,
       "denomination": "cash",
-      "evidence": "verified"
+      "evidence": "estimated"
     },
     {
       "venue": "gemini",
@@ -1144,7 +1144,7 @@
       "fixedFee": 0,
       "orderTotal": 0.07,
       "denomination": "cash",
-      "evidence": "verified"
+      "evidence": "estimated"
     },
     {
       "venue": "gemini",
@@ -1157,7 +1157,7 @@
       "fixedFee": 0,
       "orderTotal": 0.7,
       "denomination": "cash",
-      "evidence": "verified"
+      "evidence": "estimated"
     },
     {
       "venue": "gemini",
@@ -1170,7 +1170,7 @@
       "fixedFee": 0,
       "orderTotal": 0.7,
       "denomination": "cash",
-      "evidence": "verified"
+      "evidence": "estimated"
     },
     {
       "venue": "pascal",

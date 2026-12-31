@@ -288,7 +288,7 @@ const position = shape({
 });
 const liveRunFields = shape({
   runId: id,
-  tradingState: oneOf('active', 'paused', 'stopping', 'settled', 'reopened'),
+  tradingState: oneOf('active', 'paused', 'flattening', 'stopping', 'settled', 'reopened'),
   haltReason: nullable(
     oneOf(
       'STALE_BOOK',
@@ -318,6 +318,8 @@ const liveRunFields = shape({
       'PLATFORM_HALT',
       'RUNNER_LOST',
       'OWNER_HALT',
+      // The database sets this reason together with the flattening state (migration 0526).
+      'OWNER_FLATTEN',
       'KILL_SWITCH',
     ),
   ),
@@ -434,7 +436,16 @@ const run = shape({
   revision,
   definitionHash: id,
   mode: oneOf('live'),
-  status: oneOf('starting', 'running', 'quarantined', 'halted', 'killed', 'completed', 'failed'),
+  status: oneOf(
+    'starting',
+    'running',
+    'flattening',
+    'quarantined',
+    'halted',
+    'killed',
+    'completed',
+    'failed',
+  ),
   statusReason: nullable(text),
   readinessId: id,
   killEpoch: count,

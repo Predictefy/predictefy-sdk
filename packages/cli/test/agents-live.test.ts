@@ -132,6 +132,79 @@ describe('TA1L live CLI command parity (all 19 operations)', () => {
     expect(human.stdout).toContain('eligible: yes');
   });
 
+  it('eligibility surfaces currentTermsHash when present, null, or omitted', async () => {
+    const base = { eligible: false, currentTermsVersion: '2026-12' };
+    const read = async (eligibility: Record<string, unknown>) => {
+      const responseBody = { ok: true, data: { eligibility } };
+      const json = await invoke(['eligibility', '--json'], { responseBody });
+      expect(json.exitCode).toBe(0);
+      expect(JSON.parse(json.stdout)).toEqual(responseBody);
+      const human = await invoke(['eligibility'], { responseBody });
+      expect(human.exitCode).toBe(0);
+      expect(human.stderr).toBe('');
+      return human.stdout;
+    };
+
+    const present = await read({ ...base, currentTermsHash: TERMS_HASH });
+    expect(present).toContain('currentTermsVersion: 2026-12\n');
+    // The whole digest must print, because users copy it into --terms-hash.
+    expect(present).toContain(`currentTermsHash: ${TERMS_HASH}\n`);
+
+    // A null hash prints the CLI's normal empty-value placeholder, never the text "null".
+    const empty = await read({ ...base, currentTermsHash: null });
+    expect(empty).toMatch(/^currentTermsHash: \u2014$/m);
+
+    // An older server omits the field, so the output keeps its previous shape.
+    const omitted = await read(base);
+    expect(omitted).toBe('eligibility:\neligible: no\ncurrentTermsVersion: 2026-12\n');
+  });
+
+  it('consent rejects bad terms flags before any request and points to live eligibility', async () => {
+    const hint = 'predictefy agents live eligibility';
+    const consent = (terms: string[]) => invoke(['consent', ...terms, '--confirm']);
+    const badHashes = [
+      '',
+      ' ',
+      'null',
+      'ab'.repeat(31),
+      `${TERMS_HASH}a`,
+      TERMS_HASH.toUpperCase(),
+      `0x${TERMS_HASH}`,
+      `sha256:${TERMS_HASH}`,
+      `${TERMS_HASH}\n`,
+      ` ${TERMS_HASH}`,
+      'g'.repeat(64),
+    ];
+    const hashCases = [[], ...badHashes.map((value) => ['--terms-hash', value])];
+    for (const flags of hashCases) {
+      const res = await consent(['--terms-version', '2026-12', ...flags]);
+      expect(res.exitCode).toBe(2);
+      expect(res.calls).toHaveLength(0);
+      expect(res.stdout).toBe('');
+      expect(res.stderr).toContain('--terms-hash must be 64 lowercase hex characters');
+      expect(res.stderr).toContain(hint);
+      expect(res.stderr).toContain('currentTermsHash');
+    }
+
+    for (const flags of [[], ['--terms-version', ' '], ['--terms-version', 'v'.repeat(65)]]) {
+      const res = await consent([...flags, '--terms-hash', TERMS_HASH]);
+      expect(res.exitCode).toBe(2);
+      expect(res.calls).toHaveLength(0);
+      expect(res.stderr).toContain('--terms-version must be 1 to 64 characters');
+      expect(res.stderr).toContain(hint);
+      expect(res.stderr).toContain('currentTermsVersion');
+    }
+
+    const json = await consent(['--terms-version', '2026-12', '--terms-hash', 'nope', '--json']);
+    expect(json.exitCode).toBe(2);
+    expect(json.calls).toHaveLength(0);
+    expect(json.stderr).toBe('');
+    expect(JSON.parse(json.stdout)).toEqual({
+      ok: false,
+      error: { code: 'VALIDATION', message: expect.stringContaining(hint) },
+    });
+  });
+
   it('consent and revoke-consent enforce --confirm and forward Idempotency-Key', async () => {
     const blockedConsent = await invoke([
       'consent',
@@ -891,6 +964,15 @@ describe('production CLI entrypoint (predictefy agents live)', () => {
     const help = await invokeProductionCli(['agents', '--help']);
     expect(help.exitCode).toBe(0);
     expect(help.stdout).toMatch(/^  live\b/m);
+  });
+
+  it('live consent --help says where to get the terms version and hash', async () => {
+    const help = await invokeProductionCli(['agents', 'live', 'consent', '--help']);
+    expect(help.exitCode).toBe(0);
+    expect(help.calls).toHaveLength(0);
+    expect(help.stdout).toContain('predictefy agents live eligibility');
+    expect(help.stdout).toContain('currentTermsVersion');
+    expect(help.stdout).toContain('currentTermsHash');
   });
 
   it('reaches all 19 TA1L live operations through runCli(["agents", "live", ...])', async () => {

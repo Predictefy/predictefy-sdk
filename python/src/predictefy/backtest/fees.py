@@ -34,6 +34,10 @@ Verified sources (re-verify before adding venues or on venue fee announcements):
   gemini     — https://www.gemini.com/fees/predictions (eff. 2026-03-18; re-read
                2026-08-16): "Taker Fee = Taker Rate x C x P x (1 - P)", taker rate 0.07;
                "Fee Precision": rounded UP to the next cent — we CEIL to the cent.
+               Contracts listed before 2026-03-18 keep the previous schedule,
+               https://www.gemini.com/fees/predictions-2026-03-18 (read 2026-12-30):
+               min(P, 1 - P) x C x 0.05 for takers and 0.01 for makers. Without a readable
+               `eventCreatedAt` we charge the dearer of the two.
   pascal     — https://docs.pascal.trade/#fees (read 2026-08-22): fees are configured per
                market and MarketSpec publishes taker_fee_rate. Re-read 2026-12-26:
                fee = size x P x (1-P) x taker_fee_rate. We CEIL it to 5dp.
@@ -89,8 +93,11 @@ Verified sources (re-verify before adding venues or on venue fee announcements):
 
 from __future__ import annotations
 
+import calendar
 import math
+import re
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import ROUND_CEILING, ROUND_HALF_EVEN, Decimal, Inexact, Rounded, localcontext
 from numbers import Real
@@ -129,6 +136,9 @@ EXACT_RATE_BASES = frozenset(
     {
         "general-nondirect",  # kalshi: published formula and published rounding
         "taker",  # gemini: published rate, published rounding
+        # gemini before 2026-03-18: also published. "taker_conservative" (undated) is a
+        # bound, so it is not listed.
+        "legacy_taker",
         # polymarket_us is not listed: its "taker-tier1-conservative" basis is a ceiling
         # over the caller's unknown tier (2026-12-12), so it is an estimate.
         "exact",  # predictfun: the venue's own published expression
@@ -336,6 +346,20 @@ def _exact_ceil_quadratic(rate: float, c: float, p: float, quantum: Decimal) -> 
         return 0.0 if result == 0 else result
 
 
+def _exact_ceil_linear_min_cent(rate: float, c: float, p: float) -> float:
+    """Exact decimal `rate x c x min(p, 1 - p)`, rounded up to the cent (TS `ceilLinearMinFee`)."""
+    with localcontext() as ctx:
+        ctx.prec = _EXACT_PREC
+        ctx.traps[Inexact] = True
+        ctx.traps[Rounded] = True
+        dp = _to_exact_decimal(p)
+        fee = _to_exact_decimal(rate) * _to_exact_decimal(c) * min(dp, 1 - dp)
+        ctx.traps[Inexact] = False  # the one intended rounding: up to the cent
+        ctx.traps[Rounded] = False
+        result = float(fee.quantize(_CENT, rounding=ROUND_CEILING))
+        return 0.0 if result == 0 else result
+
+
 def _exact_ceil_5dp(rate: float, c: float, p: float) -> float:
     """Exact decimal `rate x c x p x (1 - p)`, rounded up to 5 decimals."""
     return _exact_ceil_quadratic(rate, c, p, _FIVE_DP)
@@ -414,6 +438,33 @@ def _kalshi_net_fee(c: float, p: float) -> float:
         return 0.0 if result <= 0 else result
 
 
+#: First UTC day of Gemini's current schedule; contracts listed earlier keep the legacy one.
+_GEMINI_CURRENT_SCHEDULE_DAY = "2026-03-18"
+#: [0-9], not \d, because Python's \d also matches non-ASCII digits and JavaScript's does not.
+_UTC_INSTANT = re.compile(
+    r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]{1,9})?Z"
+)
+
+
+def _gemini_fee_schedule(source_metadata: object) -> Literal["legacy", "current", "unproven"]:
+    """Which published schedule a market's `eventCreatedAt` selects, mirroring
+    `resolveGeminiFeeSchedule` in packages/arbitrage/src/market-fee-schedule.ts. 'unproven'
+    covers its 'absent' and 'unknown': neither proves a schedule, so the dearer one applies."""
+    if not isinstance(source_metadata, Mapping):
+        return "unproven"
+    instant = source_metadata.get("eventCreatedAt")
+    match = _UTC_INSTANT.fullmatch(instant) if isinstance(instant, str) else None
+    if match is None:
+        return "unproven"
+    year, month, day, hour, minute, second = map(int, match.groups())
+    if not 1 <= month <= 12 or not 1 <= day <= calendar.monthrange(year, month)[1]:
+        return "unproven"
+    if hour > 23 or minute > 59 or second > 59:
+        return "unproven"
+    # The switch is at midnight UTC and the format is fixed-width, so the day alone decides.
+    return "legacy" if match.string[:10] < _GEMINI_CURRENT_SCHEDULE_DAY else "current"
+
+
 def taker_fee(
     venue: str,
     price: float,
@@ -422,6 +473,7 @@ def taker_fee(
     category: Optional[str] = None,
     per_market_rate: Optional[float] = None,
     book_kind: Optional[Literal["clob", "amm"]] = None,
+    source_metadata: object = None,
 ) -> Optional[TakerFeeResult]:
     """The taker fee for one leg on `venue`, or None when the venue has NO verified model.
 
@@ -431,6 +483,8 @@ def taker_fee(
         category: venue market category when known (polymarket rates vary by category).
         per_market_rate: venue-published market rate for models that vary by market.
         book_kind: 'clob' attests a REAL order book (myriad, xo need this evidence).
+        source_metadata: the market's stored venue metadata. Only gemini reads it here, for the
+            `eventCreatedAt` that picks its schedule.
     """
     if not is_finite_number(price) or not 0 <= price <= 1:
         raise ValueError(f"taker_fee: price must be in [0, 1] dollars, got {price}")
@@ -466,7 +520,15 @@ def taker_fee(
     if slug == "gemini":
         # Same functional form and taker rate as kalshi, but the plain cent ceil (not
         # kalshi's centicent-then-balance model). A per-level ceil can only OVERSTATE.
-        return TakerFeeResult(_exact_ceil_cent(0.07, c, p), True, "taker")
+        schedule = _gemini_fee_schedule(source_metadata)
+        current = _exact_ceil_cent(0.07, c, p)
+        if schedule == "current":
+            return TakerFeeResult(current, True, "taker")
+        legacy = _exact_ceil_linear_min_cent(0.05, c, p)
+        if schedule == "legacy":
+            return TakerFeeResult(legacy, True, "legacy_taker")
+        # Neither curve is always dearer, so an undated market pays the higher of the two.
+        return TakerFeeResult(max(legacy, current), True, "taker_conservative")
     if slug == "pascal":
         market_rate = per_market_rate
         if not is_finite_number(market_rate) or market_rate < 0 or market_rate > 0.5:
@@ -655,17 +717,35 @@ def _kalshi_balance_fee(
     return 0.0 if result == 0 else result
 
 
+def _gemini_maker_fee(
+    price: float, shares: float, source_metadata: object
+) -> tuple[float, FeeEvidence]:
+    """Gemini's maker fee, rounded up to the next cent, on the schedule the market's creation
+    instant picks. Without a readable one the dearer schedule applies, which is only a bound."""
+    # gemini.com/fees/predictions: 0.0175 x C x P x (1 - P), listed on or after 2026-03-18.
+    _, _, n, d = _quadratic_fee(price, shares, 175)
+    current = _ceil_ratio(n * 100, d) / 100
+    schedule = _gemini_fee_schedule(source_metadata)
+    if schedule == "current":
+        return current, "verified"
+    # gemini.com/fees/predictions-2026-03-18: 0.01 x C x min(P, 1 - P), listed earlier.
+    c, c_scale = _decimal_ratio(shares)
+    p, p_scale = _decimal_ratio(price)
+    legacy = _ceil_ratio(c * min(p, p_scale - p), c_scale * p_scale) / 100
+    if schedule == "legacy":
+        return legacy, "verified"
+    return max(legacy, current), "estimated"
+
+
 def _maker_fee(
-    venue: str, price: float, shares: float, side: Side
+    venue: str, price: float, shares: float, side: Side, source_metadata: object = None
 ) -> Optional[tuple[float, FeeEvidence]]:
     """The published maker fee for one fill, or None when the venue publishes no maker
     schedule. Exact decimal arithmetic, so both ports round the same number."""
     if venue in _FREE_MAKER_VENUES:
         return 0.0, "verified"
     if venue == "gemini":
-        # gemini.com/fees/predictions: maker rate 0.0175, each fee rounded up to the next cent.
-        _, _, n, d = _quadratic_fee(price, shares, 175)
-        return _ceil_ratio(n * 100, d) / 100, "verified"
+        return _gemini_maker_fee(price, shares, source_metadata)
     if venue == "kalshi":
         # kalshi-fee-schedule.pdf, "Maker Fees": 0.0175 on the listed series and 0 elsewhere.
         # A fill does not carry its series, so it pays the listed rate as a ceiling.
@@ -679,6 +759,7 @@ def fee_for_fill(
     shares: float,
     side: Side = "buy",
     liquidity: Liquidity = "taker",
+    source_metadata: object = None,
 ) -> FillFee:
     """The fee charged for `shares` contracts filled at `price` on `venue` (rule 4).
 
@@ -691,6 +772,10 @@ def fee_for_fill(
 
     `liquidity` defaults to 'taker', the dearer side, so a caller can reserve the most an
     order could owe. A maker fill pays only what the venue publishes for makers.
+
+    `source_metadata` is the market's stored venue metadata. Only gemini reads it here:
+    `eventCreatedAt` picks the schedule in force at listing, and without a readable one the
+    dearer schedule applies and the evidence is 'estimated'.
     """
     # Validate even when the venue or side has no published fee schedule.
     _validate_venue(venue)
@@ -711,7 +796,7 @@ def fee_for_fill(
     # hyperliquid charges at close or settlement whichever side opened, so its exit ceiling
     # below covers a maker fill too.
     if liquidity == "maker" and normalized != "hyperliquid":
-        maker = _maker_fee(normalized, price, shares, side)
+        maker = _maker_fee(normalized, price, shares, side, source_metadata)
         if maker is None:
             return UNPROVEN_FEE
         return FillFee(maker[0], "verified", "cash", maker[1])
@@ -726,7 +811,7 @@ def fee_for_fill(
     # attestation, so venues whose model needs that evidence (pascal, predictstreet, xo,
     # myriad's CLOB tent) get no result here. An unproven fee is LABELLED, not guessed.
     try:
-        result = taker_fee(venue, price, shares)
+        result = taker_fee(venue, price, shares, source_metadata=source_metadata)
     except OverflowError as error:  # CPython cannot ceil an infinite intermediate
         raise ValueError("Fill fee must be finite") from error
     if result is None:
@@ -754,7 +839,11 @@ UNPROVEN_FEE = FillFee(0.0, "unverified", "cash", "unverified")
 
 
 def fill_fee_model(
-    venue: str, price: float, side: Side = "buy", liquidity: Liquidity = "taker"
+    venue: str,
+    price: float,
+    side: Side = "buy",
+    liquidity: Liquidity = "taker",
+    source_metadata: object = None,
 ) -> FeeProvenance:
     """The provenance label a fill on `venue` would carry, without a fill to price.
 
@@ -764,7 +853,7 @@ def fill_fee_model(
     is what lets an evaluation that filled NOTHING still report how a fee here would have
     been proven.
     """
-    charged = fee_for_fill(venue, price, 1, side, liquidity)
+    charged = fee_for_fill(venue, price, 1, side, liquidity, source_metadata)
     return FeeProvenance(charged.fee_model, charged.denomination, charged.evidence)
 
 
@@ -809,7 +898,13 @@ def order_fee_from(
     )
 
 
-def fee_for_order(venue: str, price: float, shares: float, side: Side = "buy") -> OrderFee:
+def fee_for_order(
+    venue: str,
+    price: float,
+    shares: float,
+    side: Side = "buy",
+    source_metadata: object = None,
+) -> OrderFee:
     """The whole fee a COMPLETED order owes when it filled `shares` at one `price` on
     `venue`: the per-fill charge, floored by the venue's published minimum, plus its flat
     per-transaction charge.
@@ -818,7 +913,7 @@ def fee_for_order(venue: str, price: float, shares: float, side: Side = "buy") -
     filling across several books is `apply_fill_model`'s job: it reports the same split in
     `FillModelResult.order_fee` and withholds those parts until the order ends.
     """
-    charged = fee_for_fill(venue, price, shares, side)
+    charged = fee_for_fill(venue, price, shares, side, source_metadata=source_metadata)
     return order_fee_from(
         venue,
         charged.fee,

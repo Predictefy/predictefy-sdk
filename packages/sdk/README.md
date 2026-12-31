@@ -65,8 +65,8 @@ Guides:
 
 ## Quickstart
 
-> **Beta versions:** This guide covers `@predictefy/sdk@1.0.0-beta.25` and the matching
-> Python SDK, `predictefy==1.0.0b25`.
+> **Beta versions:** This guide covers `@predictefy/sdk@1.0.0-beta.27` and the matching
+> Python SDK, `predictefy==1.0.0b27`.
 
 ```ts
 import Predictefy from '@predictefy/sdk';

@@ -69,6 +69,17 @@ _EXCHANGES = {
     "0xe2222d279d744050d28e00520010520000310f59": 1,  # NegRisk CTF Exchange
 }
 _DOMAIN = {"name": "Polymarket CTF Exchange", "version": "2"}
+_ZERO_BYTES32 = "0x" + "00" * 32
+_DEPOSIT_WALLET_DOMAIN_NAME = "DepositWallet"
+_DEPOSIT_WALLET_DOMAIN_VERSION = "1"
+_TYPED_DATA_SIGN_FIELDS = (
+    ("contents", "Order"),
+    ("name", "string"),
+    ("version", "string"),
+    ("chainId", "uint256"),
+    ("verifyingContract", "address"),
+    ("salt", "bytes32"),
+)
 _UINT256 = ("salt", "tokenId", "makerAmount", "takerAmount", "timestamp")
 _ORDER_TYPES = {"maker": "address", "signer": "address", "side": "uint8", "signatureType": "uint8"}
 _ORDER_TYPES.update({f: "uint256" for f in _UINT256}, metadata="bytes32", builder="bytes32")
@@ -177,6 +188,86 @@ def keccak256(data: bytes) -> bytes:
     return b"".join(v.to_bytes(8, "little") for v in a[:4])
 
 
+_DOMAIN_TYPE_HASH = keccak256(
+    b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"
+)
+_ORDER_TYPE_STR = "Order(" + ",".join(f"{_ORDER_TYPES[f]} {f}" for f in _ORDER_FIELDS) + ")"
+_ORDER_TYPE_BYTES = _ORDER_TYPE_STR.encode("utf-8")
+_ORDER_TYPE_HASH = keccak256(_ORDER_TYPE_BYTES)
+_ORDER_TYPE_SUFFIX = _ORDER_TYPE_BYTES + len(_ORDER_TYPE_BYTES).to_bytes(2, "big")
+_TYPED_DATA_SIGN_TYPE_STR = (
+    "TypedDataSign("
+    + ",".join(f"{t} {n}" for n, t in _TYPED_DATA_SIGN_FIELDS)
+    + ")"
+    + _ORDER_TYPE_STR
+)
+_TYPED_DATA_SIGN_TYPE_HASH = keccak256(_TYPED_DATA_SIGN_TYPE_STR.encode("utf-8"))
+_DOMAIN_NAME_HASH = keccak256(_DOMAIN["name"].encode("utf-8"))
+_DOMAIN_VERSION_HASH = keccak256(_DOMAIN["version"].encode("utf-8"))
+_DEPOSIT_WALLET_NAME_HASH = keccak256(_DEPOSIT_WALLET_DOMAIN_NAME.encode("utf-8"))
+_DEPOSIT_WALLET_VERSION_HASH = keccak256(_DEPOSIT_WALLET_DOMAIN_VERSION.encode("utf-8"))
+
+
+def _u256(value: int) -> bytes:
+    return value.to_bytes(32, "big")
+
+
+def _addr_word(raw_addr: bytes) -> bytes:
+    return bytes(12) + raw_addr
+
+
+def _exchange_domain_hash(chain_id: int, contract_bytes: bytes) -> bytes:
+    return keccak256(
+        _DOMAIN_TYPE_HASH
+        + _DOMAIN_NAME_HASH
+        + _DOMAIN_VERSION_HASH
+        + _u256(chain_id)
+        + _addr_word(contract_bytes)
+    )
+
+
+def _order_struct_hash(rec: PackedRecordInput) -> bytes:
+    return keccak256(
+        _ORDER_TYPE_HASH
+        + _u256(rec["salt"])
+        + _addr_word(rec["maker"])
+        + _addr_word(rec["signer"])
+        + _u256(rec["tokenId"])
+        + _u256(rec["makerAmount"])
+        + _u256(rec["takerAmount"])
+        + _u256(rec["side"])
+        + _u256(rec["signatureType"])
+        + _u256(rec["timestampMs"])
+        + rec["metadata"]
+        + rec["builder"]
+    )
+
+
+def _deposit_wallet_inner_digest_bytes(
+    rec: PackedRecordInput, chain_id: int, contract_bytes: bytes
+) -> bytes:
+    domain_hash = _exchange_domain_hash(chain_id, contract_bytes)
+    order_hash = _order_struct_hash(rec)
+    tds_struct_hash = keccak256(
+        _TYPED_DATA_SIGN_TYPE_HASH
+        + order_hash
+        + _DEPOSIT_WALLET_NAME_HASH
+        + _DEPOSIT_WALLET_VERSION_HASH
+        + _u256(chain_id)
+        + _addr_word(rec["maker"])
+        + bytes(32)
+    )
+    return keccak256(b"\x19\x01" + domain_hash + tds_struct_hash)
+
+
+def _deposit_wallet_suffix_bytes(
+    rec: PackedRecordInput, chain_id: int, contract_bytes: bytes
+) -> bytes:
+    domain_hash = _exchange_domain_hash(chain_id, contract_bytes)
+    order_hash = _order_struct_hash(rec)
+    return domain_hash + order_hash + _ORDER_TYPE_SUFFIX
+
+
 def _checksum_ok(addr: str) -> bool:
     body = addr[2:]
     if body == body.lower() or body == body.upper():
@@ -258,9 +349,36 @@ def polymarket_order_to_packed_record_input(
     if not any(rec["maker"]):  # exec-core refuses the zero funding wallet
         raise _bad("maker")
     same, sig_type = rec["maker"] == rec["signer"], rec["signatureType"]
-    if (sig_type == 0 and not same) or (sig_type in (1, 2) and same):
-        raise _bad("signer")  # an EOA signs for itself; Proxy and Safe sign for another maker
+    if (sig_type in (0, 3) and not same) or (sig_type in (1, 2) and same):
+        raise _bad("signer")  # EOA and Deposit Wallet use maker == signer; Proxy and Safe differ
     return rec
+
+
+def _validated_deposit_wallet_inputs(
+    order: Mapping[str, Any], domain: Mapping[str, Any]
+) -> tuple[PackedRecordInput, int, bytes]:
+    order_snap, domain_snap = _snapshot(order, "order"), _snapshot(domain, "domain")
+    rec = polymarket_order_to_packed_record_input(order_snap, domain_snap)
+    if rec["signatureType"] != 3:
+        raise _bad("signatureType")
+    contract = _hex(domain_snap["verifyingContract"], "domain.verifyingContract")
+    return rec, domain_snap["chainId"], contract
+
+
+def polymarket_deposit_wallet_inner_digest(
+    order: Mapping[str, Any], domain: Mapping[str, Any]
+) -> bytes:
+    """EIP-712 ERC-7739 TypedDataSign digest signed by the Deposit Wallet's EOA owner."""
+    rec, chain_id, contract = _validated_deposit_wallet_inputs(order, domain)
+    return _deposit_wallet_inner_digest_bytes(rec, chain_id, contract)
+
+
+def polymarket_deposit_wallet_signature_suffix(
+    order: Mapping[str, Any], domain: Mapping[str, Any]
+) -> str:
+    """0x-prefixed ERC-7739 suffix appended after the 65-byte EOA inner signature."""
+    rec, chain_id, contract = _validated_deposit_wallet_inputs(order, domain)
+    return "0x" + _deposit_wallet_suffix_bytes(rec, chain_id, contract).hex()
 
 
 def encode_packed_order_record(rec: PackedRecordInput) -> bytes:
@@ -358,11 +476,64 @@ def _eth_account_signer(
     return "0x" + bytes(digest).hex(), "0x" + bytes(signed.signature).hex()
 
 
+def _deposit_wallet_typed_data_message(
+    message: dict[str, Any], domain: dict[str, Any]
+) -> dict[str, Any]:
+    return {
+        "contents": dict(message),
+        "name": _DEPOSIT_WALLET_DOMAIN_NAME,
+        "version": _DEPOSIT_WALLET_DOMAIN_VERSION,
+        "chainId": domain["chainId"],
+        "verifyingContract": message["maker"],
+        "salt": _ZERO_BYTES32,
+    }
+
+
+def _eth_account_deposit_wallet_signer(
+    message: dict[str, Any], domain: dict[str, Any], key: bytearray
+) -> tuple[str, str]:
+    types = {
+        "TypedDataSign": [{"name": n, "type": t} for n, t in _TYPED_DATA_SIGN_FIELDS],
+        "Order": [{"name": f, "type": _ORDER_TYPES[f]} for f in _ORDER_FIELDS],
+    }
+    # eth_account takes immutable bytes, so this one copy of the key cannot be wiped.
+    signed = _eth_account().sign_typed_data(bytes(key), domain, types, message)
+    digest = getattr(signed, "message_hash", None) or signed.messageHash
+    return "0x" + bytes(digest).hex(), "0x" + bytes(signed.signature).hex()
+
+
 def _message(order: Mapping[str, Any], rec: PackedRecordInput) -> dict[str, Any]:
     msg = {f: rec[f] for f in ("salt", "tokenId", "makerAmount", "takerAmount", "side")}
     msg["signatureType"] = rec["signatureType"]
     msg.update({f: order[f] for f in ("maker", "signer", "metadata", "builder")})
     return dict(msg, timestamp=rec["timestampMs"])
+
+
+def _python_sign_deposit_wallet(
+    message: dict[str, Any], domain: dict[str, Any], rec: PackedRecordInput,
+    key: bytearray, python_signer: PythonSigner | None, mode: str,
+    owner_bytes: bytes | None,
+) -> tuple[str, str]:  # fmt: skip
+    if python_signer is None and _eth_account() is None:
+        raise NativeSignerError("PYTHON_SIGNER_UNAVAILABLE", mode=mode, backend="python")
+    address = _guarded("SIGNER_IDENTITY_UNVERIFIABLE", mode, _derive_address, key)
+    if address is None or not (type(address) is str and _ADDRESS.match(address)):
+        raise NativeSignerError("SIGNER_IDENTITY_UNVERIFIABLE", mode=mode, backend="python")
+    addr_bytes = bytes.fromhex(address[2:])
+    if addr_bytes == rec["maker"]:
+        raise NativeSignerError("SIGNER_MISMATCH", field="signer", mode=mode)
+    if owner_bytes is not None and addr_bytes != owner_bytes:
+        raise NativeSignerError("SIGNER_MISMATCH", field="owner", mode=mode)
+    contract = bytes.fromhex(domain["verifyingContract"][2:])
+    expected_digest = "0x" + _deposit_wallet_inner_digest_bytes(rec, domain["chainId"], contract).hex()
+    suffix_hex = _deposit_wallet_suffix_bytes(rec, domain["chainId"], contract).hex()
+    typed_msg = _deposit_wallet_typed_data_message(message, domain)
+    signer = python_signer or _eth_account_deposit_wallet_signer
+    out = _guarded("PYTHON_SIGNER_FAILED", mode, signer, typed_msg, dict(domain), key)
+    ok = isinstance(out, tuple) and len(out) == 2 and all(type(v) is str for v in out)
+    if not (ok and _HEX_OUT[0].match(out[0]) and _HEX_OUT[1].match(out[1]) and out[0] == expected_digest):
+        raise NativeSignerError("PYTHON_SIGNER_FAILED", mode=mode, backend="python")
+    return out[0], out[1] + suffix_hex
 
 
 def _python_sign(
@@ -442,19 +613,40 @@ def sign_polymarket_order(
     lane_id: int = 0, mode: str | None = None, python_signer: PythonSigner | None = None,
     require_native: bool = False, metrics: NativeSignerMetrics | None = None,
     on_shadow_event: Callable[[dict[str, Any]], None] | None = None,
+    owner: str | None = None,
 ) -> SignedOrderResult:  # fmt: skip
-    """Signs a Polymarket CLOB V2 order: lowercase 0x digest and r || s || v signature."""
+    """Signs a Polymarket CLOB V2 order: lowercase 0x digest and signature.
+
+    Signature types 0, 1, and 2 return the Order EIP-712 digest and a 65-byte r || s || v
+    signature. Signature type 3 (Deposit Wallet / POLY_1271) always signs in Python using the
+    ERC-7739 TypedDataSign wrap and appends the 252-byte suffix (317 bytes total); ``require_native``
+    refuses type 3 because the native extension only supports types 0..2.
+    """
     m, stats = _mode(mode), metrics or METRICS
     if require_native and m == "off":  # off never loads native, so it cannot honor the demand
         raise NativeSignerError("NATIVE_DISABLED", field=MODE_ENV, mode=m)
     # Validation, packing, the identity check and both signers all read these snapshots only.
     order, domain = _snapshot(order, "order"), _snapshot(domain, "domain")
     rec = polymarket_order_to_packed_record_input(order, domain, lane_id)
-    if rec["signatureType"] == 3:  # Deposit Wallet needs an ERC-7739 wrap: fail closed
-        raise NativeSignerError("UNSUPPORTED_SIGNATURE_TYPE", field="signatureType", mode=m)
+    owner_bytes: bytes | None = None
+    if owner is not None:
+        owner_bytes = _hex(owner, "owner")
+        if not any(owner_bytes):
+            raise _bad("owner")
+        if rec["signatureType"] == 3 and owner_bytes == rec["maker"]:
+            raise _bad("owner")
+        if rec["signatureType"] != 3 and owner_bytes != rec["signer"]:
+            raise _bad("owner")
     message, domain_msg = _message(order, rec), {f: domain[f] for f in _DOMAIN_FIELDS}
     key = _copy_key(secret_key, m)
     try:
+        if rec["signatureType"] == 3:
+            if require_native:
+                raise NativeSignerError("NATIVE_UNAVAILABLE", mode=m, backend="native")
+            d, s = _python_sign_deposit_wallet(
+                message, domain_msg, rec, key, python_signer, m, owner_bytes
+            )
+            return SignedOrderResult(d, s, "python", m)
         if m == "off":
             d, s = _python_sign(message, domain_msg, key, python_signer, m, True)
             return SignedOrderResult(d, s, "python", m)

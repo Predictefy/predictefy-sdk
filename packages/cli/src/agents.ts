@@ -1,6 +1,7 @@
 // `predictefy agents *`: Trading Agent Studio from the terminal, over the SDK's `client.agents`.
-// Every run is alerts or paper: no command here can place a real order. The text output is in
-// agents-format.ts. A stop command says so when it stopped nothing or its outcome is unknown.
+// Every run here is alerts or paper, with one exception: `halt --flatten` stops a live run and sells
+// its real positions. The text output is in agents-format.ts. A stop command says so when it stopped
+// nothing or its outcome is unknown.
 import { Option, type Command } from 'commander';
 import {
   NetworkError,
@@ -36,8 +37,10 @@ import {
 } from './agents-args.js';
 import { defined, type CommandContext } from './commands/context.js';
 import { AGENT_STRATEGY_TYPES } from './agents-ta1b.js';
+import { flattenRun, registerAgentsTa3, type PreviewContext } from './agents-ta3.js';
 import {
   formatBacktest,
+  formatBacktests,
   formatEngaged,
   formatEvents,
   formatKillSwitch,
@@ -54,12 +57,15 @@ import {
 
 /** `extend` registers more `agents` subcommands before the flag checks below wrap every option. */
 export function registerAgents(
-  context: CommandContext,
+  context: PreviewContext,
   extend?: (agents: Command) => void,
 ): Command {
   const agents = context.program
     .command('agents')
-    .description('browse, fork, monitor and stop Trading Agent Studio strategies (simulated only)');
+    .description(
+      'browse, fork, monitor and stop Trading Agent Studio strategies ' +
+        '(halt --flatten can cancel orders and sell real live positions)',
+    );
 
   /** Run one typed call. The text is built only for human output, so --json never depends on it. */
   const show = <T>(
@@ -109,13 +115,27 @@ export function registerAgents(
   const halt = agents
     .command('halt')
     .argument('<run-id>', 'run id', uuid)
-    .description('stop one run and cancel its simulated orders; positions stay open')
-    .option('--confirm', 'required: confirm the permanent stop');
+    .description(
+      'stop one run and cancel its simulated orders; positions stay open. For a live run, add ' +
+        '--flatten to also sell its real positions (needs a signed-in Portal session)',
+    )
+    .option('--confirm', 'required: confirm the permanent stop')
+    // The locked /v1/agents contract has no flatten field, because this flag uses the live route.
+    // agents-openapi-parity.test.ts compares the listed flags, so the description names this one.
+    .addOption(new Option('--flatten', 'live run only: sell its real positions').hideHelp());
   addKeyOption(halt);
   addReasonOption(halt);
   halt.action((runId: string) => {
     noVenue(halt, 'halt');
-    const { idempotencyKey, reason, confirm } = halt.opts<StopOptions>();
+    const { idempotencyKey, reason, confirm, flatten } = halt.opts<StopOptions>();
+    if (flatten) {
+      requireConfirm(
+        confirm,
+        `This cancels the open orders of live run ${runId} and sells its positions with REAL money. ` +
+          'It cannot be undone.',
+      );
+      return flattenRun(context, halt, runId, { idempotencyKey, reason });
+    }
     requireConfirm(
       confirm,
       `This stops run ${runId} and cancels its open simulated orders. It cannot be restarted.`,
@@ -218,6 +238,7 @@ export function registerAgents(
     );
   });
 
+  registerAgentsTa3(agents, context);
   extend?.(agents);
 
   // Last, so that it covers every option registered above.
@@ -231,6 +252,7 @@ interface StopOptions {
   reason?: string;
   confirm?: boolean;
   runId?: string;
+  flatten?: boolean;
 }
 
 type Show = <T>(
@@ -417,13 +439,7 @@ function registerActivity(agents: Command, show: Show, noVenue: NoVenue): void {
     return show(
       backtests,
       (sdk) => sdk.listBacktests(id, params),
-      (value) =>
-        listed(
-          ['id', 'revision', 'status', 'since', 'until', 'createdAt'],
-          value.backtests,
-          (b) => [b.id, b.revision, b.status, b.window.since, b.window.until, b.createdAt],
-          value.page,
-        ),
+      (value) => formatBacktests(value.backtests, value.page),
     );
   });
 

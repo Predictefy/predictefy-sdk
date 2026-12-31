@@ -2035,6 +2035,7 @@ describe('Credential rotation cache invalidation and Polymarket TOCTOU safety', 
         return jsonResponse({
           tradeType: 'clob',
           marketType: 'single',
+          metadata: { fee: true },
           venue: { exchange: '0x05c748E2f4DcDe0ec9Fa8DDc40DE6b867f923fa5', adapter: null },
           expired: false,
           status: 'FUNDED',
@@ -2042,7 +2043,7 @@ describe('Credential rotation cache invalidation and Polymarket TOCTOU safety', 
         });
       }
       if (url.includes('/profiles/public/')) {
-        return jsonResponse({ id: 101, rank: { feeRateBps: 100 } });
+        return jsonResponse({ id: 101, effectiveFeeRateBps: 100 });
       }
       if (url.endsWith('/orders') && init?.method === 'POST') {
         const parsed = JSON.parse(String(init.body)) as { order: Record<string, unknown> };

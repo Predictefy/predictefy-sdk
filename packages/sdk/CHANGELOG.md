@@ -5,6 +5,79 @@ Changes and Deprecations first, with a sunset date when one is set, or says None
 
 ## Unreleased
 
+## 1.0.0-beta.27 (2026-12-30)
+
+Matches `@predictefy/cli` and `@predictefy/mcp` 1.0.0-beta.27 and Python `predictefy` 1.0.0b27.
+
+### Breaking Changes
+
+None.
+
+### Deprecations
+
+None.
+
+### Added
+
+- `client.accounts.limitless.createOrder()` accepts `feeRateBps` (0 to 1,000) for markets that
+  charge a fee. If you omit it, the SDK uses the effective fee rate from your Limitless profile.
+- `client.accounts.limitless.createOrder()` also accepts `yes`, `no`, `<marketId>:yes`, or
+  `<marketId>:no` as `outcomeId`. The returned order contains the outcome's token ID.
+- `UnifiedEvent.venueVolume` gives the venue-reported lifetime volume of the parent event, or
+  `null` when the venue does not report a usable figure. It is never a sum of the event's markets.
+- `LiveEligibility` adds the optional `currentTermsHash` and `defaultCaps`. Send `currentTermsHash`
+  back as `termsHash` when you accept the live trading terms.
+- `AgentBacktest` adds the optional `progressPct` (0 to 100) and `processedThroughTs`. Both can be
+  `null`, and API responses without backtest progress omit them.
+- `previewBacktest()` tests an unsaved strategy on recent history and saves nothing. It returns
+  separate results for the main and held-out parts of the window. `clonePublicTemplate()` copies a
+  public template into a private draft. Both need a signed-in Portal session.
+- `AgentsLiveClient.haltLiveRun()` accepts `flatten: true`, which cancels resting orders and sells
+  confirmed positions with real money. While it sells, the run's `status` and `live.tradingState`
+  can be `flattening`.
+- `sendAssistantMessage()` accepts `currentDraft` or `proposalId` to continue an unsaved draft of a
+  new agent. Replies can include `suggestedPrompts` and `autoPreview`, the result of an automatic
+  preview backtest.
+
+### Fixed
+
+- Direct Limitless orders now sign a fee rate of 0 on markets that require it. On markets that
+  charge a fee, the SDK no longer falls back to 100 basis points. If you do not pass `feeRateBps`
+  and your profile has no rate, the SDK throws an error before it signs the order.
+
+## 1.0.0-beta.26 (2026-12-30)
+
+Matches `@predictefy/cli` and `@predictefy/mcp` 1.0.0-beta.26 and Python `predictefy` 1.0.0b26.
+
+### Breaking Changes
+
+None.
+
+### Deprecations
+
+None.
+
+### Added
+
+- `PolymarketDirectAdapter` now accepts `signatureType: 3` for Polymarket deposit wallets on
+  Polygon. Set `funder` to the deposit wallet address and sign with its owner key. The adapter
+  wraps each order signature in the ERC-7739 format that deposit wallets verify.
+- `client.accounts.limitless.createOrder()` and `cancelOrder()` now authenticate with Limitless
+  scoped tokens (`scopedApiKey` and `scopedApiSecret`). `cancelOrder()` no longer needs a
+  `privateKey`. The older `apiKey` still works when no scoped token is set.
+- `client.accounts.pascal` order and cancel calls accept `recvWindowMs` (1 to 60,000), which sets
+  how long Pascal accepts the signed request. The default is 60,000 ms.
+
+### Fixed
+
+- Direct Pascal orders and cancels no longer require a fixed 5,000 ms acceptance window. The SDK
+  requests 60,000 ms by default and still accepts a shorter window from the server. If you set
+  `recvWindowMs`, the SDK refuses to sign a request with any other window.
+- Pascal errors now include the reason that Pascal gives, with sensitive values redacted.
+- If a Pascal timeout, duplicate-request, or server error leaves the result of an order or cancel
+  unclear, the SDK now throws `DirectExecutionOutcomeUnknownError` instead of reporting a
+  rejection. Check the order status before you retry.
+
 ## 1.0.0-beta.25 (2026-12-29)
 
 Matches `@predictefy/cli` and `@predictefy/mcp` 1.0.0-beta.25 and Python `predictefy` 1.0.0b25.

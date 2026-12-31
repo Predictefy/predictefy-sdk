@@ -1243,4 +1243,126 @@ describe('TA1L Check 7: 19-endpoint MCP live tool safety and redaction parity', 
     });
     assertNoSecretLeak('auto-generated-uuid', autoProbe, [capturedAutoKey, 'dropped-auto-key']);
   });
+
+  it('TA1L/TA3 Check 8: preserves currentTermsHash (64-hex, null, omitted) on agent_live_readiness while redacting secrets and private keys', async () => {
+    const secrets = makeSecrets();
+    const publicTermsHash = '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08';
+    const leakySecrets = {
+      note: `apiKey=${secrets.apiKey} secret=${secrets.secretApiKey}`,
+      authLine: `Authorization: ${secrets.bearerHeader}`,
+      jwtField: secrets.jwt,
+      relayNote: `relaySecret=${secrets.relaySecret}`,
+      evmKeyField: secrets.evmPrivateKey,
+      bareEvmKeyLine: `wallet=${secrets.evmHexBody}`,
+      pemBlob: secrets.pemPrivateKey,
+      privateKey: secrets.evmPrivateKey,
+      sessionToken: secrets.opaqueFieldSecret,
+      'x-api-key': secrets.apiKey,
+      linkCode: secrets.linkCode,
+    };
+    const expectedRedactedNotes = {
+      note: '[redacted]',
+      authLine: '[redacted]',
+      jwtField: '[redacted]',
+      relayNote: '[redacted]',
+      evmKeyField: '[redacted]',
+      bareEvmKeyLine: 'wallet=[redacted]',
+      pemBlob: '[redacted]',
+    };
+    const strippedMarkers = ['"privateKey"', '"sessionToken"', '"x-api-key"', '"linkCode"'];
+
+    for (const readOnly of [true, false]) {
+      const harness = await createHarness({
+        readOnly,
+        enableTrade: !readOnly,
+        secrets: secrets.configured,
+      });
+
+      const tools = (await harness.client.listTools()).tools;
+      const readinessTool = tools.find((tool) => tool.name === 'agent_live_readiness');
+      expect(readinessTool?.description).toContain('currentTermsVersion');
+      expect(readinessTool?.description).toContain('currentTermsHash');
+      expect(Buffer.byteLength(readinessTool?.description ?? '', 'utf8')).toBeLessThanOrEqual(
+        1_024,
+      );
+
+      const baseEligibility = {
+        eligible: false,
+        planEntitled: true,
+        consentActive: false,
+        currentTermsVersion: '2026-12-30-v1',
+        limitsConfigured: true,
+        activeLiveRuns: 0,
+        maxLiveRuns: 2,
+        verifiedBindings: 1,
+        enabledLanes: ['core_execution'],
+        reasons: ['CONSENT_REQUIRED'],
+      };
+
+      // Case 1: 64-hex SHA-256 string passes through intact alongside redacted secrets/private keys.
+      harness.setReply({
+        ...baseEligibility,
+        currentTermsHash: publicTermsHash,
+        ...leakySecrets,
+      });
+      const stringResult = await harness.call('agent_live_readiness', {});
+      expect(stringResult.isError).toBe(false);
+      expect(harness.sent.pop()?.path).toBe('/v1/agents/live/eligibility');
+      expect(stringResult.json).toEqual({
+        data: {
+          ...baseEligibility,
+          currentTermsHash: publicTermsHash,
+          ...expectedRedactedNotes,
+        },
+      });
+      expect(stringResult.text).toContain(publicTermsHash);
+      assertNoSecretLeak(`readiness-hash-string:ro=${String(readOnly)}`, stringResult, [
+        ...secrets.forbiddenSubstrings,
+        ...strippedMarkers,
+      ]);
+
+      // Case 2: null currentTermsHash passes through as null while secrets stay redacted.
+      harness.setReply({
+        ...baseEligibility,
+        currentTermsVersion: null,
+        currentTermsHash: null,
+        ...leakySecrets,
+      });
+      const nullResult = await harness.call('agent_live_readiness', {});
+      expect(nullResult.isError).toBe(false);
+      harness.sent.pop();
+      expect(nullResult.json).toEqual({
+        data: {
+          ...baseEligibility,
+          currentTermsVersion: null,
+          currentTermsHash: null,
+          ...expectedRedactedNotes,
+        },
+      });
+      assertNoSecretLeak(`readiness-hash-null:ro=${String(readOnly)}`, nullResult, [
+        ...secrets.forbiddenSubstrings,
+        ...strippedMarkers,
+      ]);
+
+      // Case 3: omitted currentTermsHash remains omitted while secrets stay redacted.
+      harness.setReply({
+        ...baseEligibility,
+        ...leakySecrets,
+      });
+      const omittedResult = await harness.call('agent_live_readiness', {});
+      expect(omittedResult.isError).toBe(false);
+      harness.sent.pop();
+      expect(omittedResult.json).toEqual({
+        data: {
+          ...baseEligibility,
+          ...expectedRedactedNotes,
+        },
+      });
+      expect(omittedResult.text).not.toContain('currentTermsHash');
+      assertNoSecretLeak(`readiness-hash-omitted:ro=${String(readOnly)}`, omittedResult, [
+        ...secrets.forbiddenSubstrings,
+        ...strippedMarkers,
+      ]);
+    }
+  });
 });

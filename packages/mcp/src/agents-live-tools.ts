@@ -117,7 +117,7 @@ export function registerAgentsLiveTools(server: McpServer, deps: AgentToolDeps):
     {
       title: 'Check live trading eligibility',
       description:
-        'Read account eligibility for live trading. This does not issue a readiness ID or start a run.',
+        'Read account eligibility for live trading, including currentTermsVersion and currentTermsHash for agent_live_consent. Does not issue a readiness ID or start a run.',
       inputSchema: z.strictObject({}),
       annotations: READ_ONLY,
     },
@@ -229,7 +229,7 @@ export function registerAgentsLiveTools(server: McpServer, deps: AgentToolDeps):
     {
       title: 'Record live risk acknowledgement',
       description:
-        'Record the user’s explicit acceptance of the specified live trading terms. Never infer consent.',
+        'Record the user’s explicit acceptance of the live trading terms using currentTermsVersion and currentTermsHash from agent_live_readiness. Never infer consent.',
       inputSchema: z.strictObject({
         ...liveAction,
         termsVersion: z

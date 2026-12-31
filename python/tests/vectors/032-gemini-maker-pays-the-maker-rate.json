@@ -2,7 +2,7 @@
   "id": "032",
   "rule": 4,
   "name": "a resting fill pays the published maker rate, not the taker rate",
-  "note": "Gemini publishes 0.0175 for makers and 0.07 for takers, both rounded up to the cent. 100 at 0.50 is 0.4375, so $0.44. The taker schedule would charge $1.75.",
+  "note": "Gemini publishes two maker schedules, chosen by the date the event was created. This input has no date, so the dearer one applies as an estimate: 100 at 0.50 is $0.50 on the schedule before 2026-03-18 and $0.44 after it. The taker schedules would charge $2.50 and $1.75.",
   "input": {
     "venue": "gemini",
     "nowMs": 1757000001000,
@@ -32,7 +32,7 @@
       {
         "price": 0.5,
         "size": 100,
-        "fee": 0.44,
+        "fee": 0.5,
         "feeModel": "verified",
         "liquidity": "maker",
         "rule": "resting_cross",
@@ -47,14 +47,14 @@
     },
     "duplicateLevelsDropped": 0,
     "orderFee": {
-      "perFillFee": 0.44,
+      "perFillFee": 0.5,
       "orderMinimum": 0,
       "fixedFee": 0,
       "orderLevelDue": true,
-      "total": 0.44,
+      "total": 0.5,
       "feeModel": "verified",
       "denomination": "cash",
-      "evidence": "verified"
+      "evidence": "estimated"
     }
   }
 }

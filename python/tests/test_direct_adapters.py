@@ -163,6 +163,142 @@ def test_proxy_sell_exact_scaling_and_exchange_binding(golden):
     other.close()
 
 
+# Exact TypeScript SDK (packages/sdk/test/signers.test.ts + ethers v6) ERC-7739 signatureType=3 vectors.
+TS_TYPE3_KEY_HEX = "0x" + "11" * 32
+TS_TYPE3_EOA = "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A"
+TS_TYPE3_WALLET = "0x" + "dd" * 20
+TS_TYPE3_CTF_SIG = (
+    "0xd77bb28d4e115622fa04c9167e40d1d603719501550fee979928547b964b00aa"
+    "47687c0fe5655aaec390a435fda17acc0b7f1157034abf286050c5078e222b221c"
+    "3264e159346253e26a64e00b69032db0e7d32f94628de3e6eecb50304d7af3d2"
+    "88c9cbf9fa1bccb39c501c41cca35b81c65ca0280606b83a1fac92d57a71643b"
+    "4f726465722875696e743235362073616c742c61646472657373206d616b6572"
+    "2c61646472657373207369676e65722c75696e7432353620746f6b656e49642c"
+    "75696e74323536206d616b6572416d6f756e742c75696e743235362074616b65"
+    "72416d6f756e742c75696e743820736964652c75696e7438207369676e617475"
+    "7265547970652c75696e743235362074696d657374616d702c62797465733332"
+    "206d657461646174612c62797465733332206275696c6465722900ba"
+)
+TS_TYPE3_NEGRISK_WALLET = "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"
+TS_TYPE3_NEGRISK_SIG = (
+    "0xd327af482914ef0f45d816f1fa20b557f81724e544e6a57b4d34f0731321b42a"
+    "3fe57a1c077a6fdca9010c6c1cb604d24749da805d3e84a62a173aa510d2ea231b"
+    "9b858f53327b0bd13af8ec14cfb35234fb9eb7b0504d1a4e61f433840d30e81a"
+    "8902e0498031db11871f0d832a4ac69fdfea867e8ea9bc37fb7cc5851402afdb"
+    "4f726465722875696e743235362073616c742c61646472657373206d616b6572"
+    "2c61646472657373207369676e65722c75696e7432353620746f6b656e49642c"
+    "75696e74323536206d616b6572416d6f756e742c75696e743235362074616b65"
+    "72416d6f756e742c75696e743820736964652c75696e7438207369676e617475"
+    "7265547970652c75696e743235362074696d657374616d702c62797465733332"
+    "206d657461646174612c62797465733332206275696c6465722900ba"
+)
+
+
+def test_deposit_wallet_type3_matches_ts_sdk_byte_for_byte(golden, monkeypatch):
+    # Even when the optional native module is present, type 3 skips it and signs ERC-7739 in Python.
+    module = SimpleNamespace(ABI_VERSION=1, RECORD_LEN=192, PolymarketSigner=FakePoly, KalshiSigner=FakeKalshi)
+    monkeypatch.setitem(sys.modules, "predictefy_exec_core", module)
+
+    ctf_adapter = PolymarketDirectAdapter(
+        address=TS_TYPE3_EOA, private_key_hex=TS_TYPE3_KEY_HEX,
+        api_key="test-api", api_secret="dGVzdA", api_passphrase="test-pass",
+        signature_type=3, funder=TS_TYPE3_WALLET, native_signer=None, now_ms=lambda: NOW,
+    )
+    try:
+        assert ctf_adapter._native is None and any(ctf_adapter._key)
+        buy = replace(POLY, price=0.5, size=10)
+        post = ctf_adapter.sign_order(buy, POLY_SPEC, SALT)
+        payload = json.loads(post.body)
+        order = payload["order"]
+        assert order["signatureType"] == 3
+        assert order["maker"] == signing.address(TS_TYPE3_WALLET)
+        assert order["signer"] == signing.address(TS_TYPE3_WALLET)
+        assert (order["makerAmount"], order["takerAmount"], order["side"]) == ("5000000", "10000000", "BUY")
+        assert order["signature"] == TS_TYPE3_CTF_SIG
+        assert len(bytes.fromhex(order["signature"][2:])) == 317
+        assert post.headers["POLY_ADDRESS"] == TS_TYPE3_EOA
+        msg = f"{NOW // 1000}POST/order{post.body}".encode()
+        expected_hmac = base64.urlsafe_b64encode(hmac.digest(b"test", msg, "sha256")).decode()
+        assert post.headers["POLY_SIGNATURE"] == expected_hmac
+    finally:
+        key_buf = ctf_adapter._key
+        ctf_adapter.close()
+        assert not any(key_buf)
+
+    neg_risk_adapter = poly(golden, signature_type=3, funder=TS_TYPE3_NEGRISK_WALLET, native_signer=None)
+    try:
+        sell = replace(ORDER, side="sell", price=0.2925, size=2.01)
+        spec = replace(SPEC, venue="polymarket", tick_size="0.0025", neg_risk=True,
+                       exchange_contract=NEG_RISK, extra={"tokenId": str(2**256 - 1)})
+        post = neg_risk_adapter.sign_order(sell, spec, 7)
+        order = json.loads(post.body)["order"]
+        assert order["signatureType"] == 3
+        assert order["maker"] == TS_TYPE3_NEGRISK_WALLET
+        assert order["signer"] == TS_TYPE3_NEGRISK_WALLET
+        assert (order["makerAmount"], order["takerAmount"], order["side"]) == ("2010000", "587925", "SELL")
+        assert order["signature"] == TS_TYPE3_NEGRISK_SIG
+        assert post.headers["POLY_ADDRESS"] == golden["signingAddress"]
+    finally:
+        neg_risk_adapter.close()
+
+
+def test_deposit_wallet_type3_adversarial_boundaries_and_key_hygiene(golden):
+    # Invalid signature_type values fail closed without leaking the private key.
+    for bad_sig_type in (-1, 4, True, False, "3", 3.0, None):
+        with pytest.raises(ValueError, match="Invalid Polymarket credentials") as err:
+            poly(golden, signature_type=bad_sig_type, funder=TS_TYPE3_NEGRISK_WALLET)
+        assert golden["privateKey"][2:] not in repr(err.value)
+        assert err.value.__cause__ is None and err.value.__context__ is None
+
+    # Missing, identical-to-EOA, zero, or malformed Deposit Wallet address fails closed.
+    for bad_funder in (None, golden["signingAddress"], "0x" + "00" * 20, "not-an-address",
+                       TS_TYPE3_NEGRISK_WALLET.replace("C", "c", 1), "", 123):
+        with pytest.raises(ValueError, match="Invalid Polymarket credentials") as err:
+            poly(golden, signature_type=3, funder=bad_funder)
+        assert golden["privateKey"][2:] not in repr(err.value)
+        assert err.value.__cause__ is None and err.value.__context__ is None
+
+    # Wrong chain_id fails closed for signature_type=3.
+    for bad_chain in (1, 80002, 0, -1, True, "137", None):
+        with pytest.raises(ValueError, match="Invalid Polymarket credentials") as err:
+            poly(golden, signature_type=3, funder=TS_TYPE3_NEGRISK_WALLET, chain_id=bad_chain)
+        assert golden["privateKey"][2:] not in repr(err.value)
+        assert err.value.__cause__ is None and err.value.__context__ is None
+
+    # Explicit native_signer objects/callables/invalid values are rejected for type 3.
+    for bad_native in (True, 0, FakePoly, FakePoly()):
+        with pytest.raises(ValueError, match="Invalid Polymarket credentials") as err:
+            poly(golden, signature_type=3, funder=TS_TYPE3_NEGRISK_WALLET, native_signer=bad_native)
+        assert golden["privateKey"][2:] not in repr(err.value)
+        assert err.value.__cause__ is None and err.value.__context__ is None
+
+    # Malformed order/spec fields fail closed on type 3 signing.
+    adapter = poly(golden, signature_type=3, funder=TS_TYPE3_NEGRISK_WALLET)
+    try:
+        for patch in (
+            dict(exchange_contract="0x" + "11" * 20),
+            dict(neg_risk=True, exchange_contract=_CONTRACTS[0]),
+            dict(extra={"tokenId": "00"}),
+            dict(extra={"tokenId": str(2**256)}),
+            dict(tick_size="0.0005"),
+        ):
+            with pytest.raises(ValueError):
+                adapter.sign_order(POLY, replace(POLY_SPEC, **patch), SALT)
+        for bad_salt in (-1, True, 2**53, None):
+            with pytest.raises(ValueError):
+                adapter.sign_order(POLY, POLY_SPEC, bad_salt)
+        for bad_order in (
+            replace(POLY, size=float("nan")),
+            replace(POLY, price=float("inf")),
+            replace(POLY, size=0.019),
+            replace(POLY, id=" "),
+        ):
+            with pytest.raises(ValueError):
+                adapter.sign_order(bad_order, POLY_SPEC, SALT)
+    finally:
+        adapter.close()
+
+
 def test_native_polymarket_record_and_untrusted_output(golden):
     result = bytes.fromhex(golden["digest"][2:] + golden["signature"][2:])
     records = []

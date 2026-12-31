@@ -8,7 +8,7 @@ Polymarket US, Myriad, Gemini, Rain, PredictFun, SX Bet, Pascal, XO Market, PRED
 PredictStreet, Novig). Smarkets is implemented but not served on this deployment, with no agreement:
 every `/api/smarkets/…` read answers `404 EXCHANGE_NOT_AVAILABLE`, so it is not served here.
 
-> **Beta version:** This guide covers `@predictefy/mcp@1.0.0-beta.25`. Pin an exact version
+> **Beta version:** This guide covers `@predictefy/mcp@1.0.0-beta.27`. Pin an exact version
 > in your client configuration because `npx -y @predictefy/mcp` tracks `latest`.
 
 It is a thin client over the **hosted** Predictefy API via `@predictefy/sdk` — it holds no

@@ -572,4 +572,102 @@ describe('agent response handling', () => {
     expect(result.json).toMatchObject({ data: { binding: { id } } });
     expect(result.text).not.toContain(linkCode);
   });
+
+  it('documents and preserves currentTermsHash alongside currentTermsVersion in agent_live_readiness', async () => {
+    const termsHash = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+    const evmPrivateKey = '0x' + '1f'.repeat(32);
+    const apiSecret = 'sk_live_' + randomUUID().replace(/-/g, '');
+    const { client, call, calls, responses } = await connect(false, true, [
+      evmPrivateKey,
+      apiSecret,
+    ]);
+
+    const { tools } = await client.listTools();
+    const readinessTool = tools.find((tool) => tool.name === 'agent_live_readiness');
+    const consentTool = tools.find((tool) => tool.name === 'agent_live_consent');
+    expect(readinessTool?.description).toContain('currentTermsVersion');
+    expect(readinessTool?.description).toContain('currentTermsHash');
+    expect(Buffer.byteLength(readinessTool?.description ?? '', 'utf8')).toBeLessThanOrEqual(1_024);
+    expect(consentTool?.description).toContain('currentTermsVersion');
+    expect(consentTool?.description).toContain('currentTermsHash');
+    expect(Buffer.byteLength(consentTool?.description ?? '', 'utf8')).toBeLessThanOrEqual(1_024);
+
+    // 1. Public 64-hex SHA-256 currentTermsHash passes through intact while real secrets are scrubbed.
+    const eligibilityBase = {
+      eligible: false,
+      planEntitled: true,
+      consentActive: false,
+      currentTermsVersion: '2026-12-30-v1',
+      currentTermsHash: termsHash,
+      limitsConfigured: true,
+      activeLiveRuns: 0,
+      maxLiveRuns: 1,
+      verifiedBindings: 1,
+      enabledLanes: ['core_execution'],
+      reasons: ['CONSENT_REQUIRED'],
+    };
+    responses.push({
+      ...eligibilityBase,
+      privateKey: evmPrivateKey,
+      detail: `leaked ${evmPrivateKey} ${apiSecret}`,
+    });
+    const withHash = await call('agent_live_readiness', {});
+    expect(withHash.isError).toBe(false);
+    expect(withHash.json).toEqual({
+      data: {
+        ...eligibilityBase,
+        detail: '[redacted]',
+      },
+    });
+    expect(withHash.text).toContain(termsHash);
+    expect(withHash.text).not.toContain(evmPrivateKey);
+    expect(withHash.text).not.toContain(evmPrivateKey.slice(2));
+    expect(withHash.text).not.toContain(apiSecret);
+    expect(withHash.text).not.toContain('"privateKey"');
+
+    // Returned version + hash can be fed directly into agent_live_consent.
+    responses.push({ consentActive: true, termsVersion: '2026-12-30-v1', termsHash });
+    const consentResult = await call('agent_live_consent', {
+      termsVersion: '2026-12-30-v1',
+      termsHash,
+      acknowledge: 'I_ACCEPT_LIVE_TRADING_RISK',
+      confirm: true,
+      idempotencyKey: key,
+    });
+    expect(consentResult.isError).toBe(false);
+    expect(consentResult.json).toEqual({
+      data: { consentActive: true, termsVersion: '2026-12-30-v1', termsHash },
+    });
+    expect(calls.pop()).toEqual([
+      'POST',
+      '/v1/agents/live/consents',
+      {
+        headers: { 'X-Predictefy-Agents-Contract': 'agents-v1.3', 'Idempotency-Key': key },
+        body: {
+          termsVersion: '2026-12-30-v1',
+          termsHash,
+          acknowledge: 'I_ACCEPT_LIVE_TRADING_RISK',
+        },
+      },
+    ]);
+
+    // 2. Explicit null currentTermsHash passes through as null.
+    const eligibilityNull = {
+      ...eligibilityBase,
+      currentTermsVersion: null,
+      currentTermsHash: null,
+    };
+    responses.push(eligibilityNull);
+    const withNull = await call('agent_live_readiness', {});
+    expect(withNull.isError).toBe(false);
+    expect(withNull.json).toEqual({ data: eligibilityNull });
+
+    // 3. Omitted currentTermsHash stays omitted (never fabricated).
+    const { currentTermsHash: _omitted, ...eligibilityOmitted } = eligibilityBase;
+    responses.push(eligibilityOmitted);
+    const withOmitted = await call('agent_live_readiness', {});
+    expect(withOmitted.isError).toBe(false);
+    expect(withOmitted.json).toEqual({ data: eligibilityOmitted });
+    expect(withOmitted.text).not.toContain('currentTermsHash');
+  });
 });

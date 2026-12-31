@@ -9,7 +9,11 @@ import { afterEach, describe, expect, it } from '@jest/globals';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { executionArtifactDigest, type ExecutionDTO } from '@predictefy/sdk';
+import {
+  CLOB_SIGNING_ENVELOPES,
+  executionArtifactDigest,
+  type ExecutionDTO,
+} from '@predictefy/sdk';
 import { runCli } from '../src/index.js';
 import { execVenue } from './helpers.js';
 
@@ -419,5 +423,640 @@ describe('hostile execution service at the fetch boundary', () => {
     expect(stderr.join('')).toContain('artifact digest does not match');
     expect(calls.some((call) => call.url.endsWith('/orders/submit'))).toBe(false);
     expect(calls.map((call) => call.body).join('')).not.toMatch(SIGNATURE_BYTES);
+  });
+});
+
+const SMART_ACCOUNT = '0x1111111111111111111111111111111111111111';
+const DEPOSIT_WALLET = '0x2222222222222222222222222222222222222222';
+const ZERO_BYTES32 = `0x${'00'.repeat(32)}`;
+const XO_VALIDATOR_SIGNATURE = /^0x01845adb2c711129d4f3966735ed98a9f09fc4ce57[0-9a-fA-F]{130}$/;
+
+const XO_SMART_ACCOUNT_ORDER = {
+  ...XO_ORDER,
+  message: {
+    ...XO_ORDER.message,
+    maker: SMART_ACCOUNT,
+    signer: SMART_ACCOUNT,
+  },
+};
+
+const POLYMARKET_ENVELOPE = CLOB_SIGNING_ENVELOPES.polymarket!;
+const POLYMARKET_DEPOSIT_ORDER = {
+  venue: 'polymarket',
+  owner: OWNER,
+  domain: {
+    name: POLYMARKET_ENVELOPE.domainName,
+    version: POLYMARKET_ENVELOPE.domainVersion,
+    chainId: POLYMARKET_ENVELOPE.chainId,
+    verifyingContract: POLYMARKET_ENVELOPE.verifyingContracts[0]!,
+  },
+  types: {
+    Order: [
+      { name: 'salt', type: 'uint256' },
+      { name: 'maker', type: 'address' },
+      { name: 'signer', type: 'address' },
+      { name: 'tokenId', type: 'uint256' },
+      { name: 'makerAmount', type: 'uint256' },
+      { name: 'takerAmount', type: 'uint256' },
+      { name: 'side', type: 'uint8' },
+      { name: 'signatureType', type: 'uint8' },
+      { name: 'timestamp', type: 'uint256' },
+      { name: 'metadata', type: 'bytes32' },
+      { name: 'builder', type: 'bytes32' },
+    ],
+  },
+  primaryType: 'Order',
+  message: {
+    salt: '123456789',
+    maker: DEPOSIT_WALLET,
+    signer: DEPOSIT_WALLET,
+    tokenId: '987654321',
+    makerAmount: '4200000',
+    takerAmount: '10000000',
+    side: 0,
+    signatureType: 3,
+    timestamp: '1700000000',
+    metadata: ZERO_BYTES32,
+    builder: ZERO_BYTES32,
+  },
+};
+
+interface CancelWireCall extends WireCall {
+  headers: Record<string, string>;
+}
+
+function headerRecord(
+  headers: NonNullable<Parameters<typeof fetch>[1]>['headers'],
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  new Headers(headers).forEach((value, key) => {
+    out[key.toLowerCase()] = value;
+  });
+  return out;
+}
+
+describe('smart-account --owner and deposit-wallet --funder at the fetch boundary', () => {
+  it('builds, signs, and submits an XO smart-account order with --owner', async () => {
+    const { built, calls, fetchImpl } = hostileService(XO_SMART_ACCOUNT_ORDER, 'xo');
+    const env = await tradingEnv({
+      PREDICTEFY_VENUE_CRED_XO_API_KEY: 'xo-key',
+      PREDICTEFY_VENUE_CRED_XO_API_SECRET: 'xo-secret',
+      PREDICTEFY_VENUE_CRED_XO_API_PASSPHRASE: 'xo-pass',
+    });
+    const buyStdout: string[] = [];
+    const buyStderr: string[] = [];
+    const buyCode = await runCli(
+      [
+        'trade',
+        'buy',
+        'mkt-1',
+        'yes',
+        '10',
+        '--venue',
+        'xo',
+        '--price',
+        '0.42',
+        '--owner',
+        SMART_ACCOUNT,
+      ],
+      {
+        env,
+        fetch: fetchImpl,
+        stdout: (text) => buyStdout.push(text),
+        stderr: (text) => buyStderr.push(text),
+      },
+    );
+    expect(buyStderr.join('')).toBe('');
+    expect(buyCode).toBe(0);
+    const buildCall = calls.find((call) => call.url.endsWith('/orders/build'));
+    expect(buildCall).toBeDefined();
+    expect(JSON.parse(buildCall!.body)).toMatchObject({
+      owner: SMART_ACCOUNT,
+      outcome: 'mkt-1',
+      outcomeSide: 'YES',
+      isBuy: true,
+      price: 0.42,
+      size: 10,
+    });
+    expect(buyStdout.join('')).toContain(`--owner ${SMART_ACCOUNT} --yes`);
+
+    const submitStdout: string[] = [];
+    const submitStderr: string[] = [];
+    const submitCode = await runCli(
+      [
+        'trade',
+        'submit',
+        built.executionId,
+        '--venue',
+        'xo',
+        '--side',
+        'buy',
+        '--artifact-digest',
+        executionArtifactDigest(built),
+        '--owner',
+        SMART_ACCOUNT,
+        '--yes',
+      ],
+      {
+        env,
+        fetch: fetchImpl,
+        stdout: (text) => submitStdout.push(text),
+        stderr: (text) => submitStderr.push(text),
+      },
+    );
+    expect(submitStderr.join('')).toBe('');
+    expect(submitCode).toBe(0);
+    const submitCall = calls.find((call) => call.url.endsWith('/orders/submit'));
+    expect(submitCall).toBeDefined();
+    expect(JSON.parse(submitCall!.body)).toMatchObject({
+      executionId: built.executionId,
+      owner: SMART_ACCOUNT,
+      apiKey: 'xo-key',
+      apiSecret: 'xo-secret',
+      apiPassphrase: 'xo-pass',
+      signature: expect.stringMatching(XO_VALIDATOR_SIGNATURE),
+    });
+  });
+
+  it('builds, signs, and submits a Polymarket Deposit Wallet (signatureType=3) order with --funder', async () => {
+    const { built, calls, fetchImpl } = hostileService(POLYMARKET_DEPOSIT_ORDER, 'polymarket');
+    const env = await tradingEnv({
+      PREDICTEFY_VENUE_CRED_POLYMARKET_API_KEY: 'poly-key',
+      PREDICTEFY_VENUE_CRED_POLYMARKET_API_SECRET: 'poly-secret',
+      PREDICTEFY_VENUE_CRED_POLYMARKET_API_PASSPHRASE: 'poly-pass',
+    });
+    const buyStdout: string[] = [];
+    const buyStderr: string[] = [];
+    const buyCode = await runCli(
+      [
+        'trade',
+        'buy',
+        '987654321',
+        'yes',
+        '10',
+        '--venue',
+        'polymarket',
+        '--price',
+        '0.42',
+        '--funder',
+        DEPOSIT_WALLET,
+        '--field',
+        'signatureType=3',
+      ],
+      {
+        env,
+        fetch: fetchImpl,
+        stdout: (text) => buyStdout.push(text),
+        stderr: (text) => buyStderr.push(text),
+      },
+    );
+    expect(buyStderr.join('')).toBe('');
+    expect(buyCode).toBe(0);
+    const buildCall = calls.find((call) => call.url.endsWith('/orders/build'));
+    expect(buildCall).toBeDefined();
+    expect(JSON.parse(buildCall!.body)).toMatchObject({
+      owner: OWNER,
+      funder: DEPOSIT_WALLET,
+      signatureType: 3,
+      outcome: 987654321,
+      outcomeSide: 'YES',
+      isBuy: true,
+      price: 0.42,
+      size: 10,
+    });
+    expect(buyStdout.join('')).toContain(`--funder ${DEPOSIT_WALLET} --yes`);
+
+    const submitStderr: string[] = [];
+    const submitCode = await runCli(
+      [
+        'trade',
+        'submit',
+        built.executionId,
+        '--venue',
+        'polymarket',
+        '--side',
+        'buy',
+        '--artifact-digest',
+        executionArtifactDigest(built),
+        '--funder',
+        DEPOSIT_WALLET,
+        '--yes',
+      ],
+      {
+        env,
+        fetch: fetchImpl,
+        stdout: () => undefined,
+        stderr: (text) => submitStderr.push(text),
+      },
+    );
+    expect(submitStderr.join('')).toBe('');
+    expect(submitCode).toBe(0);
+    const submitCall = calls.find((call) => call.url.endsWith('/orders/submit'));
+    expect(submitCall).toBeDefined();
+    const submitted = JSON.parse(submitCall!.body);
+    expect(submitted).toMatchObject({
+      executionId: built.executionId,
+      owner: OWNER,
+      apiKey: 'poly-key',
+      apiSecret: 'poly-secret',
+      apiPassphrase: 'poly-pass',
+    });
+    expect(submitted.signature).toMatch(SIGNATURE_BYTES);
+    expect(submitted).not.toHaveProperty('funder');
+  });
+
+  it('refuses a Polymarket Deposit Wallet submit when --funder mismatches message.maker without signing', async () => {
+    const { built, calls, fetchImpl } = hostileService(POLYMARKET_DEPOSIT_ORDER, 'polymarket');
+    const env = await tradingEnv();
+    const stderr: string[] = [];
+    const stdout: string[] = [];
+    const code = await runCli(
+      [
+        'trade',
+        'submit',
+        built.executionId,
+        '--venue',
+        'polymarket',
+        '--side',
+        'buy',
+        '--artifact-digest',
+        executionArtifactDigest(built),
+        '--funder',
+        ATTACKER,
+        '--yes',
+      ],
+      {
+        env,
+        fetch: fetchImpl,
+        stdout: (text) => stdout.push(text),
+        stderr: (text) => stderr.push(text),
+      },
+    );
+    expect(code).toBe(1);
+    expect(stderr.join('')).toContain('funder');
+    expect(calls.some((call) => call.url.endsWith('/orders/submit'))).toBe(false);
+    for (const text of [...calls.map((call) => call.body), stdout.join(''), stderr.join('')]) {
+      expect(text).not.toMatch(SIGNATURE_BYTES);
+    }
+  });
+});
+
+describe('trade cancel at the fetch boundary (hosted CLOB + Hyperliquid local signing)', () => {
+  function cancelService(options: {
+    venue: string;
+    venueOverrides?: Record<string, unknown>;
+    targetOrder?: Partial<ExecutionDTO>;
+    cancelBuild: ExecutionDTO;
+    submitResponse?: () => Response;
+  }) {
+    const calls: CancelWireCall[] = [];
+    const targetOrder: ExecutionDTO = {
+      executionId: 'exec-order-1',
+      venue: options.venue,
+      intent: 'order',
+      status: 'acked',
+      unsigned: { venue: options.venue },
+      submittedArtifact: null,
+      venueRef: null,
+      notionalUsd: 10,
+      feeEstimate: null,
+      error: null,
+      ...options.targetOrder,
+    };
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      calls.push({
+        url,
+        method: init?.method ?? 'GET',
+        body: typeof init?.body === 'string' ? init.body : '',
+        headers: headerRecord(init?.headers),
+      });
+      const json = (data: unknown) =>
+        new Response(JSON.stringify({ success: true, data }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      if (url.endsWith('/v1/exec/venues')) {
+        return json([execVenue(options.venue, options.venueOverrides)]);
+      }
+      if (url.endsWith('/orders/exec-order-1')) return json(targetOrder);
+      if (url.endsWith('/orders/exec-order-1/cancel')) return json(options.cancelBuild);
+      if (url.endsWith('/orders/submit')) {
+        if (options.submitResponse) return options.submitResponse();
+        return json({
+          ...options.cancelBuild,
+          status: 'canceled',
+          venueRef: 'venue-cancel-ref',
+        });
+      }
+      throw new Error(`unexpected request: ${url}`);
+    };
+    return { calls, fetchImpl };
+  }
+
+  it('previews a hosted CLOB cancel by default without calling submit', async () => {
+    const cancelBuild: ExecutionDTO = {
+      executionId: 'exec-cancel-1',
+      venue: 'polymarket',
+      intent: 'cancel',
+      status: 'built',
+      unsigned: {
+        venue: 'polymarket',
+        intent: 'cancel',
+        orderId: '0xorderhash',
+        owner: OWNER,
+      },
+      submittedArtifact: null,
+      venueRef: null,
+      notionalUsd: 0,
+      feeEstimate: null,
+      error: null,
+    };
+    const { calls, fetchImpl } = cancelService({
+      venue: 'polymarket',
+      targetOrder: { venueRef: '0xorderhash' },
+      cancelBuild,
+    });
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const code = await runCli(['trade', 'cancel', 'exec-order-1', '--venue', 'polymarket'], {
+      env: await tradingEnv(),
+      fetch: fetchImpl,
+      stdout: (text) => stdout.push(text),
+      stderr: (text) => stderr.push(text),
+    });
+
+    expect(stderr.join('')).toBe('');
+    expect(code).toBe(0);
+    expect(calls.some((call) => call.url.endsWith('/orders/exec-order-1/cancel'))).toBe(true);
+    expect(calls.some((call) => call.url.endsWith('/orders/submit'))).toBe(false);
+    expect(stdout.join('')).toContain('Nothing was signed or sent.');
+    expect(stdout.join('')).toContain(
+      'Confirm this cancel with: predictefy trade cancel exec-order-1 --venue polymarket --yes',
+    );
+  });
+
+  it('relays a confirmed XO hosted cancel with --owner, env credentials, idempotency key, and no signature', async () => {
+    const cancelBuild: ExecutionDTO = {
+      executionId: 'exec-cancel-xo',
+      venue: 'xo',
+      intent: 'cancel',
+      status: 'built',
+      unsigned: {
+        venue: 'xo',
+        intent: 'cancel',
+        orderId: '0xhash',
+        owner: SMART_ACCOUNT,
+        idKind: 'struct-hash',
+      },
+      submittedArtifact: null,
+      venueRef: null,
+      notionalUsd: 0,
+      feeEstimate: null,
+      error: null,
+    };
+    const { calls, fetchImpl } = cancelService({
+      venue: 'xo',
+      targetOrder: { unsigned: { venue: 'xo', structHash: '0xhash' } },
+      cancelBuild,
+    });
+    const env = await tradingEnv({
+      PREDICTEFY_VENUE_CRED_XO_API_KEY: 'xo-key',
+      PREDICTEFY_VENUE_CRED_XO_API_SECRET: 'xo-secret',
+      PREDICTEFY_VENUE_CRED_XO_API_PASSPHRASE: 'xo-pass',
+      PREDICTEFY_VENUE_CRED_XO_SIGNATURE: 'forged-env-signature',
+    });
+    const stderr: string[] = [];
+    const code = await runCli(
+      [
+        'trade',
+        'cancel',
+        'exec-order-1',
+        '--venue',
+        'xo',
+        '--owner',
+        SMART_ACCOUNT,
+        '--idempotency-key',
+        'cancel-xo-1',
+        '--yes',
+      ],
+      {
+        env,
+        fetch: fetchImpl,
+        stdout: () => undefined,
+        stderr: (text) => stderr.push(text),
+      },
+    );
+
+    expect(stderr.join('')).toBe('');
+    expect(code).toBe(0);
+    const buildCall = calls.find((call) => call.url.endsWith('/orders/exec-order-1/cancel'));
+    const submitCall = calls.find((call) => call.url.endsWith('/orders/submit'));
+    expect(buildCall?.headers['idempotency-key']).toBe('cancel-xo-1');
+    expect(submitCall?.headers['idempotency-key']).toBe('cancel-xo-1');
+    const submitted = JSON.parse(submitCall!.body);
+    expect(submitted).toEqual({
+      executionId: 'exec-cancel-xo',
+      owner: SMART_ACCOUNT,
+      apiKey: 'xo-key',
+      apiSecret: 'xo-secret',
+      apiPassphrase: 'xo-pass',
+    });
+    expect(submitted).not.toHaveProperty('signature');
+  });
+
+  it('relays a confirmed Kalshi non-wallet hosted cancel without PREDICTEFY_EVM_PRIVATE_KEY or owner', async () => {
+    const cancelBuild: ExecutionDTO = {
+      executionId: 'exec-cancel-kalshi',
+      venue: 'kalshi',
+      intent: 'cancel',
+      status: 'built',
+      unsigned: {
+        order_id: 'kalshi-ord-1',
+        market_ticker: 'KX-TEST-1',
+      },
+      submittedArtifact: null,
+      venueRef: null,
+      notionalUsd: 0,
+      feeEstimate: null,
+      error: null,
+    };
+    const { calls, fetchImpl } = cancelService({
+      venue: 'kalshi',
+      venueOverrides: {
+        requirements: {
+          credentials: [{ kind: 'venue_api_key' }, { kind: 'venue_api_secret' }],
+        },
+      },
+      targetOrder: { venueRef: 'kalshi-ord-1' },
+      cancelBuild,
+    });
+    const root = await mkdtemp(join(tmpdir(), 'predictefy-cli-wire-kalshi-'));
+    homes.push(root);
+    await writeFile(join(root, 'config.toml'), '[trading]\nenabled = true\n');
+    const env = {
+      PREDICTEFY_HOME: root,
+      PREDICTEFY_API_KEY: 'pk_test',
+      PREDICTEFY_EXEC_BASE_URL: SERVICE_BASE,
+      PREDICTEFY_VENUE_CRED_KALSHI_API_KEY_ID: 'kalshi-key-id',
+      PREDICTEFY_VENUE_CRED_KALSHI_PRIVATE_KEY_PEM: 'kalshi-pem-secret',
+    };
+    const stderr: string[] = [];
+    const code = await runCli(['trade', 'cancel', 'exec-order-1', '--venue', 'kalshi', '--yes'], {
+      env,
+      fetch: fetchImpl,
+      stdout: () => undefined,
+      stderr: (text) => stderr.push(text),
+    });
+
+    expect(stderr.join('')).toBe('');
+    expect(code).toBe(0);
+    const submitCall = calls.find((call) => call.url.endsWith('/orders/submit'));
+    expect(submitCall).toBeDefined();
+    const submitted = JSON.parse(submitCall!.body);
+    expect(submitted).toEqual({
+      executionId: 'exec-cancel-kalshi',
+      apiKeyId: 'kalshi-key-id',
+      privateKeyPem: 'kalshi-pem-secret',
+    });
+    expect(submitted).not.toHaveProperty('owner');
+    expect(submitted).not.toHaveProperty('signature');
+  });
+
+  it('preserves Hyperliquid local-signing cancel end to end and supports --preview', async () => {
+    const cancelBuild: ExecutionDTO = {
+      executionId: 'exec-cancel-hl',
+      venue: 'hyperliquid',
+      intent: 'cancel',
+      status: 'built',
+      unsigned: {
+        venue: 'hyperliquid',
+        chain: 'Mainnet',
+        owner: OWNER,
+        action: { type: 'cancel', cancels: [{ a: 100_000_010, o: 42 }] },
+        nonce: 1_700_000_100_002,
+        typedData: {
+          domain: {
+            name: 'Exchange',
+            version: '1',
+            chainId: 1337,
+            verifyingContract: ZERO_ADDRESS,
+          },
+          types: {
+            Agent: [
+              { name: 'source', type: 'string' },
+              { name: 'connectionId', type: 'bytes32' },
+            ],
+          },
+          message: {
+            source: 'a',
+            connectionId: '0x2a042038d9dd434e4b4f112d0958d47440e4a388e88eb2b27fb5a5f0c34e0c50',
+          },
+        },
+      },
+      submittedArtifact: null,
+      venueRef: null,
+      notionalUsd: 0,
+      feeEstimate: null,
+      error: null,
+    };
+
+    const previewSvc = cancelService({
+      venue: 'hyperliquid',
+      targetOrder: { venueRef: '42' },
+      cancelBuild,
+    });
+    const previewOut: string[] = [];
+    const previewCode = await runCli(
+      ['trade', 'cancel', 'exec-order-1', '--venue', 'hyperliquid', '--preview'],
+      {
+        env: await tradingEnv(),
+        fetch: previewSvc.fetchImpl,
+        stdout: (text) => previewOut.push(text),
+        stderr: () => undefined,
+      },
+    );
+    expect(previewCode).toBe(0);
+    expect(previewSvc.calls.some((call) => call.url.endsWith('/orders/submit'))).toBe(false);
+    expect(previewOut.join('')).toContain('Nothing was signed or sent.');
+
+    const liveSvc = cancelService({ venue: 'hyperliquid', cancelBuild });
+    const liveErr: string[] = [];
+    const liveCode = await runCli(['trade', 'cancel', 'exec-order-1', '--venue', 'hyperliquid'], {
+      env: await tradingEnv(),
+      fetch: liveSvc.fetchImpl,
+      stdout: () => undefined,
+      stderr: (text) => liveErr.push(text),
+    });
+    expect(liveErr.join('')).toBe('');
+    expect(liveCode).toBe(0);
+    const submitCall = liveSvc.calls.find((call) => call.url.endsWith('/orders/submit'));
+    expect(submitCall).toBeDefined();
+    expect(JSON.parse(submitCall!.body)).toMatchObject({
+      executionId: 'exec-cancel-hl',
+      signature: expect.objectContaining({
+        r: expect.stringMatching(/^0x[0-9a-f]{64}$/),
+        s: expect.stringMatching(/^0x[0-9a-f]{64}$/),
+      }),
+    });
+  });
+
+  it('reports an unknown-outcome status hint and redacts credentials when hosted cancel submit fails', async () => {
+    const cancelBuild: ExecutionDTO = {
+      executionId: 'exec-cancel-timeout',
+      venue: 'polymarket',
+      intent: 'cancel',
+      status: 'built',
+      unsigned: {
+        venue: 'polymarket',
+        intent: 'cancel',
+        orderId: '0xorderhash',
+        owner: OWNER,
+      },
+      submittedArtifact: null,
+      venueRef: null,
+      notionalUsd: 0,
+      feeEstimate: null,
+      error: null,
+    };
+    const secret = 'poly-super-secret-value-999';
+    const { fetchImpl } = cancelService({
+      venue: 'polymarket',
+      targetOrder: { venueRef: '0xorderhash' },
+      cancelBuild,
+      submitResponse: () =>
+        new Response(
+          JSON.stringify({
+            success: false,
+            error: {
+              code: 'RELAY_TIMEOUT',
+              message: `upstream timeout for ${secret}`,
+              retryable: false,
+            },
+          }),
+          { status: 504, headers: { 'content-type': 'application/json' } },
+        ),
+    });
+    const env = await tradingEnv({
+      PREDICTEFY_VENUE_CRED_POLYMARKET_API_SECRET: secret,
+    });
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const code = await runCli(
+      ['trade', 'cancel', 'exec-order-1', '--venue', 'polymarket', '--yes'],
+      {
+        env,
+        fetch: fetchImpl,
+        stdout: (text) => stdout.push(text),
+        stderr: (text) => stderr.push(text),
+      },
+    );
+
+    expect(code).toBe(1);
+    const errText = stderr.join('');
+    expect(errText).toContain('Cancel intent exec-cancel-timeout was built');
+    expect(errText).toContain('predictefy trade status exec-cancel-timeout --venue polymarket');
+    expect(errText + stdout.join('')).not.toContain(secret);
+    expect(errText + stdout.join('')).not.toContain(PRIVATE_KEY);
   });
 });

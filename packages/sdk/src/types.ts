@@ -2624,6 +2624,8 @@ export interface UnifiedEvent {
   volume24h: number | null;
   /** 2026-10-19 (event volume): agreeing parent fact at the newest member snapshot, else null. */
   venueVolume24h: number | null;
+  /** Venue-reported lifetime parent event USD volume (including closed/resolved and truncated sub-markets) when available, else null. */
+  venueVolume: number | null;
   /** Present whenever volume24h is known; sources stay distinct and partial flags null members. */
   volume24hSource?: Volume24hAggregateSource;
   /** 2026-10-05: Require every member's USD volume (USDC at par) and a finite sum; otherwise null. */

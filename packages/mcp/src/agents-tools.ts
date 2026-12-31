@@ -23,7 +23,9 @@ import {
   type AgentTemplateListParams,
   type Predictefy,
 } from '@predictefy/sdk';
+import type { AgentToolDeps } from './agents-contract.js';
 import { AGENT_STRATEGY_TYPES } from './agents-ta1b.js';
+import { registerAgentsTa3Tools } from './agents-ta3-tools.js';
 import {
   EVENT_KINDS,
   RUN_STATUSES,
@@ -65,6 +67,13 @@ const MAX_EVENT_LIMIT = 500;
 const UNCONFIRMED_HINT =
   'the outcome is NOT confirmed. Repeat the same call with the SAME idempotencyKey. A new key could ' +
   'repeat the action.';
+
+/** Added only for a host with a Portal session. The default tool descriptions are pinned by a digest
+ *  in mcp-server-guardrails-and-shared-perf.test.ts, and their runs are alerts or paper. */
+const FLATTENING_NOTE =
+  ' A run whose `status` or `live.tradingState` is `flattening` has not stopped: it is still ' +
+  'selling its positions. The reason `OWNER_FLATTEN` means that the owner asked for that. No tool ' +
+  'can start it.';
 
 /** What a caller can do about each refusal. The shared runner already prints the code and message. */
 export const AGENTS_ERROR_HINTS = new Map<string, string>([
@@ -209,12 +218,15 @@ function killTarget(
   return { scope, runId };
 }
 
-/** Register the 16 Trading Agent Studio tools. */
+/** Register the 16 Trading Agent Studio tools. The preview and clone tools need a signed-in Portal
+ *  session, which an API key cannot replace, so they join only when the host passes `portal`. */
 export function registerAgentsTools(
   server: McpServer,
   client: Predictefy,
   runner: ToolRunner,
+  portal?: AgentToolDeps,
 ): void {
+  if (portal !== undefined) registerAgentsTa3Tools(server, portal);
   const { agents } = client;
   /** The shared runner with the hints added. Every tool below uses it. */
   const run: ToolRunner = (work) => runner(() => withAgentsHints(work));
@@ -313,26 +325,6 @@ export function registerAgentsTools(
       run(async () => capPayload(await agents.validateDefinition(definition))),
   );
 
-  server.registerTool(
-    'agents_fork_template',
-    {
-      title: 'Copy a template into your strategies',
-      description:
-        'Create a private copy of a template that you can edit. It starts no run. A repeat with the ' +
-        'SAME idempotencyKey returns the first copy, and a new key creates another copy.',
-      inputSchema: z.strictObject({
-        templateId: idArg('Template `id` (from agents_list_templates), not its slug.'),
-        revision: forkRevisionArg,
-        name: nameArg,
-        orgId: idArg('Organization that owns the copy.').optional(),
-        idempotencyKey: idempotencyKeyArg,
-      }),
-      annotations: MUTATING,
-    },
-    async ({ templateId, ...params }) =>
-      run(async () => capPayload((await agents.forkStrategy(templateId, params)).strategy)),
-  );
-
   // Backtests.
 
   server.registerTool(
@@ -402,7 +394,9 @@ export function registerAgentsTools(
     'agents_get_run',
     {
       title: 'Read one trading agent run',
-      description: 'Read the status and simulated results of one run.',
+      description:
+        'Read the status and simulated results of one run.' +
+        (portal === undefined ? '' : FLATTENING_NOTE),
       inputSchema: { runId: runIdArg },
       annotations: READ_ONLY,
     },
@@ -438,6 +432,39 @@ export function registerAgentsTools(
           }),
         ),
       ),
+  );
+
+  server.registerTool(
+    'agents_get_kill_switch',
+    {
+      title: 'Read the kill switch',
+      description: "Read whether your account's kill switch is active, why, and since when.",
+      annotations: READ_ONLY,
+    },
+    async () => run(async () => capPayload((await agents.getKillSwitch()).killSwitch)),
+  );
+
+  // Everything below changes a strategy, a run or the account kill switch.
+  if (portal !== undefined && portal.readOnly !== false) return;
+
+  server.registerTool(
+    'agents_fork_template',
+    {
+      title: 'Copy a template into your strategies',
+      description:
+        'Create a private copy of a template that you can edit. It starts no run. A repeat with the ' +
+        'SAME idempotencyKey returns the first copy, and a new key creates another copy.',
+      inputSchema: z.strictObject({
+        templateId: idArg('Template `id` (from agents_list_templates), not its slug.'),
+        revision: forkRevisionArg,
+        name: nameArg,
+        orgId: idArg('Organization that owns the copy.').optional(),
+        idempotencyKey: idempotencyKeyArg,
+      }),
+      annotations: MUTATING,
+    },
+    async ({ templateId, ...params }) =>
+      run(async () => capPayload((await agents.forkStrategy(templateId, params)).strategy)),
   );
 
   // Stop controls.
@@ -489,16 +516,6 @@ export function registerAgentsTools(
         }
         return capPayload(await agents.killRun(runId, { ...params, confirm }));
       }),
-  );
-
-  server.registerTool(
-    'agents_get_kill_switch',
-    {
-      title: 'Read the kill switch',
-      description: "Read whether your account's kill switch is active, why, and since when.",
-      annotations: READ_ONLY,
-    },
-    async () => run(async () => capPayload((await agents.getKillSwitch()).killSwitch)),
   );
 
   server.registerTool(

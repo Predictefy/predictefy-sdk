@@ -135,6 +135,9 @@ export interface PascalDirectCreateOrderParams {
   tif?: 'GTC' | 'GTT' | 'IOC';
   postOnly?: boolean;
   expiresAt?: number | bigint;
+  /** How long Pascal accepts the signed permit, 1 to 60000 ms. Defaults to 60000.
+   *  When set, a permit with any other window is refused before signing. */
+  recvWindowMs?: number;
 }
 
 export interface PascalDirectCancelParams {
@@ -145,6 +148,9 @@ export interface PascalDirectCancelParams {
   clientOrderId: string | number | bigint;
   owner?: string;
   signer?: string;
+  /** How long Pascal accepts the signed permit, 1 to 60000 ms. Defaults to 60000.
+   *  When set, a permit with any other window is refused before signing. */
+  recvWindowMs?: number;
 }
 
 export interface PascalDirectOrderSubmission {
@@ -198,8 +204,8 @@ function invalidServerOrder(message: string): ValidationError {
  * Once a signed permit has left for Pascal, a failure we cannot attribute is NOT safe to retry:
  * a transport throw can die after the bytes were sent, and a 5xx means Pascal took the request and
  * then failed somewhere inside it — either way a real order may already rest at the venue, so a
- * replay mints a second one. Definitive refusals (4xx, including 429) never reached matching and
- * keep their own retryability. Returns the reconciliation handles instead of a retry invitation.
+ * replay mints a second one. A 408, or a NetworkError made from an ambiguous venue code, is the
+ * same. Other 4xx refusals (including 429) never reached matching and keep their own retryability. Returns the reconciliation handles instead of a retry invitation.
  */
 function outcomeUnknown(
   error: unknown,
@@ -208,7 +214,8 @@ function outcomeUnknown(
   action: 'order' | 'cancel',
 ): DirectExecutionOutcomeUnknownError | null {
   const ambiguous =
-    error instanceof NetworkError || (error instanceof PredictefyError && error.status >= 500);
+    error instanceof NetworkError ||
+    (error instanceof PredictefyError && (error.status === 408 || error.status >= 500));
   if (!ambiguous) return null;
   const cause = error instanceof Error ? error.message : String(error);
   return new DirectExecutionOutcomeUnknownError({
@@ -251,6 +258,96 @@ function stringValue(value: unknown): string | null {
 function answeredItem(raw: unknown): Record<string, unknown> | null {
   const item = asRecord(Array.isArray(raw) ? raw[0] : raw);
   return item && (item.status === 'success' || item.status === 'error') ? item : null;
+}
+
+const MAX_ERROR_ENTRIES = 8;
+const MAX_ERROR_FIELD_LENGTH = 4_096;
+const ERROR_CODE_RE = /^[\w.-]{1,64}$/;
+const MARKUP_RE = /^<[a-z!?]/i;
+
+/** Pascal's own refusal text (`CODE: message`), or null when the body states none. The order and
+ *  cancel routes answer with a list, and put the reason in `data` or `error`; other routes use a
+ *  flat object. `redact` must also bound the length. An oversized or markup field is ignored. */
+function pascalErrorText(payload: unknown, redact: (text: string) => string): string | null {
+  const field = (value: unknown): string | null => {
+    if (typeof value !== 'string' || value.length > MAX_ERROR_FIELD_LENGTH) return null;
+    const text = stringValue(value);
+    return text && !MARKUP_RE.test(text) ? text : null;
+  };
+  const entries = Array.isArray(payload) ? payload.slice(0, MAX_ERROR_ENTRIES) : [payload];
+  for (const entry of entries) {
+    const item = asRecord(entry);
+    if (!item) continue;
+    const data = asRecord(item.data);
+    const error = asRecord(item.error);
+    const rawCode = field(data?.code) ?? field(error?.code) ?? field(item.code);
+    const rawMessage =
+      field(data?.message) ?? field(error?.message) ?? field(item.message) ?? field(item.error);
+    // Redact each part alone: joined, the code INVALID_TOKEN reads as `token: <secret>`.
+    const code = rawCode && ERROR_CODE_RE.test(rawCode) ? redact(rawCode) : null;
+    const message = rawMessage ? redact(rawMessage) : null;
+    if (code && message && code !== message) return `${code}: ${message}`;
+    if (code || message) return code || message;
+  }
+  return null;
+}
+
+/** Codes that do not prove Pascal refused the write: a duplicate means it already holds this
+ *  request. Keep in step with PASCAL_UNKNOWN_OUTCOME_CODES in the execution package's Pascal lane.
+ *  https://docs.pascal.trade/#apierrorcode */
+const UNKNOWN_OUTCOME_CODES: ReadonlySet<string> = new Set([
+  'DUPLICATE_REQUEST',
+  'DUPLICATE_CLIENT_ORDER_ID',
+  'WRITE_RESULT_UNAVAILABLE',
+  'TIMEOUT',
+  'INTERNAL_ERROR',
+  'BAD_GATEWAY',
+  'SERVICE_UNAVAILABLE',
+]);
+// Matches GATEWAY_TIMEOUT and "timed out", but not "time outside the window", which is a refusal.
+const TIMEOUT_RE = /(?:timeout|time[_-]out|timed[ _-]?out)(?![a-z])/i;
+
+/** True when any reason field of a write error leaves the outcome open. It reads the raw fields,
+ *  because redaction or truncation of the displayed text could hide the code. */
+function isAmbiguousWriteError(payload: unknown): boolean {
+  const entries = Array.isArray(payload) ? payload.slice(0, MAX_ERROR_ENTRIES) : [payload];
+  return entries.some((entry) => {
+    const item = asRecord(entry);
+    const data = asRecord(item?.data);
+    const error = asRecord(item?.error);
+    return [
+      data?.code,
+      data?.message,
+      error?.code,
+      error?.message,
+      item?.code,
+      item?.message,
+      item?.error,
+    ].some((value) => {
+      const text = stringValue(value);
+      return (
+        text !== null && (UNKNOWN_OUTCOME_CODES.has(text.toUpperCase()) || TIMEOUT_RE.test(text))
+      );
+    });
+  });
+}
+
+/** The error for a 2xx item with status 'error'. An ambiguous one is a NetworkError, which
+ *  `outcomeUnknown` converts, so it never reaches the caller as a refusal. */
+function writeRefusal(
+  item: Record<string, unknown>,
+  tradeApiUrl: string,
+  code: string,
+  fallback: string,
+): PredictefyError {
+  const init = {
+    status: 0,
+    code,
+    message: pascalErrorText(item, (text) => venueTransportReason(text, tradeApiUrl)) ?? fallback,
+    retryable: false,
+    exchange: 'pascal',
+  };
+  return isAmbiguousWriteError(item) ? new NetworkError(init) : new PredictefyError(init);
 }
 
 function unreadableReply(): NetworkError {
@@ -362,11 +459,17 @@ function writeHeader(
   expectedOwner: string,
   expectedSigner: string,
   expectedNowMs: number,
+  requestedWindowMs: number | undefined,
 ): void {
   const recvWindow = Number(u64(envelope.recv_window_ms, 'envelope.recv_window_ms'));
   const clientTs = u64(envelope.client_ts_ms, 'envelope.client_ts_ms');
-  if (recvWindow !== PASCAL_DEFAULT_RECV_WINDOW_MS) {
-    throw invalidServerOrder(`recv_window_ms must be ${PASCAL_DEFAULT_RECV_WINDOW_MS}`);
+  // A window the caller chose is part of the authorization, so the server cannot change it.
+  if (requestedWindowMs !== undefined && recvWindow !== requestedWindowMs) {
+    throw invalidServerOrder('recv_window_ms does not match the requested recvWindowMs');
+  }
+  // Pascal's documented range. The deadline check below bounds how long any window can last.
+  if (recvWindow < 1 || recvWindow > PASCAL_MAX_RECV_WINDOW_MS) {
+    throw invalidServerOrder(`recv_window_ms must be in 1..${PASCAL_MAX_RECV_WINDOW_MS}`);
   }
   // The caller's clock is mandatory: an omitted one silently skipped every freshness bound below.
   if (!Number.isSafeInteger(expectedNowMs) || expectedNowMs <= 0) {
@@ -375,9 +478,11 @@ function writeHeader(
   const now = BigInt(expectedNowMs);
   const validUntil = clientTs + BigInt(recvWindow);
   if (validUntil < now) throw invalidServerOrder('permit is expired');
-  // Hosted builds intentionally date client_ts_ms forward. Bound the resulting deadline to
-  // Pascal's documented one-minute maximum, plus only the existing caller/server clock skew.
-  if (validUntil > now + BigInt(PASCAL_MAX_RECV_WINDOW_MS + PASCAL_MAX_CLOCK_SKEW_MS)) {
+  // Hosted builds use either a full window dated now or a short window dated forward. Bound the
+  // resulting deadline to the requested window, or to Pascal's one-minute maximum when the caller
+  // set none, plus only the caller/server clock skew.
+  const maxWindowMs = requestedWindowMs ?? PASCAL_MAX_RECV_WINDOW_MS;
+  if (validUntil > now + BigInt(maxWindowMs + PASCAL_MAX_CLOCK_SKEW_MS)) {
     throw invalidServerOrder('permit timestamp is too far in the future');
   }
   if (envelope.owner !== expectedOwner) throw invalidServerOrder('owner does not match intent');
@@ -464,7 +569,15 @@ function encodeExpectedPlace(
   }
 
   const permit = Buffer.alloc(PASCAL_PLACE_PERMIT_LENGTH);
-  writeHeader(permit, PASCAL_PLACE_COMMAND, envelope, expectedOwner, expectedSigner, expectedNowMs);
+  writeHeader(
+    permit,
+    PASCAL_PLACE_COMMAND,
+    envelope,
+    expectedOwner,
+    expectedSigner,
+    expectedNowMs,
+    expected.recvWindowMs,
+  );
   // The trailing numbers below are byte OFFSETS into the PASCAL_PLACE_PERMIT_LENGTH-byte permit,
   // NOT field or permit lengths. The PASCAL_HEADER_LENGTH-byte header occupies everything before
   // them. An external reader once quoted offset 112 as the permit's size, so say which it is.
@@ -509,6 +622,7 @@ function encodeExpectedCancel(
     expectedOwner,
     expectedSigner,
     expectedNowMs,
+    expected.recvWindowMs,
   );
   permit[80] = 0;
   permit.writeBigUInt64LE(clientOrderId, 88);
@@ -723,6 +837,25 @@ export function normalizePascalOrder(
   };
 }
 
+/** The window to request. The server falls back to 5 s when none is sent, so always send one. */
+function requestedRecvWindowMs(value: number | undefined): number {
+  const recvWindowMs = value ?? PASCAL_MAX_RECV_WINDOW_MS;
+  if (
+    !Number.isSafeInteger(recvWindowMs) ||
+    recvWindowMs < 1 ||
+    recvWindowMs > PASCAL_MAX_RECV_WINDOW_MS
+  ) {
+    throw new ValidationError({
+      status: 0,
+      code: 'VALIDATION_ERROR',
+      message: `recvWindowMs must be an integer in 1..${PASCAL_MAX_RECV_WINDOW_MS}`,
+      retryable: false,
+      exchange: 'pascal',
+    });
+  }
+  return recvWindowMs;
+}
+
 export class PascalAccountClient {
   private readonly fetchImpl: typeof fetch;
   private readonly volume: VenueVolumeSink;
@@ -771,6 +904,7 @@ export class PascalAccountClient {
     url: string,
     body?: unknown,
     headers: Record<string, string> = {},
+    isWrite = false,
   ): Promise<T> {
     let res: Response;
     try {
@@ -803,22 +937,24 @@ export class PascalAccountClient {
 
     if (res.ok) return parsed as T;
 
-    const detail = parsed as { message?: unknown; error?: unknown } | undefined;
-    const msg =
-      typeof detail?.message === 'string'
-        ? detail.message
-        : typeof detail?.error === 'string'
-          ? detail.error
-          : `Pascal HTTP error ${res.status}`;
+    const fallback =
+      res.status === 403
+        ? 'Pascal HTTP error 403: access denied or region blocked'
+        : `Pascal HTTP error ${res.status}`;
 
-    throw new PredictefyError({
+    const init = {
       status: res.status,
       code: res.status === 403 ? 'VENUE_GEO_BLOCKED' : 'VENUE_HTTP_ERROR',
       // Venue text can echo the signed request, so it is redacted like a transport failure.
-      message: venueTransportReason(msg, url, headers),
+      message:
+        pascalErrorText(parsed, (text) => venueTransportReason(text, url, headers)) ?? fallback,
       retryable: res.status === 429 || res.status >= 500,
       exchange: 'pascal',
-    });
+    };
+    // Only a write can have an unknown outcome; its caller converts the NetworkError.
+    throw isWrite && isAmbiguousWriteError(parsed)
+      ? new NetworkError(init)
+      : new PredictefyError(init);
   }
 
   async createOrder(
@@ -852,13 +988,14 @@ export class PascalAccountClient {
     if (!owner || !signerAddress) {
       throw invalidServerOrder('owner and registered signer are required');
     }
-    const buildReq: PascalDirectCreateOrderParams = {
-      ...params,
-      owner,
-      signer: signerAddress,
-    };
+    // The intent keeps an unset window unset: older servers then answer with a shorter one, which is
+    // safe to sign. A window the caller did set must come back unchanged.
+    const intent: PascalDirectCreateOrderParams = { ...params, owner, signer: signerAddress };
 
-    const built = await this.buildOrder(buildReq);
+    const built = await this.buildOrder({
+      ...intent,
+      recvWindowMs: requestedRecvWindowMs(intent.recvWindowMs),
+    });
     if (built.venue !== 'pascal' || built.intent !== 'order') {
       throw invalidServerOrder('build response has the wrong venue or intent');
     }
@@ -867,7 +1004,7 @@ export class PascalAccountClient {
       built.unsigned,
       signer,
       owner,
-      buildReq,
+      intent,
       this.clock(),
     );
     const requestPayload = {
@@ -887,9 +1024,13 @@ export class PascalAccountClient {
     });
     let raw: unknown;
     try {
-      raw = await this.fetchJson<unknown>('POST', `${this.#tradeApiUrl}/api/v1/orders`, [
-        requestPayload,
-      ]);
+      raw = await this.fetchJson<unknown>(
+        'POST',
+        `${this.#tradeApiUrl}/api/v1/orders`,
+        [requestPayload],
+        {},
+        true,
+      );
     } catch (err) {
       throw outcomeUnknown(err, built.executionId, sentClientOrderId, 'order') ?? err;
     }
@@ -899,16 +1040,13 @@ export class PascalAccountClient {
       throw outcomeUnknown(unreadableReply(), built.executionId, sentClientOrderId, 'order');
     }
     if (firstItem.status !== 'success') {
-      const err =
-        (firstItem.error as { message?: string } | undefined)?.message ??
-        'Pascal order placement rejected';
-      throw new PredictefyError({
-        status: 0,
-        code: 'VENUE_ORDER_REJECTED',
-        message: venueTransportReason(err, this.#tradeApiUrl),
-        retryable: false,
-        exchange: 'pascal',
-      });
+      const refusal = writeRefusal(
+        firstItem,
+        this.#tradeApiUrl,
+        'VENUE_ORDER_REJECTED',
+        'Pascal order placement rejected',
+      );
+      throw outcomeUnknown(refusal, built.executionId, sentClientOrderId, 'order') ?? refusal;
     }
 
     const data = asRecord(firstItem.data);
@@ -973,12 +1111,12 @@ export class PascalAccountClient {
     if (!owner || !signerAddress) {
       throw invalidServerOrder('owner and registered signer are required');
     }
-    const cancelParams: PascalDirectCancelParams = {
-      ...params,
-      owner,
-      signer: signerAddress,
-    };
-    const built = await this.buildCancel(cancelParams);
+    // An unset window stays unset here, for the same reason as in createOrder.
+    const cancelParams: PascalDirectCancelParams = { ...params, owner, signer: signerAddress };
+    const built = await this.buildCancel({
+      ...cancelParams,
+      recvWindowMs: requestedRecvWindowMs(cancelParams.recvWindowMs),
+    });
     if (built.venue !== 'pascal' || built.intent !== 'cancel') {
       throw invalidServerOrder('cancel build response has the wrong venue or intent');
     }
@@ -1000,9 +1138,13 @@ export class PascalAccountClient {
 
     let raw: unknown;
     try {
-      raw = await this.fetchJson<unknown>('POST', `${this.#tradeApiUrl}/api/v1/cancels`, [
-        requestPayload,
-      ]);
+      raw = await this.fetchJson<unknown>(
+        'POST',
+        `${this.#tradeApiUrl}/api/v1/cancels`,
+        [requestPayload],
+        {},
+        true,
+      );
     } catch (err) {
       throw (
         outcomeUnknown(err, built.executionId, String(cancelParams.clientOrderId), 'cancel') ?? err
@@ -1015,15 +1157,16 @@ export class PascalAccountClient {
       throw outcomeUnknown(unreadableReply(), built.executionId, id, 'cancel');
     }
     if (firstItem.status !== 'success') {
-      const err =
-        (firstItem.error as { message?: string } | undefined)?.message ?? 'Pascal cancel rejected';
-      throw new PredictefyError({
-        status: 0,
-        code: 'VENUE_CANCEL_REJECTED',
-        message: venueTransportReason(err, this.#tradeApiUrl),
-        retryable: false,
-        exchange: 'pascal',
-      });
+      const refusal = writeRefusal(
+        firstItem,
+        this.#tradeApiUrl,
+        'VENUE_CANCEL_REJECTED',
+        'Pascal cancel rejected',
+      );
+      throw (
+        outcomeUnknown(refusal, built.executionId, String(cancelParams.clientOrderId), 'cancel') ??
+        refusal
+      );
     }
 
     const data = asRecord(firstItem.data);

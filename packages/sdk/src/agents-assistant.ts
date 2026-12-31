@@ -1,5 +1,9 @@
 import { keyed, segment } from './agents.js';
-import type { AgentIdempotencyParams } from './agents-api-types.js';
+import type {
+  AgentAssistantDraftParams,
+  AgentAssistantReplyExtras,
+  AgentIdempotencyParams,
+} from './agents-api-types.js';
 import type {
   AgentMode,
   AgentRevision,
@@ -8,7 +12,7 @@ import type {
   AgentTarget,
   AgentValidationIssue,
 } from './agents-types.js';
-import { record, refuse } from './agents-v2-validation.js';
+import { record, refuse, safeJson, uuid } from './agents-v2-validation.js';
 import { HttpClient, type BareBodyClassifier } from './http.js';
 
 export interface AgentsAssistantClientOptions {
@@ -25,8 +29,18 @@ export type AgentAssistantMessageParams = AgentIdempotencyParams & {
   message: string;
   history?: AgentAssistantHistoryTurn[];
 } & (
-    | { newAgent: { templateSlug?: string }; strategyId?: never; baseRevision?: never }
-    | { strategyId: string; baseRevision: number; newAgent?: never }
+    | ({
+        newAgent: { templateSlug?: string };
+        strategyId?: never;
+        baseRevision?: never;
+      } & AgentAssistantDraftParams)
+    | {
+        strategyId: string;
+        baseRevision: number;
+        newAgent?: never;
+        currentDraft?: never;
+        proposalId?: never;
+      }
   );
 
 export interface AgentApplyProposalParams extends AgentIdempotencyParams {
@@ -83,7 +97,7 @@ export interface AgentAssistantResult {
     text: string;
     missingInputs?: string[];
     issues?: AgentValidationIssue[];
-  };
+  } & AgentAssistantReplyExtras;
   proposal: AgentAssistantProposal | null;
 }
 
@@ -140,6 +154,29 @@ function sanitizeHistory(history: unknown): AgentAssistantHistoryTurn[] | undefi
   return clean;
 }
 
+/** The API takes these fields only with newAgent, and only one of them. */
+function draftFields(
+  params: AgentAssistantDraftParams,
+  hasNewAgent: boolean,
+): AgentAssistantDraftParams {
+  const { currentDraft, proposalId } = params;
+  if (currentDraft === undefined && proposalId === undefined) return {};
+  if (!hasNewAgent) {
+    refuse('sendAssistantMessage: currentDraft and proposalId require newAgent');
+  }
+  if (currentDraft !== undefined && proposalId !== undefined) {
+    refuse('sendAssistantMessage: send either currentDraft or proposalId, not both');
+  }
+  if (proposalId !== undefined) {
+    if (!uuid(proposalId)) refuse('sendAssistantMessage: proposalId must be a UUID');
+    return { proposalId };
+  }
+  if (!record(currentDraft) || !safeJson(currentDraft)) {
+    refuse('sendAssistantMessage: currentDraft must be a plain JSON object');
+  }
+  return { currentDraft };
+}
+
 function buildMessageBody(params: AgentAssistantMessageParams): Record<string, unknown> {
   if (!record(params)) {
     refuse('sendAssistantMessage: params must be an object');
@@ -153,6 +190,7 @@ function buildMessageBody(params: AgentAssistantMessageParams): Record<string, u
   const hasStrategyId = Object.hasOwn(params, 'strategyId') && params.strategyId !== undefined;
   const hasBaseRevision =
     Object.hasOwn(params, 'baseRevision') && params.baseRevision !== undefined;
+  const draft = draftFields(params, hasNewAgent);
 
   if (hasNewAgent) {
     if (hasStrategyId || hasBaseRevision) {
@@ -170,7 +208,9 @@ function buildMessageBody(params: AgentAssistantMessageParams): Record<string, u
       }
       newAgent.templateSlug = slug;
     }
-    return history === undefined ? { newAgent, message } : { newAgent, message, history };
+    return history === undefined
+      ? { newAgent, message, ...draft }
+      : { newAgent, message, history, ...draft };
   }
 
   const strategyId: unknown = params.strategyId;

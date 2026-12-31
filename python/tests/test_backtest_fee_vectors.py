@@ -256,9 +256,10 @@ def test_fill_fee_model_answers_without_a_fill_to_price() -> None:
 def test_every_row_carries_its_denomination_and_evidence() -> None:
     """`evidence` refines `fee_model`; only 'unverified' means the same in both.
 
-    These five venues charge a bound at every price; limitless charges the venue's own
+    These six venues charge a bound at every price (gemini because no row carries the event
+    date that picks its schedule); limitless charges the venue's own
     number at a published price and the dearer bracket between two of them."""
-    always_estimated = {"polymarket", "novig", "myriad", "opinion", "hyperliquid"}
+    always_estimated = {"polymarket", "gemini", "novig", "myriad", "opinion", "hyperliquid"}
     published_limitless_prices = {0.01, 0.25, 0.5, 0.99}
     for row in ORDER_ROWS:
         got = fee_for_fill(row["venue"], row["price"], row["shares"], row["side"])
@@ -281,9 +282,10 @@ def test_an_unread_rate_descriptor_is_a_bound_not_an_exact_formula() -> None:
     descriptor nobody had read was published as the venue's own arithmetic."""
     assert fee_evidence_for("a-descriptor-nobody-has-read", 0.5) == "estimated"
     assert fee_evidence_for("", 0.5) == "estimated"
-    for exact in ("general-nondirect", "taker", "exact", "taker-shares-base-rate", "single-bet-free"):
+    for exact in ("general-nondirect", "taker", "legacy_taker", "exact", "taker-shares-base-rate", "single-bet-free"):
         assert fee_evidence_for(exact, 0.5) == "verified"
-    for bound in ("ceiling", "amm-ceiling", "outcome-exit-ceiling", "conviction-curve-capped"):
+    for bound in ("ceiling", "amm-ceiling", "outcome-exit-ceiling", "conviction-curve-capped",
+                  "taker_conservative"):
         assert fee_evidence_for(bound, 0.5) == "estimated"
 
 
@@ -448,13 +450,73 @@ def test_novig_rounds_the_exact_decimal_fee() -> None:
         assert fee == want and math.copysign(1.0, fee) == 1.0, (price, contracts)
 
 
+GEMINI_LEGACY = {"eventCreatedAt": "2026-03-17T23:59:59.999Z"}
+GEMINI_CURRENT = {"eventCreatedAt": "2026-03-18T00:00:00.000Z"}
+#: (liquidity, price, shares, legacy fee, current fee), the same table as
+#: packages/fill-model/test/fee-vectors.test.ts. The grids carry no event date.
+GEMINI_DATED: tuple[tuple[Any, float, float, float, float], ...] = (
+    ("taker", 0.5, 100, 2.5, 1.75),
+    ("taker", 0.9, 100, 0.5, 0.63),
+    ("taker", 0.11, 32, 0.18, 0.22),
+    ("taker", 0.04, 68, 0.14, 0.19),
+    ("taker", 0.33, 144.730891, 2.39, 2.25),
+    ("maker", 0.5, 100, 0.5, 0.44),
+    ("maker", 0.1, 100, 0.1, 0.16),
+    ("maker", 0.9, 100, 0.1, 0.16),
+    ("maker", 0.33, 144.730891, 0.48, 0.57),
+    ("maker", 0.5, 0.000001, 0.01, 0.01),
+    ("maker", 5e-324, 1, 0.01, 0.01),
+    ("taker", 5e-324, 1, 0.01, 0.01),
+    ("maker", 0, 100, 0, 0),
+    ("taker", 1, 100, 0, 0),
+)
+
+
+@pytest.mark.parametrize(("liquidity", "price", "shares", "legacy", "current"), GEMINI_DATED)
+def test_gemini_picks_its_schedule_by_event_creation_instant(
+    liquidity: Any, price: float, shares: float, legacy: float, current: float
+) -> None:
+    def at(source_metadata: object = None) -> FillFee:
+        return fee_for_fill("gemini", price, shares, "buy", liquidity, source_metadata)
+
+    assert at(GEMINI_LEGACY) == FillFee(legacy, "verified", "cash", "verified")
+    assert at(GEMINI_CURRENT) == FillFee(current, "verified", "cash", "verified")
+    # Undated and unreadable instants pay the dearer schedule and admit it is a bound.
+    unreadable: tuple[object, ...] = (
+        None, "", float("nan"), 1_772_233_298_581, [], {}, True, "2026-02-27",
+        "2026-02-30T00:00:00Z", "2026-13-01T00:00:00Z", "2026-03-17T24:00:00Z",
+        "2026-03-17T23:59:60Z", "2026-02-27T23:01:38+00:00", "2026-02-27T23:01:38Z\n",
+        "\u0662026-02-27T23:01:38Z",
+    )
+    bound = FillFee(max(legacy, current), "verified", "cash", "estimated")
+    for bad in (None, [], {}, "text", 7, *({"eventCreatedAt": value} for value in unreadable)):
+        assert at(bad) == bound, bad
+
+
+def test_gemini_dated_evidence_reaches_the_order_and_never_leaks_between_markets() -> None:
+    dated = fee_for_order("gemini", 0.5, 100, source_metadata=GEMINI_LEGACY)
+    assert (dated.total, dated.evidence) == (2.5, "verified")
+    undated = fee_for_order("gemini", 0.5, 100)
+    assert (undated.total, undated.evidence) == (2.5, "estimated")
+    assert fill_fee_model("gemini", 0.5, source_metadata=GEMINI_CURRENT).evidence == "verified"
+    for _ in range(3):
+        assert fee_for_fill("gemini", 0.9, 100, "sell", "maker", GEMINI_LEGACY).fee == 0.1
+        assert fee_for_fill("gemini", 0.9, 100, "sell", "maker").evidence == "estimated"
+        assert fee_for_fill("gemini", 0.9, 100, "sell", "maker", GEMINI_CURRENT).fee == 0.16
+    assert taker_fee("gemini", 0.5, 100) == TakerFeeResult(2.5, True, "taker_conservative")
+    assert taker_fee("gemini", 0.5, 100, source_metadata=GEMINI_LEGACY) == TakerFeeResult(
+        2.5, True, "legacy_taker"
+    )
+
+
 def test_gemini_rounds_the_exact_decimal_fee() -> None:
     # TS P0 regression: 0.07 * 144.730891 * 0.33 * 0.67 = 2.240000000007 -> $2.25.
-    assert taker_fee("gemini", 0.33, 144.730891) == TakerFeeResult(2.25, True, "taker")
+    dated: dict[str, Any] = {"source_metadata": GEMINI_CURRENT}
+    assert taker_fee("gemini", 0.33, 144.730891, **dated) == TakerFeeResult(2.25, True, "taker")
     # 0.1 + 0.2 is 0.30000000000000004, so raw fee is strictly above $1.47 -> $1.48.
-    assert taker_fee("gemini", 0.1 + 0.2, 100).fee == 1.48
+    assert taker_fee("gemini", 0.1 + 0.2, 100, **dated).fee == 1.48
     # Large exact cent multiple must not overshoot to $66,500.01 under float math.
-    assert taker_fee("gemini", 0.95, 20_000_000).fee == 66_500.0
+    assert taker_fee("gemini", 0.95, 20_000_000, **dated).fee == 66_500.0
     # Exact cent values remain exact despite binary float product noise.
     for price, contracts, want in (
         (0.5, 128, 2.24),
@@ -467,7 +529,7 @@ def test_gemini_rounds_the_exact_decimal_fee() -> None:
         (1.0, 100, 0.0),
         (5e-324, 1, 0.01),
     ):
-        fee = taker_fee("gemini", price, contracts).fee
+        fee = taker_fee("gemini", price, contracts, **dated).fee
         assert fee == want and math.copysign(1.0, fee) == 1.0, (price, contracts)
 
 
@@ -533,8 +595,10 @@ def test_decimal_fee_adversarial_boundaries() -> None:
 def test_taker_fee_ignores_caller_decimal_rounded_trap_across_all_venues() -> None:
     """Caller context with traps[Rounded] = True must never raise during intentional rounding."""
     cases: tuple[tuple[str, float, float, dict[str, Any], float], ...] = (
-        ("gemini", 0.5, 1, {}, 0.02),
-        ("gemini", 0.5, 128, {}, 2.24),
+        ("gemini", 0.5, 1, {"source_metadata": GEMINI_CURRENT}, 0.02),
+        ("gemini", 0.5, 128, {"source_metadata": GEMINI_CURRENT}, 2.24),
+        ("gemini", 0.5, 128, {"source_metadata": GEMINI_LEGACY}, 3.2),
+        ("gemini", 0.5, 128, {}, 3.2),
         ("kalshi", 0.5, 1, {}, 0.02),
         ("kalshi", 0.45, 100, {}, 1.74),
         ("kalshi", 0.95, 200_000, {}, 665.0),
@@ -571,7 +635,7 @@ def test_taker_fee_ignores_caller_decimal_rounded_trap_across_all_venues() -> No
         assert taker_fee("kalshi", 5e-324, 1).fee == 0.01
         assert taker_fee("polymarket", 5e-324, 1, category="sports").fee == 0.00001
         assert taker_fee("polymarket_us", 5e-324, 1).fee == 0.0
-        assert fee_for_fill("gemini", 0.5, 1).fee == 0.02
+        assert fee_for_fill("gemini", 0.5, 1).fee == 0.03
         assert fee_for_order("kalshi", 0.45, 100).total == pytest.approx(1.74, abs=FEE_TOLERANCE)
         # Caller's context trap setting must remain intact.
         assert decimal.getcontext().traps[decimal.Rounded] is True

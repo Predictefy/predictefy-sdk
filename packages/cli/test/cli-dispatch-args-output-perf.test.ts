@@ -43,7 +43,9 @@ function readPackageVersion(): string {
 const EXPECTED_MANIFEST_DIGEST = '309b30b802cf2f5be3495c2a9d066859bb0d629cf9b2052151fa16c7b39c5df8';
 const EXPECTED_ARGS_DIGEST = '7ca59f65c15241e4f172d19cae25d7397cf429001dd248256293fdfbdd3bf5eb';
 const EXPECTED_OUTPUT_DIGEST = 'd0c94aa1d881380ea5378b4f3264216edd8677a46c6bcc214a4b4bcc11526d22';
-const EXPECTED_CLI_DIGEST = '184042526d75683f3d9b81077dd815e5ff3af6f3405d850256b892b1368f4594';
+// Covers the root help text. Updated in 5334, when the `agents` description stopped saying
+// "simulated only", because `halt --flatten` sells real positions. No other output changed.
+const EXPECTED_CLI_DIGEST = 'bd9d07b34ecfb0543be3e0540ec30dbea255f418525d815ca1095f9a6f3d1371';
 
 describe('golden parity digests across all 4 CLI modules', () => {
   it('matches the exact baseline digest for skill-manifest.ts', () => {

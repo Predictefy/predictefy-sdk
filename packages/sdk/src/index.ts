@@ -68,6 +68,7 @@ export * from './pm-scanner-phase3.js';
 // Trading Agent Studio: the `client.agents` resource and its wire types.
 export { AgentsClient } from './agents.js';
 export * from './agents-assistant.js';
+export * from './agents-ta3.js';
 export type * from './agents-types.js';
 export type * from './agents-api-types.js';
 export * from './volume-observations.js';

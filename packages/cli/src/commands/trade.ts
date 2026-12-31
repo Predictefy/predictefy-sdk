@@ -54,10 +54,119 @@ interface OrderOptions {
   price?: number;
   /** Undefined unless the user passed --tif: only hyperliquid's builder accepts the field. */
   tif?: 'Alo' | 'Ioc' | 'Gtc';
+  owner?: string;
+  funder?: string;
   preview?: boolean;
   idempotencyKey?: string;
   idem?: string;
   field?: Record<string, unknown>;
+}
+
+interface CancelOptions {
+  owner?: string;
+  idempotencyKey?: string;
+  idem?: string;
+  preview?: boolean;
+  dryRun?: boolean;
+  yes?: boolean;
+}
+
+const EVM_ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
+const ZERO_ADDRESS_RE = /^0x0{40}$/i;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const MAX_TARGET_ID_LEN = 512;
+const MAX_EXECUTION_ID_LEN = 128;
+
+/** Strict EVM address parser for --owner and --funder flags. Never echoes the rejected value. */
+function evmAddress(flag: '--owner' | '--funder'): (value: string) => string {
+  return (value: string): string => {
+    if (value.length !== 42 || !EVM_ADDRESS_RE.test(value) || ZERO_ADDRESS_RE.test(value)) {
+      throw new UsageError(`${flag} must be a non-zero 0x-prefixed 40-hex EVM address`);
+    }
+    return value;
+  };
+}
+
+/** Validate target positional IDs before any network call without echoing raw values. */
+function validateTargetId(value: string, name: string, venue: string): void {
+  const trimmed = value.trim();
+  if (!trimmed) {
+    throw new UsageError(`${venue} ${name} must not be blank`);
+  }
+  if (CONTROL_CHAR_RE.test(value)) {
+    throw new UsageError(`${venue} ${name} must not contain control characters`);
+  }
+  if (name === 'executionId') {
+    if (trimmed !== value) {
+      throw new UsageError(`${venue} executionId must not be whitespace-padded`);
+    }
+    if (value.length > MAX_EXECUTION_ID_LEN) {
+      throw new UsageError(
+        `${venue} executionId must be at most ${MAX_EXECUTION_ID_LEN} characters`,
+      );
+    }
+    if (value === '.' || value === '..') {
+      throw new UsageError(`${venue} executionId must not be a dot segment`);
+    }
+    return;
+  }
+  if (value.length > MAX_TARGET_ID_LEN) {
+    throw new UsageError(`${venue} ${name} must be at most ${MAX_TARGET_ID_LEN} characters`);
+  }
+}
+
+/** Resolve owner with CLI flag > env venue owner > local signer EOA precedence. */
+function resolveOwner(
+  flagOwner: string | undefined,
+  envOwner: string | undefined,
+  signerOwner: string,
+): string {
+  if (flagOwner !== undefined) return flagOwner;
+  if (envOwner !== undefined) return evmAddress('--owner')(envOwner);
+  return signerOwner;
+}
+
+/** Resolve and validate order owner consistently across preview (buy/sell) and submit. */
+function resolveOrderOwner(options: {
+  venue: string;
+  flagOwner: string | undefined;
+  envOwner: string | undefined;
+  flagFunder: string | undefined;
+  signerOwner: string;
+}): string {
+  const resolvedOwner = resolveOwner(options.flagOwner, options.envOwner, options.signerOwner);
+  if (
+    options.venue === HYPERLIQUID &&
+    resolvedOwner.toLowerCase() !== options.signerOwner.toLowerCase()
+  ) {
+    throw new UsageError(`--owner must match the local signing account on ${HYPERLIQUID}`);
+  }
+  if (
+    options.flagFunder !== undefined &&
+    resolvedOwner.toLowerCase() === options.flagFunder.toLowerCase()
+  ) {
+    throw new UsageError('--funder must differ from the order owner');
+  }
+  return resolvedOwner;
+}
+
+function resolveHostedCancelOwner(
+  venue: string,
+  flagOwner: string | undefined,
+  envOwner: string | undefined,
+  deps: TradeDependencies,
+  required: boolean,
+): string | undefined {
+  if (flagOwner !== undefined) return flagOwner;
+  if (envOwner !== undefined) return evmAddress('--owner')(envOwner);
+  const privateKey = deps.env.PREDICTEFY_EVM_PRIVATE_KEY?.trim();
+  if (privateKey) return deps.makeSigner({ privateKey }).owner;
+  if (required) {
+    throw new Error(
+      `trade cancel for ${venue} requires --owner <address> or PREDICTEFY_EVM_PRIVATE_KEY`,
+    );
+  }
+  return undefined;
 }
 
 function idemOption(): Option {
@@ -167,10 +276,10 @@ export function registerTrade(context: CommandContext, deps: TradeDependencies):
 
   trade.hook('preAction', (_trade, command) => {
     // Every trade action with a positional argument starts with its target ID.
-    if (command.args[0] !== undefined && !command.args[0].trim()) {
-      throw new UsageError(
-        `${context.venue(command)} ${command.registeredArguments[0]!.name()} must not be blank`,
-      );
+    const target = command.args[0];
+    if (target !== undefined) {
+      const argName = command.registeredArguments[0]?.name() ?? 'id';
+      validateTargetId(target, argName, context.venue(command));
     }
   });
 
@@ -181,6 +290,16 @@ export function registerTrade(context: CommandContext, deps: TradeDependencies):
     command.option('--price <price>', 'limit price in dollars', probability);
     command.addOption(
       new Option('--tif <tif>', 'time in force (hyperliquid only)').choices(['Alo', 'Ioc', 'Gtc']),
+    );
+    command.option(
+      '--owner <address>',
+      'smart-account, Safe, or EOA owner address',
+      evmAddress('--owner'),
+    );
+    command.option(
+      '--funder <address>',
+      'deposit wallet or proxy funder address',
+      evmAddress('--funder'),
     );
     command.option('--preview', 'explicitly preview without signing or submitting');
     command.option(
@@ -208,6 +327,16 @@ export function registerTrade(context: CommandContext, deps: TradeDependencies):
       if (local.tif !== undefined && venue !== TIF_VENUE) {
         throw new UsageError(tifRefusal(venue));
       }
+      if (local.funder !== undefined && venue === HYPERLIQUID) {
+        throw new UsageError(`--funder is not supported on ${HYPERLIQUID}`);
+      }
+      if (
+        local.owner !== undefined &&
+        local.funder !== undefined &&
+        local.owner.toLowerCase() === local.funder.toLowerCase()
+      ) {
+        throw new UsageError('--funder must differ from --owner');
+      }
       const fields = additiveFields(local.field, `trade ${name}`);
       if (
         (local.tif !== undefined || venue === TIF_VENUE) &&
@@ -226,12 +355,37 @@ export function registerTrade(context: CommandContext, deps: TradeDependencies):
           : undefined;
       // Local gates and usage errors first: a disabled config must never cost a network call.
       // The signing key is read even for a preview because the artifact is built FOR that
-      // account — its address is the only thing taken from the key, and nothing is signed.
+      // account -- its address is the only thing taken from the key, and nothing is signed.
       const privateKey = await requireTrading(deps, true);
       if (local.price === undefined) throw new UsageError('--price is required for a limit order');
       const contracts = orderSize(size);
-      const row = await requireArmed(venue, ['build']);
+      const envCreds = venueCredentials(deps.env, venue);
       const signer = deps.makeSigner({ privateKey: privateKey! });
+      if (venue === HYPERLIQUID) {
+        resolveOrderOwner({
+          venue,
+          flagOwner: local.owner,
+          envOwner: envCreds.owner,
+          flagFunder: local.funder,
+          signerOwner: signer.owner,
+        });
+      }
+      const row = await requireArmed(venue, ['build']);
+      const withoutWallet = tradesWithoutWallet(row);
+      if (withoutWallet && (local.owner !== undefined || local.funder !== undefined)) {
+        throw new UsageError(
+          `--owner and --funder are not supported on ${venue}, which does not use a wallet signer`,
+        );
+      }
+      const resolvedOwner = withoutWallet
+        ? undefined
+        : resolveOrderOwner({
+            venue,
+            flagOwner: local.owner,
+            envOwner: envCreds.owner,
+            flagFunder: local.funder,
+            signerOwner: signer.owner,
+          });
       const params = {
         ...fields,
         venue,
@@ -240,11 +394,13 @@ export function registerTrade(context: CommandContext, deps: TradeDependencies):
         isBuy: name === 'buy',
         price: local.price,
         size: contracts,
-        ...(tradesWithoutWallet(row) ? {} : { owner: signer.owner }),
-        ...defined({ tif: local.tif, idempotencyKey: key }),
+        ...(resolvedOwner === undefined ? {} : { owner: resolvedOwner }),
+        ...defined({ funder: local.funder, tif: local.tif, idempotencyKey: key }),
       };
 
       const json = command.optsWithGlobals<{ json?: boolean }>().json ?? false;
+      const confirmFlags = { owner: local.owner, funder: local.funder };
+      let builtOrder: ExecutionDTO | undefined;
       return remote(
         command,
         async () => {
@@ -274,10 +430,11 @@ export function registerTrade(context: CommandContext, deps: TradeDependencies):
           if (key !== undefined) {
             assertReplayMatches(built, params, preview, l1Asset);
           }
-          if (json) stderr(confirmation(built, name));
+          builtOrder = built;
+          if (json) stderr(confirmation(built, name, confirmFlags));
           return built;
         },
-        (value) => confirmation(value as ExecutionDTO, name),
+        (value) => (builtOrder ? confirmation(builtOrder, name, confirmFlags) : artifact(value)),
       );
     });
   };
@@ -291,6 +448,16 @@ export function registerTrade(context: CommandContext, deps: TradeDependencies):
     new Option('--side <side>', 'caller-confirmed order side').choices(['buy', 'sell']),
   );
   submit.option('--artifact-digest <digest>', 'digest printed by the persisted preview');
+  submit.option(
+    '--owner <address>',
+    'smart-account, Safe, or EOA owner address',
+    evmAddress('--owner'),
+  );
+  submit.option(
+    '--funder <address>',
+    'deposit wallet or proxy funder address',
+    evmAddress('--funder'),
+  );
   submit.option('--idempotency-key <key>', 'your own id for this submit', idempotencyKey);
   submit.addOption(idemOption());
   submit.option('--yes', 'confirm signing and submission of this exact digest');
@@ -298,6 +465,8 @@ export function registerTrade(context: CommandContext, deps: TradeDependencies):
     const local = submit.opts<{
       side?: 'buy' | 'sell';
       artifactDigest?: string;
+      owner?: string;
+      funder?: string;
       idempotencyKey?: string;
       idem?: string;
       yes?: boolean;
@@ -309,9 +478,27 @@ export function registerTrade(context: CommandContext, deps: TradeDependencies):
       throw new UsageError('trade submit requires --artifact-digest <0x-prefixed 32-byte digest>');
     }
     const venue = requiredVenue(context, submit, 'trade submit');
+    if (local.funder !== undefined && venue === HYPERLIQUID) {
+      throw new UsageError(`--funder is not supported on ${HYPERLIQUID}`);
+    }
+    if (
+      local.owner !== undefined &&
+      local.funder !== undefined &&
+      local.owner.toLowerCase() === local.funder.toLowerCase()
+    ) {
+      throw new UsageError('--funder must differ from --owner');
+    }
     const privateKey = await requireTrading(deps, true);
-    await requireArmed(venue, ['submit'], true);
     const signer = deps.makeSigner({ privateKey: privateKey! });
+    const envCreds = venueCredentials(deps.env, venue);
+    const resolvedOwner = resolveOrderOwner({
+      venue,
+      flagOwner: local.owner,
+      envOwner: envCreds.owner,
+      flagFunder: local.funder,
+      signerOwner: signer.owner,
+    });
+    await requireArmed(venue, ['submit'], true);
     const json = submit.optsWithGlobals<{ json?: boolean }>().json ?? false;
     return remote(submit, async () => {
       const sdk = await client();
@@ -335,21 +522,144 @@ export function registerTrade(context: CommandContext, deps: TradeDependencies):
         built,
         signer,
         deps.env,
-        { owner: signer.owner, isBuy: local.side === 'buy' },
+        {
+          owner: resolvedOwner,
+          isBuy: local.side === 'buy',
+          ...defined({ funder: local.funder }),
+        },
         local.idempotencyKey ?? local.idem,
       );
     });
   });
 
   const cancel = trade.command('cancel <executionId>').description('cancel an execution');
+  cancel.option(
+    '--owner <address>',
+    'owner address for hosted cancel authorization',
+    evmAddress('--owner'),
+  );
+  cancel.option('--idempotency-key <key>', 'your own id for this cancel', idempotencyKey);
+  cancel.addOption(idemOption());
+  cancel.addOption(
+    new Option('--preview', 'build the unsigned cancel without relaying or submitting')
+      .conflicts('yes')
+      .conflicts('dryRun'),
+  );
+  cancel.addOption(
+    new Option('--dry-run', 'alias for --preview').conflicts('yes').conflicts('preview'),
+  );
+  cancel.option('--yes', 'confirm relaying a hosted cancel to the venue');
   cancel.action(async (executionId: string) => {
+    const local = cancel.opts<CancelOptions>();
+    const key = local.idempotencyKey ?? local.idem;
+    const previewOnly = Boolean(local.preview || local.dryRun);
     const venue = requiredVenue(context, cancel, 'trade cancel');
-    requireLocalSigningVenue(venue, 'cancel');
-    const privateKey = await requireTrading(deps, true);
-    await requireArmed(venue, ['cancel'], true);
-    const signer = deps.makeSigner({ privateKey: privateKey! });
-    return remote(cancel, () =>
-      client().then((sdk) => sdk.exec.cancelOrder({ venue, executionId }, signer)),
+    const json = cancel.optsWithGlobals<{ json?: boolean }>().json ?? false;
+
+    if (venue === HYPERLIQUID) {
+      if (local.owner !== undefined) {
+        throw new UsageError(
+          `--owner is not supported for ${HYPERLIQUID} cancel; ${HYPERLIQUID} signs with PREDICTEFY_EVM_PRIVATE_KEY`,
+        );
+      }
+      const privateKey = await requireTrading(deps, true);
+      await requireArmed(venue, ['cancel'], !previewOnly);
+      if (previewOnly) {
+        return remote(
+          cancel,
+          async () => {
+            const sdk = await client();
+            const built = persistedCancel(
+              await sdk.exec.buildCancel({
+                venue,
+                executionId,
+                ...defined({ idempotencyKey: key }),
+              }),
+              venue,
+            );
+            const target = await sdk.exec.fetchOrder({ venue, executionId });
+            assertCancelTargetsOrder(built, target, venue, executionId);
+            if (json) stderr(cancelConfirmation(built, executionId, venue, undefined, key));
+            return built;
+          },
+          (value) => cancelConfirmation(value, executionId, venue, undefined, key),
+        );
+      }
+      const signer = deps.makeSigner({ privateKey: privateKey! });
+      return remote(cancel, () =>
+        client().then((sdk) =>
+          sdk.exec.cancelOrder({ venue, executionId, ...defined({ idempotencyKey: key }) }, signer),
+        ),
+      );
+    }
+
+    // Credentialed / hosted CLOB cancel (build unsigned cancel intent, then unsigned relay).
+    await requireTrading(deps, false);
+    const confirmRelay = Boolean(local.yes) && !previewOnly;
+    const row = await requireArmed(
+      venue,
+      confirmRelay ? ['cancel', 'submit'] : ['cancel'],
+      confirmRelay,
+    );
+    const withoutWallet = tradesWithoutWallet(row);
+    if (withoutWallet && local.owner !== undefined) {
+      throw new UsageError(
+        `--owner is not supported on ${venue}, which does not use a wallet signer`,
+      );
+    }
+    const envCreds = venueCredentials(deps.env, venue);
+    const { owner: envOwner, signature: _ignoredSignature, ...safeCreds } = envCreds;
+    const resolvedOwner = withoutWallet
+      ? undefined
+      : resolveHostedCancelOwner(venue, local.owner, envOwner, deps, confirmRelay);
+
+    return remote(
+      cancel,
+      async () => {
+        const sdk = await client();
+        const built = persistedCancel(
+          await sdk.exec.buildCancel({
+            venue,
+            executionId,
+            ...defined({ idempotencyKey: key }),
+          }),
+          venue,
+        );
+        assertUnsignedRelayCancel(built.unsigned, venue);
+        assertCancelOwnerMatches(built.unsigned, resolvedOwner);
+        const target = await sdk.exec.fetchOrder({ venue, executionId });
+        assertCancelTargetsOrder(built, target, venue, executionId);
+
+        // Idempotent replay that already progressed is returned as-is without re-submitting.
+        if (built.status !== 'built') {
+          if (json && !confirmRelay) {
+            stderr(cancelConfirmation(built, executionId, venue, local.owner, key));
+          }
+          return built;
+        }
+
+        if (!confirmRelay) {
+          if (json) stderr(cancelConfirmation(built, executionId, venue, local.owner, key));
+          return built;
+        }
+
+        (json ? stderr : stdout)(relayingCancel(built));
+        try {
+          return await sdk.exec.submitOrder({
+            ...safeCreds,
+            venue,
+            executionId: built.executionId,
+            ...(resolvedOwner === undefined ? {} : { owner: resolvedOwner }),
+            ...defined({ idempotencyKey: key }),
+          });
+        } catch (error) {
+          stderr(cancelUnknownOutcomeHint(built.executionId, venue));
+          throw error;
+        }
+      },
+      confirmRelay
+        ? undefined
+        : (value) => cancelConfirmation(value, executionId, venue, local.owner, key),
     );
   });
 
@@ -491,7 +801,7 @@ async function submitSigned(
   built: ExecutionDTO,
   signer: LocalSigner,
   env: NodeJS.ProcessEnv,
-  intent: { owner: string; isBuy: boolean },
+  intent: { owner: string; isBuy: boolean; funder?: string },
   key: string | undefined,
 ): Promise<ExecutionDTO> {
   const unsigned = built.unsigned;
@@ -518,13 +828,18 @@ async function submitSigned(
     // signClobOrder matches the envelope against this venue's pinned exchange domain and
     // the caller's own intent BEFORE any signature exists.
     const { signature } = await signClobOrder(unsigned, signer, { venue, ...intent });
+    const {
+      owner: _ignoredOwner,
+      signature: _ignoredSignature,
+      ...safeCreds
+    } = venueCredentials(env, venue);
     return sdk.exec.submitOrder({
+      // Venue API credentials the path requires at submit time: env-only, never argv.
+      ...safeCreds,
       venue,
       executionId: built.executionId,
       signature,
-      owner: signer.owner,
-      // Venue API credentials the path requires at submit time — env-only, never argv.
-      ...venueCredentials(env, venue),
+      owner: intent.owner,
       ...defined({ idempotencyKey: key }),
     });
   }
@@ -532,14 +847,262 @@ async function submitSigned(
 }
 
 /** Refuse a venue whose lifecycle mutation the local EVM key cannot serve, naming what it
- *  CAN serve — instead of leaking the SDK signer's internal "can only sign hyperliquid". */
-function requireLocalSigningVenue(venue: string, verb: 'cancel' | 'modify'): void {
+ *  CAN serve -- instead of leaking the SDK signer's internal "can only sign hyperliquid". */
+function requireLocalSigningVenue(venue: string, verb: 'modify'): void {
   if (venue === HYPERLIQUID) return;
   throw new UsageError(
     `NOT_SUPPORTED: CLI signing for a ${venue} ${verb} is not implemented. The execution ` +
       `service builds ${verb} artifacts per venue, but only hyperliquid's is signable by the ` +
       'local EVM key today. Use the REST API or the SDK. Nothing was signed or sent.',
   );
+}
+
+/** Validate a server-built cancel execution before previewing or relaying it. */
+function persistedCancel(built: ExecutionDTO, venue: string): ExecutionDTO {
+  const checked = persistedBuild(built, venue);
+  if (checked.venue !== venue) {
+    throw new Error(
+      `REFUSED: --venue ${venue} but the execution service returned a cancel for ` +
+        `'${printable(checked.venue)}'. Nothing was signed or sent.`,
+    );
+  }
+  if (checked.intent !== 'cancel') {
+    throw new Error(
+      `REFUSED: execution ${printable(checked.executionId)} is a ${printable(checked.intent)}, ` +
+        'not a cancel. Nothing was signed or sent.',
+    );
+  }
+  const declared = record(checked.unsigned)?.venue;
+  if (typeof declared === 'string' && declared !== venue) {
+    throw new Error(
+      `REFUSED: --venue ${venue} but the execution service returned an artifact for ` +
+        `'${printable(declared)}'. Nothing was signed or sent.`,
+    );
+  }
+  return checked;
+}
+
+/** Refuse cancel artifacts that require client-side signing or raw tx broadcast. */
+function assertUnsignedRelayCancel(unsigned: unknown, venue: string): void {
+  const payload = record(unsigned);
+  if (!payload) return;
+  const requiresSignature =
+    payload.mode === 'onchain' ||
+    payload.rawTransaction !== undefined ||
+    payload.unsignedTransaction !== undefined ||
+    payload.typedData !== undefined ||
+    (payload.domain !== undefined &&
+      payload.types !== undefined &&
+      payload.primaryType !== undefined) ||
+    (payload.commandType !== undefined && payload.envelope !== undefined);
+  if (requiresSignature) {
+    throw new Error(
+      `NOT_SUPPORTED: ${venue} cancel requires a client signature that this CLI cannot sign ` +
+        'locally. Use the REST API or the SDK. Nothing was signed or sent.',
+    );
+  }
+}
+
+/** Refuse relaying a cancel whose server-stored owner disagrees with the caller-declared owner. */
+function assertCancelOwnerMatches(unsigned: unknown, owner: string | undefined): void {
+  if (owner === undefined) return;
+  const artifactOwner = record(unsigned)?.owner;
+  if (
+    typeof artifactOwner === 'string' &&
+    EVM_ADDRESS_RE.test(artifactOwner) &&
+    artifactOwner.toLowerCase() !== owner.toLowerCase()
+  ) {
+    throw new Error(
+      'REFUSED: cancel artifact owner does not match the caller owner. Nothing was signed or sent.',
+    );
+  }
+}
+
+const CANCEL_PATH_ORDER_ID_RE = /\/orders?\/([^/?#]+)(?:\/cancel)?$/;
+const CANCEL_BATCH_KEYS: readonly string[] = [
+  'orderIds',
+  'order_ids',
+  'orderHashes',
+  'order_hashes',
+];
+const CANCEL_TARGET_ID_KEYS: readonly string[] = ['orderId', 'order_id', 'orderHash', 'venueRef'];
+
+interface CancelArtifactTarget {
+  kind: 'venue-ref' | 'struct-hash' | 'cloid';
+  id: string;
+}
+
+function normalizedCancelId(value: unknown): string | null {
+  if (typeof value === 'string') {
+    const trimmed = value.trim().toLowerCase();
+    return trimmed || null;
+  }
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value >= 0 ? String(value) : null;
+  }
+  return null;
+}
+
+/** Extract the single target venue order identifier named by a cancel artifact, failing closed
+ *  when the artifact is missing an identifier, names conflicting identifiers, or is a batch. */
+function extractCancelTarget(unsigned: unknown, venue: string): CancelArtifactTarget | undefined {
+  const payload = record(unsigned);
+  if (!payload) return undefined;
+
+  const idKind = payload.idKind;
+  if (idKind !== undefined && idKind !== 'venue-ref' && idKind !== 'struct-hash') {
+    return undefined;
+  }
+
+  const request = record(payload.request);
+  const holders = [payload, record(payload.body), request, record(request?.body)];
+
+  for (const holder of holders) {
+    if (!holder) continue;
+    for (const key of CANCEL_BATCH_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(holder, key) && holder[key] !== undefined) {
+        return undefined;
+      }
+    }
+  }
+
+  const found: string[] = [];
+  for (const holder of holders) {
+    if (!holder) continue;
+    for (const key of CANCEL_TARGET_ID_KEYS) {
+      if (!Object.prototype.hasOwnProperty.call(holder, key) || holder[key] === undefined) continue;
+      const parsed = normalizedCancelId(holder[key]);
+      if (parsed === null) return undefined;
+      found.push(parsed);
+    }
+  }
+
+  const path = request?.path;
+  if (typeof path === 'string') {
+    const match = CANCEL_PATH_ORDER_ID_RE.exec(path);
+    if (match?.[1]) {
+      try {
+        const parsed = normalizedCancelId(decodeURIComponent(match[1]));
+        if (parsed === null) return undefined;
+        found.push(parsed);
+      } catch {
+        return undefined;
+      }
+    }
+  }
+
+  if (venue === HYPERLIQUID) {
+    const action = record(payload.action);
+    const cancels = action?.cancels;
+    if (Array.isArray(cancels)) {
+      if (cancels.length !== 1 || found.length > 0) return undefined;
+      const entry = record(cancels[0]);
+      if (action?.type === 'cancel') {
+        const oid = normalizedCancelId(entry?.o);
+        return oid === null ? undefined : { kind: 'venue-ref', id: oid };
+      }
+      if (action?.type === 'cancelByCloid') {
+        const cloid = normalizedCancelId(entry?.cloid);
+        return cloid === null ? undefined : { kind: 'cloid', id: cloid };
+      }
+      return undefined;
+    }
+  }
+
+  if (found.length === 0) return undefined;
+  const unique = new Set(found);
+  if (unique.size !== 1) return undefined;
+  return {
+    kind: idKind === 'struct-hash' ? 'struct-hash' : 'venue-ref',
+    id: found[0]!,
+  };
+}
+
+function expectedTargetOrderId(
+  target: ExecutionDTO,
+  kind: CancelArtifactTarget['kind'],
+): string | null {
+  if (kind === 'struct-hash') {
+    return normalizedCancelId(record(target.unsigned)?.structHash);
+  }
+  if (kind === 'cloid') {
+    const unsigned = record(target.unsigned);
+    const memberIndex = unsigned?.memberIndex === undefined ? 0 : unsigned.memberIndex;
+    if (typeof memberIndex !== 'number' || !Number.isSafeInteger(memberIndex) || memberIndex < 0) {
+      return null;
+    }
+    const orders = record(unsigned?.action)?.orders;
+    if (!Array.isArray(orders) || memberIndex >= orders.length) return null;
+    return normalizedCancelId(record(orders[memberIndex])?.c);
+  }
+  return normalizedCancelId(target.venueRef);
+}
+
+/** Refuse any cancel execution that does not explicitly target the requested order execution.
+ *  Prevents --idempotency-key replays for another order under the same venue and owner from
+ *  previewing or canceling the wrong order. */
+function assertCancelTargetsOrder(
+  built: ExecutionDTO,
+  target: ExecutionDTO,
+  venue: string,
+  requestedExecutionId: string,
+): void {
+  const expectedExecId = requestedExecutionId.trim().toLowerCase();
+  const builtRecord = record(built);
+  const unsignedRecord = record(built.unsigned);
+  if (
+    builtRecord?.batchTargetExecutionIds !== undefined &&
+    builtRecord.batchTargetExecutionIds !== null
+  ) {
+    throw new Error(
+      `REFUSED: cancel execution ${printable(built.executionId)} is a batch cancel, not a single ` +
+        `cancel for ${printable(requestedExecutionId)}. Nothing was signed or sent.`,
+    );
+  }
+  for (const explicitTarget of [
+    builtRecord?.targetExecutionId,
+    unsignedRecord?.targetExecutionId,
+  ]) {
+    if (explicitTarget === undefined || explicitTarget === null) continue;
+    const normalized = normalizedCancelId(explicitTarget);
+    if (normalized === null || normalized !== expectedExecId) {
+      throw new Error(
+        `REFUSED: cancel execution ${printable(built.executionId)} targets a different execution ` +
+          `than ${printable(requestedExecutionId)}. Nothing was signed or sent.`,
+      );
+    }
+  }
+
+  const targetRecord = record(target);
+  const targetExecId = normalizedCancelId(targetRecord?.executionId);
+  if (
+    !targetRecord ||
+    targetRecord.venue !== venue ||
+    targetExecId !== expectedExecId ||
+    (targetRecord.intent !== 'order' && targetRecord.intent !== 'modify')
+  ) {
+    throw new Error(
+      `REFUSED: could not verify target order ${printable(requestedExecutionId)} on ${venue}. ` +
+        'Nothing was signed or sent.',
+    );
+  }
+
+  const cancelTarget = extractCancelTarget(built.unsigned, venue);
+  if (!cancelTarget) {
+    throw new Error(
+      `REFUSED: cancel execution ${printable(built.executionId)} does not identify a single ` +
+        `target order for ${printable(requestedExecutionId)}. Nothing was signed or sent.`,
+    );
+  }
+
+  const expectedOrderId = expectedTargetOrderId(target, cancelTarget.kind);
+  if (expectedOrderId === null || cancelTarget.id !== expectedOrderId) {
+    throw new Error(
+      `REFUSED: cancel execution ${printable(built.executionId)} does not target execution ` +
+        `${printable(requestedExecutionId)}. Use a new --idempotency-key for a different cancel. ` +
+        'Nothing was signed or sent.',
+    );
+  }
 }
 
 function localSigningRefusal(venue: string): string {
@@ -665,7 +1228,11 @@ function isSafeShellToken(value: unknown): value is string {
   return typeof value === 'string' && SAFE_SHELL_TOKEN.test(value);
 }
 
-function confirmation(value: ExecutionDTO, side: 'buy' | 'sell'): string {
+function confirmation(
+  value: ExecutionDTO,
+  side: 'buy' | 'sell',
+  flags?: { owner?: string; funder?: string },
+): string {
   const safeCommandTarget = isSafeShellToken(value.executionId) && isSafeShellToken(value.venue);
   // A reused --idempotency-key returns its original execution, which may be past the preview stage.
   if (value.status !== 'built') {
@@ -679,11 +1246,73 @@ function confirmation(value: ExecutionDTO, side: 'buy' | 'sell'): string {
     );
   }
   const digest = executionArtifactDigest(value);
+  const ownerFlag = flags?.owner ? ` --owner ${flags.owner}` : '';
+  const funderFlag = flags?.funder ? ` --funder ${flags.funder}` : '';
   const command = safeCommandTarget
     ? `Confirm this exact artifact with: predictefy trade submit ${value.executionId} ` +
-      `--venue ${value.venue} --side ${side} --artifact-digest ${digest} --yes\n`
+      `--venue ${value.venue} --side ${side} --artifact-digest ${digest}${ownerFlag}${funderFlag} --yes\n`
     : 'Copyable submit command omitted because the server returned an unexpected executionId or venue.\n';
   return `${artifact(value)}Nothing was signed or sent.\n${command}`;
+}
+
+function executionSummary(
+  value: unknown,
+): { executionId: string; venue: string; status: string } | undefined {
+  const row = record(value);
+  if (
+    typeof row?.executionId === 'string' &&
+    typeof row.venue === 'string' &&
+    typeof row.status === 'string'
+  ) {
+    return { executionId: row.executionId, venue: row.venue, status: row.status };
+  }
+  return undefined;
+}
+
+function cancelConfirmation(
+  value: unknown,
+  targetExecutionId: string,
+  venue: string,
+  owner: string | undefined,
+  key: string | undefined,
+): string {
+  const row = executionSummary(value);
+  if (!row) return `${artifact(value)}Nothing was signed or sent.\n`;
+  if (row.status !== 'built') {
+    const safeStatusTarget = isSafeShellToken(row.executionId) && isSafeShellToken(row.venue);
+    const command = safeStatusTarget
+      ? `Check it with: predictefy trade status ${row.executionId} --venue ${row.venue}\n`
+      : 'Copyable status command omitted because the server returned an unexpected executionId or venue.\n';
+    return (
+      `This cancel already belongs to execution ${printable(row.executionId)} ` +
+      `(status: ${printable(row.status)}). No new cancel was sent.\n` +
+      command
+    );
+  }
+  const safeTarget =
+    isSafeShellToken(targetExecutionId) &&
+    isSafeShellToken(venue) &&
+    (key === undefined || isSafeShellToken(key));
+  const ownerFlag = owner ? ` --owner ${owner}` : '';
+  const idemFlag = key ? ` --idempotency-key ${key}` : '';
+  const command = safeTarget
+    ? `Confirm this cancel with: predictefy trade cancel ${targetExecutionId} ` +
+      `--venue ${venue}${ownerFlag}${idemFlag} --yes\n`
+    : 'Copyable cancel command omitted because the executionId, venue, or key is not a plain shell token.\n';
+  return `${artifact(value)}Nothing was signed or sent.\n${command}`;
+}
+
+function relayingCancel(value: unknown): string {
+  return `${artifact(value)}Relaying this cancel.\n`;
+}
+
+function cancelUnknownOutcomeHint(cancelExecutionId: string, venue: string): string {
+  const safeTarget = isSafeShellToken(cancelExecutionId) && isSafeShellToken(venue);
+  return safeTarget
+    ? `Cancel intent ${cancelExecutionId} was built, but submission did not complete cleanly. ` +
+        `Check its status before retrying: predictefy trade status ${cancelExecutionId} --venue ${venue}\n`
+    : `Cancel intent ${printable(cancelExecutionId)} was built, but submission did not complete cleanly. ` +
+        'Check its status before retrying.\n';
 }
 
 /** The persisted artifact whose digest was confirmed in an earlier preview. */

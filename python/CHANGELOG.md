@@ -5,6 +5,70 @@ and Deprecations first, with a sunset date when one is set, or says None.
 
 ## Unreleased
 
+## 1.0.0b27 (2026-12-30)
+
+Matches `@predictefy/sdk` 1.0.0-beta.27.
+
+### Breaking Changes
+
+None.
+
+### Deprecations
+
+None.
+
+### Added
+
+- `UnifiedEvent` types `venueVolume`, the venue-reported lifetime volume of the parent event. It is
+  `None` when the venue does not report a usable figure, and it is never a sum of the event's
+  markets.
+- `LiveEligibility` types the optional `currentTermsHash`. Send it back as `termsHash` when you
+  accept the live trading terms. The new `parse_live_eligibility` helper checks an eligibility
+  response and also reads its suggested default caps.
+- `AgentBacktest` types the optional `progressPct` (0 to 100) and `processedThroughTs`. Both can be
+  `None`, and API responses without backtest progress omit them.
+- `preview_backtest` tests an unsaved strategy on recent history and saves nothing. It returns
+  separate results for the main and held-out parts of the window. `clone_public_template` copies a
+  public template into a private draft. Both need a signed-in Portal session and have `async_`
+  versions.
+- `AgentsLiveClient.halt_live_run` accepts `flatten=True`, which cancels resting orders and sells
+  confirmed positions with real money. The new `halt_live_run` and `async_halt_live_run` functions
+  do the same. While a run sells its positions, its status can be `flattening`.
+- `send_assistant_message` accepts `current_draft` or `proposal_id` to continue an
+  unsaved draft of a new agent. Replies can include `suggestedPrompts` and `autoPreview`, the result
+  of an automatic preview backtest.
+
+## 1.0.0b26 (2026-12-30)
+
+Matches `@predictefy/sdk` 1.0.0-beta.26.
+
+### Breaking Changes
+
+None.
+
+### Deprecations
+
+None.
+
+### Added
+
+- `PolymarketDirectAdapter` now accepts `signature_type=3` for Polymarket deposit wallets on
+  Polygon. Set `funder` to the deposit wallet address and sign with its owner key.
+- `sign_polymarket_order` now signs deposit wallet orders (signature type 3) in the ERC-7739
+  format instead of refusing them. These orders are always signed in Python, so
+  `require_native=True` refuses them. The new optional `owner` argument checks that the key
+  belongs to the expected owner.
+- The backtest helpers `taker_fee`, `fee_for_fill`, `fill_fee_model`, and `fee_for_order` accept
+  an optional `source_metadata` argument. For Gemini, its `eventCreatedAt` value selects the fee
+  schedule that applied when the market was listed.
+
+### Changed
+
+- Gemini fee helpers now follow both published schedules: the earlier one for markets listed
+  before 2026-03-18, and the current one for later markets. Without a readable `eventCreatedAt`,
+  the higher of the two fees applies. The backtest engine and fill model do not pass a listing
+  date, so they use the higher fee and can show higher Gemini fees than before.
+
 ## 1.0.0b25 (2026-12-29)
 
 Matches `@predictefy/sdk` 1.0.0-beta.25.

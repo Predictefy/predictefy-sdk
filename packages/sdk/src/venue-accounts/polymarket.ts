@@ -4,6 +4,7 @@ import {
   computeAddress as directComputeAddress,
   getAddress as directGetAddress,
   SigningKey as DirectSigningKey,
+  ZeroAddress as DirectZeroAddress,
   ZeroHash as DirectZeroHash,
 } from 'ethers';
 import { toScaledDecimal as directToScaledDecimal } from '../direct/scaled-decimal.js';
@@ -3338,7 +3339,7 @@ export interface PolymarketDirectAdapterOptions {
   apiKey: string;
   apiSecret: string;
   apiPassphrase: string;
-  signatureType?: 0 | 1 | 2;
+  signatureType?: 0 | 1 | 2 | 3;
   funder?: string;
   chainId?: number;
   /** Instances are borrowed. Constructors create owned signers. False forces JS. */
@@ -3568,7 +3569,7 @@ export class PolymarketDirectAdapter implements VenueDirectAdapter {
   readonly #address: string;
   readonly #maker: string;
   readonly #chainId: number;
-  readonly #signatureType: number;
+  readonly #signatureType: 0 | 1 | 2 | 3;
   readonly #ctfDomainHash: string;
   readonly #negRiskDomainHash: string;
   #apiKey: string;
@@ -3601,10 +3602,15 @@ export class PolymarketDirectAdapter implements VenueDirectAdapter {
       const signingKey = new DirectSigningKey(this.#key);
       directCheck(directComputeAddress(signingKey) === this.#address);
       directCheck(
-        (signatureType === 0 || signatureType === 1 || signatureType === 2) &&
+        (signatureType === 0 ||
+          signatureType === 1 ||
+          signatureType === 2 ||
+          signatureType === 3) &&
+          this.#maker !== DirectZeroAddress &&
           (signatureType === 0) === (this.#address === this.#maker),
       );
       directCheck(Number.isSafeInteger(chainId) && chainId > 0);
+      directCheck(signatureType !== 3 || chainId === POLYMARKET_CHAIN_ID);
       this.#chainId = chainId;
       this.#signatureType = signatureType;
       this.#ctfDomainHash =
@@ -3637,7 +3643,7 @@ export class PolymarketDirectAdapter implements VenueDirectAdapter {
       directCheck(
         this.#secret.write(apiSecret, 'base64') === this.#secret.length && this.#secret.length > 0,
       );
-      if (chainId === 137 && nativeSigner !== false) {
+      if (chainId === 137 && signatureType !== 3 && nativeSigner !== false) {
         const signer = nativeSigner ?? directNativeAddon()?.PolymarketSigner;
         this.#owned = typeof signer === 'function';
         this.#native = typeof signer === 'function' ? new signer(this.#key) : signer;
@@ -3690,10 +3696,11 @@ export class PolymarketDirectAdapter implements VenueDirectAdapter {
           BigInt(tokenId) < UINT256_LIMIT,
       );
       const now = Date.now();
+      const isDepositWallet = this.#signatureType === 3;
       const message = {
         salt,
         maker: this.#maker,
-        signer: this.#address,
+        signer: isDepositWallet ? this.#maker : this.#address,
         tokenId,
         ...legs,
         signatureType: this.#signatureType,
@@ -3702,23 +3709,54 @@ export class PolymarketDirectAdapter implements VenueDirectAdapter {
         builder: DirectZeroHash,
       };
       const isNegRisk = verifyingContract === POLYMARKET_NEG_RISK_CTF_EXCHANGE;
-      const domainHash = isNegRisk ? this.#negRiskDomainHash : this.#ctfDomainHash;
-      const digest = keccak256(
-        concat(['0x1901', domainHash, POLYMARKET_ORDER_ENCODER.hash(message)]),
-      );
       let signature: string;
-      if (this.#native) {
-        const out = Buffer.alloc(97);
-        directCheck(this.#native.signOrder(packed(message, isNegRisk), out) === 0);
-        signature = hexlify(out.subarray(32));
-        directCheck(
-          hexlify(out.subarray(0, 32)) === digest &&
-            recoverAddress(digest, signature) === this.#address,
-        );
-      } else {
+      if (isDepositWallet) {
         const signingKey = this.#signingKey;
-        directCheck(signingKey !== undefined);
-        signature = signingKey.sign(digest).serialized;
+        directCheck(signingKey !== undefined && this.#chainId === POLYMARKET_CHAIN_ID);
+        const domain = {
+          name: POLYMARKET_DOMAIN_NAME,
+          version: POLYMARKET_DOMAIN_VERSION,
+          chainId: POLYMARKET_CHAIN_ID,
+          verifyingContract,
+        };
+        const side: '0' | '1' = legs.side === 0 ? '0' : '1';
+        const depositOrder: PolymarketServerOrder = {
+          salt: String(salt),
+          maker: this.#maker,
+          signer: this.#maker,
+          tokenId,
+          makerAmount: legs.makerAmount,
+          takerAmount: legs.takerAmount,
+          side,
+          signatureType: '3',
+          timestamp: String(now),
+          metadata: DirectZeroHash,
+          builder: DirectZeroHash,
+          expiration: '0',
+        };
+        const innerDigest = polymarketDepositWalletInnerDigest(depositOrder, domain);
+        const innerSig = signingKey.sign(innerDigest).serialized;
+        directCheck(recoverAddress(innerDigest, innerSig) === this.#address);
+        const suffix = polymarketDepositWalletSignatureSuffix(depositOrder, domain);
+        signature = innerSig + suffix.slice(2);
+      } else {
+        const domainHash = isNegRisk ? this.#negRiskDomainHash : this.#ctfDomainHash;
+        const digest = keccak256(
+          concat(['0x1901', domainHash, POLYMARKET_ORDER_ENCODER.hash(message)]),
+        );
+        if (this.#native) {
+          const out = Buffer.alloc(97);
+          directCheck(this.#native.signOrder(packed(message, isNegRisk), out) === 0);
+          signature = hexlify(out.subarray(32));
+          directCheck(
+            hexlify(out.subarray(0, 32)) === digest &&
+              recoverAddress(digest, signature) === this.#address,
+          );
+        } else {
+          const signingKey = this.#signingKey;
+          directCheck(signingKey !== undefined);
+          signature = signingKey.sign(digest).serialized;
+        }
       }
       const body = JSON.stringify({
         deferExec: false,

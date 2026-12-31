@@ -42,6 +42,20 @@ interface LiveSettings extends Write {
   maxOpenOrders?: number;
 }
 
+const TERMS_HINT =
+  'Run `predictefy agents-live eligibility` to get currentTermsVersion and currentTermsHash.';
+
+// The shared parsers do not say where a valid value comes from, so replace their message.
+function termsFlag(rule: string, parse: (value: string) => string): (value: string) => string {
+  return (value) => {
+    try {
+      return parse(value);
+    } catch {
+      throw new UsageError(`${rule} ${TERMS_HINT}`);
+    }
+  };
+}
+
 function usd(value: string): string {
   if (!/^[1-9][0-9]{0,8}$/.test(value))
     throw new UsageError('Supply a positive whole USD amount of at most nine digits.');
@@ -210,16 +224,31 @@ export function registerAgentsLive(
     .alias('agents-v1.3')
     .description('manage live trading with real money');
   const send = agentDispatcher(context, 'agents-v1.3');
+  const eligibility = root
+    .command('eligibility')
+    .description('check live eligibility and the current terms');
+  eligibility.action(() => send(eligibility, { method: 'GET', path: 'live/eligibility' }));
   const consent = root
     .command('consent')
     .description('accept the current live trading terms')
-    .requiredOption('--terms-version <version>', 'terms version', line(64))
-    .requiredOption('--terms-hash <hash>', 'terms SHA-256', hash)
+    .requiredOption(
+      '--terms-version <version>',
+      'currentTermsVersion from eligibility',
+      termsFlag('--terms-version must be 1 to 64 characters on one line.', line(64)),
+    )
+    .requiredOption(
+      '--terms-hash <hash>',
+      'currentTermsHash from eligibility',
+      termsFlag('--terms-hash must be 64 lowercase hex characters.', hash),
+    )
     .addOption(
       new Option('--acknowledge <text>')
         .choices(['I_ACCEPT_LIVE_TRADING_RISK'])
         .makeOptionMandatory(),
-    );
+    )
+    .addHelpText('after', `\n${TERMS_HINT}`)
+    // Commander reports a missing flag itself, before any parser runs.
+    .showHelpAfterError(TERMS_HINT);
   addKeyOption(consent);
   consent.action(() => {
     const { idempotencyKey, ...body } = consent.opts<

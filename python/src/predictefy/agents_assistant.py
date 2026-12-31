@@ -8,7 +8,12 @@ from urllib.parse import quote, unquote, unquote_plus, urlsplit
 
 import httpx
 
-from ._agents_assistant_parsers import parse_assistant_proposal_response
+from ._agents_assistant_parsers import (
+    AgentAutoPreviewOutcome,
+    parse_assistant_message_response,
+    parse_assistant_proposal_response,
+    validate_safe_json_object,
+)
 from ._agents_requests import _id, _invalid, _key, _sent
 from ._http import _extract_url_secrets, _header_secrets, _json_object, parse_retry_after
 from .agents_types import (
@@ -65,6 +70,9 @@ class _Reply(TypedDict):
 class AgentAssistantReply(_Reply, total=False):
     missingInputs: list[str]
     issues: list[AgentValidationIssue]
+    suggestedPrompts: list[str]
+    suggested_prompts: Optional[tuple[str, ...]]
+    autoPreview: AgentAutoPreviewOutcome
 
 
 class ProposalChange(TypedDict):
@@ -161,9 +169,30 @@ def _sanitize_new_agent(new_agent: object) -> dict[str, str]:
     return {"templateSlug": template_slug}
 
 
+def _sanitize_current_draft(current_draft: object) -> dict[str, Any]:
+    try:
+        return validate_safe_json_object(current_draft, "current_draft")
+    except ValueError as exc:
+        raise _invalid("VALIDATION_ERROR", str(exc)) from None
+
+
+def _validate_draft_proposal_id(proposal_id: object) -> str:
+    value = _id(proposal_id, "proposal_id")
+    if (
+        value in (".", "..")
+        or unquote(value) in (".", "..")
+        or any(ch.isspace() for ch in value)
+        or any(ch in _FORBIDDEN_PATH_CHARS for ch in value)
+    ):
+        raise _invalid("INVALID_ID", "Invalid proposal_id")
+    return value
+
+
 def _message(
     message: str, history: Optional[list[AgentTurn]], new_agent: Optional[NewAgent],
     strategy_id: Optional[str], base_revision: Optional[int],
+    current_draft: Optional[Mapping[str, Any]] = None,
+    proposal_id: Optional[str] = None,
 ) -> dict[str, object]:
     if not isinstance(message, str) or not message.strip():
         raise _invalid("VALIDATION_ERROR", "message must be a non-empty string")
@@ -171,11 +200,21 @@ def _message(
     if new_agent is not None:
         if strategy_id is not None or base_revision is not None:
             raise _invalid("VALIDATION_ERROR", "new_agent cannot include a strategy or revision")
+        if current_draft is not None and proposal_id is not None:
+            raise _invalid("VALIDATION_ERROR", "provide either current_draft or proposal_id, not both")
+        clean_draft = _sanitize_current_draft(current_draft) if current_draft is not None else None
+        clean_proposal_id = (
+            _validate_draft_proposal_id(proposal_id) if proposal_id is not None else None
+        )
         return _sent(
             newAgent=_sanitize_new_agent(new_agent),
             message=message,
             history=cleaned_history,
+            currentDraft=clean_draft,
+            proposalId=clean_proposal_id,
         )
+    if current_draft is not None or proposal_id is not None:
+        raise _invalid("VALIDATION_ERROR", "current_draft and proposal_id require new_agent")
     if strategy_id is None or base_revision is None:
         raise _invalid("VALIDATION_ERROR", "provide new_agent or a strategy_id and base_revision")
     return _sent(
@@ -491,11 +530,19 @@ class AgentsAssistantClient:
         self, *, message: str, idempotency_key: str, new_agent: Optional[NewAgent] = None,
         history: Optional[list[AgentTurn]] = None, strategy_id: Optional[str] = None,
         base_revision: Optional[int] = None,
+        current_draft: Optional[Mapping[str, Any]] = None,
+        proposal_id: Optional[str] = None,
     ) -> AgentAssistantResult:
         """Pass new_agent={} to let the server choose a template. This only drafts a proposal."""
-        body = _message(message, history, new_agent, strategy_id, base_revision)
+        body = _message(
+            message, history, new_agent, strategy_id, base_revision, current_draft, proposal_id
+        )
         return self._send(
-            "POST", f"{_ROOT}/assistant/messages", body=body, headers=_key(idempotency_key)
+            "POST",
+            f"{_ROOT}/assistant/messages",
+            body=body,
+            headers=_key(idempotency_key),
+            parser=parse_assistant_message_response,
         )
 
     def get_proposal(self, proposal_id: str) -> AgentProposalResult:
@@ -562,10 +609,18 @@ class AsyncAgentsAssistantClient:
         self, *, message: str, idempotency_key: str, new_agent: Optional[NewAgent] = None,
         history: Optional[list[AgentTurn]] = None, strategy_id: Optional[str] = None,
         base_revision: Optional[int] = None,
+        current_draft: Optional[Mapping[str, Any]] = None,
+        proposal_id: Optional[str] = None,
     ) -> AgentAssistantResult:
-        body = _message(message, history, new_agent, strategy_id, base_revision)
+        body = _message(
+            message, history, new_agent, strategy_id, base_revision, current_draft, proposal_id
+        )
         return await self._send(
-            "POST", f"{_ROOT}/assistant/messages", body=body, headers=_key(idempotency_key)
+            "POST",
+            f"{_ROOT}/assistant/messages",
+            body=body,
+            headers=_key(idempotency_key),
+            parser=parse_assistant_message_response,
         )
 
     async def get_proposal(self, proposal_id: str) -> AgentProposalResult:

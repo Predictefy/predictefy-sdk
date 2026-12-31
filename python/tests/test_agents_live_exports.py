@@ -6,6 +6,7 @@ import ast
 import asyncio
 import inspect
 import pathlib
+from typing import Optional, get_type_hints
 
 import httpx
 import pytest
@@ -64,6 +65,7 @@ from predictefy import (
     LiveStart,
     LiveStopBody,
     LiveTradingState,
+    NetworkError,
     OrderList,
     ReadinessResult,
     ReconciliationResult,
@@ -74,6 +76,7 @@ from predictefy import (
     RunStarted,
     StartLiveRunBody,
     ValidationError,
+    parse_live_eligibility,
 )
 
 EXPECTED_EXPORTS: dict[str, object] = {
@@ -282,3 +285,88 @@ def test_top_level_portal_client_smoke_and_validation(mode: str) -> None:
     assert sent[0].method == "GET"
     assert sent[0].url.path == "/api/platform/v1/agents/live/eligibility"
     assert sent[0].headers[AGENTS_CONTRACT_HEADER] == AGENTS_LIVE_CONTRACT_VERSION
+
+
+def test_live_eligibility_typed_dict_declares_optional_current_terms_hash() -> None:
+    assert "currentTermsVersion" in LiveEligibility.__required_keys__
+    assert "currentTermsHash" in LiveEligibility.__optional_keys__
+    assert get_type_hints(LiveEligibility)["currentTermsHash"] == Optional[str]
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize(
+    ("extra", "expected_hash"),
+    [
+        ({"currentTermsHash": "a" * 64}, "a" * 64),
+        ({"currentTermsHash": None}, None),
+        ({}, None),
+    ],
+)
+def test_portal_client_eligibility_current_terms_hash_variants(
+    mode: str, extra: dict[str, object], expected_hash: Optional[str]
+) -> None:
+    payload: dict[str, object] = {
+        "eligibility": {
+            "eligible": True,
+            "planEntitled": True,
+            "consentActive": True,
+            "currentTermsVersion": "v1",
+            "limitsConfigured": True,
+            "activeLiveRuns": 0,
+            "maxLiveRuns": 1,
+            "verifiedBindings": 1,
+            "enabledLanes": ["core_execution"],
+            "reasons": [],
+            **extra,
+        }
+    }
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"ok": True, "data": payload})
+
+    options = {
+        "base_url": "https://portal.test",
+        "api_key": "testkey",
+        "transport": httpx.MockTransport(handler),
+    }
+
+    if mode == "sync":
+        http = LiveHttpClient(**options)
+        try:
+            result = AgentsLiveClient(http).get_eligibility()
+        finally:
+            http.close()
+    else:
+        async def _run() -> EligibilityResult:
+            http = AsyncLiveHttpClient(**options)
+            try:
+                return await AsyncAgentsLiveClient(http).get_eligibility()
+            finally:
+                await http.close()
+
+        result = asyncio.run(_run())
+
+    assert result == payload
+    parsed = parse_live_eligibility(result["eligibility"])
+    assert parsed.current_terms_hash == expected_hash
+
+
+@pytest.mark.parametrize("bad_hash", ["", "   ", 123, True, False, [], {}])
+def test_live_eligibility_rejects_invalid_current_terms_hash_values(bad_hash: object) -> None:
+    raw = {
+        "eligible": True,
+        "planEntitled": True,
+        "consentActive": True,
+        "currentTermsVersion": "v1",
+        "currentTermsHash": bad_hash,
+        "limitsConfigured": True,
+        "activeLiveRuns": 0,
+        "maxLiveRuns": 1,
+        "verifiedBindings": 1,
+        "enabledLanes": ["core_execution"],
+        "reasons": [],
+    }
+    with pytest.raises(NetworkError, match="currentTermsHash") as caught:
+        parse_live_eligibility(raw)
+    assert caught.value.code == "INVALID_RESPONSE"
+    assert caught.value.retryable is False

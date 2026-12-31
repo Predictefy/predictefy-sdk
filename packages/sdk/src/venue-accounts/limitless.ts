@@ -9,9 +9,10 @@
 // Scope: only the on-chain-verified v3 SIMPLE-market CTF Exchange domain is armed
 // (0x05c748…f923fa5, name "Limitless CTF Exchange", version "1", chainId 8453). A market whose
 // venue.exchange is not that address (v1/v2, neg-risk, or venueless) throws NotSupportedError — we
-// never guess a signing domain. feeRateBps is read from the user's own Limitless profile like the
-// vendored client (rank fee, default 100). NOTE: the internal execution route requires 300 for its
-// backend; a fee mismatch is a SAFE rejection here (the venue rejects the signed order; no funds move).
+// never guess a signing domain. feeRateBps follows the execution lane: COLLATERAL and fee-disabled
+// markets sign 0 and refuse any other value. Fee-enabled markets sign the caller's feeRateBps, or
+// else the owner's effective profile rate, and refuse to sign when neither is available.
+// https://docs.limitless.exchange/api-reference/trading/create-order#fee-rate
 import { createHmac } from 'node:crypto';
 import {
   Signature,
@@ -80,7 +81,6 @@ export const LIMITLESS_KNOWN_SPENDERS = [
 ] as const;
 
 const DEFAULT_LIMITLESS_BASE_URL = 'https://api.limitless.exchange';
-const DEFAULT_FEE_RATE_BPS = 100; // vendored client default when the profile omits a rank fee.
 const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
 const TOKEN_ATOM = 1_000_000; // USDC + share atom scale on Base (6 decimals).
 const ATOM_BIG = BigInt(TOKEN_ATOM);
@@ -89,6 +89,9 @@ const LIMITLESS_V3_SIMPLE_EXCHANGE_LOWER = LIMITLESS_V3_SIMPLE_EXCHANGE.toLowerC
 const SLUG_RE = /^[A-Za-z0-9._-]+$/;
 const TOKEN_ID_RE = /^\d+$/;
 const SURROGATE_RE = /\p{Cs}/u;
+const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const API_KEY_RE = /^[!-~]{1,256}$/;
+const MAX_SCOPED_SECRET_LEN = 1024;
 const CLOSED_STATUSES_QUERY = '?statuses=MATCHED&statuses=CANCELED&statuses=UNMATCHED';
 const ALL_STATUSES_QUERY = '?statuses=LIVE&statuses=MATCHED&statuses=CANCELED&statuses=UNMATCHED';
 /** The venue's cancel reply holds only one of these messages, with no order id. */
@@ -163,18 +166,29 @@ interface LimitlessOrderBuildArgs {
 }
 
 interface LimitlessMarketResponse {
+  slug?: string;
   tradeType?: string;
   marketType?: string;
   status?: string;
   expired?: boolean;
-  venue?: { exchange?: string; adapter?: string | null };
+  venue?: {
+    exchange?: string;
+    adapter?: string | null;
+    feeModuleType?: string | null;
+  };
+  metadata?: { fee?: boolean };
   tokens?: { yes?: string; no?: string };
 }
 
 interface LimitlessProfileResponse {
   id?: number;
-  rank?: { feeRateBps?: number };
+  effectiveFeeRateBps?: number | null;
+  feeRateBps?: number;
 }
+
+type LimitlessOutcomeSelector =
+  | { kind: 'side'; side: 'yes' | 'no' }
+  | { kind: 'tokenId'; tokenId: string };
 
 interface LimitlessResponseOrder {
   id?: string | number;
@@ -194,9 +208,27 @@ interface LimitlessOwnerOrdersResponse {
   orders?: Array<Record<string, unknown>>;
 }
 
-type LimitlessTradingCredentials = LimitlessVenueCredentials & {
+type LimitlessTradingAuth =
+  | {
+      kind: 'scoped';
+      scopedApiKey: string;
+      scopedApiSecret: string;
+    }
+  | {
+      kind: 'legacy';
+      apiKey: string;
+    };
+
+type LimitlessResolvedCredentials = {
+  privateKey?: string;
+  walletAddress?: string;
+  auth: LimitlessTradingAuth;
+};
+
+type LimitlessSigningCredentials = {
   privateKey: string;
-  apiKey: string;
+  walletAddress?: string;
+  auth: LimitlessTradingAuth;
 };
 
 type LimitlessScopedCredentials = LimitlessVenueCredentials & {
@@ -310,6 +342,77 @@ function toSafeNumber(atoms: bigint, label: string): number {
   if (atoms <= 0n) throw validation(`Limitless ${label} must be positive`);
   if (atoms > MAX_SAFE_INT_BIG) throw validation(`Limitless ${label} exceeds range`);
   return Number(atoms);
+}
+
+function parseFeeRateBps(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 1_000
+    ? value
+    : undefined;
+}
+
+/** Whether the order must carry the owner's fee rate; false means the venue requires exactly 0. */
+function marketRequiresOwnerFee(market: LimitlessMarketResponse): boolean {
+  const fee = market.metadata?.fee;
+  if (typeof fee !== 'boolean') {
+    // Fail closed: we cannot know which feeRateBps the venue will accept.
+    throw validation('Limitless market fee mode could not be determined');
+  }
+  return fee && market.venue?.feeModuleType !== 'COLLATERAL';
+}
+
+function parseLimitlessOutcomeSelector(outcomeId: string, slug: string): LimitlessOutcomeSelector {
+  if (typeof outcomeId !== 'string') {
+    throw validation('Limitless outcomeId must be a non-empty string');
+  }
+  const trimmed = outcomeId.trim();
+  if (!trimmed) {
+    throw validation('Limitless outcomeId is required');
+  }
+  if (TOKEN_ID_RE.test(trimmed)) {
+    return { kind: 'tokenId', tokenId: trimmed };
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower === 'yes' || lower === 'no') {
+    return { kind: 'side', side: lower };
+  }
+  const colonIdx = trimmed.lastIndexOf(':');
+  if (colonIdx !== -1) {
+    const prefix = trimmed.slice(0, colonIdx);
+    const suffix = trimmed.slice(colonIdx + 1).toLowerCase();
+    if (!prefix || (suffix !== 'yes' && suffix !== 'no')) {
+      throw validation(
+        'Limitless outcomeId must be a market CTF token id, "yes"/"no", or "<marketId>:yes"/"<marketId>:no"',
+      );
+    }
+    if (prefix !== slug) {
+      throw validation(
+        `Limitless outcomeId market slug "${prefix}" does not match marketId "${slug}"`,
+      );
+    }
+    return { kind: 'side', side: suffix };
+  }
+  throw validation(
+    'Limitless outcomeId must be a market CTF token id, "yes"/"no", or "<marketId>:yes"/"<marketId>:no"',
+  );
+}
+
+function resolveLimitlessTokenId(
+  selector: LimitlessOutcomeSelector,
+  market: { slug?: string; tokens: { yes: string; no: string } },
+  slug: string,
+): string {
+  const { tokens } = market;
+  if (selector.kind === 'side') {
+    // A side names no token itself, so the response must prove which market its tokens belong to.
+    if (market.slug !== slug) {
+      throw invalidResponse('Limitless market response did not confirm the requested market slug');
+    }
+    return selector.side === 'yes' ? tokens.yes : tokens.no;
+  }
+  if (selector.tokenId !== tokens.yes && selector.tokenId !== tokens.no) {
+    throw validation('Limitless outcomeId is not a token of the requested market');
+  }
+  return selector.tokenId;
 }
 
 function normalizeStatus(status: unknown): LimitlessOrder['status'] {
@@ -450,7 +553,7 @@ export class LimitlessAccountClient {
   readonly #baseUrl: string;
   private readonly clock: () => number;
   private readonly salt: () => number;
-  private readonly profileByAddress = new Map<string, { id: number; feeRateBps: number }>();
+  private readonly profileByAddress = new Map<string, { id: number; feeRateBps?: number }>();
   #wallet?: Wallet;
   #cachedPrivateKey?: string;
   #scopedSecretBuf?: Buffer;
@@ -477,7 +580,9 @@ export class LimitlessAccountClient {
   }
 
   /** Build, sign, and submit a normalized GTC limit order directly to Limitless. */
-  async createOrder(params: LimitlessCreateOrderParams): Promise<LimitlessOrder> {
+  async createOrder(
+    params: LimitlessCreateOrderParams & { feeRateBps?: number },
+  ): Promise<LimitlessOrder> {
     if (params.type !== 'limit') {
       throw unsupported(
         'market orders',
@@ -488,23 +593,34 @@ export class LimitlessAccountClient {
       throw validation('Limitless side must be "buy" or "sell"');
     }
     if (params.price === undefined) throw validation('Limitless limit orders require a price');
+    if (params.feeRateBps !== undefined && parseFeeRateBps(params.feeRateBps) === undefined) {
+      throw validation('Limitless feeRateBps must be an integer from 0 through 1000');
+    }
 
     const credentials = this.requireCredentials();
     const wallet = this.requireWallet(credentials);
     const slug = this.checkedSlug(params.marketId);
-    const market = await this.loadSimpleMarket(slug, credentials);
-    if (params.outcomeId !== market.tokens.yes && params.outcomeId !== market.tokens.no) {
-      throw validation('Limitless outcomeId is not a token of the requested market');
+    const outcomeSelector = parseLimitlessOutcomeSelector(params.outcomeId, slug);
+    const market = await this.loadSimpleMarket(slug, credentials.auth);
+    const tokenId = resolveLimitlessTokenId(outcomeSelector, market, slug);
+    if (!market.ownerFeeRequired && params.feeRateBps !== undefined && params.feeRateBps !== 0) {
+      throw validation('feeRateBps must be 0 on this Limitless market');
     }
-    const profile = await this.resolveProfile(wallet.address, credentials);
+    const profile = await this.resolveProfile(wallet.address, credentials.auth);
+    const feeRateBps = market.ownerFeeRequired ? (params.feeRateBps ?? profile.feeRateBps) : 0;
+    if (feeRateBps === undefined) {
+      throw validation(
+        'feeRateBps is required on a fee-enabled Limitless market: pass the account effectiveFeeRateBps',
+      );
+    }
 
     const order = buildLimitlessOrder({
       owner: wallet.address,
-      tokenId: params.outcomeId,
+      tokenId,
       side: params.side,
       amount: params.amount,
       price: params.price,
-      feeRateBps: profile.feeRateBps,
+      feeRateBps,
       salt: params.salt ?? this.salt(),
       expiration: params.expiration ?? 0,
     });
@@ -516,13 +632,14 @@ export class LimitlessAccountClient {
       marketSlug: slug,
       ownerId: profile.id,
     };
+    const rawBody = JSON.stringify(body);
     const write = fetchVenueJson<LimitlessPlaceResponse>(
       this.fetchImpl,
       `${this.#baseUrl}/orders`,
       {
         method: 'POST',
-        headers: this.tradingHeaders(credentials),
-        body: JSON.stringify(body),
+        headers: this.tradingHeaders(credentials.auth, 'POST', '/orders', rawBody),
+        body: rawBody,
         // Never replay a signed order to another origin.
         redirect: 'error',
       },
@@ -532,7 +649,7 @@ export class LimitlessAccountClient {
     // 2026-12-02: one placed observation after the venue accepts; never changes this result.
     this.volume.placed({
       instrumentId: params.marketId,
-      outcomeId: params.outcomeId,
+      outcomeId: tokenId,
       orderId: String(confirmed.id),
       quantity: sdkVolumeAmount(params.amount, 'share'),
       limitPrice: sdkVolumeAmount(price, 'USDC/share', 'USDC'),
@@ -543,7 +660,7 @@ export class LimitlessAccountClient {
     return {
       id: confirmed.id,
       marketId: params.marketId,
-      outcomeId: params.outcomeId,
+      outcomeId: tokenId,
       side: params.side,
       type: 'limit',
       price,
@@ -559,14 +676,27 @@ export class LimitlessAccountClient {
 
   /** Cancel an open order by id through Limitless (DELETE /orders/:id). */
   async cancelOrder(orderId: string): Promise<LimitlessOrder> {
-    const credentials = this.requireCredentials();
-    this.requireWallet(credentials);
+    const credentials = this.requireCredentials({ requirePrivateKey: false });
+    if (typeof credentials.privateKey === 'string' && credentials.privateKey.trim().length > 0) {
+      this.requireWallet({
+        privateKey: credentials.privateKey,
+        walletAddress: credentials.walletAddress,
+      });
+    }
     const id = orderId?.trim();
     if (!id) throw validation('Limitless cancelOrder requires an order id');
+    if (id === '.' || id === '..') {
+      throw validation('Limitless cancelOrder requires a valid order id');
+    }
+    const cancelPath = `/orders/${encodeURIComponent(id)}`;
     const raw = await fetchVenueJson<LimitlessPlaceResponse | undefined>(
       this.fetchImpl,
-      `${this.#baseUrl}/orders/${encodeURIComponent(id)}`,
-      { method: 'DELETE', headers: this.tradingHeaders(credentials), redirect: 'error' },
+      `${this.#baseUrl}${cancelPath}`,
+      {
+        method: 'DELETE',
+        headers: this.tradingHeaders(credentials.auth, 'DELETE', cancelPath, ''),
+        redirect: 'error',
+      },
     );
     // Confirm the venue acted on the id we asked to cancel before reporting success.
     const echoed = raw?.order?.id ?? raw?.id;
@@ -650,33 +780,160 @@ export class LimitlessAccountClient {
 
   /** Whether this SDK instance can use the scoped-token owner-read path. */
   isConfigured(): boolean {
-    return Boolean(this.#credentials?.scopedApiKey && this.#credentials.scopedApiSecret);
+    const key = this.#credentials?.scopedApiKey;
+    const secret = this.#credentials?.scopedApiSecret;
+    return Boolean(
+      typeof key === 'string' &&
+      key.trim().length > 0 &&
+      typeof secret === 'string' &&
+      secret.trim().length > 0,
+    );
   }
 
-  private tradingHeaders(credentials: LimitlessTradingCredentials): Record<string, string> {
-    return {
+  private resolveScopedSecretBuf(currentSecret: string): Buffer {
+    if (this.#cachedScopedSecret === currentSecret && this.#scopedSecretBuf !== undefined) {
+      return this.#scopedSecretBuf;
+    }
+    if (
+      typeof currentSecret !== 'string' ||
+      currentSecret.length === 0 ||
+      currentSecret.length > MAX_SCOPED_SECRET_LEN ||
+      currentSecret.length % 4 !== 0 ||
+      !BASE64_RE.test(currentSecret)
+    ) {
+      throw validation('Limitless scopedApiSecret must be a valid non-empty base64 string');
+    }
+    const decoded = Buffer.from(currentSecret, 'base64');
+    if (decoded.length === 0 || decoded.toString('base64') !== currentSecret) {
+      decoded.fill(0);
+      throw validation('Limitless scopedApiSecret must be a valid non-empty base64 string');
+    }
+    this.#scopedSecretBuf?.fill(0);
+    this.#scopedSecretBuf = decoded;
+    this.#cachedScopedSecret = currentSecret;
+    return decoded;
+  }
+
+  private tradingHeaders(
+    auth: LimitlessTradingAuth,
+    method: 'GET' | 'POST' | 'DELETE',
+    path: string,
+    body = '',
+  ): Record<string, string> {
+    const baseHeaders: Record<string, string> = {
       accept: 'application/json',
-      'content-type': 'application/json',
-      'x-api-key': credentials.apiKey,
+      ...(method === 'POST' ? { 'content-type': 'application/json' } : {}),
+    };
+    if (auth.kind === 'scoped') {
+      const secretBuf = this.resolveScopedSecretBuf(auth.scopedApiSecret);
+      return {
+        ...baseHeaders,
+        ...buildLimitlessRequestHeadersWithSecretBuf(
+          auth.scopedApiKey,
+          secretBuf,
+          method,
+          path,
+          body,
+          this.clock,
+        ),
+      };
+    }
+    return {
+      ...baseHeaders,
+      'x-api-key': auth.apiKey,
     };
   }
 
-  private requireCredentials(): LimitlessTradingCredentials {
-    if (this.#credentials?.privateKey && this.#credentials.apiKey) {
-      return this.#credentials as LimitlessTradingCredentials;
+  private requireTradingAuth(): LimitlessTradingAuth {
+    const creds = this.#credentials;
+    const rawScopedKey = creds?.scopedApiKey;
+    const rawScopedSecret = creds?.scopedApiSecret;
+    if (rawScopedKey !== undefined || rawScopedSecret !== undefined) {
+      const hasKey = typeof rawScopedKey === 'string' && rawScopedKey.trim().length > 0;
+      const hasSecret = typeof rawScopedSecret === 'string' && rawScopedSecret.trim().length > 0;
+      if (!hasKey || !hasSecret) {
+        throw new PredictefyError({
+          status: 0,
+          code: 'VENUE_CREDENTIALS_REQUIRED',
+          message:
+            'Limitless scopedApiKey and scopedApiSecret must both be provided for scoped-token authentication',
+          retryable: false,
+          exchange: 'Limitless',
+        });
+      }
+      if (!API_KEY_RE.test(rawScopedKey)) {
+        throw validation('Limitless scopedApiKey is invalid');
+      }
+      this.resolveScopedSecretBuf(rawScopedSecret);
+      return {
+        kind: 'scoped',
+        scopedApiKey: rawScopedKey,
+        scopedApiSecret: rawScopedSecret,
+      };
+    }
+    const rawApiKey = creds?.apiKey;
+    if (typeof rawApiKey === 'string' && rawApiKey.trim().length > 0) {
+      if (!API_KEY_RE.test(rawApiKey)) {
+        throw validation('Limitless apiKey is invalid');
+      }
+      return {
+        kind: 'legacy',
+        apiKey: rawApiKey,
+      };
     }
     throw new PredictefyError({
       status: 0,
       code: 'VENUE_CREDENTIALS_REQUIRED',
-      message: 'Limitless privateKey and apiKey are required for client-side trading',
+      message:
+        'Limitless scopedApiKey/scopedApiSecret or legacy apiKey is required for client-side trading',
       retryable: false,
       exchange: 'Limitless',
     });
   }
 
-  private requireReadCredentials(): LimitlessScopedCredentials {
-    if (this.#credentials?.scopedApiKey && this.#credentials.scopedApiSecret) {
-      return this.#credentials as LimitlessScopedCredentials;
+  private requireCredentials(): LimitlessSigningCredentials;
+  private requireCredentials(options: { requirePrivateKey: false }): LimitlessResolvedCredentials;
+  private requireCredentials(options?: {
+    requirePrivateKey?: boolean;
+  }): LimitlessResolvedCredentials {
+    const auth = this.requireTradingAuth();
+    const rawPrivateKey = this.#credentials?.privateKey;
+    if (options?.requirePrivateKey === false) {
+      return {
+        privateKey: rawPrivateKey,
+        walletAddress: this.#credentials?.walletAddress,
+        auth,
+      };
+    }
+    if (typeof rawPrivateKey !== 'string' || rawPrivateKey.trim().length === 0) {
+      throw new PredictefyError({
+        status: 0,
+        code: 'VENUE_CREDENTIALS_REQUIRED',
+        message: 'Limitless privateKey is required for client-side order creation',
+        retryable: false,
+        exchange: 'Limitless',
+      });
+    }
+    return {
+      privateKey: rawPrivateKey,
+      walletAddress: this.#credentials?.walletAddress,
+      auth,
+    };
+  }
+
+  private requireReadCredentials(): { scopedApiKey: string; scopedApiSecret: string } {
+    const scopedApiKey = this.#credentials?.scopedApiKey;
+    const scopedApiSecret = this.#credentials?.scopedApiSecret;
+    if (
+      typeof scopedApiKey === 'string' &&
+      scopedApiKey.trim().length > 0 &&
+      typeof scopedApiSecret === 'string' &&
+      scopedApiSecret.trim().length > 0
+    ) {
+      if (!API_KEY_RE.test(scopedApiKey)) {
+        throw validation('Limitless scopedApiKey is invalid');
+      }
+      return { scopedApiKey, scopedApiSecret };
     }
     throw new PredictefyError({
       status: 0,
@@ -688,7 +945,9 @@ export class LimitlessAccountClient {
     });
   }
 
-  private requireWallet(credentials: LimitlessTradingCredentials): Wallet {
+  private requireWallet(
+    credentials: Pick<LimitlessSigningCredentials, 'privateKey' | 'walletAddress'>,
+  ): Wallet {
     const currentPrivateKey = credentials.privateKey;
     let wallet = this.#cachedPrivateKey === currentPrivateKey ? this.#wallet : undefined;
     const cacheHit = wallet !== undefined;
@@ -755,13 +1014,7 @@ export class LimitlessAccountClient {
 
   private read<T>(path: string): Promise<T> {
     const credentials = this.requireReadCredentials();
-    const currentSecret = credentials.scopedApiSecret;
-    let secretBuf = this.#cachedScopedSecret === currentSecret ? this.#scopedSecretBuf : undefined;
-    if (secretBuf === undefined) {
-      secretBuf = Buffer.from(currentSecret, 'base64');
-      this.#scopedSecretBuf = secretBuf;
-      this.#cachedScopedSecret = currentSecret;
-    }
+    const secretBuf = this.resolveScopedSecretBuf(credentials.scopedApiSecret);
     return fetchVenueJson<T>(this.fetchImpl, `${this.#baseUrl}${path}`, {
       method: 'GET',
       headers: {
@@ -783,13 +1036,17 @@ export class LimitlessAccountClient {
   /** Fetch the market and prove it is an armed v3 simple CLOB market before we sign anything. */
   private async loadSimpleMarket(
     slug: string,
-    credentials: LimitlessTradingCredentials,
-  ): Promise<{ tokens: { yes: string; no: string } }> {
+    auth: LimitlessTradingAuth,
+  ): Promise<{ slug?: string; tokens: { yes: string; no: string }; ownerFeeRequired: boolean }> {
+    const marketPath = `/markets/${encodeURIComponent(slug)}`;
     const market = await fetchVenueJson<LimitlessMarketResponse>(
       this.fetchImpl,
-      `${this.#baseUrl}/markets/${encodeURIComponent(slug)}`,
-      { method: 'GET', headers: this.tradingHeaders(credentials), redirect: 'error' },
+      `${this.#baseUrl}${marketPath}`,
+      { method: 'GET', headers: this.tradingHeaders(auth, 'GET', marketPath), redirect: 'error' },
     );
+    if (typeof market?.slug === 'string' && market.slug.length > 0 && market.slug !== slug) {
+      throw invalidResponse('Limitless market response slug does not match requested marketId');
+    }
     if (String(market?.tradeType ?? '').toLowerCase() !== 'clob') {
       throw unsupported('this market', 'only CLOB order-book markets are signable (not AMM/group)');
     }
@@ -820,35 +1077,39 @@ export class LimitlessAccountClient {
       typeof yes !== 'string' ||
       typeof no !== 'string' ||
       !TOKEN_ID_RE.test(yes) ||
-      !TOKEN_ID_RE.test(no)
+      !TOKEN_ID_RE.test(no) ||
+      yes === no
     ) {
       throw invalidResponse('Limitless market did not return CLOB token ids');
     }
-    return { tokens: { yes, no } };
+    return {
+      slug: market.slug,
+      tokens: { yes, no },
+      ownerFeeRequired: marketRequiresOwnerFee(market),
+    };
   }
 
-  /** Resolve the caller's own Limitless profile id and rank fee (ported from the vendored client). */
+  /** Resolve the caller's own Limitless profile id and effective fee rate (undefined when absent).
+   *  rank.feeRateBps is not used: the venue says a profile cap can lower the rank rate. */
   private async resolveProfile(
     address: string,
-    credentials: LimitlessTradingCredentials,
-  ): Promise<{ id: number; feeRateBps: number }> {
+    auth: LimitlessTradingAuth,
+  ): Promise<{ id: number; feeRateBps?: number }> {
     const key = address.toLowerCase();
     const cached = this.profileByAddress.get(key);
     if (cached) return cached;
+    const profilePath = `/profiles/public/${address}`;
     const profile = await fetchVenueJson<LimitlessProfileResponse>(
       this.fetchImpl,
-      `${this.#baseUrl}/profiles/public/${address}`,
-      { method: 'GET', headers: this.tradingHeaders(credentials), redirect: 'error' },
+      `${this.#baseUrl}${profilePath}`,
+      { method: 'GET', headers: this.tradingHeaders(auth, 'GET', profilePath), redirect: 'error' },
     );
     const id = profile?.id;
     if (typeof id !== 'number' || !Number.isFinite(id)) {
       throw invalidResponse(`Limitless could not resolve a profile id for ${address}`);
     }
-    const fee = profile?.rank?.feeRateBps;
     const feeRateBps =
-      typeof fee === 'number' && Number.isInteger(fee) && fee >= 0 && fee <= 1_000
-        ? fee
-        : DEFAULT_FEE_RATE_BPS;
+      parseFeeRateBps(profile?.effectiveFeeRateBps) ?? parseFeeRateBps(profile?.feeRateBps);
     const resolved = { id, feeRateBps };
     this.profileByAddress.set(key, resolved);
     return resolved;
@@ -888,11 +1149,8 @@ const SECP256K1_HALF_N = 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92
 const SIGNATURE_HEX_RE = /^0x[0-9a-fA-F]{130}$/;
 const RAW_ATOM_RE = /^(0|[1-9]\d*)$/;
 const DECIMAL_RE = /^\d+(?:\.\d+)?$/;
-const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
-const API_KEY_RE = /^[!-~]{1,256}$/;
 const PRIVATE_KEY_HEX_RE = /^(?:0x)?[\da-fA-F]{64}$/;
 const MAX_UINT256 = (1n << 256n) - 1n;
-const MAX_SCOPED_SECRET_LEN = 1024;
 const MAX_RECEIPT_DECIMAL_LEN = 64;
 const MAX_MAKER_MATCHES = 1024;
 const MAX_TRACKED_SIGNED_ORDERS = 1024;

@@ -7,6 +7,7 @@ import type {
   AgentPaperOrder,
   AgentPosition,
   AgentRun,
+  LiveRunStatus,
 } from './agents-types.js';
 import type {
   BindingInput,
@@ -58,6 +59,11 @@ export interface LiveStopBody {
   reason?: string;
 }
 
+export interface LiveHaltBody extends LiveStopBody {
+  /** True cancels resting orders and sells confirmed positions with reduce-only orders. */
+  flatten?: boolean;
+}
+
 export interface LiveConsentBody {
   termsVersion: string;
   termsHash: string;
@@ -80,6 +86,8 @@ export interface LiveEligibility {
   planEntitled: boolean;
   consentActive: boolean;
   currentTermsVersion: string | null;
+  /** SHA-256 hash of the current terms, sent back as `termsHash` on consent. Older servers omit it. */
+  currentTermsHash?: string | null;
   limitsConfigured: boolean;
   activeLiveRuns: number;
   maxLiveRuns: 1;
@@ -150,8 +158,9 @@ export interface LiveReadiness {
 
 export type LiveReconciliationStatus = Omit<LiveRun, 'caps' | 'legPolicy' | 'bindings' | 'usage'>;
 
-export interface LiveRunEnvelope extends Omit<AgentRun, 'mode'> {
+export interface LiveRunEnvelope extends Omit<AgentRun, 'mode' | 'status'> {
   mode: 'live';
+  status: LiveRunStatus;
   live: LiveRun;
 }
 
@@ -160,9 +169,11 @@ export interface HaltLiveRunResult {
   liveCancelSummary: LiveCancelSummary;
   positionsLeftOpen: AgentPosition[];
   positionsFinal: boolean;
+  /** Present when `flatten: true` was sent. True while the run is still selling its positions. */
+  flattening?: boolean;
 }
 
-export interface KillLiveRunResult extends HaltLiveRunResult {
+export interface KillLiveRunResult extends Omit<HaltLiveRunResult, 'flattening'> {
   killSwitch: AgentKillSwitch;
   fence: 'postgres_only';
 }
@@ -367,7 +378,7 @@ export class AgentsLiveClient {
 
   async haltLiveRun(
     runId: string,
-    body: LiveStopBody = { confirm: true },
+    body: LiveHaltBody = { confirm: true },
     opts?: LiveRequestOptions,
   ): Promise<HaltLiveRunResult> {
     return this.request('POST', runPath(runId) + '/halt', opts, body);

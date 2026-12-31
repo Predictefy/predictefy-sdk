@@ -693,13 +693,13 @@ export interface VenueOrder {
 }
 
 export interface LimitlessVenueCredentials {
-  /** Trading only: Base EVM key that signs Limitless CTF EIP-712 orders in-process. */
+  /** Order creation only: Base EVM key that signs Limitless CTF EIP-712 orders in-process. */
   privateKey?: string;
-  /** Trading only: legacy Limitless API key sent venue-direct as `x-api-key`. */
+  /** Trading fallback: deprecated legacy Limitless API key sent venue-direct as `x-api-key`. */
   apiKey?: string;
-  /** Reads only: scoped token id sent venue-direct as `lmts-api-key`. */
+  /** Owner reads and trading: scoped token id sent venue-direct as `lmts-api-key`. */
   scopedApiKey?: string;
-  /** Reads only: base64 scoped-token secret used for in-process HMAC-SHA256 signing. */
+  /** Owner reads and trading: base64 scoped-token secret used for in-process HMAC-SHA256 signing. */
   scopedApiSecret?: string;
   /** Optional EOA cross-check. When present it must equal the privateKey's address. */
   walletAddress?: string;

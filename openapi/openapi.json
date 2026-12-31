@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Predictefy Unified Data and Execution API",
-    "version": "1.0.0-beta.25",
+    "version": "1.0.0-beta.27",
     "description": "Read prediction-market data at `https://data.predictefy.com`. Set `{exchange}` to a venue ID such as `polymarket`. A venue is the exchange that lists the market. The API covers all 16 public venues plus `router` for operations that combine venues. Send your Predictefy API key in the `Authorization: Bearer` header.\nSend trading requests to `https://exec.predictefy.com` with a key that has `trade` permission. Check [venue coverage](/reference/venues/) for data and `GET /v1/exec/venues` for trading.\n`asOf` tells you when data was observed. `provenance` tells you where it came from. Market responses include freshness timestamps (`asOf`), data source labels (`provenance`), and venue capabilities (`capabilities`). The event schemas declare optional `asOf` and `provenance`. The order-book schemas declare optional `asOf`, `provenance`, and `sourceMetadata`. `null` means the venue or system affirmatively knows an applicable value is absent. Field omission means the field is not applicable to that venue or record class.\nFor live updates over WebSocket, see the [WebSocket API reference](/reference/streaming/)."
   },
   "servers": [
@@ -2702,6 +2702,7 @@
                       "marketsTruncated": false,
                       "volume24h": 15482.5,
                       "venueVolume24h": null,
+                      "venueVolume": null,
                       "volume24hUsd": null,
                       "volume24hUnit": "contracts",
                       "volume24hAsOf": "2026-11-26T12:00:00Z",
@@ -3241,6 +3242,7 @@
                       "marketsTruncated": false,
                       "volume24h": 15482.5,
                       "venueVolume24h": null,
+                      "venueVolume": null,
                       "volume24hUsd": null,
                       "volume24hUnit": "contracts",
                       "volume24hAsOf": "2026-11-26T12:00:00Z",
@@ -3523,6 +3525,7 @@
                     "marketsTruncated": false,
                     "volume24h": 15482.5,
                     "venueVolume24h": null,
+                    "venueVolume": null,
                     "volume24hUsd": null,
                     "volume24hUnit": "contracts",
                     "volume24hAsOf": "2026-11-26T12:00:00Z",
@@ -9350,6 +9353,7 @@
                           "marketsTruncated": false,
                           "volume24h": 18234,
                           "venueVolume24h": null,
+                          "venueVolume": null,
                           "volume24hUsd": null,
                           "volume24hUnit": "contracts",
                           "volume24hAsOf": "2026-11-26T12:00:00Z",
@@ -9433,6 +9437,7 @@
                           "marketsTruncated": false,
                           "volume24h": 15482.5,
                           "venueVolume24h": null,
+                          "venueVolume": null,
                           "volume24hUsd": null,
                           "volume24hUnit": "contracts",
                           "volume24hAsOf": "2026-11-26T12:00:00Z",
@@ -30183,6 +30188,30 @@
                 "type": "null"
               }
             ]
+          },
+          "progressPct": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 100
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "processedThroughTs": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -31261,7 +31290,9 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/AgentsTarget"
-            }
+            },
+            "minItems": 1,
+            "maxItems": 8
           },
           "permissionRefs": {
             "type": "array",
@@ -31370,8 +31401,8 @@
               },
               "intervalSeconds": {
                 "type": "integer",
-                "exclusiveMinimum": 0,
-                "maximum": 9007199254740991
+                "minimum": 60,
+                "maximum": 2678400
               },
               "outcomeRole": {
                 "type": "string",
@@ -46807,6 +46838,7 @@
           "marketsTruncated",
           "volume24h",
           "venueVolume24h",
+          "venueVolume",
           "volume24hUsd",
           "volume24hUnit",
           "volume24hAsOf",
@@ -46960,6 +46992,13 @@
               "null"
             ],
             "description": "Venue-stated parent event 24-hour volume in native venue units, or null without a validated stored fact. Currently stored for Opinion categorical parents, including closed children in the venue's figure, and for Gemini events, whose contract markets carry no independent figure. Gemini member markets stay null because the venue publishes one total for the event. Uses only members at the newest matching snapshot timestamp, independently of member caps. Null when that snapshot has no validated parent fact or its members disagree; never falls back to an older child fact. Never derived from member volumes; volume24h retains its filtered member sum contract."
+          },
+          "venueVolume": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "Venue-reported lifetime parent event USD volume (including closed/resolved and truncated sub-markets) when available, else null. Uses only members at the newest matching snapshot timestamp, independently of member caps. Null when that snapshot has no validated parent fact or its members disagree; never falls back to an older child fact. Never derived from member volumes; child-sum aggregates retain their existing contract."
           },
           "volume24hSource": {
             "$ref": "#/components/schemas/Volume24hAggregateSource"

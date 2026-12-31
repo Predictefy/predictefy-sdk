@@ -13,119 +13,119 @@
       "venue": "kalshi",
       "price": 0.01,
       "shares": 10,
-      "fee": 0.009999999999999995,
+      "fee": 0.01,
       "feeModel": "verified"
     },
     {
       "venue": "kalshi",
       "price": 0.01,
       "shares": 100,
-      "fee": 0.07000000000000006,
+      "fee": 0.07,
       "feeModel": "verified"
     },
     {
       "venue": "kalshi",
       "price": 0.01,
       "shares": 1000,
-      "fee": 0.6999999999999993,
+      "fee": 0.7,
       "feeModel": "verified"
     },
     {
       "venue": "kalshi",
       "price": 0.05,
       "shares": 1,
-      "fee": 0.009999999999999995,
+      "fee": 0.01,
       "feeModel": "verified"
     },
     {
       "venue": "kalshi",
       "price": 0.05,
       "shares": 10,
-      "fee": 0.040000000000000036,
+      "fee": 0.04,
       "feeModel": "verified"
     },
     {
       "venue": "kalshi",
       "price": 0.05,
       "shares": 100,
-      "fee": 0.33999999999999986,
+      "fee": 0.34,
       "feeModel": "verified"
     },
     {
       "venue": "kalshi",
       "price": 0.05,
       "shares": 1000,
-      "fee": 3.3299999999999983,
+      "fee": 3.33,
       "feeModel": "verified"
     },
     {
       "venue": "kalshi",
       "price": 0.25,
       "shares": 1,
-      "fee": 0.020000000000000018,
+      "fee": 0.02,
       "feeModel": "verified"
     },
     {
       "venue": "kalshi",
       "price": 0.25,
       "shares": 10,
-      "fee": 0.14000000000000012,
+      "fee": 0.14,
       "feeModel": "verified"
     },
     {
       "venue": "kalshi",
       "price": 0.25,
       "shares": 100,
-      "fee": 1.3200000000000003,
+      "fee": 1.32,
       "feeModel": "verified"
     },
     {
       "venue": "kalshi",
       "price": 0.25,
       "shares": 1000,
-      "fee": 13.129999999999995,
+      "fee": 13.13,
       "feeModel": "verified"
     },
     {
       "venue": "kalshi",
       "price": 0.45,
       "shares": 1,
-      "fee": 0.019999999999999962,
+      "fee": 0.02,
       "feeModel": "verified"
     },
     {
       "venue": "kalshi",
       "price": 0.45,
       "shares": 10,
-      "fee": 0.17999999999999972,
+      "fee": 0.18,
       "feeModel": "verified"
     },
     {
       "venue": "kalshi",
       "price": 0.45,
       "shares": 100,
-      "fee": 1.740000000000002,
+      "fee": 1.74,
       "feeModel": "verified"
     },
     {
       "venue": "kalshi",
       "price": 0.45,
       "shares": 1000,
-      "fee": 17.329999999999984,
+      "fee": 17.33,
       "feeModel": "verified"
     },
     {
       "venue": "kalshi",
       "price": 0.5,
       "shares": 1,
-      "fee": 0.020000000000000018,
+      "fee": 0.02,
       "feeModel": "verified"
     },
     {
       "venue": "kalshi",
       "price": 0.5,
       "shares": 10,
-      "fee": 0.17999999999999972,
+      "fee": 0.18,
       "feeModel": "verified"
     },
     {
@@ -146,84 +146,84 @@
       "venue": "kalshi",
       "price": 0.75,
       "shares": 1,
-      "fee": 0.020000000000000018,
+      "fee": 0.02,
       "feeModel": "verified"
     },
     {
       "venue": "kalshi",
       "price": 0.75,
       "shares": 10,
-      "fee": 0.13999999999999968,
+      "fee": 0.14,
       "feeModel": "verified"
     },
     {
       "venue": "kalshi",
       "price": 0.75,
       "shares": 100,
-      "fee": 1.3199999999999932,
+      "fee": 1.32,
       "feeModel": "verified"
     },
     {
       "venue": "kalshi",
       "price": 0.75,
       "shares": 1000,
-      "fee": 13.129999999999995,
+      "fee": 13.13,
       "feeModel": "verified"
     },
     {
       "venue": "kalshi",
       "price": 0.95,
       "shares": 1,
-      "fee": 0.010000000000000009,
+      "fee": 0.01,
       "feeModel": "verified"
     },
     {
       "venue": "kalshi",
       "price": 0.95,
       "shares": 10,
-      "fee": 0.03999999999999915,
+      "fee": 0.04,
       "feeModel": "verified"
     },
     {
       "venue": "kalshi",
       "price": 0.95,
       "shares": 100,
-      "fee": 0.3400000000000034,
+      "fee": 0.34,
       "feeModel": "verified"
     },
     {
       "venue": "kalshi",
       "price": 0.95,
       "shares": 1000,
-      "fee": 3.330000000000041,
+      "fee": 3.33,
       "feeModel": "verified"
     },
     {
       "venue": "kalshi",
       "price": 0.99,
       "shares": 1,
-      "fee": 0.010000000000000009,
+      "fee": 0.01,
       "feeModel": "verified"
     },
     {
       "venue": "kalshi",
       "price": 0.99,
       "shares": 10,
-      "fee": 0.009999999999999787,
+      "fee": 0.01,
       "feeModel": "verified"
     },
     {
       "venue": "kalshi",
       "price": 0.99,
       "shares": 100,
-      "fee": 0.06999999999999318,
+      "fee": 0.07,
       "feeModel": "verified"
     },
     {
       "venue": "kalshi",
       "price": 0.99,
       "shares": 1000,
-      "fee": 0.7000000000000455,
+      "fee": 0.7,
       "feeModel": "verified"
     },
     {
@@ -538,56 +538,56 @@
       "venue": "gemini",
       "price": 0.45,
       "shares": 1,
-      "fee": 0.02,
+      "fee": 0.03,
       "feeModel": "verified"
     },
     {
       "venue": "gemini",
       "price": 0.45,
       "shares": 10,
-      "fee": 0.18,
+      "fee": 0.23,
       "feeModel": "verified"
     },
     {
       "venue": "gemini",
       "price": 0.45,
       "shares": 100,
-      "fee": 1.74,
+      "fee": 2.25,
       "feeModel": "verified"
     },
     {
       "venue": "gemini",
       "price": 0.45,
       "shares": 1000,
-      "fee": 17.33,
+      "fee": 22.5,
       "feeModel": "verified"
     },
     {
       "venue": "gemini",
       "price": 0.5,
       "shares": 1,
-      "fee": 0.02,
+      "fee": 0.03,
       "feeModel": "verified"
     },
     {
       "venue": "gemini",
       "price": 0.5,
       "shares": 10,
-      "fee": 0.18,
+      "fee": 0.25,
       "feeModel": "verified"
     },
     {
       "venue": "gemini",
       "price": 0.5,
       "shares": 100,
-      "fee": 1.75,
+      "fee": 2.5,
       "feeModel": "verified"
     },
     {
       "venue": "gemini",
       "price": 0.5,
       "shares": 1000,
-      "fee": 17.5,
+      "fee": 25,
       "feeModel": "verified"
     },
     {

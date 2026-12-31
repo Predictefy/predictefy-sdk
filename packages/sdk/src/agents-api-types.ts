@@ -1,5 +1,6 @@
 // agents-api-types.ts: the request parameters and response bodies of the `client.agents` methods.
 // The objects they carry are in agents-types.ts.
+import type { LiveCaps } from './agents-live.js';
 import type {
   AgentCancelSummary,
   AgentKillSwitch,
@@ -12,6 +13,7 @@ import type {
   AgentRunEvent,
   AgentSeriesPoint,
   AgentStrategyDefinition,
+  AgentStrategyDetail,
   AgentStrategySummary,
   AgentTrade,
   AgentValidationIssue,
@@ -214,4 +216,182 @@ export interface AgentEngageKillSwitchResult {
   cancelSummary: AgentCancelSummary;
   positionsLeftOpen: AgentPosition[];
   fence: AgentKillFence;
+}
+
+// Live eligibility. The interface is in agents-live-portal.ts, and this declaration adds a field to it.
+declare module './agents-live-portal.js' {
+  interface LiveEligibility {
+    /**
+     * Conservative caps to offer the owner as a starting point. A live start must still send all six
+     * caps. Absent when the server does not send it.
+     */
+    defaultCaps?: LiveCaps;
+  }
+}
+
+// Preview backtest of an unsaved draft. Money is integer micro-USD and rates are basis points.
+
+export interface PreviewBacktestRequest {
+  /** The unsaved strategy definition, for example `editableDraft.currentDraft.definition` of a clone. */
+  definition: object;
+  /** Integer from 1 to 168. The server default is 72. */
+  windowHours?: number;
+  /** Percent of the window that is held out, an integer from 10 to 50. The server default is 30. */
+  oosPct?: number;
+  oosMode?: 'continuous';
+}
+
+export interface PreviewBacktestFill {
+  fillId: string;
+  tsMs: number;
+  venue: string;
+  marketId: string;
+  outcomeId: string;
+  side: 'buy' | 'sell';
+  priceMicros: number;
+  sizeMicros: number;
+  feeMicros: number;
+  realizedPnlMicros: number | null;
+  feeEvidence?: 'verified' | 'estimated';
+  liquidity?: 'maker' | 'taker';
+}
+
+export interface PreviewBacktestMetrics {
+  netPnlMicros: number;
+  /** Null when the replay never reached this part of the window. */
+  returnBps: number | null;
+  /** Null when no position closed. */
+  winRateBps: number | null;
+  maxDrawdownBps: number | null;
+  totalFeesMicros: number;
+  tradeCount: number;
+}
+
+export interface PreviewBacktestSplitMetrics extends PreviewBacktestMetrics {
+  sampleFills?: PreviewBacktestFill[];
+}
+
+/** Metrics of the whole window, with the settings that produced them. */
+export interface PreviewBacktestSummary extends PreviewBacktestMetrics {
+  schemaVersion?: number;
+  definitionHash?: string;
+  engineVersion?: string;
+  window?: { startMs: number; endMs: number };
+  oosPct?: number;
+  initialCashMicros?: number;
+  /** Null when the replay reached the end of the window. */
+  truncationReason?: string | null;
+  /** True when a stale price affected equity, so returns and drawdowns are less certain. */
+  marksCarried?: boolean;
+}
+
+export interface PreviewBacktestResponse {
+  previewId: string;
+  oosMode: 'continuous';
+  /** The held-out part starts at this time. */
+  splitTsMs: number;
+  /** Null when the replay stopped before its first step. */
+  processedThroughTsMs: number | null;
+  /** True when the replay stopped early, so the metrics cover only a part of the window. */
+  truncated: boolean;
+  warmupTruncated: boolean;
+  coveragePctBps: number;
+  gapCount: number;
+  /** Orders that a risk rule refused, by reason. */
+  denialCounts: Record<string, number>;
+  resultHash: string;
+  summary: PreviewBacktestSummary;
+  inSample: PreviewBacktestSplitMetrics;
+  outOfSample: PreviewBacktestSplitMetrics;
+  equityCurve: Array<{ tsMs: number; equityMicros: number }>;
+  sampleFills: PreviewBacktestFill[];
+}
+
+// Clone of a public template.
+
+export interface ClonePublicTemplateOptions extends Partial<AgentIdempotencyParams> {
+  /** Name of the copy. The default is the name of the template. */
+  name?: string;
+}
+
+export interface ClonePublicTemplateResponse {
+  /** The saved private copy, owned by the caller. */
+  strategy: AgentStrategyDetail;
+  editableDraft: {
+    callerAccountId: string;
+    name: string;
+    description: string;
+    definitionHash: string;
+    /** Send this as `currentDraft` of an assistant message. */
+    currentDraft: { templateSlug?: string; definition: Record<string, unknown> };
+    provenance: {
+      clonedFromSlug: string | null;
+      clonedFromRevision: number;
+      sourceKind: 'public_template' | 'shared_snapshot';
+    };
+  };
+}
+
+// Multi-turn assistant chat.
+
+/** Continue an unsaved draft of a new agent. Send one of the two fields, not both. */
+export interface AgentAssistantDraftParams {
+  /** The unsaved draft as a JSON object: `{ templateSlug?, definition?, ... }`. */
+  currentDraft?: unknown;
+  /** UUID of an earlier proposal of the same caller. */
+  proposalId?: string;
+}
+
+/** One fill of an assistant preview, with its settlement and later prices when they are known. */
+export interface AgentPreviewBacktestFill {
+  seq: number;
+  eventTs: string;
+  venue: string;
+  marketId: string;
+  outcomeId: string;
+  side: 'buy' | 'sell';
+  priceMicros: number;
+  sizeMicros: number;
+  feeMicros: number;
+  realizedPnlMicros: number | null;
+  marketTitle?: string | null;
+  reason?: string | null;
+  settlementStatus?: 'settled' | 'void' | 'open' | 'pending' | null;
+  settlementPriceMicros?: number | null;
+  markout5mPriceMicros?: number | null;
+  markout1hPriceMicros?: number | null;
+  markout5mBps?: number | null;
+  markout1hBps?: number | null;
+  closePriceMicros?: number | null;
+}
+
+/** The preview that the assistant attaches. It is smaller than `PreviewBacktestResponse`. */
+export interface AgentPreviewBacktestResponse {
+  previewId: string;
+  oosMode: 'continuous';
+  windowHours: number;
+  /** The held-out part starts at this time. Null when the server does not know it. */
+  splitTsMs: number | null;
+  inSample: PreviewBacktestMetrics;
+  outOfSample: PreviewBacktestMetrics;
+  totalFeesMicros: number;
+  coveragePctBps: number;
+  /** True when the replay stopped early or the server shortened `sampleFills`. */
+  truncated: boolean;
+  sampleFills: AgentPreviewBacktestFill[];
+}
+
+/** Outcome of the automatic preview. `preview` is null unless `status` is `attached`. */
+export interface AgentAutoPreviewOutcome {
+  status: 'attached' | 'skipped' | 'invalid_draft' | 'budget_exhausted' | 'failed';
+  /** Why no preview is attached. */
+  reason?: string | null;
+  preview: AgentPreviewBacktestResponse | null;
+}
+
+export interface AgentAssistantReplyExtras {
+  /** Short follow-up messages that the user can send next. */
+  suggestedPrompts?: string[];
+  /** What happened to the preview backtest that the server runs for this draft. */
+  autoPreview?: AgentAutoPreviewOutcome;
 }

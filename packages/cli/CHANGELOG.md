@@ -5,6 +5,57 @@ Changes and Deprecations first, with a sunset date when one is set, or says None
 
 ## Unreleased
 
+## 1.0.0-beta.27 (2026-12-30)
+
+Requires `@predictefy/sdk` 1.0.0-beta.27.
+
+### Breaking Changes
+
+None.
+
+### Deprecations
+
+None.
+
+### Added
+
+- `predictefy agents preview-backtest` tests an unsaved strategy on recent history and saves
+  nothing. `predictefy agents clone <slug>` copies a public template into a private draft. Both need
+  a signed-in Portal session.
+- `predictefy agents halt <run-id> --flatten --confirm` stops a live run, cancels its open orders,
+  and sells its positions with real money. It needs a signed-in Portal session and an
+  `--idempotency-key`.
+- `predictefy agents-live eligibility` shows your live trading eligibility, with the
+  `currentTermsVersion` and `currentTermsHash` that `agents-live consent` needs.
+- `predictefy agents backtest` and `predictefy agents backtests` show backtest progress when the API
+  returns it.
+- `predictefy agents propose` shows the automatic preview backtest when the reply includes one.
+
+### Changed
+
+- Lockstep release at `1.0.0-beta.27`, updating `@predictefy/sdk` to `1.0.0-beta.27`.
+- The live consent commands now say where to find the terms version and hash when either value is
+  missing or invalid.
+
+## 1.0.0-beta.26 (2026-12-30)
+
+Requires `@predictefy/sdk` 1.0.0-beta.26.
+
+### Breaking Changes
+
+None.
+
+### Deprecations
+
+None.
+
+### Changed
+
+- Lockstep release at `1.0.0-beta.26`, updating `@predictefy/sdk` to `1.0.0-beta.26`. The SDK
+  release adds Polymarket deposit wallet signing and Limitless scoped-token trading for direct
+  accounts, and fixes direct Pascal order windows and error reporting.
+- No command or flag changes in this release.
+
 ## 1.0.0-beta.25 (2026-12-29)
 
 Requires `@predictefy/sdk` 1.0.0-beta.25.

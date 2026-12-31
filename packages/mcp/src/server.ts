@@ -62,6 +62,7 @@ import {
   type TradingEnvPresence,
 } from './platform-tools.js';
 import { registerPaperTools } from './paper-tools.js';
+import type { AgentToolDeps } from './agents-contract.js';
 import { registerAgentsTools } from './agents-tools.js';
 import {
   assertModesCompatible,
@@ -122,10 +123,13 @@ export interface PredictefyMcpOptions {
   /** 2026-09-14 launch hardening: trade tools default off. Explicit true enables them;
    *  otherwise MCP_ENABLE_TRADE=true/1 can opt in when this option is omitted. */
   enableTrade?: boolean;
-  /** 2026-12-15 (P1-2): opt-in read-only mode. True registers only the 49 read tools (market
-   *  data plus the get_account, get_usage and trade_doctor reads): no trade, paper_*, agents_*, webhook or billing tools. When omitted, MCP_READ_ONLY=true/1 can opt in.
+  /** 2026-12-15 (P1-2): opt-in read-only mode. True registers the 49 read tools plus agent
+   *  reads and preview only if portal is supplied. When omitted, MCP_READ_ONLY=true/1 can opt in.
    *  Read-only mode with trade mode enabled refuses to start (read-only-mode.ts). */
   readOnly?: boolean;
+  /** Signed-in Portal transport for unsaved backtests and draft clones. Set portal.readOnly
+   *  to disable all agent writes. Server read-only mode always takes precedence. */
+  portal?: Pick<AgentToolDeps, 'request' | 'secrets'> & { readOnly?: boolean };
   /** 2026-12-15 (P2 #129 hosted remote): optional registration filter. A tool whose name it
    *  rejects is never registered. The hosted remote server uses it for its fixed allowlist
    *  (remote-tools.ts). Omitted, every tool of the selected mode registers as before. */
@@ -2037,9 +2041,17 @@ export function createMcpServer(options: PredictefyMcpOptions = {}): McpServer {
   // surfaces as a tool error naming the scope or the plan (paper-tools.ts). Read-only mode drops
   // all nine.
   if (!readOnly) registerPaperTools(server, { run, api });
-  // Trading Agent Studio follows the paper rule: its runs are alerts or simulations, so the trade
-  // gate would gate nothing, and read-only mode drops all 16 tools because some of them write.
-  if (!readOnly) registerAgentsTools(server, api, run);
+  // Without a Portal session, preserve the standard tool list in both modes.
+  const { portal } = options;
+  if (portal) {
+    registerAgentsTools(server, api, run, {
+      ...portal,
+      run,
+      readOnly: readOnly || (portal.readOnly ?? false),
+    });
+  } else if (!readOnly) {
+    registerAgentsTools(server, api, run);
+  }
 
   // Execution still requires a trade-scoped key and uses the isolated HTTP service.
   // prepare_funding and get_funding_artifacts share this gate because they return

@@ -51,6 +51,69 @@ ranking was captured. Each event can still show more recent market counts and vo
 
 ## Change history
 
+### 2026-12-30: TypeScript SDK, CLI, MCP (1.0.0-beta.27) and Python SDK (1.0.0b27) beta release
+
+#### Breaking Changes
+
+None.
+
+#### Deprecations
+
+None.
+
+#### Other changes
+
+- TypeScript SDK: direct Limitless orders now sign the fee rate that each market requires. On
+  markets that charge a fee, pass `feeRateBps` or let the SDK use the rate from your Limitless
+  profile. If neither is available, the SDK throws an error before it signs the order.
+- TypeScript SDK: direct Limitless orders also accept `yes` or `no` as `outcomeId`, not only the
+  outcome's token ID.
+- TypeScript and Python SDKs: event types now include `venueVolume`, the venue-reported lifetime
+  volume of the parent event. It is empty when the venue does not report a usable figure.
+- TypeScript and Python SDKs: live trading eligibility now includes the optional `currentTermsHash`.
+  Send it back as `termsHash` when you accept the live trading terms. The CLI shows it with
+  `predictefy agents-live eligibility`.
+- TypeScript SDK, Python SDK, and CLI: backtests support the optional `progressPct` and
+  `processedThroughTs` fields. API responses without backtest progress omit them.
+- TypeScript SDK, Python SDK, and CLI: with a signed-in Portal session, you can test an unsaved
+  strategy on recent history or copy a public template into a private draft. You can also stop a
+  live run and sell its positions with real money. See
+  [Portal session commands](https://docs.predictefy.com/agents-cli-and-mcp/#portal-session-commands-preview-clone-propose-and-flatten).
+- MCP: hosts that supply a signed-in Portal session get two more tools:
+  `agents_preview_backtest` for the preview backtest and `agents_clone_public_template` for the
+  template copy. In read-only mode, only the preview tool is added. The standard server still has 77
+  default and 87 total tools.
+
+### 2026-12-30: TypeScript SDK, CLI, MCP (1.0.0-beta.26) and Python SDK (1.0.0b26) beta release
+
+#### Breaking Changes
+
+None.
+
+#### Deprecations
+
+None.
+
+#### Other changes
+
+- TypeScript and Python SDKs: `PolymarketDirectAdapter` now supports Polymarket deposit wallets
+  (signature type 3) on Polygon. Set `funder` to the deposit wallet address and sign with its
+  owner key.
+- TypeScript SDK: `client.accounts.limitless` now places and cancels orders with Limitless scoped
+  tokens (`scopedApiKey` and `scopedApiSecret`). Canceling no longer needs a private key. The older
+  `apiKey` still works when no scoped token is set. See
+  [Limitless direct trading credentials](https://docs.predictefy.com/guides/trading/limitless/#direct-sdk-trading-credentials).
+- TypeScript SDK: direct Pascal orders and cancels now request a 60,000 ms acceptance window by
+  default instead of requiring 5,000 ms. Set `recvWindowMs` (1 to 60,000) to choose another window.
+- TypeScript SDK: Pascal errors now include the reason that Pascal gives. If the result of an order
+  or cancel is unclear, the SDK throws `DirectExecutionOutcomeUnknownError` instead of reporting a
+  rejection. Check the order status before you retry.
+- Python SDK: Gemini fee helpers now accept the market's listing date and use the fee schedule that
+  applied then. Without a listing date, the higher fee applies. Backtests use the higher fee, so
+  they can show higher Gemini fees than before.
+- CLI and MCP: released in lockstep with the updated TypeScript SDK. Commands and tools are
+  unchanged.
+
 ### 2026-12-29: TypeScript SDK, CLI, MCP (1.0.0-beta.25) and Python SDK (1.0.0b25) beta release
 
 #### Breaking Changes

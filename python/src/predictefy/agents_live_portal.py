@@ -18,13 +18,13 @@ from ._agents_requests import _invalid, _key, _sent
 from ._http import HttpClient, _unwrap_data
 from .agents_live_types import (
     AGENTS_CONTRACT_HEADER, AGENTS_LIVE_CONTRACT_VERSION, LegPolicy, LiveCancelSummary,
-    LiveCaps, LiveHaltReason, LiveLane, LiveLegRole, LiveCancelState, LiveOrderDetailState,
+    LiveCaps, LiveHaltBody, LiveHaltReason, LiveLane, LiveLegRole, LiveCancelState, LiveOrderDetailState,
     LivePositionCheck, LiveReceiptsState, LiveRunBindingRef, LiveRunOrderCounts,
-    LiveRunUsage, LiveTradingState,
+    LiveRunStatus, LiveRunUsage, LiveTradingState,
 )
 from .agents_types import (
     AgentKillSwitch, AgentPage, AgentPaperOrder, AgentPosition, AgentRunSummary,
-    KillFence, RunStatus,
+    KillFence,
 )
 from .async_client import AsyncHttpClient
 from .errors import NetworkError
@@ -72,7 +72,7 @@ class LiveStopBody(_Reason):
     confirm: Literal[True]
 
 
-class LiveEligibility(TypedDict):
+class _RequiredLiveEligibility(TypedDict):
     eligible: bool
     planEntitled: bool
     consentActive: bool
@@ -83,6 +83,11 @@ class LiveEligibility(TypedDict):
     verifiedBindings: int
     enabledLanes: list[LiveLane]
     reasons: list[str]
+
+
+class LiveEligibility(_RequiredLiveEligibility, total=False):
+    # Additive in agents-v1.3; total=False keeps this NotRequired on Python 3.10 too.
+    currentTermsHash: Optional[str]
 
 
 class LiveConsentBody(TypedDict):
@@ -201,7 +206,7 @@ class LiveRunEnvelope(TypedDict):
     revision: int
     definitionHash: str
     mode: Literal["live"]
-    status: RunStatus
+    status: LiveRunStatus
     statusReason: Optional[str]
     readinessId: str
     killEpoch: int
@@ -214,14 +219,19 @@ class LiveRunEnvelope(TypedDict):
     live: LiveRun
 
 
-class HaltLiveRunResult(TypedDict):
+class _StoppedLiveRun(TypedDict):
     run: LiveRunEnvelope
     liveCancelSummary: LiveCancelSummary
     positionsLeftOpen: list[AgentPosition]
     positionsFinal: bool
 
 
-class KillLiveRunResult(HaltLiveRunResult):
+class HaltLiveRunResult(_StoppedLiveRun, total=False):
+    # Present when flatten=True was sent. True while the run is still selling its positions.
+    flattening: Optional[bool]
+
+
+class KillLiveRunResult(_StoppedLiveRun):
     killSwitch: AgentKillSwitch
     fence: KillFence
 
@@ -303,6 +313,18 @@ def _start(body: StartLiveRunBody) -> StartLiveRunBody:
 
 def _stop(body: Optional[LiveStopBody]) -> LiveStopBody:
     return {"confirm": True} if body is None else body
+
+
+def _halt(body: Optional[LiveHaltBody | LiveStopBody], flatten: Optional[bool]) -> dict[str, object]:
+    """Build the halt body. The ``flatten`` argument wins over ``body["flatten"]``."""
+    sent: dict[str, object] = {**_stop(body)}
+    if flatten is not None:
+        sent["flatten"] = flatten
+    if sent.get("flatten") is None:
+        sent.pop("flatten", None)  # The server refuses null, so None is not sent.
+    elif type(sent["flatten"]) is not bool:
+        raise _invalid("VALIDATION_ERROR", "flatten must be a boolean")
+    return sent
 
 
 def _portal(envelope: Optional[dict[str, object]]) -> Optional[dict[str, object]]:
@@ -430,11 +452,11 @@ class AgentsLiveClient:
         return self._call(LiveResult, "PATCH", _run(run_id), idempotency_key, body)
 
     def halt_live_run(
-        self, run_id: str, body: Optional[LiveStopBody] = None, *,
-        idempotency_key: Optional[str] = None,
+        self, run_id: str, body: Optional[LiveHaltBody | LiveStopBody] = None, *,
+        flatten: Optional[bool] = None, idempotency_key: Optional[str] = None,
     ) -> HaltLiveRunResult:
         path = _run(run_id) + "/halt"
-        return self._call(HaltLiveRunResult, "POST", path, idempotency_key, _stop(body))
+        return self._call(HaltLiveRunResult, "POST", path, idempotency_key, _halt(body, flatten))
 
     def kill_live_run(
         self, run_id: str, body: Optional[LiveStopBody] = None, *,
@@ -541,11 +563,11 @@ class AsyncAgentsLiveClient:
         return await self._call(LiveResult, "PATCH", _run(run_id), idempotency_key, body)
 
     async def halt_live_run(
-        self, run_id: str, body: Optional[LiveStopBody] = None, *,
-        idempotency_key: Optional[str] = None,
+        self, run_id: str, body: Optional[LiveHaltBody | LiveStopBody] = None, *,
+        flatten: Optional[bool] = None, idempotency_key: Optional[str] = None,
     ) -> HaltLiveRunResult:
         path = _run(run_id) + "/halt"
-        return await self._call(HaltLiveRunResult, "POST", path, idempotency_key, _stop(body))
+        return await self._call(HaltLiveRunResult, "POST", path, idempotency_key, _halt(body, flatten))
 
     async def kill_live_run(
         self, run_id: str, body: Optional[LiveStopBody] = None, *,

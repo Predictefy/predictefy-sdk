@@ -5,6 +5,51 @@ Changes and Deprecations first, with a sunset date when one is set, or says None
 
 ## Unreleased
 
+## 1.0.0-beta.27 (2026-12-30)
+
+Requires `@predictefy/sdk` 1.0.0-beta.27.
+
+### Breaking Changes
+
+None.
+
+### Deprecations
+
+None.
+
+### Added
+
+- `createMcpServer` accepts an optional `portal` connection for hosts with a signed-in Portal
+  session. It adds two tools: `agents_preview_backtest` tests an unsaved strategy and saves nothing,
+  and `agents_clone_public_template` copies a public template into a private draft. In read-only
+  mode, only the preview tool is added.
+
+### Changed
+
+- Lockstep release at `1.0.0-beta.27`, updating `@predictefy/sdk` to `1.0.0-beta.27`.
+- The optional `agent_live_readiness` and `agent_live_consent` tools now explain how to use
+  `currentTermsVersion` and `currentTermsHash` to accept the live trading terms.
+- The standard server has the same tools as before: 77 default and 87 total MCP tools.
+
+## 1.0.0-beta.26 (2026-12-30)
+
+Requires `@predictefy/sdk` 1.0.0-beta.26.
+
+### Breaking Changes
+
+None.
+
+### Deprecations
+
+None.
+
+### Changed
+
+- Lockstep release at `1.0.0-beta.26`, updating `@predictefy/sdk` to `1.0.0-beta.26`. The SDK
+  release adds Polymarket deposit wallet signing and Limitless scoped-token trading for direct
+  accounts, and fixes direct Pascal order windows and error reporting.
+- No tool changes in this release: 77 default and 87 total MCP tools.
+
 ## 1.0.0-beta.25 (2026-12-29)
 
 Requires `@predictefy/sdk` 1.0.0-beta.25.

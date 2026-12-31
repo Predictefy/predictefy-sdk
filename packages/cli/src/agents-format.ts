@@ -119,14 +119,57 @@ export function formatSchema(schema: AgentSchemaRegistry): string {
   ].join('\n');
 }
 
-export function formatBacktest(backtest: AgentBacktest): string {
+/** Mid-job progress. The API leaves it out or sends null until a worker reports it. */
+interface BacktestProgress {
+  progressPct?: number | null;
+  processedThroughTs?: string | null;
+}
+type BacktestRow = AgentBacktest & BacktestProgress;
+
+/** Progress as text. A missing or malformed value is undefined, so it is never printed. */
+function progressText({ progressPct: pct, processedThroughTs: through }: BacktestProgress) {
+  let progress: string | undefined;
+  if (typeof pct === 'number' && pct >= 0 && pct <= 100) {
+    // Rounded down to one decimal, so an unfinished backtest never reads 100%. Math.floor alone
+    // would turn 64.1 into 64, because 64.1 * 10 is 640.9999999999999.
+    const tenths = Math.round(pct * 10);
+    progress = `${(tenths / 10 > pct ? tenths - 1 : tenths) / 10}%`;
+  }
+  return {
+    progress,
+    through: typeof through === 'string' && through.trim() !== '' ? through : undefined,
+  };
+}
+
+/** The progress columns appear only when a listed backtest has progress. */
+export function formatBacktests(items: BacktestRow[], page: AgentPage): string {
+  const rows = items.map((backtest) => ({ backtest, ...progressText(backtest) }));
+  const hasProgress = rows.some((r) => r.progress !== undefined || r.through !== undefined);
+  return listed(
+    [
+      ...['id', 'revision', 'status', 'since', 'until', 'createdAt'],
+      ...(hasProgress ? ['progress', 'processed through'] : []),
+    ],
+    rows,
+    ({ backtest: b, progress, through }) => [
+      ...[b.id, b.revision, b.status, b.window.since, b.window.until, b.createdAt],
+      ...(hasProgress ? [progress, through] : []),
+    ],
+    page,
+  );
+}
+
+export function formatBacktest(backtest: BacktestRow): string {
   const { summary, error } = backtest;
+  const { progress, through } = progressText(backtest);
   return formatHuman({
     id: backtest.id,
     strategyId: backtest.strategyId,
     revision: backtest.revision,
     status: backtest.status,
     window: `${backtest.window.since} to ${backtest.window.until}`,
+    ...(progress === undefined ? {} : { progress }),
+    ...(through === undefined ? {} : { 'processed through': through }),
     ...(error ? { error: `${error.code}: ${error.message}` } : {}),
     ...(summary
       ? {

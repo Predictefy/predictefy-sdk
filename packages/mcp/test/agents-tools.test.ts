@@ -73,6 +73,28 @@ describe('agents tool surface', () => {
     }
   });
 
+  it.each([
+    { readOnly: false, portalReadOnly: true },
+    { readOnly: true, portalReadOnly: false },
+  ])('registers only agent reads and preview with %j', async ({ readOnly, portalReadOnly }) => {
+    rig = await connectServer([], {
+      enableTrade: false,
+      readOnly,
+      portal: {
+        readOnly: portalReadOnly,
+        async request() {
+          throw new Error('Listing tools must not contact the Portal.');
+        },
+      },
+    });
+    const { tools } = await rig.client.listTools();
+    const agents = tools.filter((tool) => tool.name.startsWith('agents_'));
+    expect(agents.map((tool) => tool.name).sort()).toEqual(
+      [...READ_TOOLS, 'agents_preview_backtest'].sort(),
+    );
+    for (const tool of agents) expect(tool.annotations?.readOnlyHint).toBe(true);
+  });
+
   it('requires idempotencyKey on every write, and scope on the kill switch', async () => {
     const r = await connect();
     const { tools } = await r.client.listTools();

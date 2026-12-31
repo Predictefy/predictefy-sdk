@@ -5,6 +5,7 @@ import {
   LIMITLESS_BASE_CHAIN_ID,
   LIMITLESS_V3_SIMPLE_EXCHANGE,
   NotSupportedError,
+  ValidationError,
   buildLimitlessOrder,
   createVenueAccountsClient,
   signLimitlessOrder,
@@ -161,12 +162,13 @@ describe('Limitless venue-direct trading', () => {
           marketType: 'single',
           status: 'FUNDED',
           expired: false,
+          metadata: { fee: true },
           venue: { exchange: EXCHANGE, adapter: null },
           tokens: { yes: TOKEN_YES, no: TOKEN_NO },
         });
       }
       if (url === `${API}/profiles/public/${OWNER}` && method === 'GET') {
-        return json({ id: 4242, rank: { feeRateBps: 100 } });
+        return json({ id: 4242, effectiveFeeRateBps: 100 });
       }
       if (url === `${API}/orders` && method === 'POST') {
         const submitted = JSON.parse(body ?? '{}') as { order?: { signature?: string } };
@@ -260,16 +262,18 @@ describe('Limitless venue-direct trading', () => {
       const method = init?.method ?? 'GET';
       if (url === `${API}/markets/${SLUG}` && method === 'GET') {
         return json({
+          slug: SLUG,
           tradeType: 'clob',
           marketType: 'single',
           status: 'FUNDED',
           expired: false,
+          metadata: { fee: true },
           venue: { exchange: EXCHANGE, adapter: null },
           tokens: { yes: TOKEN_YES, no: TOKEN_NO },
         });
       }
       if (url === `${API}/profiles/public/${OWNER}` && method === 'GET') {
-        return json({ id: 4242, rank: { feeRateBps: 100 } });
+        return json({ id: 4242, effectiveFeeRateBps: 100 });
       }
       if (url === `${API}/orders` && method === 'POST') {
         // Venue echoes a mismatched signature — must be rejected, not trusted.
@@ -377,5 +381,353 @@ describe('Limitless venue-direct trading', () => {
         price: 0.5,
       }),
     ).rejects.toBeInstanceOf(NotSupportedError);
+  });
+});
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function readPostedOrder(rawBody: string): Record<string, unknown> {
+  const parsed: unknown = JSON.parse(rawBody);
+  if (!isRecord(parsed) || !isRecord(parsed.order)) {
+    throw new Error('expected POST /orders payload with an order object');
+  }
+  return parsed.order;
+}
+
+describe('Limitless live feeRateBps resolution and outcomeId mapping', () => {
+  function setupOrderHarness(options: {
+    marketOverrides?: Record<string, unknown>;
+    profile?: Record<string, unknown>;
+  }) {
+    const postedOrders: Array<Record<string, unknown>> = [];
+    const calls: Array<{ url: string; method: string }> = [];
+    const fetchImpl = jest.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      calls.push({ url, method });
+
+      if (url === `${API}/markets/${SLUG}` && method === 'GET') {
+        return json({
+          id: 318070,
+          slug: SLUG,
+          tradeType: 'clob',
+          marketType: 'single',
+          status: 'FUNDED',
+          expired: false,
+          metadata: { fee: false },
+          venue: { exchange: EXCHANGE, adapter: null },
+          tokens: { yes: TOKEN_YES, no: TOKEN_NO },
+          ...options.marketOverrides,
+        });
+      }
+      if (url === `${API}/profiles/public/${OWNER}` && method === 'GET') {
+        return json(options.profile ?? { id: 4242 });
+      }
+      if (url === `${API}/orders` && method === 'POST') {
+        const order = readPostedOrder(typeof init?.body === 'string' ? init.body : '{}');
+        postedOrders.push(order);
+        return json({
+          order: {
+            id: ORDER_ID,
+            status: 'LIVE',
+            signature: order.signature,
+            maker: order.maker,
+            tokenId: order.tokenId,
+            side: order.side,
+          },
+        });
+      }
+      throw new Error(`unexpected request: ${method} ${url}`);
+    });
+
+    const accounts = createVenueAccountsClient({
+      fetchImpl,
+      limitlessBaseUrl: API,
+      limitlessSalt: () => SALT,
+      clock: () => 1_700_000_000_000,
+      venueCredentials: { limitless: { privateKey: PRIVATE_KEY, apiKey: 'limitless-key' } },
+    });
+
+    return { accounts, postedOrders, calls };
+  }
+
+  it('signs and submits feeRateBps 0 on a fee-disabled market (not 100)', async () => {
+    const { accounts, postedOrders } = setupOrderHarness({ profile: { id: 4242 } });
+
+    await accounts.limitless.createOrder({
+      marketId: SLUG,
+      outcomeId: TOKEN_YES,
+      side: 'buy',
+      type: 'limit',
+      amount: 1.25,
+      price: 0.57,
+    });
+
+    expect(postedOrders).toHaveLength(1);
+    const expected = await signLimitlessOrder(
+      PRIVATE_KEY,
+      buildLimitlessOrder({
+        owner: OWNER,
+        tokenId: TOKEN_YES,
+        side: 'buy',
+        amount: 1.25,
+        price: 0.57,
+        feeRateBps: 0,
+        salt: SALT,
+        expiration: 0,
+      }),
+    );
+    expect(postedOrders[0]).toMatchObject({
+      feeRateBps: 0,
+      tokenId: TOKEN_YES,
+      signature: expected.signature,
+    });
+  });
+
+  const COLLATERAL_MARKET = {
+    metadata: { fee: true },
+    venue: { exchange: EXCHANGE, adapter: null, feeModuleType: 'COLLATERAL' },
+  };
+  const FEE_ENABLED_MARKET = { metadata: { fee: true } };
+  const baseOrder = {
+    marketId: SLUG,
+    outcomeId: TOKEN_YES,
+    side: 'buy' as const,
+    type: 'limit' as const,
+    amount: 1.25,
+    price: 0.57,
+  };
+
+  it.each([
+    ['COLLATERAL', COLLATERAL_MARKET],
+    ['fee-disabled', { metadata: { fee: false } }],
+  ])('signs 0 on a %s market and rejects a nonzero override', async (_name, marketOverrides) => {
+    const { accounts, postedOrders, calls } = setupOrderHarness({
+      marketOverrides,
+      profile: { id: 4242, effectiveFeeRateBps: 100 },
+    });
+
+    await expect(
+      accounts.limitless.createOrder({ ...baseOrder, feeRateBps: 25 }),
+    ).rejects.toMatchObject({
+      constructor: ValidationError,
+      message: 'feeRateBps must be 0 on this Limitless market',
+    });
+    // Refused right after the market lookup: nothing was signed or posted.
+    expect(calls).toHaveLength(1);
+
+    await accounts.limitless.createOrder(baseOrder);
+    await accounts.limitless.createOrder({ ...baseOrder, feeRateBps: 0 });
+    expect(postedOrders.map((order) => order.feeRateBps)).toEqual([0, 0]);
+  });
+
+  it.each<[string, Record<string, unknown>, number | undefined, number]>([
+    ['profile effectiveFeeRateBps', { effectiveFeeRateBps: 150 }, undefined, 150],
+    ['a profile rate of 0', { effectiveFeeRateBps: 0 }, undefined, 0],
+    [
+      'effective rate, not rank',
+      { effectiveFeeRateBps: 150, rank: { feeRateBps: 200 } },
+      undefined,
+      150,
+    ],
+    ['profile feeRateBps', { feeRateBps: 60 }, undefined, 60],
+    ['caller override without a profile rate', {}, 25, 25],
+    ['caller override over the profile rate', { effectiveFeeRateBps: 150 }, 25, 25],
+  ])('signs the owner rate on a fee-enabled market: %s', async (_name, profile, override, rate) => {
+    const { accounts, postedOrders } = setupOrderHarness({
+      marketOverrides: FEE_ENABLED_MARKET,
+      profile: { id: 4242, ...profile },
+    });
+    await accounts.limitless.createOrder({ ...baseOrder, feeRateBps: override });
+
+    const expected = await signLimitlessOrder(
+      PRIVATE_KEY,
+      buildLimitlessOrder({
+        owner: OWNER,
+        tokenId: TOKEN_YES,
+        side: 'buy',
+        amount: 1.25,
+        price: 0.57,
+        feeRateBps: rate,
+        salt: SALT,
+        expiration: 0,
+      }),
+    );
+    expect(postedOrders).toHaveLength(1);
+    expect(postedOrders[0]).toMatchObject({ feeRateBps: rate, signature: expected.signature });
+  });
+
+  it.each<[string, Record<string, unknown>, Record<string, unknown>]>([
+    ['absent', {}, {}],
+    ['null', {}, { effectiveFeeRateBps: null }],
+    ['malformed', {}, { effectiveFeeRateBps: '150' }],
+    // Venue docs: a profile cap can lower the rank rate, so rank is never the signed rate.
+    ['rank only', {}, { rank: { feeRateBps: 200 } }],
+    ['market rate only', { feeRateBps: 50 }, {}],
+  ])(
+    'refuses to sign a fee-enabled market when the owner rate is unavailable: %s',
+    async (_name, market, profile) => {
+      const { accounts, postedOrders } = setupOrderHarness({
+        marketOverrides: { ...FEE_ENABLED_MARKET, ...market },
+        profile: { id: 4242, ...profile },
+      });
+      await expect(accounts.limitless.createOrder(baseOrder)).rejects.toMatchObject({
+        constructor: ValidationError,
+        message: expect.stringContaining(
+          'feeRateBps is required on a fee-enabled Limitless market',
+        ),
+      });
+      expect(postedOrders).toHaveLength(0);
+    },
+  );
+
+  it.each([undefined, null, {}, { fee: null }, { fee: 'false' }])(
+    'refuses to sign when the market fee mode is unknown: %p',
+    async (metadata) => {
+      const { accounts, postedOrders } = setupOrderHarness({
+        marketOverrides: { metadata },
+        profile: { id: 4242, effectiveFeeRateBps: 100 },
+      });
+      await expect(accounts.limitless.createOrder(baseOrder)).rejects.toMatchObject({
+        message: 'Limitless market fee mode could not be determined',
+      });
+      expect(postedOrders).toHaveLength(0);
+    },
+  );
+
+  it.each([undefined, null, '', 42, 'another-market'])(
+    'rejects side-based outcomes when the response slug is %p',
+    async (slug) => {
+      for (const outcomeId of [`${SLUG}:yes`, `${SLUG}:no`, 'yes', 'no']) {
+        const { accounts, postedOrders } = setupOrderHarness({ marketOverrides: { slug } });
+        await expect(
+          accounts.limitless.createOrder({ ...baseOrder, outcomeId }),
+        ).rejects.toMatchObject({
+          code: 'INVALID_RESPONSE',
+          message: expect.stringContaining('slug'),
+        });
+        expect(postedOrders).toHaveLength(0);
+      }
+    },
+  );
+
+  it('maps <slug>:yes, <slug>:no (case-insensitive), explicit yes/no, and raw token ids', async () => {
+    const cases: Array<{ outcomeId: string; expectedTokenId: string }> = [
+      { outcomeId: `${SLUG}:yes`, expectedTokenId: TOKEN_YES },
+      { outcomeId: `${SLUG}:no`, expectedTokenId: TOKEN_NO },
+      { outcomeId: `${SLUG}:YES`, expectedTokenId: TOKEN_YES },
+      { outcomeId: `${SLUG}:NO`, expectedTokenId: TOKEN_NO },
+      { outcomeId: 'yes', expectedTokenId: TOKEN_YES },
+      { outcomeId: 'no', expectedTokenId: TOKEN_NO },
+      { outcomeId: 'YES', expectedTokenId: TOKEN_YES },
+      { outcomeId: TOKEN_YES, expectedTokenId: TOKEN_YES },
+      { outcomeId: TOKEN_NO, expectedTokenId: TOKEN_NO },
+    ];
+
+    for (const testCase of cases) {
+      const { accounts, postedOrders } = setupOrderHarness({ profile: { id: 4242 } });
+      const placed = await accounts.limitless.createOrder({
+        marketId: SLUG,
+        outcomeId: testCase.outcomeId,
+        side: 'buy',
+        type: 'limit',
+        amount: 1.25,
+        price: 0.57,
+      });
+      const expectedSig = await signLimitlessOrder(
+        PRIVATE_KEY,
+        buildLimitlessOrder({
+          owner: OWNER,
+          tokenId: testCase.expectedTokenId,
+          side: 'buy',
+          amount: 1.25,
+          price: 0.57,
+          feeRateBps: 0,
+          salt: SALT,
+          expiration: 0,
+        }),
+      );
+      expect(placed.outcomeId).toBe(testCase.expectedTokenId);
+      expect(postedOrders[0]).toMatchObject({
+        tokenId: testCase.expectedTokenId,
+        feeRateBps: 0,
+        signature: expectedSig.signature,
+      });
+    }
+  });
+
+  it('rejects mismatched slugs, invalid outcomeIds, and out-of-range feeRateBps overrides fail-closed', async () => {
+    const { accounts, calls } = setupOrderHarness({ profile: { id: 4242 } });
+
+    await expect(
+      accounts.limitless.createOrder({
+        marketId: SLUG,
+        outcomeId: 'other-market-slug:yes',
+        side: 'buy',
+        type: 'limit',
+        amount: 1.25,
+        price: 0.57,
+      }),
+    ).rejects.toMatchObject({
+      constructor: ValidationError,
+      code: 'BAD_REQUEST',
+      message: expect.stringContaining('does not match marketId'),
+    });
+
+    for (const badOutcome of [
+      '',
+      '   ',
+      ':yes',
+      `${SLUG}:`,
+      `${SLUG}:maybe`,
+      ` ${SLUG} :yes`,
+      'not-a-valid-outcome',
+    ]) {
+      await expect(
+        accounts.limitless.createOrder({
+          marketId: SLUG,
+          outcomeId: badOutcome,
+          side: 'buy',
+          type: 'limit',
+          amount: 1.25,
+          price: 0.57,
+        }),
+      ).rejects.toBeInstanceOf(ValidationError);
+    }
+
+    for (const badFee of [-1, 1_001, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await expect(
+        accounts.limitless.createOrder({
+          marketId: SLUG,
+          outcomeId: `${SLUG}:yes`,
+          side: 'buy',
+          type: 'limit',
+          amount: 1.25,
+          price: 0.57,
+          feeRateBps: badFee,
+        }),
+      ).rejects.toBeInstanceOf(ValidationError);
+    }
+
+    // All boundary rejections above fail locally before any venue request is made.
+    expect(calls).toHaveLength(0);
+
+    // A numeric token id that does not belong to the requested market is rejected after lookup.
+    await expect(
+      accounts.limitless.createOrder({
+        marketId: SLUG,
+        outcomeId: '999999999999999999',
+        side: 'buy',
+        type: 'limit',
+        amount: 1.25,
+        price: 0.57,
+      }),
+    ).rejects.toMatchObject({
+      constructor: ValidationError,
+      code: 'BAD_REQUEST',
+      message: 'Limitless outcomeId is not a token of the requested market',
+    });
   });
 });

@@ -20,6 +20,10 @@ const CANCEL_COLS = 'total,neverPlaced,cancelRequested,venueConfirmed,filled,unr
 const CAPS_F =
   '--max-order-usd <u1>,--max-open-exposure-usd <u2>,--max-daily-spend-usd <u3>,--max-daily-loss-usd <u4>,--max-orders-per-minute <n1>,--max-open-orders <n2>';
 const RUN_F = `${CAPS_F},--revision <n>,--bindings <ids>,--leg-policy <m>,--max-unhedged-usd <u>,--max-unwind-loss-usd <u>,--hedge-timeout-ms <ms>,--idempotency-key <k>`;
+const TERMS_HINT =
+  'Run `predictefy agents live eligibility` to get currentTermsVersion and currentTermsHash.';
+const VERSION_RULE = `must be 1 to 64 characters. ${TERMS_HINT}`;
+const HASH_RULE = `must be 64 lowercase hex characters. ${TERMS_HINT}`;
 const W_F = '--confirm,--idempotency-key <k>';
 const P_F = '--limit <n>,--cursor <c>';
 const F = {
@@ -493,13 +497,13 @@ export function registerAgentsLiveCommands(parentCommand: Command, deps: AgentsL
   add(live, 'eligibility|check live eligibility', '', () => mkReq('GET', '/live/eligibility'));
   add(live, 'consent|accept live risk terms', F.consent, (o) => {
     confirmReq(o, 'Accepting live consent enables real-money runs.');
-    const termsVersion = line(o.termsVersion, 64, '--terms-version');
-    const termsHash = matchStr(o.termsHash, SHA256_RE, '--terms-hash must be 64-char hex.');
+    const termsVersion = line(o.termsVersion, 64, `--terms-version ${VERSION_RULE}`);
+    const termsHash = matchStr(o.termsHash, SHA256_RE, `--terms-hash ${HASH_RULE}`);
     const ack = 'I_ACCEPT_LIVE_TRADING_RISK';
     if (o.acknowledge !== undefined && o.acknowledge !== ack)
       fail('VALIDATION', 'Bad --acknowledge.');
     return mkReq('POST', '/live/consents', o, { termsVersion, termsHash, acknowledge: ack });
-  });
+  }).addHelpText('after', `\n${TERMS_HINT}`);
   add(live, 'revoke-consent|revoke live consent', W_F, (o) => {
     confirmReq(o, 'Revoking live consent halts active live runs.');
     return mkReq('DELETE', '/live/consents/current', o);

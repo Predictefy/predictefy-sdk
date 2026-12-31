@@ -2,6 +2,7 @@
 // Supports open-prompt assistant requests (newAgent: {} without requiring templateSlug),
 // kind: 'series' rolling market targets, directional strategy types, and seconds parameter units.
 import { MAX_REVISION, uuid } from './agents-args.js';
+import { formatAutoPreview } from './agents-auto-preview.js';
 import { record, table, type Fields } from './agents-contract.js';
 import { formatHuman, formatTable } from './output.js';
 
@@ -570,5 +571,6 @@ export function formatAssistantResponse(data: Fields): string {
   if (record(data.proposal)) {
     output += `\n${formatProposalDetail(data.proposal)}`;
   }
-  return output;
+  // Without this, only --json callers would learn that a preview ran or why it did not.
+  return output + formatAutoPreview(data);
 }

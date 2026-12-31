@@ -14,6 +14,11 @@ market metadata. A TypeScript caller can pass `sourceMetadata` to price a market
 `PREDICT` protocol, or to value a stated `LEGACY` buy as the outcome shares it withholds. Incomplete
 `PREDICT` metadata proves no fee. The Python port has no such argument, so these files do not cover that curve.
 
+2026-12-30: `gemini` rows pin the bound for a market with no readable event date: the dearer of the
+schedules before and after 2026-03-18, marked `estimated`. Both ports take `sourceMetadata.eventCreatedAt`
+(`source_metadata` in Python) and then charge the exact schedule as `verified`. Both suites pin the same
+dated table outside the grid.
+
 | File | Pins |
 | --- | --- |
 | `fees-v1.json` | `feeForFill(venue, price, shares)` — the three-argument call, on a grid of 15 venues x 8 prices x 4 sizes |
@@ -169,7 +174,7 @@ rule 6 below — and is the axis's only price that is not also a v1 price.
    three-value claim derived FROM it. `verified` is the
    venue's exact published formula; `estimated` is a published CEILING or
    worst-case bound charged because the fill path cannot supply the evidence the
-   exact model needs (polymarket without a category, novig without match-time
+   exact model needs (polymarket without a category, gemini without an event date, novig without match-time
    liveness, myriad and opinion without an attestation or a published topic rate,
    hyperliquid's lifecycle bound); `unverified` is no model at all. Only
    `unverified` means the same in both vocabularies — `verified` and `estimated`
