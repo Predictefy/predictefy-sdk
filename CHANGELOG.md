@@ -51,6 +51,29 @@ ranking was captured. Each event can still show more recent market counts and vo
 
 ## Change history
 
+### 2027-01-01: TypeScript SDK, CLI, MCP (1.0.0-beta.28) and Python SDK (1.0.0b28) beta release
+
+#### Breaking Changes
+
+- **Breaking change.** Both SDKs, the CLI and MCP now enforce the same limits for Trading Agent
+  rolling series targets as Studio's v3 validator. Set `intervalSeconds` to a whole number from
+  60 to 2,678,400 (one minute to 31 days). Backtests support up to one day.
+- **Breaking change.** In the TypeScript SDK, pass `price` for every direct Gemini Titan order.
+  Market and limit orders no longer default to 0.50.
+
+#### Deprecations
+
+None.
+
+#### Other changes
+
+- With a Portal session, MCP tool descriptions explain backtest progress and how to recognize
+  a live run that is still selling positions. MCP cannot start Stop-and-Flatten.
+- Both SDKs, the CLI and MCP support caller-signed Novig V3 requests. The Python SDK also adds
+  direct Myriad orders and account reads for Rain, Gemini and Myriad.
+- Both SDKs now validate market batch IDs and check market and order book responses
+  consistently. The TypeScript SDK can retry eligible GET requests once on transient server errors.
+
 ### 2026-12-30: TypeScript SDK, CLI, MCP (1.0.0-beta.27) and Python SDK (1.0.0b27) beta release
 
 #### Breaking Changes

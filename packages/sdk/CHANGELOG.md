@@ -5,6 +5,32 @@ Changes and Deprecations first, with a sunset date when one is set, or says None
 
 ## Unreleased
 
+## 1.0.0-beta.28 (2027-01-01)
+
+Matches `@predictefy/cli` and `@predictefy/mcp` 1.0.0-beta.28 and Python `predictefy` 1.0.0b28.
+
+### Breaking Changes
+
+- Rolling series targets now require an integer `intervalSeconds` from 60 to 2,678,400
+  (one minute to 31 days). Update strategies outside that range before parsing them.
+- Direct Gemini Titan orders now require `price` for every order type. Market and limit orders
+  no longer default to 0.50.
+
+### Deprecations
+
+None.
+
+### Added
+
+- Sign Novig V3 requests locally and read account data for more venues, including Polymarket US,
+  Opinion and Myriad.
+- Set `retryOn5xx` to retry eligible GET requests once on transient 502, 503 or 504 responses.
+
+### Fixed
+
+- Market batch requests now trim IDs and reject empty batches, blank IDs and more than 80 IDs
+  before sending the request. Market and order book reads reject malformed responses.
+
 ## 1.0.0-beta.27 (2026-12-30)
 
 Matches `@predictefy/cli` and `@predictefy/mcp` 1.0.0-beta.27 and Python `predictefy` 1.0.0b27.

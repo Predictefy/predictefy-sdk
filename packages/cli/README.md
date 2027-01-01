@@ -997,7 +997,11 @@ predictefy trade submit <executionId> --venue <slug> --side buy \
 
 `trade submit` reloads the named execution, recomputes its digest, and refuses before signing when
 it differs from `--artifact-digest`. Under `--json`, confirmation details go to stderr so stdout
-stays a clean API envelope. The old one-shot `trade buy|sell --yes` path no longer exists.
+stays a clean API envelope. Keep the preview's `--outcome-side` flag on Kalshi orders.
+The CLI checks `--side` against the YES book, where buying NO is an ask and selling NO is a bid.
+If you omit `--outcome-side`, the CLI assumes YES.
+
+The old one-shot `trade buy|sell --yes` path no longer exists.
 
 **Read that artifact — it is your verification surface for the values the pins cannot cover.** The
 order amounts (`makerAmount`/`takerAmount`) and the outcome `tokenId` (or `positionId` on Predict.fun
@@ -1057,14 +1061,17 @@ predictefy trade status <executionId> --venue <slug> --refresh
 `--field` escape hatch for venue-shaped modify bodies. Modify and cancel sign client-side and
 therefore require `PREDICTEFY_EVM_PRIVATE_KEY`; only Hyperliquid's cancel/modify artifact is
 signable by the local EVM key today, so both verbs refuse another venue by name before signing.
-`trade status` signs nothing, so it needs only `PREDICTEFY_EXEC_BASE_URL`; `--refresh` re-reads
-status from the venue using the venue credentials below.
+Plain `trade status` needs only `PREDICTEFY_EXEC_BASE_URL`. With `--refresh`, the CLI reads
+status from the venue using the credentials below.
 
 ### Venue credentials
 
-Some execution routes require credentials the venue issued to you. Predictefy never holds them, so
-the CLI forwards them from your environment on the calls that need them: `trade submit` and
-`trade status --refresh`. They are accepted from the environment only,
+For caller-signed Kalshi orders, `trade submit` and `trade status --refresh` sign locally using
+`PREDICTEFY_VENUE_CRED_KALSHI_API_KEY_ID` and either `PREDICTEFY_VENUE_CRED_KALSHI_PRIVATE_KEY`
+or `PREDICTEFY_VENUE_CRED_KALSHI_PRIVATE_KEY_PEM`. The private key stays on your device.
+Hosted Kalshi requests forward the API key ID and PEM to the execution service.
+
+The CLI accepts venue credentials from the environment only,
 never from command arguments, where they would land in the process list, shell history, and CI
 logs:
 
@@ -1108,8 +1115,7 @@ refused. `exec orders --status` accepts `open`, `closed`, or `all` and defaults 
 
 These verbs read; they never sign. They therefore take exactly one requirement,
 `PREDICTEFY_EXEC_BASE_URL`, because there is no other origin to read from, and neither the
-`[trading]` opt-in nor a signing key. `trade status` follows the same rule, so no read is gated more
-tightly than its neighbour.
+`[trading]` opt-in nor a signing key. Plain `trade status` follows the same rule.
 
 ## Agent skill installation
 

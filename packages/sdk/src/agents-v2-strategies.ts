@@ -167,6 +167,8 @@ const strings = list(text);
 const edge = list(text, 2, 2);
 const venues = refine(list(text, 1, 4), (v) => new Set(v).size === v.length);
 const market = { venue: text, marketId: text };
+const MIN_SERIES_INTERVAL_SECONDS = 60;
+const MAX_SERIES_INTERVAL_SECONDS = 2_678_400;
 export const target = either(
   shape({ kind: oneOf('cluster'), clusterId: text }),
   shape({ kind: oneOf('outcome'), ...market, outcomeId: text }),
@@ -174,7 +176,7 @@ export const target = either(
     kind: oneOf('series'),
     venue: text,
     seriesId: text,
-    intervalSeconds: int(1),
+    intervalSeconds: int(MIN_SERIES_INTERVAL_SECONDS, MAX_SERIES_INTERVAL_SECONDS),
     outcomeRole: oneOf('yes', 'no', 'up', 'down'),
   }),
   shape({ kind: oneOf('watchlist'), markets: list(shape(market), 1, 25) }),

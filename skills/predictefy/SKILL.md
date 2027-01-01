@@ -25,7 +25,7 @@ installed version; do not upgrade it merely to match this skill's release table.
   isolated `.mjs` example in a CommonJS project rather than changing its module type.
 - **Python project:** install `predictefy` into the existing environment with its dependency
   manager; use a local virtual environment for a new project. It is a beta release, so allow
-  pre-releases (`pip install --pre predictefy`) or pin it (`pip install predictefy==1.0.0b27`).
+  pre-releases (`pip install --pre predictefy`) or pin it (`pip install predictefy==1.0.0b28`).
 - **Chat-client setup:** configure `@predictefy/mcp` for the user's client using
   [https://docs.predictefy.com/guides/agents.md](https://docs.predictefy.com/guides/agents.md) and
   [https://docs.predictefy.com/guides/mcp.md](https://docs.predictefy.com/guides/mcp.md). Merge only the Predictefy server entry and preserve
@@ -117,10 +117,10 @@ serve. Check venue coverage first.
 
 | Package           | Registry | Version           |
 | ----------------- | -------- | ----------------- |
-| `@predictefy/sdk` | npm      | `1.0.0-beta.27` |
-| `@predictefy/mcp` | npm      | `1.0.0-beta.27` |
-| `@predictefy/cli` | npm      | `1.0.0-beta.27` |
-| `predictefy`      | PyPI     | `1.0.0b27`  |
+| `@predictefy/sdk` | npm      | `1.0.0-beta.28` |
+| `@predictefy/mcp` | npm      | `1.0.0-beta.28` |
+| `@predictefy/cli` | npm      | `1.0.0-beta.28` |
+| `predictefy`      | PyPI     | `1.0.0b28`  |
 
 Because these are beta lines the versions move; pin an exact one rather than tracking `latest`.
 This block is time-sensitive — verify before relying on it:
@@ -204,13 +204,13 @@ are **not** data-only: each offers hosted order placement. `pascal` builds, subm
 cancels. `xo` builds, submits and cancels on the venue's current order contract, rebuilt
 2026-08-18 after the previous builder was disarmed for signing a retired order struct;
 nothing has been submitted to XO yet, so the first live submit is the confirmation
-checkpoint. `pred`'s hosted order path is **fully dark**, including build, which answers
-`404 VENUE_NOT_SUPPORTED` because the exchange allowlist is empty, which unregisters
-the hosted order path, while the venue's platform-key model stays unresolved; the client-side
-signing helpers documented for it remain valid, and no PRED cancel path exists at all.
-`sxbet` is also not data-only, but its order path is **client-side only**:
-`client.accounts.sxbet` places and cancels orders directly at the venue from your process, with no
-hosted order path. Read `/api/{exchange}/has` for a venue's live capability map rather than inferring it
+checkpoint. `pred` builds, submits, cancels, refreshes status, and reads positions and balance
+on Base (V1 and V2 exchanges) using your Safe as maker, local EOA signing, and your own
+per-request PRED API key and JWT pair; client-side Safe enablement helpers also remain valid.
+`sxbet` builds, submits, cancels, and refreshes status on SX Network V3 using local wallet
+signing and your per-request V3 API key (requires a registered wallet, betting enablement, and a
+funded proxy wallet), and `client.accounts.sxbet` also remains available for direct client-side
+orders and cancels. Read `/api/{exchange}/has` for a venue's live capability map rather than inferring it
 from this list.
 
 ### SDK initialization
@@ -378,7 +378,7 @@ For an onboarding connection, pin the package and disable the trade tools:
   "mcpServers": {
     "predictefy": {
       "command": "npx",
-      "args": ["-y", "@predictefy/mcp@1.0.0-beta.27"],
+      "args": ["-y", "@predictefy/mcp@1.0.0-beta.28"],
       "env": {
         "PREDICTEFY_API_KEY": "pk_live_your_key_here",
         "MCP_ENABLE_TRADE": "false",

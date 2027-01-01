@@ -43,7 +43,7 @@ Guides:
 
 ## Install
 
-> **Beta version:** This guide covers `predictefy==1.0.0b27`. Pin an exact version from PyPI
+> **Beta version:** This guide covers `predictefy==1.0.0b28`. Pin an exact version from PyPI
 > or install the local package from the repository.
 
 ```bash
@@ -457,10 +457,13 @@ with no hosted execution hop. Pass an adapter as `adapter` to `DirectSession` (f
 | `LimitlessDirectAdapter`    | `limitless`     | `predictefy.direct`            | `CtfOrderSigner`                            | Optional `eth_account`, else Python secp256k1 (EIP-712 + HMAC-SHA256) | `private_key_hex`, `verifying_contract`, `api_key`, `api_secret`, `owner_id` (your numeric Limitless profile ID)                     |
 | `OpinionDirectAdapter`      | `opinion`       | `predictefy.direct`            | `CtfOrderSigner`                            | Optional `eth_account`, else Python secp256k1 (EIP-712)               | `private_key_hex`, `verifying_contract`, `api_key` (optional `user_api_key`, used for both orders and cancels)                       |
 | `PredictfunDirectAdapter`   | `predictfun`    | `predictefy.direct`            | `CtfOrderSigner`                            | Optional `eth_account`, else Python secp256k1 (EIP-712)               | `private_key_hex`, `api_key`, `auth_token` (optional `is_yield_bearing`, `require_onchain_cancel`)                                   |
+| `MyriadDirectAdapter`       | `myriad`        | `predictefy.direct`            | Local Python secp256k1 (`native_signer=False`) | Deterministic Python secp256k1 (EIP-712 + HMAC-SHA256)             | `private_key_hex`, `api_key`, `api_secret` (optional `address`, `origin`, `rpc_url`, `collateral_decimals=18`)                       |
 
-All nine adapters discover the optional PyO3 native Rust signer package `predictefy-exec-core`
-(imported as `predictefy_exec_core`) after checking ABI compatibility. Pass `native_signer=False`
-to force the local fallback, or pass a prebuilt signer instance.
+Nine of the ten adapters discover the optional PyO3 native Rust signer package
+`predictefy-exec-core` (imported as `predictefy_exec_core`) after checking ABI compatibility. Pass
+`native_signer=False` to force the local fallback, or pass a prebuilt signer instance.
+`MyriadDirectAdapter` is the tenth adapter and signs in Python only; it accepts
+`native_signer=None` (default) or `native_signer=False`.
 
 - For `PolymarketDirectAdapter`, the default wallet signs for itself; for a proxy or Safe, supply
   `funder` and the matching `signature_type` of 1 or 2. For a deposit wallet on Polygon, use

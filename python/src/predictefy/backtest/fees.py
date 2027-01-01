@@ -53,11 +53,13 @@ Verified sources (re-verify before adding venues or on venue fee announcements):
   predictfun — https://docs.predict.fun/the-basics/predict-fees-and-limits (read
                2026-07-05): EXACT "Raw Fee = 2% x min(Price, 1 - Price) x Shares", takers
                only; the optional 10% invite discount is ignored (worst case).
-  pred:        https://pred-1.gitbook.io/pred-docs/trading/fees-launching-soon
-               (read 2026-10-18): live base rate 2.5% (250 bps), takers only.
-               Buys pay outcome shares worth $1 when the leg wins, so the dollar
-               cost is 0.025 x (1-P) x C, matching the arbitrage source.
-               The raw bound stays conservative because the venue rounds down to 6dp.
+  pred:        https://pred-1.gitbook.io/pred-docs/trading/fees-on-pred
+               (read 2026-12-31): makers pay 0%. The base taker fee is
+               0.025 x C x P x (1-P) in USDC (250 bps). PRED rounds down to
+               6 decimals, so amounts below 0.000001 become zero.
+               Some older markets still deduct shares on buys. Valuing each
+               at $1 on a win gives the arbitrage model's unrounded upper
+               bound of 0.025 x C x (1-P) across both payment methods.
   sxbet      — https://docs.sx.bet/user-guides/trading/fees (read 2026-08-07): 0%
                maker/taker on single bets, betting gas covered.
   xo         — XO partner API docs (re-read 2026-08-18): taker fee is
@@ -105,7 +107,7 @@ from typing import Literal, Optional, TypeGuard
 
 #: How the fee on a fill was proven — mirrors `paper.fills.fee_model`.
 FeeModel = Literal["verified", "per_market", "unverified"]
-#: What the fee is actually paid IN. PRED and limitless taker-BUY fees are taken in
+#: What the model charges. It values PRED and limitless taker-BUY fees in
 #: OUTCOME TOKENS, each worth $1 at resolution when the leg wins, so the dollar number
 #: this adapter reports is a win-branch valuation and not a cash commission. A caller
 #: settling cash has to know the difference; everything else charges cash.
@@ -791,7 +793,8 @@ def fee_for_fill(
     # sell curve is deliberately modelled nowhere in this codebase. Charging the buy curve
     # on a sell billed $3 against $1 of proceeds (Codex #1371 F2), so a sell is LABELLED
     # unverified rather than guessed.
-    # 2026-10-18: PRED's buy-share model does not prove a sell-side charge either.
+    # The TypeScript fill model also leaves PRED sells unverified. Its buy bound
+    # cannot price a cash sale.
     normalized = venue.strip().lower()
     # hyperliquid charges at close or settlement whichever side opened, so its exit ceiling
     # below covers a maker fill too.

@@ -14,8 +14,17 @@ import {
   responseErrorDetail,
   ValidationError,
 } from './errors.js';
+import {
+  isAsciiDigits,
+  isAsciiWhitespace,
+  isTransient5xxStatus,
+  parse5xxRetryDelay,
+  parseHttpDate,
+} from './http-retry-5xx.js';
 import type { ErrorDetail, Page, ResponseMeta } from './types.js';
 import { SDK_VERSION } from './version.js';
+
+export { parse5xxRetryDelay } from './http-retry-5xx.js';
 
 /** Sent on every request unless the client options or the caller override it. The ops
  *  dashboard counts adoption by client from the START of this header, and the server's parser
@@ -40,6 +49,10 @@ export interface HttpClientOptions {
   /** Auto-retry GETs once on 429 (default true). POSTs are NEVER auto-retried
    *  unless a request opts in per call — see the request opts. */
   retryOn429?: boolean;
+  /** Auto-retry GETs once on transient 502/503/504 responses whose envelope does not
+   *  set retryable: false (default false). POSTs are NEVER auto-retried unless a
+   *  request opts in per call. */
+  retryOn5xx?: boolean;
   /** Deadline for one request in ms, response body and transport retries included (default
    *  DEFAULT_TIMEOUT_MS). A 429 retry starts a new deadline after its Retry-After wait. */
   timeoutMs?: number;
@@ -106,113 +119,6 @@ const RESPONSE_TIMEOUT_CODES: ReadonlySet<string> = new Set([
 
 /** Redirect-refusal wording across runtimes (undici, node-fetch, spec 'manual' mode). */
 const REDIRECT_MESSAGE = /unexpected redirect|redirect mode is set to error|manual redirect/i;
-
-const MONTH_MAP: ReadonlyMap<string, number> = new Map([
-  ['jan', 0],
-  ['feb', 1],
-  ['mar', 2],
-  ['apr', 3],
-  ['may', 4],
-  ['jun', 5],
-  ['jul', 6],
-  ['aug', 7],
-  ['sep', 8],
-  ['oct', 9],
-  ['nov', 10],
-  ['dec', 11],
-]);
-const WEEKDAY_MAP: ReadonlyMap<string, number> = new Map([
-  ['sun', 0],
-  ['mon', 1],
-  ['tue', 2],
-  ['wed', 3],
-  ['thu', 4],
-  ['fri', 5],
-  ['sat', 6],
-]);
-const WEEKDAY_SHORT = '(?<wd>Mon|Tue|Wed|Thu|Fri|Sat|Sun)';
-const WEEKDAY_LONG = '(?<wd>Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)';
-const MONTH = '(?<mon>[A-Za-z]{3})';
-const TIME = '(?<h>\\d{2}):(?<mi>\\d{2}):(?<s>\\d{2})';
-/** The three HTTP-date formats of RFC 9110 section 5.6.7, each with named parts: IMF-fixdate,
- *  obsolete RFC 850 (two-digit year) and asctime (no zone, so GMT is implied). Anything else is
- *  junk: V8's Date.parse reads 'abc 5' as the year 2001, which would mean "retry right now", so
- *  the parts are read here and checked against the calendar instead. */
-const HTTP_DATE_FORMATS: readonly RegExp[] = [
-  new RegExp(`^${WEEKDAY_SHORT}, (?<day>\\d{2}) ${MONTH} (?<yr>\\d{4}) ${TIME} GMT$`, 'i'),
-  new RegExp(`^${WEEKDAY_LONG}, (?<day>\\d{2})-${MONTH}-(?<yr>\\d{2}) ${TIME} GMT$`, 'i'),
-  new RegExp(`^${WEEKDAY_SHORT} ${MONTH} (?<day>[ \\d]\\d) ${TIME} (?<yr>\\d{4})$`, 'i'),
-];
-
-/** Epoch ms of an HTTP-date, or NaN when it is not one or names an impossible moment.
- *  `now` anchors RFC 850's two-digit year: per RFC 9110 section 5.6.7 a timestamp that appears
- *  more than 50 years ahead means the most recent year in the past with those last two digits. */
-function parseHttpDate(value: string, now: number): number {
-  let parts: Record<string, string> | undefined;
-  for (let i = 0; i < HTTP_DATE_FORMATS.length; i++) {
-    const match = HTTP_DATE_FORMATS[i]!.exec(value);
-    if (match?.groups) {
-      parts = match.groups;
-      break;
-    }
-  }
-  if (!parts) return NaN;
-  const weekday = WEEKDAY_MAP.get((parts['wd'] ?? '').slice(0, 3).toLowerCase()) ?? -1;
-  const month = MONTH_MAP.get((parts['mon'] ?? '').toLowerCase()) ?? -1;
-  const day = Number(parts['day']);
-  const hour = Number(parts['h']);
-  const minute = Number(parts['mi']);
-  const second = Number(parts['s']);
-  if (weekday < 0 || month < 0 || day < 1 || hour > 23 || minute > 59 || second > 60) return NaN;
-  const yr = parts['yr'] ?? '';
-  let year = Number(yr);
-  if (yr.length === 2) {
-    const nowDate = new Date(now);
-    const currentYear = nowDate.getUTCFullYear();
-    year += Math.floor(currentYear / 100) * 100;
-    if (year - currentYear > 50) year -= 100;
-    else if (currentYear - year >= 50) year += 100;
-    const cutoff = Date.UTC(
-      currentYear + 50,
-      nowDate.getUTCMonth(),
-      nowDate.getUTCDate(),
-      nowDate.getUTCHours(),
-      nowDate.getUTCMinutes(),
-      nowDate.getUTCSeconds(),
-      nowDate.getUTCMilliseconds(),
-    );
-    if (Date.UTC(year, month, day, hour, minute, second) > cutoff) year -= 100;
-  }
-  const probe = new Date(Date.UTC(year, month, day));
-  // Date.UTC rolls 31 Feb into March, so a date that does not round-trip never existed.
-  if (
-    probe.getUTCFullYear() !== year ||
-    probe.getUTCMonth() !== month ||
-    probe.getUTCDate() !== day ||
-    probe.getUTCDay() !== weekday
-  ) {
-    return NaN;
-  }
-  // A UTC leap second (60) is only valid at 23:59:60 on the final day of a month.
-  if (second === 60) {
-    const nextDay = new Date(Date.UTC(year, month, day + 1));
-    if (hour !== 23 || minute !== 59 || nextDay.getUTCDate() !== 1) return NaN;
-  }
-  return Date.UTC(year, month, day, hour, minute, second);
-}
-
-function isAsciiWhitespace(code: number): boolean {
-  return code === 0x20 || (code >= 0x09 && code <= 0x0d);
-}
-
-function isAsciiDigits(value: string): boolean {
-  if (value.length === 0) return false;
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i);
-    if (code < 48 || code > 57) return false;
-  }
-  return true;
-}
 
 /** Parse a Retry-After header (RFC 9110 section 10.2.3: delta-seconds or HTTP-date) into a
  *  clamped ms delay. Anything that is neither falls back to the default wait. `now` is the
@@ -512,6 +418,7 @@ export class HttpClient {
   readonly #authHeader: string | undefined;
   readonly #authHeaderValid: boolean;
   private readonly retryOn429: boolean;
+  private readonly retryOn5xx: boolean;
   private readonly fetchFn: typeof fetch;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly retryBodyDeadlineMs: number;
@@ -526,6 +433,7 @@ export class HttpClient {
     this.#authHeaderValid =
       this.#authHeader === undefined ? true : isValidHeaderValue(this.#authHeader);
     this.retryOn429 = opts.retryOn429 ?? true;
+    this.retryOn5xx = opts.retryOn5xx ?? false;
     this.retryBodyDeadlineMs = opts.retryBodyDeadlineMs ?? RETRY_BODY_DEADLINE_MS;
     // Wrap the global so an unbound reference stays safe on every runtime.
     this.fetchFn = opts.fetchFn ?? ((input, init) => globalThis.fetch(input, init));
@@ -555,7 +463,10 @@ export class HttpClient {
       query?: object;
       body?: unknown;
       retryOn429?: boolean;
+      retryOn5xx?: boolean;
       retryOnTransportFailure?: boolean;
+      /** Mark dropped transport errors retryable (except redirects) without auto-retrying. */
+      retryableTransportError?: boolean;
       /** Idempotent batches can retry any 5xx unless the server explicitly opts out. */
       defaultRetryable5xx?: boolean;
       /** Preserve the HTTP status for routes with per-item failures inside a 2xx. */
@@ -574,6 +485,7 @@ export class HttpClient {
     // 429 AFTER partial route work (e.g. a live batch fan-out) or a credit debit,
     // so an automatic replay could double both. POSTs opt in explicitly per request.
     const retryOn429 = opts.retryOn429 ?? (method === 'GET' && this.retryOn429);
+    const retryOn5xx = opts.retryOn5xx ?? (method === 'GET' && this.retryOn5xx);
     // 2026-09-30 (KFETCH): the same GET-only default for a transport failure. A POST or a
     // DELETE may have reached the server before its connection dropped, so a replay could
     // double a write or a credit debit. Those opt in explicitly per request.
@@ -625,49 +537,77 @@ export class HttpClient {
       init.body = encodeBody(opts.body);
     }
 
-    // A timed-out write may have been processed, so only replayable requests are marked retryable.
-    const replayable = retryOnTransportFailure || opts.defaultRetryable5xx === true;
+    // A timed-out or dropped write may have been processed, so only replayable requests are marked retryable.
+    const replayable =
+      retryOnTransportFailure || opts.defaultRetryable5xx === true || opts.retryOn5xx === true;
+    const transportRetryable = replayable || opts.retryableTransportError === true;
 
-    for (let attempt = 0; ; attempt++) {
-      let limited: { res: Response; envelope: RawEnvelope };
+    let didRetry429 = false;
+    let didRetry5xx = false;
+    let fiveXxDeadlineAt: number | undefined;
+    for (;;) {
+      let limited: { res: Response; envelope: RawEnvelope; retryDeadlineAt?: number };
       // Set once this attempt's headers arrive, so a body timeout can report them.
       let received: Response | undefined;
-      const deadline = new RequestDeadline(this.timeoutMs, opts.signal);
+      const attemptStartMs = Date.now();
+      const attemptTimeoutMs =
+        fiveXxDeadlineAt !== undefined
+          ? Math.max(1, fiveXxDeadlineAt - attemptStartMs)
+          : this.timeoutMs;
+      const deadline = new RequestDeadline(attemptTimeoutMs, opts.signal);
       // Handed to fetch so an abort cancels a request already on the wire, not just the wait.
       init.signal = deadline.signal;
       try {
-        // 2026-09-30 (KFETCH): transport retries run in send()'s own loop, so `attempt` still
-        // counts 429 retries alone and a reset socket can never spend the 429's one retry.
-        const res = await this.send(url, init, retryOnTransportFailure, deadline);
+        // 2026-09-30 (KFETCH): transport retries run in send()'s own loop, so 429 and 5xx
+        // retries stay independent and a reset socket can never spend their retry budgets.
+        const res = await this.send(
+          url,
+          init,
+          retryOnTransportFailure,
+          deadline,
+          transportRetryable,
+        );
         received = res;
-        // Non-429 responses keep the read UNBOUNDED in size: a normal payload is legitimately
+        const is429 = res.status === 429;
+        const isRetryable5xx = retryOn5xx && !didRetry5xx && isTransient5xxStatus(res.status);
+        // Non-retryable responses keep the read UNBOUNDED in size: a normal payload is legitimately
         // large (a full catalog page), and truncating one would lose data, not protect anyone.
-        if (res.status !== 429) {
+        if (!is429 && !isRetryable5xx) {
           if (res.ok) opts.onResponseStatus?.(res.status);
           return await this.decode<T, TMeta>(
             res,
             deadline,
-            retryOnTransportFailure,
+            transportRetryable,
             opts.bareBody,
             opts.defaultRetryable5xx,
           );
         }
-        // EVERY 429 goes through the bounded read, not just the one a retry would discard.
+        // EVERY 429 (and any transient 5xx eligible for retry) goes through the bounded read.
         // Read the envelope BEFORE deciding: the server's `retryable` flag is authoritative,
-        // not the 429 status. The read always leaves the body consumed or cancelled, because a
+        // not the status. The read always leaves the body consumed or cancelled, because a
         // discarded body keeps its connection open.
         // Raced, so a deadline that passes during the read ends the request as a timeout. The read
         // itself resolves to "no body" on an abort, which would start a retry for expired work.
         const envelope = await deadline.race(this.readRetryEnvelope(res, deadline.signal));
-        // ONE automatic retry, honoring Retry-After (gating decided above). A caller that
-        // already stopped skips it, and so does a limit the server declared permanent.
-        const mayRetry = retryOn429 && attempt === 0 && !opts.signal?.aborted;
+        // ONE automatic retry per class (429 / transient 5xx), honoring Retry-After. A caller
+        // that already stopped skips it, and so does a failure the server declared permanent.
+        const mayRetry =
+          (is429 ? retryOn429 && !didRetry429 : retryOn5xx && !didRetry5xx) &&
+          !opts.signal?.aborted;
         const error = envelope?.error;
         if (!mayRetry || (typeof error !== 'string' && error?.retryable === false)) {
           // Map the body ALREADY read: this response is spent, so decode() would find nothing.
-          return this.decodeBody<T, TMeta>(res, envelope, opts.bareBody);
+          return this.decodeBody<T, TMeta>(res, envelope, opts.bareBody, opts.defaultRetryable5xx);
         }
-        limited = { res, envelope };
+        if (is429) didRetry429 = true;
+        else didRetry5xx = true;
+        limited = {
+          res,
+          envelope,
+          retryDeadlineAt: is429
+            ? undefined
+            : (fiveXxDeadlineAt ?? attemptStartMs + this.timeoutMs),
+        };
       } catch (err) {
         if (deadline.timedOut && !(err instanceof PredictefyError)) {
           throw this.timeoutError(replayable, received);
@@ -676,11 +616,48 @@ export class HttpClient {
       } finally {
         deadline.clear();
       }
-      await this.sleep(parseRetryAfter(limited.res.headers.get('retry-after')), opts.signal);
-      // Stopped DURING the backoff: surface the rate limit rather than issuing another
+      if (limited.retryDeadlineAt === undefined) {
+        // 429 retries keep the existing contract: Retry-After does not count against timeoutMs.
+        fiveXxDeadlineAt = undefined;
+        await this.sleep(parseRetryAfter(limited.res.headers.get('retry-after')), opts.signal);
+      } else {
+        const delayMs = parse5xxRetryDelay(limited.res.headers.get('retry-after'));
+        const remainingMs = limited.retryDeadlineAt - Date.now();
+        if (remainingMs <= 0 || delayMs >= remainingMs) {
+          return this.decodeBody<T, TMeta>(
+            limited.res,
+            limited.envelope,
+            opts.bareBody,
+            opts.defaultRetryable5xx,
+          );
+        }
+        const sleepDeadline = new RequestDeadline(remainingMs, opts.signal);
+        try {
+          await sleepDeadline.race(this.sleep(delayMs, sleepDeadline.signal));
+        } catch (err) {
+          if (!sleepDeadline.timedOut) throw err;
+        } finally {
+          sleepDeadline.clear();
+        }
+        if (sleepDeadline.timedOut || limited.retryDeadlineAt <= Date.now()) {
+          return this.decodeBody<T, TMeta>(
+            limited.res,
+            limited.envelope,
+            opts.bareBody,
+            opts.defaultRetryable5xx,
+          );
+        }
+        fiveXxDeadlineAt = limited.retryDeadlineAt;
+      }
+      // Stopped DURING the backoff: surface the original error rather than issuing another
       // request on behalf of a caller that has gone away.
       if (opts.signal?.aborted) {
-        return this.decodeBody<T, TMeta>(limited.res, limited.envelope, opts.bareBody);
+        return this.decodeBody<T, TMeta>(
+          limited.res,
+          limited.envelope,
+          opts.bareBody,
+          opts.defaultRetryable5xx,
+        );
       }
     }
   }
@@ -688,12 +665,13 @@ export class HttpClient {
   /** Send the request, retrying a TRANSPORT failure (fetch itself threw) when `retry` allows
    *  it: one more attempt after each TRANSPORT_RETRY_DELAYS_MS wait, through the injectable
    *  sleep. A caller that has stopped is never retried, whether it stopped before the failure
-   *  or during the wait, and the last failure surfaces as a retryable NetworkError. */
+   *  or during the wait, and the last failure surfaces as a NetworkError. */
   private async send(
     url: string,
     init: RequestInit,
     retry: boolean,
     deadline: RequestDeadline,
+    replayable: boolean,
   ): Promise<Response> {
     const { signal } = deadline;
     for (let retries = 0; ; retries++) {
@@ -705,14 +683,14 @@ export class HttpClient {
         // Surface it now: a write that did not opt in, a spent budget, a failure a short
         // backoff cannot fix, or a caller that had already stopped (one attempt, no backoff).
         if (!retry || delay === undefined || !isTransientNetworkFailure(err) || signal.aborted) {
-          throw this.transportError(err);
+          throw this.transportError(err, replayable);
         }
         await deadline.race(this.sleep(delay, signal));
         // 2026-09-30 (KFETCH): the default sleep RESOLVES early on an abort rather than
         // rejecting, so look again: nothing more is sent for a caller that has gone away
         // (the 429 path makes the same check after its wait).
         if (deadline.timedOut) throw err;
-        if (signal.aborted) throw this.transportError(err);
+        if (signal.aborted) throw this.transportError(err, replayable);
       }
     }
   }

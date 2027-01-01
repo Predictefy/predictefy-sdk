@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Predictefy Unified Data and Execution API
-  version: 1.0.0-beta.27
+  version: 1.0.0-beta.28
   description: 'Read prediction-market data at `https://data.predictefy.com`. Set
     `{exchange}` to a venue ID such as `polymarket`. A venue is the exchange that
     lists the market. The API covers all 16 public venues plus `router` for operations
@@ -14221,10 +14221,11 @@ paths:
       description: 'Get your remaining credits, current billing-period totals, and
         recent changes to your balance.
 
-        This request costs 1 credit and uses a key with `read` permission. `balance`
-        already reflects
+        Use a key with `read` permission. On metered accounts this request costs 1
+        credit.
 
-        the charge. Period totals can lag and may include the request on a later read.
+        `balance` already reflects the charge. Period totals can lag until a later
+        read.
 
 
         For an active or trialing paid plan, `period` follows your current billing
@@ -16192,10 +16193,12 @@ paths:
       tags:
       - Execution
       summary: List available execution venues
-      description: Check available trading venues and the order operations each one
-        supports. A key with `read` or `trade` permission can call this. Every other
-        execution request needs `trade`. If a venue is absent, you cannot trade there
-        through this API.
+      description: 'Hosted execution is enabled for all 16 served venues, including
+        `pred` and `sxbet`. Check each venue for `readiness.buildable: true` and `submit:
+        true` before trading. Venue credentials, funding and eligibility requirements
+        still apply. A key with `read` or `trade` permission can call this. Every
+        other execution request needs `trade`. If a venue is absent, you cannot trade
+        there through this API.'
       servers:
       - url: https://exec.predictefy.com
         description: Canonical Predictefy execution service (read or trade scope required).
@@ -16337,6 +16340,12 @@ paths:
         3`. PRED uses its Safe as `owner` and the controlling wallet as `signer`.
         Pascal uses the wallet as `owner` and the trading key as `signer`. It returns
         a permit to sign.
+
+        - **SX Bet.** Send the outcome ID (`{marketHash}#0` or `{marketHash}#1`) in
+        `asset` or `outcome`, plus `side` (`buy` or `sell`), `price`, `amount` in
+        USDC and the signing wallet as `owner`. Use `type: limit` with `timeInForce:
+        GTC` or `type: market` with `IOC` or `FOK`. Sign the returned V3 order locally
+        on SX Network mainnet (chain 4162).
 
         - **Rain.** Limit buys use `amount` and sells use `shares`. For market orders,
         send a positive `slippageBps` and `deadlineSecondsFromNow` to set the maximum
@@ -16627,17 +16636,25 @@ paths:
         never log these headers or request bodies.
 
         - **Pascal** uses the base58 signature over the permit and the owner from
-        build. **Predict.fun** uses your `authToken` and the order signature. **PRED**
-        execution is unavailable.
+        build. **Predict.fun** uses your `authToken` and the order signature.
+
+        - **PRED.** Sign the Base order locally with the externally owned account
+        (EOA) that controls the Safe. Send the Safe as `owner`, the `signature`, your
+        PRED `apiKey` and both JWTs (`accessToken` and `refreshToken`). To submit
+        a cancellation, send the Safe `owner` and `accessToken` with the cancellation''s
+        `executionId`. PRED refuses platform-key submissions for caller-owned Safe
+        makers. Your credentials must come from your own arrangement with PRED.
+
+        - **SX Bet.** Send the signing wallet as `owner`, its EIP-712 `signature`
+        and your SX Bet V3 `apiKey`. To submit a cancellation, send the cancellation''s
+        `executionId` and `apiKey`. Predictefy uses PRED and SX Bet credentials only
+        for the request and never stores them.
 
         - **Rain** verifies the signed transaction and records `signed`. Broadcast
         the transaction from your wallet.
 
         - **Hyperliquid groups** use the top-level execution ID. The response lists
-        each order''s result under `executions`.
-
-        PRED refuses platform-key submissions for caller-owned Safe makers. For direct
-        trading, credentials must come from your own arrangement with PRED.'
+        each order''s result under `executions`.'
       servers:
       - url: https://exec.predictefy.com
         description: Canonical Predictefy execution service (trade scope required).
@@ -17302,7 +17319,8 @@ paths:
         a status read is available. For Kalshi and Novig, use either the per-request
         credential fields or freshly signed headers from caller-auth-request with
         `purpose=refresh`, depending on the supported mode. Gemini needs a time-based
-        nonce key with the heartbeat requirement disabled.
+        nonce key with the heartbeat requirement disabled. For PRED, send the Safe
+        `owner` and `accessToken`. For SX Bet, send only the V3 `apiKey`.
 
         `observation` may describe the venue check even when the recorded status stays
         the same. For example, if a PRED order does not appear in open orders, the
@@ -20953,8 +20971,10 @@ paths:
                   - network_cost_unverified
                   contracts: 100
                   totalCost: 93
-                  worstCaseNetProfit: 7
-                  bestCaseNetProfit: 107
+                  worstCaseNetProfit: null
+                  bestCaseNetProfit: null
+                  normalResolutionProfit: null
+                  voidRefundModel: independent_leg_refund
                   legs:
                   - venue: polymarket
                     marketId: pm-a
@@ -21848,16 +21868,18 @@ components:
         for trading availability.
 
         Unavailable venues, currently smarkets, return 404 EXCHANGE_NOT_AVAILABLE.
-        SX Bet has no server execution and no venue-official history through this
-        API. Trade with the client SDK after registering your wallet and enabling
-        betting at the venue.
+        All 16 served venues support hosted execution. SX Bet supports hosted V3 orders
+        on SX Network mainnet with your EIP-712 signature and per-request V3 API key.
+        You can also trade directly through `client.accounts.sxbet`. This API provides
+        derived SX Bet candles but no venue-official history.
 
         Pascal, XO, and PRED offer market listings and order books, with a public
         trades tape on `pascal` only. XO trade history is caller-scoped, meaning only
         the account owner can access it. Pascal supports build, submit, and signed
         cancel permits. XO supports hosted build, submit, client-credentialed status
-        refresh, and cancel. PRED execution is unavailable. Its trading requests return
-        404 VENUE_NOT_SUPPORTED.
+        refresh, and cancel. PRED supports hosted orders on its Base order book (CTF/CLOB).
+        Your Safe is the maker and its controlling EOA signs locally. Request your
+        own API key from PRED and submit it with your access and refresh JWTs.
 
         Check venue terms and regional rules with your operator/compliance team. Predict
         Street Limited states it operates under Gibraltar licence 167. FIFA names
@@ -22032,6 +22054,7 @@ components:
         - myriad
         - predictstreet
         - novig
+        - sxbet
     ExecutionId:
       name: executionId
       in: path
@@ -26149,6 +26172,9 @@ components:
           const: 1
         template:
           type: string
+          description: The versioned template key. For example, `directional-rule@1`
+            trades one outcome when its price and the time to close meet the settings
+            in `params`.
         nodes:
           type: array
           items:
@@ -26306,6 +26332,9 @@ components:
       - targets
       - permissionRefs
     AgentsTarget:
+      description: 'What the strategy watches. Use `kind: series` for a rolling series,
+        such as a market that repeats every five minutes. A `series` target needs
+        the `directional-rule@1` template.'
       anyOf:
       - type: object
         properties:
@@ -31251,9 +31280,10 @@ components:
         write-only `apiKey` + `apiSecret` to HMAC one allowlisted request. Polymarket
         US consumes write-only `keyId` and `secretKey` only after version, bounds,
         and integrity checks, signs the stored method/path in-process, and persists
-        no credential or auth header. PRED consumes the caller's partner key plus
-        access/refresh JWTs only after artifact and signer verification. Credentials
-        and generated headers are never included in `submittedArtifact`.
+        no credential or auth header. PRED uses your API key and access and refresh
+        JWTs only after verifying your order and signer. SX Bet verifies the V3 order
+        signature before using your SX Bet API key for the request. Credentials and
+        generated headers are never included in `submittedArtifact`.
       required:
       - executionId
       additionalProperties: true
@@ -31741,12 +31771,8 @@ components:
             Hyperliquid warns when spendable spot USDC (total minus hold) is below
             order notional. It names the shortfall and points to POST /v1/funding/hyperliquid/steps.
             A failed balance read omits this advisory and does not block the build.
-            PRED build currently returns 404, so no advisory is returned. If PRED
-            execution becomes available, its advisory warns that venue key binding
-            rejects platform-key submission for a caller-owned Safe maker. Builds
-            and client signing remain available for supported venues. Callers may
-            use their own submit path or, for PRED, credentials from their own venue
-            arrangement.
+            PRED warns that it rejects platform-key submissions for caller-owned Safes.
+            You can sign locally and submit with your own PRED API key and JWTs.
     ExecReservationResponse:
       type: object
       additionalProperties: false
@@ -32801,6 +32827,109 @@ components:
                   none.
                 items:
                   type: string
+    AssistantDailyBudgetAvailable:
+      type: object
+      additionalProperties: false
+      required:
+      - status
+      - day
+      - requests
+      - tokens
+      properties:
+        status:
+          type: string
+          enum:
+          - available
+        day:
+          type: string
+          format: date
+          pattern: ^\d{4}-\d{2}-\d{2}$
+          description: UTC calendar day (`YYYY-MM-DD`).
+        requests:
+          type: object
+          additionalProperties: false
+          required:
+          - used
+          - limit
+          - remaining
+          properties:
+            used:
+              type: integer
+              minimum: 0
+            limit:
+              type:
+              - integer
+              - 'null'
+              minimum: 0
+            remaining:
+              type:
+              - integer
+              - 'null'
+              minimum: 0
+        tokens:
+          type: object
+          additionalProperties: false
+          required:
+          - inputUsed
+          - outputUsed
+          - reserved
+          - totalUsed
+          - limit
+          - remaining
+          properties:
+            inputUsed:
+              type: integer
+              format: int64
+              minimum: 0
+            outputUsed:
+              type: integer
+              format: int64
+              minimum: 0
+            reserved:
+              type: integer
+              format: int64
+              minimum: 0
+            totalUsed:
+              type: integer
+              format: int64
+              minimum: 0
+            limit:
+              type:
+              - integer
+              - 'null'
+              format: int64
+              minimum: 0
+            remaining:
+              type:
+              - integer
+              - 'null'
+              format: int64
+              minimum: 0
+    AssistantDailyBudgetUnavailable:
+      type: object
+      additionalProperties: false
+      required:
+      - status
+      - reason
+      properties:
+        status:
+          type: string
+          enum:
+          - unavailable
+        reason:
+          type: string
+          enum:
+          - permission_denied
+          - schema_unavailable
+    AssistantBudgetStatus:
+      oneOf:
+      - $ref: '#/components/schemas/AssistantDailyBudgetAvailable'
+      - $ref: '#/components/schemas/AssistantDailyBudgetUnavailable'
+      discriminator:
+        propertyName: status
+        mapping:
+          available: '#/components/schemas/AssistantDailyBudgetAvailable'
+          unavailable: '#/components/schemas/AssistantDailyBudgetUnavailable'
     UsageResponse:
       allOf:
       - $ref: '#/components/schemas/BaseResponse'
@@ -32820,12 +32949,20 @@ components:
               balance:
                 type: integer
                 format: int64
+              billingMode:
+                type: string
+                enum:
+                - unmetered
+                description: Present only when Predictefy counts requests without
+                  deducting credits.
               period:
                 $ref: '#/components/schemas/UsagePeriod'
               ledger:
                 type: array
                 items:
                   $ref: '#/components/schemas/CreditLedgerEntry'
+              assistantBudget:
+                $ref: '#/components/schemas/AssistantBudgetStatus'
           page:
             type: object
             additionalProperties: false
@@ -43828,6 +43965,24 @@ components:
             minItems: 1
             items:
               $ref: '#/components/schemas/PmScannerPhase3PairScore'
+          normalResolutionProfit:
+            type:
+            - number
+            - 'null'
+            description: Worst-case net profit under normal (non-void) resolution
+              in USD, rounded to 6 decimal places, or null when economics are unverified.
+              May be absent on cached snapshots produced before this field was added.
+          voidRefundModel:
+            type: string
+            enum:
+            - independent_leg_refund
+            - explicit_states
+            - none_reachable
+            description: Void-refund model used to derive worstCaseNetProfit alongside
+              normalResolutionProfit. Under independent_leg_refund, worstCaseNetProfit
+              can be far below normalResolutionProfit because one leg can refund at
+              cost while the paired leg loses. May be absent on cached snapshots produced
+              before this field was added.
     PmScannerPhase3OpposingBidRow:
       allOf:
       - $ref: '#/components/schemas/PmScannerPhase3RowBase'

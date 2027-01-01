@@ -28,6 +28,15 @@ export interface ExecCallInput {
   /** The venue-shaped request body — build: the venue SDK build result; submit: the
    *  client-signed artifact ({executionId, signature, owner, …}). Forwarded verbatim. */
   body: unknown;
+  /** Optional caller-signed request headers (for example V3 venue signature headers). */
+  headers?: Record<string, string>;
+}
+
+/** A GET for the exact caller-signed request Core expects the caller to sign. */
+export interface ExecCallerAuthRequestInput {
+  venue: string;
+  executionId: string;
+  purpose?: 'submit' | 'refresh';
 }
 
 /** A POST against ONE existing execution (cancel / modify / refresh). */
@@ -80,6 +89,8 @@ export interface ExecClient {
   listVenues(): Promise<unknown>;
   /** GET /v1/exec/:venue/orders/:id — one execution plus any fills. */
   getOrder(input: { venue: string; executionId: string }): Promise<unknown>;
+  /** GET /v1/exec/:venue/orders/:id/caller-auth-request - exact request for caller signing. */
+  callerAuthRequest?(input: ExecCallerAuthRequestInput): Promise<unknown>;
   /** GET /v1/exec/:venue/orders?status=… — this account's executions. */
   listOrders(query: ExecVenueQuery): Promise<ExecListEnvelope>;
   /** GET /v1/exec/:venue/trades — this account's fills. */
@@ -487,7 +498,39 @@ function buildExecQuery(
 interface ExecRequest {
   idempotencyKey?: string;
   body?: unknown;
+  headers?: Record<string, string>;
   submit?: { venue: string; executionId: string };
+}
+
+const EXTRA_HEADER_NAME_RE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+const RESERVED_EXEC_HEADERS = new Set([
+  'accept',
+  'authorization',
+  'content-length',
+  'content-type',
+  'host',
+  'idempotency-key',
+  'user-agent',
+]);
+
+function mergeExtraHeaders(
+  headers: Record<string, string>,
+  extra: Record<string, string> | undefined,
+): Record<string, string> {
+  if (!extra) return headers;
+  for (const [name, value] of Object.entries(extra)) {
+    if (!EXTRA_HEADER_NAME_RE.test(name)) {
+      throw invalidRequest('extra request header name is invalid');
+    }
+    if (RESERVED_EXEC_HEADERS.has(name.toLowerCase())) {
+      throw invalidRequest(`extra request header '${name}' is reserved`);
+    }
+    if (typeof value !== 'string' || !isHeaderSafe(value)) {
+      throw invalidRequest(`header '${name}' ${HEADER_UNSAFE_HELP}`);
+    }
+    headers[name] = value;
+  }
+  return headers;
 }
 
 const SUBMITTED_STATUSES = new Set(['submitted', 'acked', 'partly_filled', 'filled', 'canceled']);
@@ -576,6 +619,7 @@ export function createHttpExecClient(opts: HttpExecClientOptions): ExecClient {
     } else {
       headers = { ...getHeaders };
     }
+    mergeExtraHeaders(headers, init?.headers);
 
     const controller = new AbortController();
     const timeout = remainingToolTimeMs();
@@ -712,6 +756,7 @@ export function createHttpExecClient(opts: HttpExecClientOptions): ExecClient {
       return data('POST', path, {
         idempotencyKey,
         body: input.body,
+        headers: input.headers,
         submit: { venue: input.venue, executionId },
       });
     },
@@ -722,11 +767,28 @@ export function createHttpExecClient(opts: HttpExecClientOptions): ExecClient {
     // The key is optional here, but a supplied one must still carry text.
     refresh: async (input) => {
       const path = orderPath(input, '/refresh');
-      if (input.idempotencyKey === undefined) return data('POST', path, { body: input.body });
-      return mutate(path, { ...input, idempotencyKey: input.idempotencyKey });
+      if (input.idempotencyKey === undefined) {
+        return data('POST', path, { body: input.body, headers: input.headers });
+      }
+      return data('POST', path, {
+        idempotencyKey: requireIdempotencyKey(input.idempotencyKey),
+        body: input.body,
+        headers: input.headers,
+      });
     },
     listVenues: () => data('GET', '/v1/exec/venues'),
     getOrder: async (input) => data('GET', orderPath(input)),
+    callerAuthRequest: async (input) => {
+      const purpose = input.purpose;
+      if (purpose !== undefined && purpose !== 'submit' && purpose !== 'refresh') {
+        throw invalidRequest("purpose must be 'submit' or 'refresh'");
+      }
+      const suffix =
+        purpose === undefined
+          ? '/caller-auth-request'
+          : `/caller-auth-request?purpose=${encodeURIComponent(purpose)}`;
+      return data('GET', orderPath(input, suffix));
+    },
     listOrders: async (q) =>
       request('GET', venuePath(q.venue, '/orders') + buildExecQuery(q.status, q.cursor, q.limit)),
     listTrades: async (q) =>

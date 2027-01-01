@@ -68,12 +68,17 @@ const UNCONFIRMED_HINT =
   'the outcome is NOT confirmed. Repeat the same call with the SAME idempotencyKey. A new key could ' +
   'repeat the action.';
 
-/** Added only for a host with a Portal session. The default tool descriptions are pinned by a digest
- *  in mcp-server-guardrails-and-shared-perf.test.ts, and their runs are alerts or paper. */
+/** Portal-only details. The default descriptions are pinned by mcp-server-guardrails-and-shared-perf.test.ts. */
 const FLATTENING_NOTE =
-  ' A run whose `status` or `live.tradingState` is `flattening` has not stopped: it is still ' +
-  'selling its positions. The reason `OWNER_FLATTEN` means that the owner asked for that. No tool ' +
-  'can start it.';
+  ' During Stop-and-Flatten, `status` stays `running`, `live.tradingState` is `stopping` and ' +
+  '`live.positionsFinal` is false. `live.haltReason` is `OWNER_FLATTEN` when the owner asks ' +
+  'to sell the positions. Only the live halt response to `flatten: true` includes the boolean ' +
+  '`flattening`. It reports `flattening: true` while selling and `flattening: false` after a stop. ' +
+  'No MCP tool can start Stop-and-Flatten.';
+
+const BACKTEST_PROGRESS_NOTE =
+  ' `progressPct` ranges from 0 to 100. `processedThroughTs` is the recorded market time ' +
+  'the replay has reached. Either field can be null or absent.';
 
 /** What a caller can do about each refusal. The shared runner already prints the code and message. */
 export const AGENTS_ERROR_HINTS = new Map<string, string>([
@@ -227,6 +232,7 @@ export function registerAgentsTools(
   portal?: AgentToolDeps,
 ): void {
   if (portal !== undefined) registerAgentsTa3Tools(server, portal);
+  const progressNote = portal === undefined ? '' : BACKTEST_PROGRESS_NOTE;
   const { agents } = client;
   /** The shared runner with the hints added. Every tool below uses it. */
   const run: ToolRunner = (work) => runner(() => withAgentsHints(work));
@@ -331,7 +337,8 @@ export function registerAgentsTools(
     'agents_list_backtests',
     {
       title: 'List the backtests of a strategy',
-      description: 'List the backtests of one strategy, newest first.' + PAGE_CURSOR_SENTENCE,
+      description:
+        'List the backtests of one strategy, newest first.' + progressNote + PAGE_CURSOR_SENTENCE,
       inputSchema: {
         strategyId: strategyIdArg,
         revision: backtestRevisionArg,
@@ -356,7 +363,8 @@ export function registerAgentsTools(
       title: 'Read one backtest',
       description:
         'Read the status and results of one backtest. `summary` is null until it completes. Report ' +
-        'its `assumptions` and data gaps with the results: they are simulated, not real returns.',
+        'its `assumptions` and data gaps with the results: they are simulated, not real returns.' +
+        progressNote,
       inputSchema: { backtestId: idArg('Backtest id (from agents_list_backtests).') },
       annotations: READ_ONLY,
     },
@@ -475,7 +483,11 @@ export function registerAgentsTools(
       title: 'Halt one run',
       description:
         'Stop one active run and cancel its open simulated orders. Its simulated positions stay ' +
-        'open, and a halted run cannot be resumed. Returns a PREVIEW unless `confirm` is true.',
+        'open, and a halted run cannot be resumed. Returns a PREVIEW unless `confirm` is true.' +
+        (portal === undefined
+          ? ''
+          : ' This tool cannot request Stop-and-Flatten. A plain live halt returns ' +
+            '`liveCancelSummary`, `positionsLeftOpen` and `positionsFinal` and omits `flattening`.'),
       inputSchema: z.strictObject({
         runId: runIdArg,
         reason: reasonArg,

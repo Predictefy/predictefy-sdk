@@ -1,14 +1,5 @@
 // Account types for venue-native reads and trading. These are SDK-local: credentials
 // stay in the caller process and are never part of Predictefy API calls.
-import type {
-  ExecAckOrderParams,
-  ExecClobBuildOrderParams,
-  ExecReservationDTO,
-  ExecReserveOrderParams,
-  ExecutionDTO,
-} from '../types.js';
-import type { SdkVolumeReporter } from '../volume-reporter.js';
-import type { PascalDirectCancelParams, PascalDirectCreateOrderParams } from './pascal.js';
 
 export interface HyperliquidVenueCredentials {
   /** Public wallet/account address for Hyperliquid account reads. No secret. */
@@ -59,123 +50,6 @@ export interface PascalVenueCredentials {
   owner: string;
   /** Registered signing key (base58). Direct create/cancel requires it; it may equal owner. */
   signer?: string;
-}
-
-export interface VenueCredentials {
-  /** Hyperliquid public-address reads. No credential material is sent to Predictefy. */
-  hyperliquid?: HyperliquidVenueCredentials;
-  /** Polymarket public reads and local CLOB L2 auth. Credentials never reach Predictefy. */
-  polymarket?: PolymarketVenueCredentials;
-  /** Kalshi user-key reads and trading. The key signs direct Kalshi requests only, in-process. */
-  kalshi?: KalshiVenueCredentials;
-  /** Opinion owner orders and direct submit. The API key reaches only Opinion's fixed OpenAPI host. */
-  opinion?: OpinionVenueCredentials;
-  /** predict.fun owner reads and direct submit. API-key/JWT auth stays in-process and venue-direct. */
-  predictfun?: PredictfunVenueCredentials;
-  /** Rain EVM trading. The key never leaves this process or reaches Predictefy. */
-  rain?: RainVenueCredentials;
-  /** Gemini Titan credentials sign venue-direct trading requests in-process. */
-  gemini?: GeminiTitanVenueCredentials;
-  /** Smarkets full-account login. Used only for direct Smarkets requests in-process. */
-  smarkets?: SmarketsVenueCredentials;
-  /** Myriad Order Book credentials stay local; only signed orders reach Myriad. */
-  myriad?: MyriadVenueCredentials;
-  /** SX Bet credentials stay local; its API key is used only for the heartbeat dead-man switch. */
-  sxbet?: SxbetVenueCredentials;
-  /** Polymarket US credentials stay local; the secret only signs venue requests in-process. */
-  polymarketUs?: PolymarketUsVenueCredentials;
-  /** Limitless owner reads and Base CTF trading. HMAC/EIP-712 signing stays in-process. */
-  limitless?: LimitlessVenueCredentials;
-  /** Pascal owner reads and binary permit submit. Signing key stays in-process. */
-  pascal?: PascalVenueCredentials;
-}
-
-export interface VenueAccountsClientOptions {
-  /**
-   * Venue credentials. They are used only for direct venue requests and
-   * local signing, never sent to Predictefy reads, stream, or exec origins.
-   */
-  venueCredentials?: VenueCredentials;
-  /**
-   * Trusted direct-venue transport. It may receive venue credentials and authentication headers;
-   * never point it at an observability proxy or other untrusted wrapper. Defaults to global fetch.
-   */
-  venueFetch?: typeof fetch;
-  /** @deprecated Use `venueFetch`. This lower-level alias is also treated as credential-trusted. */
-  fetchImpl?: typeof fetch;
-  /** Injectable ms clock for deterministic venue-auth tests. Defaults to Date.now. */
-  clock?: () => number;
-  /**
-   * Optional best-effort volume reporting for accepted venue-direct orders. Reporting is
-   * synchronous, never awaited, and never changes a trade request or result. It does nothing
-   * when either this reporter or `volumeAccountAlias` is absent.
-   */
-  volumeReporter?: SdkVolumeReporter;
-  /** Predictefy-issued account alias (`acct_` plus 32 hexadecimal characters). */
-  volumeAccountAlias?: string;
-  /**
-   * Server-build seam for Polymarket venue-direct submit. Only plain build parameters cross it;
-   * wallet keys, signatures, and CLOB credentials remain in this process.
-   */
-  polymarketBuildOrder?: (params: ExecClobBuildOrderParams) => Promise<ExecutionDTO>;
-  /** Reserve spend capacity immediately before a caller-side Polymarket submission. */
-  polymarketReserveOrder?: (params: ExecReserveOrderParams) => Promise<ExecReservationDTO>;
-  /** Persist one direct venue receipt after a successful caller-side submission on Polymarket. */
-  polymarketAckOrder?: (params: ExecAckOrderParams) => Promise<ExecutionDTO>;
-  /**
-   * Server-build seam for Opinion venue-direct submit. Only allowlisted plain order parameters
-   * cross it; the wallet signature and user API key remain in this process.
-   */
-  opinionBuildOrder?: (params: ExecClobBuildOrderParams) => Promise<ExecutionDTO>;
-  /** Reserve spend capacity immediately before a caller-side Opinion submission. */
-  opinionReserveOrder?: (params: ExecReserveOrderParams) => Promise<ExecReservationDTO>;
-  /** Persist one direct venue receipt after a successful caller-side submission on Opinion. */
-  opinionAckOrder?: (params: ExecAckOrderParams) => Promise<ExecutionDTO>;
-  /**
-   * Server-build seam for predict.fun venue-direct submit. Credentials, JWTs, and signatures stay
-   * in the caller process; only allowlisted plain order parameters cross this seam.
-   */
-  predictfunBuildOrder?: (params: ExecClobBuildOrderParams) => Promise<ExecutionDTO>;
-  /** Reserve spend capacity immediately before a caller-side predict.fun submission. */
-  predictfunReserveOrder?: (params: ExecReserveOrderParams) => Promise<ExecReservationDTO>;
-  /** Persist one direct venue receipt after a successful caller-side submit on predict.fun. */
-  predictfunAckOrder?: (params: ExecAckOrderParams) => Promise<ExecutionDTO>;
-  /**
-   * Server-build seam for Pascal venue-direct submit. Only plain build parameters cross it;
-   * trading keys and Ed25519 signatures remain in this process.
-   */
-  pascalBuildOrder?: (params: PascalDirectCreateOrderParams) => Promise<ExecutionDTO>;
-  /** Reserve spend capacity immediately before a caller-side Pascal submission. */
-  pascalReserveOrder?: (params: ExecReserveOrderParams) => Promise<ExecReservationDTO>;
-  /**
-   * Server-build seam for Pascal venue-direct cancel.
-   */
-  pascalBuildCancel?: (params: PascalDirectCancelParams) => Promise<ExecutionDTO>;
-  /** Persist one direct venue receipt after a successful caller-side submission. */
-  pascalAckOrder?: (params: ExecAckOrderParams) => Promise<ExecutionDTO>;
-  /** Advanced/testing override for Hyperliquid's public API origin. */
-  hyperliquidBaseUrl?: string;
-  /** Advanced/testing override for Polymarket's public data API origin. */
-  polymarketDataApiUrl?: string;
-  /**
-   * Advanced/testing override for Kalshi's API origin. Reads and writes both use a custom origin as
-   * given. Kalshi's own hosts are split: reads go to the read host, writes to the trading host.
-   */
-  kalshiBaseUrl?: string;
-  /** Advanced/testing override for Rain's venue API origin. */
-  rainApiUrl?: string;
-  /** Injectable ms clock for deterministic Gemini nonce/signing tests. */
-  geminiClock?: () => number;
-  /** Advanced/testing override for Myriad's direct API origin. */
-  myriadBaseUrl?: string;
-  /** Advanced/testing override for SX Bet's direct API origin. */
-  sxbetBaseUrl?: string;
-  /** Advanced/testing override for Polymarket US's authenticated API origin. */
-  polymarketUsBaseUrl?: string;
-  /** Advanced/testing override for Limitless's direct API origin. */
-  limitlessBaseUrl?: string;
-  /** Injectable salt source for deterministic Limitless EIP-712 tests. */
-  limitlessSalt?: () => number;
 }
 
 export interface AccountBalance {
@@ -652,6 +526,8 @@ export interface PolymarketUsCreateOrderParams {
   amount: number;
   /** Required for limit orders; tick-rounded and bounds-checked before submission. */
   price?: number;
+  /** Optional time-in-force for limit orders: GTC (default), IOC, or FOK. */
+  timeInForce?: 'GTC' | 'IOC' | 'FOK';
   /** Optional per-market tick size override; defaults to the venue's 0.001 tick. */
   tickSize?: number;
 }

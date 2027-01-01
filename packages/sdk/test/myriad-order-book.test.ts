@@ -2,7 +2,8 @@
 import { describe, expect, it, jest } from '@jest/globals';
 import { createHmac } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { AbiCoder, Interface } from 'ethers';
+import { AbiCoder, Interface, TypedDataEncoder } from 'ethers';
+import { MYRIAD_ORDER_DOMAIN } from '../src/venue-accounts/myriad.js';
 import {
   MYRIAD_AUTH_CLOCK_WINDOW_SECONDS,
   MYRIAD_BNB_CHAIN_ID,
@@ -524,9 +525,412 @@ describe('Myriad venue-direct trading', () => {
         amount: 1,
       }),
     ).rejects.toBeInstanceOf(NotSupportedError);
-    await expect(accounts.myriad.fetchBalance()).rejects.toMatchObject({
+    await expect(accounts.myriad.fetchClosedOrders()).rejects.toMatchObject({
       constructor: NotSupportedError,
       code: 'NOT_SUPPORTED',
     });
+  });
+});
+
+interface DirectOrderParityField {
+  name: string;
+  type: string;
+}
+
+interface DirectOrderParityRawOrder {
+  trader: string;
+  marketId: string;
+  outcomeId: 0 | 1;
+  side: 0 | 1;
+  amount: string;
+  price: string;
+  minFillAmount: string;
+  nonce: string;
+  expiration: string;
+}
+
+interface DirectOrderParityExpected {
+  origin: string;
+  method: string;
+  path: string;
+  orderHash?: string;
+  headerNames: string[];
+  signedHeaders: Record<string, string>;
+  body: {
+    order: DirectOrderParityRawOrder;
+    signature: string;
+    network_id: number;
+    time_in_force?: string;
+  };
+}
+
+interface DirectOrderParityPlaceCase {
+  name: string;
+  order: {
+    id: string;
+    marketId: string;
+    outcomeId: string;
+    side: 'buy' | 'sell';
+    price: number;
+    size: number;
+  };
+  salt: number;
+  expected: DirectOrderParityExpected;
+}
+
+interface DirectOrderParityCancelCase {
+  name: string;
+  venueOrderId: string;
+  expected: DirectOrderParityExpected;
+}
+
+interface DirectOrderParityFixture {
+  venue: string;
+  eip712: {
+    domain: {
+      name: string;
+      version: string;
+      chainId: number;
+      verifyingContract: string;
+    };
+    primaryType: string;
+    types: { Order: DirectOrderParityField[] };
+  };
+  throwawayPrivateKey: string;
+  trader: string;
+  credentials: { apiKey: string; apiSecret: string };
+  nowMs: number;
+  options: { collateralDecimals: number };
+  cases: Array<DirectOrderParityPlaceCase | DirectOrderParityCancelCase>;
+}
+
+function isObjectRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function readStringField(obj: Record<string, unknown>, key: string): string {
+  const value = obj[key];
+  if (typeof value !== 'string') throw new Error(`Expected string for ${key}`);
+  return value;
+}
+
+function readNumberField(obj: Record<string, unknown>, key: string): number {
+  const value = obj[key];
+  if (typeof value !== 'number') throw new Error(`Expected number for ${key}`);
+  return value;
+}
+
+function readBinaryDigit(obj: Record<string, unknown>, key: string): 0 | 1 {
+  const value = obj[key];
+  if (value !== 0 && value !== 1) throw new Error(`Expected 0 or 1 for ${key}`);
+  return value;
+}
+
+function readStringArray(obj: Record<string, unknown>, key: string): string[] {
+  const value = obj[key];
+  if (!Array.isArray(value) || !value.every((item): item is string => typeof item === 'string')) {
+    throw new Error(`Expected string[] for ${key}`);
+  }
+  return value;
+}
+
+function readStringMap(obj: Record<string, unknown>, key: string): Record<string, string> {
+  const value = obj[key];
+  if (!isObjectRecord(value)) throw new Error(`Expected object for ${key}`);
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (typeof v !== 'string') throw new Error(`Expected string value for ${key}.${k}`);
+    out[k] = v;
+  }
+  return out;
+}
+
+function parseRawOrder(value: unknown): DirectOrderParityRawOrder {
+  if (!isObjectRecord(value)) throw new Error('Expected raw order object');
+  return {
+    trader: readStringField(value, 'trader'),
+    marketId: readStringField(value, 'marketId'),
+    outcomeId: readBinaryDigit(value, 'outcomeId'),
+    side: readBinaryDigit(value, 'side'),
+    amount: readStringField(value, 'amount'),
+    price: readStringField(value, 'price'),
+    minFillAmount: readStringField(value, 'minFillAmount'),
+    nonce: readStringField(value, 'nonce'),
+    expiration: readStringField(value, 'expiration'),
+  };
+}
+
+function parseParityExpected(value: unknown): DirectOrderParityExpected {
+  if (!isObjectRecord(value)) throw new Error('Expected expected-request object');
+  const body = value.body;
+  if (!isObjectRecord(body)) throw new Error('Expected body object');
+  const orderHash = value.orderHash;
+  if (orderHash !== undefined && typeof orderHash !== 'string') {
+    throw new Error('Expected string orderHash');
+  }
+  const timeInForce = body.time_in_force;
+  if (timeInForce !== undefined && typeof timeInForce !== 'string') {
+    throw new Error('Expected string time_in_force');
+  }
+  return {
+    origin: readStringField(value, 'origin'),
+    method: readStringField(value, 'method'),
+    path: readStringField(value, 'path'),
+    ...(orderHash === undefined ? {} : { orderHash }),
+    headerNames: readStringArray(value, 'headerNames'),
+    signedHeaders: readStringMap(value, 'signedHeaders'),
+    body: {
+      order: parseRawOrder(body.order),
+      signature: readStringField(body, 'signature'),
+      network_id: readNumberField(body, 'network_id'),
+      ...(timeInForce === undefined ? {} : { time_in_force: timeInForce }),
+    },
+  };
+}
+
+function loadMyriadDirectOrderParityFixture(): DirectOrderParityFixture {
+  const raw: unknown = JSON.parse(
+    readFileSync(new URL('./fixtures/python-direct-orders/myriad.json', import.meta.url), 'utf8'),
+  );
+  if (!isObjectRecord(raw)) throw new Error('Invalid Myriad parity fixture root');
+  const eip712 = raw.eip712;
+  const credentials = raw.credentials;
+  const options = raw.options;
+  const cases = raw.cases;
+  if (
+    !isObjectRecord(eip712) ||
+    !isObjectRecord(eip712.domain) ||
+    !isObjectRecord(eip712.types) ||
+    !Array.isArray(eip712.types.Order) ||
+    !isObjectRecord(credentials) ||
+    !isObjectRecord(options) ||
+    !Array.isArray(cases)
+  ) {
+    throw new Error('Invalid Myriad parity fixture structure');
+  }
+  const orderFields: DirectOrderParityField[] = eip712.types.Order.map((field) => {
+    if (!isObjectRecord(field)) throw new Error('Invalid EIP-712 field entry');
+    return {
+      name: readStringField(field, 'name'),
+      type: readStringField(field, 'type'),
+    };
+  });
+  const parsedCases: Array<DirectOrderParityPlaceCase | DirectOrderParityCancelCase> = cases.map(
+    (entry) => {
+      if (!isObjectRecord(entry)) throw new Error('Invalid parity case entry');
+      const name = readStringField(entry, 'name');
+      const expected = parseParityExpected(entry.expected);
+      if ('order' in entry && entry.order !== undefined) {
+        if (!isObjectRecord(entry.order)) throw new Error('Invalid case order');
+        const side = readStringField(entry.order, 'side');
+        if (side !== 'buy' && side !== 'sell') throw new Error(`Invalid side ${side}`);
+        return {
+          name,
+          order: {
+            id: readStringField(entry.order, 'id'),
+            marketId: readStringField(entry.order, 'marketId'),
+            outcomeId: readStringField(entry.order, 'outcomeId'),
+            side,
+            price: readNumberField(entry.order, 'price'),
+            size: readNumberField(entry.order, 'size'),
+          },
+          salt: readNumberField(entry, 'salt'),
+          expected,
+        };
+      }
+      return {
+        name,
+        venueOrderId: readStringField(entry, 'venueOrderId'),
+        expected,
+      };
+    },
+  );
+  return {
+    venue: readStringField(raw, 'venue'),
+    eip712: {
+      domain: {
+        name: readStringField(eip712.domain, 'name'),
+        version: readStringField(eip712.domain, 'version'),
+        chainId: readNumberField(eip712.domain, 'chainId'),
+        verifyingContract: readStringField(eip712.domain, 'verifyingContract'),
+      },
+      primaryType: readStringField(eip712, 'primaryType'),
+      types: { Order: orderFields },
+    },
+    throwawayPrivateKey: readStringField(raw, 'throwawayPrivateKey'),
+    trader: readStringField(raw, 'trader'),
+    credentials: {
+      apiKey: readStringField(credentials, 'apiKey'),
+      apiSecret: readStringField(credentials, 'apiSecret'),
+    },
+    nowMs: readNumberField(raw, 'nowMs'),
+    options: {
+      collateralDecimals: readNumberField(options, 'collateralDecimals'),
+    },
+    cases: parsedCases,
+  };
+}
+
+describe('Myriad shared Python direct-order parity fixture', () => {
+  const parityFixture = loadMyriadDirectOrderParityFixture();
+
+  it('pins the exact EIP-712 domain, order payload, signature, and HMAC headers across place and cancel', async () => {
+    expect(parityFixture.venue).toBe('myriad');
+    expect(MYRIAD_ORDER_DOMAIN).toEqual(parityFixture.eip712.domain);
+    expect(parityFixture.eip712.primaryType).toBe('Order');
+
+    const timestampSeconds = Math.floor(parityFixture.nowMs / 1_000);
+    const placeCases = parityFixture.cases.filter(
+      (entry): entry is DirectOrderParityPlaceCase => 'order' in entry,
+    );
+    const cancelCases = parityFixture.cases.filter(
+      (entry): entry is DirectOrderParityCancelCase => 'venueOrderId' in entry,
+    );
+    expect(placeCases.length).toBeGreaterThanOrEqual(2);
+    expect(cancelCases.length).toBe(1);
+
+    const calls: Array<{ url: string; method: string; headers: Headers; body?: string }> = [];
+    const expectedOrderHashes = new Map<string, string>();
+    for (const placeCase of placeCases) {
+      const marketParts = placeCase.order.marketId.split(':');
+      const outcomeParts = placeCase.order.outcomeId.split(':');
+      const marketId = Number(marketParts[marketParts.length - 1]);
+      const outcomeId = Number(outcomeParts[outcomeParts.length - 1]);
+      const built = buildMyriadOrder({
+        trader: parityFixture.trader,
+        marketId,
+        outcomeId,
+        side: placeCase.order.side,
+        amount: placeCase.order.size,
+        amountDecimals: parityFixture.options.collateralDecimals,
+        price: placeCase.order.price,
+        nonce: String(placeCase.salt),
+      });
+      expect(built).toEqual(placeCase.expected.body.order);
+
+      const typedHash = TypedDataEncoder.hash(
+        parityFixture.eip712.domain,
+        parityFixture.eip712.types,
+        built,
+      );
+      const signed = await signMyriadOrder(parityFixture.throwawayPrivateKey, built);
+      expect(typedHash).toBe(placeCase.expected.orderHash);
+      expect(signed).toEqual({
+        orderHash: placeCase.expected.orderHash,
+        signature: placeCase.expected.body.signature,
+      });
+
+      const rawBody = JSON.stringify(placeCase.expected.body);
+      const headers = buildMyriadRequestHeaders({
+        credentials: parityFixture.credentials,
+        method: placeCase.expected.method,
+        pathWithQuery: placeCase.expected.path,
+        rawBody,
+        timestampSeconds,
+      });
+      expect(Object.keys(headers).sort()).toEqual(placeCase.expected.headerNames);
+      expect({
+        'x-api-key': headers['x-api-key'],
+        'x-api-timestamp': headers['x-api-timestamp'],
+        'x-api-signature': headers['x-api-signature'],
+      }).toEqual(placeCase.expected.signedHeaders);
+      expectedOrderHashes.set(rawBody, signed.orderHash);
+    }
+
+    const fetchImpl = jest.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const body = typeof init?.body === 'string' ? init.body : undefined;
+      calls.push({ url, method, headers: new Headers(init?.headers), body });
+
+      if (url === `${API}/markets/42?trading_model=ob&network_id=56`) {
+        return json({ id: 42, networkId: 56, tradingModel: 'ob' });
+      }
+      if (url === RPC) {
+        const parsedRpc: unknown = JSON.parse(body ?? '{}');
+        if (!isObjectRecord(parsedRpc)) throw new Error('Invalid RPC body');
+        const rpcId = readNumberField(parsedRpc, 'id');
+        const rpcMethod = readStringField(parsedRpc, 'method');
+        if (rpcMethod === 'eth_chainId') return json({ id: rpcId, result: '0x38' });
+        if (rpcMethod === 'eth_call' && Array.isArray(parsedRpc.params)) {
+          const callObj = parsedRpc.params[0];
+          if (!isObjectRecord(callObj)) throw new Error('Invalid eth_call params');
+          if (
+            readStringField(callObj, 'data') ===
+            manager.encodeFunctionData('getMarketCollateral', [42])
+          ) {
+            return json({ id: rpcId, result: coder.encode(['address'], [COLLATERAL]) });
+          }
+          return json({ id: rpcId, result: coder.encode(['uint8'], [18]) });
+        }
+      }
+      if (url === `${API}/orders` && method === 'POST') {
+        const hash = expectedOrderHashes.get(body ?? '');
+        if (!hash) throw new Error(`unexpected POST body: ${body ?? ''}`);
+        return json({ orderHash: hash, status: 'open', timeInForce: 'GTC' });
+      }
+      if (url.startsWith(`${API}/orders/`) && method === 'DELETE') {
+        const orderHash = url.slice(`${API}/orders/`.length);
+        return json({ orderHash, status: 'cancelled' });
+      }
+      throw new Error(`unexpected request: ${method} ${url}`);
+    });
+
+    const accounts = createVenueAccountsClient({
+      fetchImpl,
+      myriadBaseUrl: API,
+      clock: () => parityFixture.nowMs,
+      venueCredentials: {
+        myriad: {
+          privateKey: parityFixture.throwawayPrivateKey,
+          apiKey: parityFixture.credentials.apiKey,
+          apiSecret: parityFixture.credentials.apiSecret,
+          rpcUrl: RPC,
+        },
+      },
+    });
+
+    for (const placeCase of placeCases) {
+      const placed = await accounts.myriad.createOrder({
+        marketId: placeCase.order.marketId,
+        outcomeId: placeCase.order.outcomeId,
+        side: placeCase.order.side,
+        type: 'limit',
+        amount: placeCase.order.size,
+        price: placeCase.order.price,
+        nonce: String(placeCase.salt),
+      });
+      expect(placed.id).toBe(placeCase.expected.orderHash);
+    }
+
+    const postCalls = calls.filter(
+      (call) => call.url === `${API}/orders` && call.method === 'POST',
+    );
+    expect(postCalls).toHaveLength(placeCases.length);
+    for (let i = 0; i < placeCases.length; i += 1) {
+      const placeCase = placeCases[i]!;
+      const captured = postCalls[i]!;
+      expect(captured.body).toBe(JSON.stringify(placeCase.expected.body));
+      expect([...captured.headers.keys()].sort()).toEqual(placeCase.expected.headerNames);
+      expect({
+        'x-api-key': captured.headers.get('x-api-key'),
+        'x-api-timestamp': captured.headers.get('x-api-timestamp'),
+        'x-api-signature': captured.headers.get('x-api-signature'),
+      }).toEqual(placeCase.expected.signedHeaders);
+    }
+
+    const cancelCase = cancelCases[0]!;
+    const canceled = await accounts.myriad.cancelOrder(cancelCase.venueOrderId);
+    expect(canceled.status).toBe('canceled');
+    const deleteCall = calls.find((call) => call.method === 'DELETE');
+    expect(deleteCall).toBeDefined();
+    expect(deleteCall?.url).toBe(`${API}${cancelCase.expected.path}`);
+    expect(deleteCall?.body).toBe(JSON.stringify(cancelCase.expected.body));
+    expect([...(deleteCall?.headers.keys() ?? [])].sort()).toEqual(cancelCase.expected.headerNames);
+    expect({
+      'x-api-key': deleteCall?.headers.get('x-api-key'),
+      'x-api-timestamp': deleteCall?.headers.get('x-api-timestamp'),
+      'x-api-signature': deleteCall?.headers.get('x-api-signature'),
+    }).toEqual(cancelCase.expected.signedHeaders);
   });
 });

@@ -1322,6 +1322,9 @@ export async function runCli(argv: string[], dependencies: CliDependencies = {})
       home,
       loadTradingEnabled,
       makeSigner: signerFromKey,
+      geminiVenue: 'gemini',
+      kalshiVenue: 'kalshi',
+      novigVenue: 'novig',
     });
   }
 

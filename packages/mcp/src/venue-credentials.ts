@@ -38,6 +38,101 @@ export function venueCredentials(
   );
 }
 
+const CALLER_KEY_ID_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const PRIVATE_KEY_END_RE = /-----END [A-Z ]*PRIVATE KEY-----/;
+
+export interface CallerSigningCredentials {
+  readonly keyId: string;
+  readonly privateKeyPem: string;
+}
+
+function pickUniqueCredential(
+  credentials: Record<string, string>,
+  fields: readonly string[],
+  label: string,
+  prefix: string,
+): string | undefined {
+  let selected: string | undefined;
+  for (const field of fields) {
+    const raw = Object.hasOwn(credentials, field) ? credentials[field] : undefined;
+    const value = typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : undefined;
+    if (value === undefined) continue;
+    if (selected !== undefined && selected !== value) {
+      throw new Error(
+        `REFUSED: conflicting ${label} credentials configured under ${prefix}*. Set only one.`,
+      );
+    }
+    selected = value;
+  }
+  return selected;
+}
+
+const CALLER_SIGNED_CREDENTIAL_FIELDS: readonly string[] = [
+  'keyId',
+  'v3KeyId',
+  'privateKeyPem',
+  'v3PrivateKeyPem',
+  'privateKey',
+];
+const CALLER_SIGNED_CREDENTIAL_FIELD_SET = new Set(CALLER_SIGNED_CREDENTIAL_FIELDS);
+
+/** True when any caller-signed key id or private key credential is configured for this venue. */
+export function hasCallerSignedCredentials(
+  venueEnv: Record<string, string>,
+  venue: string,
+): boolean {
+  const creds = venueCredentials(venueEnv, venue);
+  for (const field of CALLER_SIGNED_CREDENTIAL_FIELDS) {
+    const value = Object.hasOwn(creds, field) ? creds[field] : undefined;
+    if (typeof value === 'string' && value.trim().length > 0) return true;
+  }
+  return false;
+}
+
+/** Return a copy of venue credentials without V3 caller-signing key fields, so private signing
+ *  material is never serialized into a legacy JSON body during credential migration. */
+export function stripCallerSignedCredentialFields<T extends Record<string, unknown>>(
+  credentials: T,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(credentials)) {
+    if (!CALLER_SIGNED_CREDENTIAL_FIELD_SET.has(key)) out[key] = value;
+  }
+  return out;
+}
+
+/** Read and fail-closed validate transient caller-signed credentials from the injected venue env.
+ *  Never reads process.env directly and never echoes secret values in errors. */
+export function callerSignedCredentials(
+  venueEnv: Record<string, string>,
+  venue: string,
+): CallerSigningCredentials {
+  const prefix = venueCredentialPrefix(venue);
+  const creds = venueCredentials(venueEnv, venue);
+  const keyId = pickUniqueCredential(creds, ['keyId', 'v3KeyId'], 'caller key id', prefix);
+  const rawPem = pickUniqueCredential(
+    creds,
+    ['privateKeyPem', 'v3PrivateKeyPem', 'privateKey'],
+    'caller private key',
+    prefix,
+  );
+  if (!keyId || !rawPem) {
+    throw new Error(
+      `REFUSED: caller-signed ${venue} requests require ${prefix}KEY_ID and ` +
+        `${prefix}PRIVATE_KEY_PEM in the MCP server env.`,
+    );
+  }
+  if (!CALLER_KEY_ID_UUID_RE.test(keyId)) {
+    throw new Error(`REFUSED: ${prefix}KEY_ID must be a valid key UUID.`);
+  }
+  const privateKeyPem =
+    rawPem.includes('\\n') && !rawPem.includes('\n') ? rawPem.replace(/\\n/g, '\n') : rawPem;
+  if (!PRIVATE_KEY_BLOCK.test(privateKeyPem) || !PRIVATE_KEY_END_RE.test(privateKeyPem)) {
+    throw new Error(`REFUSED: ${prefix}PRIVATE_KEY_PEM must be a valid PEM private key.`);
+  }
+  return { keyId, privateKeyPem };
+}
+
 // Covers every name in the execution service's CALLER_CREDENTIAL_FIELDS plus common wallet names.
 // Matched on the lower-cased alphanumerics, so api_key, API-KEY and apiKey are one name.
 const CREDENTIAL_NAME =

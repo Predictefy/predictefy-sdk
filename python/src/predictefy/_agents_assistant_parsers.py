@@ -31,7 +31,6 @@ _AUTO_PREVIEW_STATUSES = frozenset(
 )
 _SETTLEMENT_STATUSES = frozenset({"settled", "void", "open", "pending"})
 _MAX_PREVIEW_WINDOW_HOURS = 168
-_MAX_SAFE_INT = 2**53 - 1
 _MAX_REVISION = 2_147_483_647
 
 _PROPOSAL_REQUIRED_KEYS = (
@@ -237,7 +236,7 @@ def _parse_target(val: object, name: str, status: int) -> None:
             raise _bad(status, f"Invalid assistant response: invalid series fields for {name}")
         _str(target["venue"], f"{name}.venue", status)
         _str(target["seriesId"], f"{name}.seriesId", status)
-        _int(target["intervalSeconds"], f"{name}.intervalSeconds", status, lo=1, hi=_MAX_SAFE_INT)
+        _int(target["intervalSeconds"], f"{name}.intervalSeconds", status, lo=60, hi=2_678_400)
         _enum(target["outcomeRole"], _OUTCOME_ROLES, f"{name}.outcomeRole", status)
         return
     raise _bad(status, f"Invalid assistant response: unknown target kind for {name}")

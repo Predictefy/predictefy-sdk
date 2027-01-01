@@ -5,6 +5,7 @@
 //   await client.router.fetchMarkets({ query: 'fed' });
 // Every method is a thin typed call over the hosted REST API — zero venue logic here.
 import { keccak256, toUtf8Bytes } from 'ethers';
+import { unwrapObjectEnvelope, withNormalizedBatchIds } from './batch-resilience.js';
 import { recordCursor } from './cursor.js';
 import {
   HttpClient,
@@ -360,6 +361,8 @@ export interface PredictefyOptions {
   /** Auto-retry GET requests once on 429, honoring Retry-After (default true).
    *  POSTs (batch books, execution price, checkout) are never auto-retried. */
   retryOn429?: boolean;
+  /** Auto-retry GETs once on transient 502/503/504 (default false); POSTs never auto-retry. */
+  retryOn5xx?: boolean;
   /** Deadline in ms for each hosted API and execution request, reading the body and retries after a
    *  dropped connection included (default 30_000). The one automatic retry after a 429 gets a new
    *  deadline, and the wait before it is not counted. A timeout throws NetworkError with code
@@ -1531,6 +1534,7 @@ export class ExecClient {
     body: unknown,
     key: string | undefined,
     extraHeaders?: Record<string, string>,
+    retryableTransportError = false,
   ): Promise<ExecResult<T>> {
     const headers: Record<string, string> =
       extraHeaders === undefined
@@ -1539,6 +1543,7 @@ export class ExecClient {
     const response = await this.http.request<T>('POST', this.path(venue, suffix), {
       body,
       headers,
+      ...(retryableTransportError ? { retryableTransportError: true } : {}),
     });
     return execResult(response.data, response.warnings);
   }
@@ -1554,7 +1559,14 @@ export class ExecClient {
     extraHeaders?: Record<string, string>,
   ): Promise<ExecResult<T>> {
     try {
-      return await this.postResult<T>(venue, suffix, body, key.value, extraHeaders);
+      return await this.postResult<T>(
+        venue,
+        suffix,
+        body,
+        key.value,
+        extraHeaders,
+        key.callerSupplied && !key.sweep,
+      );
     } catch (error) {
       const relays = suffix === '/orders/submit';
       throw execWriteError(error, { venue, executionId, key, relays });
@@ -1569,9 +1581,9 @@ export class ExecClient {
   ): Promise<ExecBuildOrderResult> {
     const { venue, idempotencyKey: _key, ...body } = params;
     type Built = ExecutionDTO | ExecDryRunBuild | ExecDryRunGroupBuild;
-    // A preview stores nothing, so its failures keep the ordinary transport semantics.
+    // A preview stores nothing, so a dropped connection stays retryable without auto-retrying.
     return params.dryRun === true
-      ? this.postResult<Built>(venue, '/orders/build', body, key.value)
+      ? this.postResult<Built>(venue, '/orders/build', body, key.value, undefined, true)
       : this.write<Built>(venue, '/orders/build', body, key, null);
   }
 
@@ -2568,7 +2580,7 @@ export class ExchangeClient {
     const bounds = prepareCloseBounds(params);
     const page = unwrapList(
       await this.http.request<UnifiedMarket[]>('GET', this.path('fetchMarkets'), {
-        query: bounds.query,
+        query: withNormalizedBatchIds(bounds.query),
       }),
     );
     // 2026-10-05: Under close bounds, a page from a server that ignored them throws
@@ -2623,14 +2635,10 @@ export class ExchangeClient {
     const envelope = await this.http.request<UnifiedMarket>('GET', this.path('fetchMarket'), {
       query,
     });
+    const data = unwrapObjectEnvelope(envelope, 'market');
     assertNativeDetailProfile(detailProfile, envelope.meta);
-    assertNativeIdentityLookupValues(
-      nativeLookupKind,
-      nativeLookupValue,
-      envelope.meta,
-      envelope.data,
-    );
-    return envelope.data;
+    assertNativeIdentityLookupValues(nativeLookupKind, nativeLookupValue, envelope.meta, data);
+    return data;
   }
 
   /** GET /api/{exchange}/fetchEvents — a page of catalog-derived events. */
@@ -2826,13 +2834,14 @@ export class ExchangeClient {
     return book;
   }
 
-  /** POST /api/{exchange}/fetchOrderBooks — batch books, keyed by outcome id. */
+  /** POST /api/{exchange}/fetchOrderBooks - batch books, keyed by outcome id. */
   async fetchOrderBooks(outcomeIds: string[]): Promise<Record<string, OrderBook>> {
-    return (
-      await this.http.request<Record<string, OrderBook>>('POST', this.path('fetchOrderBooks'), {
-        body: { args: [outcomeIds] },
-      })
-    ).data;
+    const envelope = await this.http.request<Record<string, OrderBook>>(
+      'POST',
+      this.path('fetchOrderBooks'),
+      { body: { args: [outcomeIds] } },
+    );
+    return unwrapObjectEnvelope(envelope, 'order books');
   }
 
   /** GET /api/{exchange}/fetchTrades — recent tape for one outcome, optionally
@@ -3866,6 +3875,7 @@ export class Predictefy {
   readonly #baseUrl: string;
   readonly #execBaseUrl?: string | null;
   private readonly retryOn429?: boolean;
+  private readonly retryOn5xx?: boolean;
   private readonly timeoutMs?: number;
   private readonly fetchFn?: typeof fetch;
   private readonly sleepFn?: (ms: number) => Promise<void>;
@@ -3890,6 +3900,7 @@ export class Predictefy {
     this.#apiKey = apiKey;
     this.#hasStreamAuth = typeof apiKey === 'string' && apiKey.trim().length > 0;
     this.retryOn429 = options.retryOn429;
+    this.retryOn5xx = options.retryOn5xx;
     this.timeoutMs = options.timeoutMs;
     this.fetchFn = options.fetch;
     this.sleepFn = options.sleep;
@@ -3913,6 +3924,7 @@ export class Predictefy {
       baseUrl: this.#baseUrl,
       apiKey,
       retryOn429: options.retryOn429,
+      retryOn5xx: options.retryOn5xx,
       timeoutMs: options.timeoutMs,
       fetchFn: options.fetch,
       sleep: options.sleep,
@@ -4017,6 +4029,7 @@ export class Predictefy {
         baseUrl: this.#execBaseUrl,
         apiKey: this.#apiKey,
         retryOn429: this.retryOn429,
+        retryOn5xx: this.retryOn5xx,
         timeoutMs: this.timeoutMs,
         fetchFn: this.fetchFn,
         sleep: this.sleepFn,

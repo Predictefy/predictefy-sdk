@@ -27,6 +27,7 @@ from predictefy.direct.gemini_adapter import GeminiDirectAdapter
 from predictefy.direct.hyperliquid_adapter import HyperliquidDirectAdapter
 from predictefy.direct.kalshi_adapter import KalshiDirectAdapter
 from predictefy.direct.market_spec import MarketExecutionSpecPayload
+from predictefy.direct.myriad import MyriadDirectAdapter, myriad_order_digest
 from predictefy.direct.polymarket_adapter import PolymarketDirectAdapter
 from predictefy.direct.polymarket_us_adapter import PolymarketUsDirectAdapter
 from predictefy.direct.sxbet_adapter import SxbetDirectAdapter
@@ -35,11 +36,13 @@ from predictefy.direct.wal import DirectOrder
 REPO_EXAMPLES = Path(__file__).resolve().parents[3] / "packages" / "sdk" / "test" / "fixtures" / "python-direct-orders"
 LOCAL_EXAMPLES = Path(__file__).with_name("direct_order_examples")
 FILES = [
-    "gemini.json", "hyperliquid.json", "kalshi.json", "limitless.json", "opinion.json",
-    "polymarket.json", "polymarket_us.json", "predictfun.json", "sxbet.json",
+    "gemini.json", "hyperliquid.json", "kalshi.json", "limitless.json", "myriad.json",
+    "opinion.json", "polymarket.json", "polymarket_us.json", "predictfun.json", "sxbet.json",
 ]
 # These headers carry the signature, so their values are compared too. All keys are throwaway.
 SIGNED_HEADERS = ("kalshi-access-", "poly_", "x-gemini-", "x-pm-")
+# Myriad signs requests with x-api-* HMAC headers (kept separate so Predict.fun's x-api-key stays unsigned).
+MYRIAD_SIGNED_HEADERS = ("x-api-key", "x-api-timestamp", "x-api-signature")
 # Headers that only one SDK sends. None of them is signed or changes the order.
 ONE_SDK_HEADERS = {"gemini": {"content-length"}, "hyperliquid": {"accept"}, "sxbet": {"accept"}}
 CANCEL_MARKET = {"hyperliquid": "asset", "kalshi": "market_ticker", "polymarket_us": "market_slug"}
@@ -82,6 +85,16 @@ def _adapter(examples: dict[str, Any], **extra: Any) -> Any:
         return KalshiDirectAdapter(
             api_key_id="example-key", private_key_pem="example-pem", native_signer=_KalshiSigner(),
             order_api=options["orderApi"], **clock,
+        )
+    if venue == "myriad":
+        creds = examples.get("credentials") or {}
+        return MyriadDirectAdapter(
+            private_key_hex=key,
+            api_key=creds.get("apiKey", "example-key"),
+            api_secret=creds.get("apiSecret", "example-secret"),
+            collateral_decimals=options.get("collateralDecimals", 18),
+            native_signer=False,
+            **clock,
         )
     if venue == "polymarket":
         return PolymarketDirectAdapter(
@@ -159,19 +172,28 @@ def test_request_matches_the_typescript_builder(
                 sx_order = {**expected["body"]["orders"][0], "clientOrderId": f"predictefy_{digest[:48]}"}
                 expected["body"] = {**expected["body"], "orders": [sx_order]}
         else:
-            market = {CANCEL_MARKET[venue]: case["cancelMarket"]} if "cancelMarket" in case else {}
-            request = adapter.sign_cancel(case["venueOrderId"], **market)
+            kwargs: dict[str, Any] = {}
+            if "cancelMarket" in case:
+                kwargs[CANCEL_MARKET[venue]] = case["cancelMarket"]
+            if "orderPayload" in case:
+                kwargs["order_payload"] = case["orderPayload"]
+            request = adapter.sign_cancel(case["venueOrderId"], **kwargs)
         origin = adapter.origin
     if venue == "gemini":
         expected["signedHeaders"] = _python_gemini_headers(expected["signedHeaders"])
     headers = {name.lower(): value for name, value in request.headers.items()}
-    signed = {name: value for name, value in headers.items() if name.startswith(SIGNED_HEADERS)}
+    signed_prefixes = MYRIAD_SIGNED_HEADERS if venue == "myriad" else SIGNED_HEADERS
+    signed = {name: value for name, value in headers.items() if name.startswith(signed_prefixes)}
     expected["headerNames"] = sorted(set(expected["headerNames"]) ^ ONE_SDK_HEADERS.get(venue, set()))
-    assert _typed({
+    body = json.loads(request.body) if request.body else None
+    actual: dict[str, Any] = {
         "origin": origin, "method": request.method, "path": request.path,
         "headerNames": sorted(headers), **({"signedHeaders": signed} if signed else {}),
-        "body": json.loads(request.body) if request.body else None,
-    }) == _typed(expected)
+        "body": body,
+    }
+    if venue == "myriad" and "order" in case:
+        actual["orderHash"] = "0x" + myriad_order_digest(body["order"]).hex()
+    assert _typed(actual) == _typed(expected)
 
 
 def test_every_direct_venue_has_an_example() -> None:

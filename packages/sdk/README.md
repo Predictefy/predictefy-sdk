@@ -16,10 +16,12 @@ served count while its client-side owner-account path below is unaffected.
 Pascal, XO Market, and PRED ship isolated server execution paths. Pascal supports
 server-built place and cancel permits (build, submit, and cancel). XO Market supports
 build, submit, and off-chain CLOB REST cancel behind a verified exchange allowlist
-(no live credentialed XO submit or cancel has been verified end-to-end yet). PRED order execution is not available on
-the hosted API, because the venue refuses orders that Predictefy submits for caller-owned Safe
-wallets. Catalog reads and order books cover all three, plus a public trades tape on Pascal only. Pascal alone has a hosted account path (public balances, positions,
-open orders and fills by Solana owner address, 2026-09-19); none has a venue-history path.
+(no live credentialed XO submit or cancel has been verified end-to-end yet). PRED supports hosted
+build, submit, cancel, status refresh, and caller-credentialed position and balance reads on Base
+V1 and V2 exchanges using your Safe as maker, local EOA signing, and your own per-request PRED API
+key and JWT pair. Catalog reads and order books cover all three, plus a public trades tape on Pascal
+only. Pascal has a public hosted account path (balances, positions, open orders, and fills by Solana
+owner address, 2026-09-19); none has a venue-history path.
 
 PredictStreet adds keyless ADI Chain catalog/detail/books plus a server-built VAULT execution
 path supporting build, submit, and cancel (`POST /api/orders/cancel`). Venue trading availability
@@ -65,8 +67,8 @@ Guides:
 
 ## Quickstart
 
-> **Beta versions:** This guide covers `@predictefy/sdk@1.0.0-beta.27` and the matching
-> Python SDK, `predictefy==1.0.0b27`.
+> **Beta versions:** This guide covers `@predictefy/sdk@1.0.0-beta.28` and the matching
+> Python SDK, `predictefy==1.0.0b28`.
 
 ```ts
 import Predictefy from '@predictefy/sdk';
@@ -665,10 +667,12 @@ whose hosted submits use the regional relay described above. Predict.fun is refu
 signing because it requires the original intent and venue-verified market mapping; use
 `client.accounts.predictfun.createOrder` instead.
 
-PRED is not available on the hosted API: the venue refuses orders that Predictefy submits for
-caller-owned Safe wallets, so a build answers `404 VENUE_NOT_SUPPORTED`. The signing helpers below are
-for callers with their own PRED arrangement. PRED restricts the US, UK, France, Ontario, Singapore,
-Poland, Thailand, and Taiwan and prohibits location masking; compliance remains your responsibility.
+PRED is live on the hosted API for Base V1 and V2 exchanges (`buildOrder`, `submitOrder`, cancel,
+status refresh, and caller-credentialed position and balance reads). Orders use your Base Safe as
+maker, sign locally with the controlling EOA, and send your own PRED API key and JWT pair per
+request (Predictefy never stores them; platform-key submissions for caller-owned Safes are not
+supported by PRED). PRED restricts the US, UK, France, Ontario, Singapore, Poland, Thailand, and
+Taiwan and prohibits location masking; compliance remains your responsibility.
 
 PRED Safe enablement uses an unusual raw signature with no EIP-191 prefix. Never sign the venue's
 returned hash blindly. The SDK helper locally rebuilds the canonical Safe transaction hash, verifies
@@ -688,9 +692,10 @@ const safeSignature = signPredSafeTransaction(process.env.PRED_EOA_PRIVATE_KEY!,
 SX Bet retired its V2 order and trading API on 2026-08-26, so this SDK uses V3 by default. Setting
 `apiVersion: 'v2'` or `SXBET_API_VERSION=v2` works only against a V2 sandbox.
 
-SX Bet server execution is not supported. `client.accounts.sxbet` calls sx.bet directly,
-and the trading wallet must be registered with sx.bet or the venue returns
-`INSUFFICIENT_KYC`.
+SX Bet supports hosted V3 execution (`buildOrder`, `submitOrder`, cancel, and status refresh with
+local wallet signing and your per-request V3 API key). For venue-direct trading without hosted
+relay, `client.accounts.sxbet` calls sx.bet directly, and the trading wallet must be registered
+with sx.bet or the venue returns `INSUFFICIENT_KYC`.
 
 - **An API key is required to trade.** Create it at sx.bet; keys made for V2 do not work. Keep it
   safe, because the key alone can cancel all of your open orders.

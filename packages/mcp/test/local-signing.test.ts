@@ -115,7 +115,11 @@ describe('opt-in local signing', () => {
   it.each([
     ['a malformed digest', { artifactDigest: '0x1234' }, /artifactDigest .* is required/],
     ['a CLOB venue without side', { side: undefined }, /side .* is required/],
-    ['an unsupported venue', { venue: 'kalshi' }, /NOT_SUPPORTED: kalshi.*hyperliquid, myriad/],
+    [
+      'an unsupported venue',
+      { venue: 'kalshi' },
+      /NOT_SUPPORTED: kalshi.*hyperliquid, limitless, myriad/,
+    ],
   ])('refuses %s before any call', async (_label, args, message) => {
     const { client, calls } = fakeExec(dto());
     const { submit } = await arm(client);

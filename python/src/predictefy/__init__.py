@@ -433,6 +433,16 @@ from .native_signer import (
     sign_packed_order,
     sign_polymarket_order,
 )
+from .signers import (
+    build_eip712_signable_message,
+    encode_pascal_cancel_permit, encode_pascal_place_permit,
+    sign_clob_order,
+    sign_novig_v3_headers,
+    sign_pascal_permit,
+    sign_rain_transaction, sign_xo_smart_account_order,
+    wrap_xo_kernel_signature,
+)
+from .accounts import GeminiAccountClient, MyriadAccountClient, PascalAccountClient, RainAccountClient
 from .agents_live_types import LiveRunStatus, parse_live_eligibility
 from .agents_ta3 import (
     ClonePublicTemplateResult,
@@ -921,6 +931,14 @@ __all__ = [
     "sign_kalshi_request",
     "sign_packed_order",
     "sign_polymarket_order",
+    "build_eip712_signable_message",
+    "encode_pascal_cancel_permit", "encode_pascal_place_permit",
+    "sign_clob_order",
+    "sign_novig_v3_headers",
+    "sign_pascal_permit",
+    "sign_rain_transaction", "sign_xo_smart_account_order",
+    "wrap_xo_kernel_signature",
+    "GeminiAccountClient", "MyriadAccountClient", "PascalAccountClient", "RainAccountClient",
     # Trading Agent Studio TA1L: Portal live execution clients (agents-v1.3) and wire types.
     "AGENTS_CONTRACT_HEADER",
     "AGENTS_LIVE_CONTRACT_VERSION",

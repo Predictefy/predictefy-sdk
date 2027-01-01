@@ -39,7 +39,9 @@ export const SERIES_OUTCOME_ROLES: readonly ['up', 'down', 'yes', 'no'] = [
   'no',
 ];
 
-export const MAX_SERIES_INTERVAL_SECONDS = 31_536_000;
+// The same limits as the live /v1/agents/validate route and the published OpenAPI contract (1 minute to 31 days).
+export const MIN_SERIES_INTERVAL_SECONDS = 60;
+export const MAX_SERIES_INTERVAL_SECONDS = 2_678_400;
 export const MAX_SERIES_ID_LENGTH = 120;
 export const MAX_TARGETS = 8;
 export const MAX_WATCHLIST_MARKETS = 25;
@@ -75,13 +77,18 @@ const safeIdString = z
     'Expected a non-blank identifier without padding or control characters.',
   );
 
+const INTERVAL_MESSAGE = `intervalSeconds must be a whole number from ${MIN_SERIES_INTERVAL_SECONDS} to ${MAX_SERIES_INTERVAL_SECONDS}.`;
+
 const venueSlug = z.string().regex(VENUE_SLUG, 'Expected a lowercase venue slug.');
 
 export const seriesTargetSchema = z.strictObject({
   kind: z.literal('series'),
   venue: venueSlug,
   seriesId: safeIdString,
-  intervalSeconds: z.int().min(1).max(MAX_SERIES_INTERVAL_SECONDS),
+  intervalSeconds: z
+    .int(INTERVAL_MESSAGE)
+    .min(MIN_SERIES_INTERVAL_SECONDS, INTERVAL_MESSAGE)
+    .max(MAX_SERIES_INTERVAL_SECONDS, INTERVAL_MESSAGE),
   outcomeRole: z.enum(SERIES_OUTCOME_ROLES),
 });
 
@@ -117,7 +124,7 @@ export type AgentTarget = z.infer<typeof agentTargetSchema>;
 
 export type TargetValidationResult<T> = { ok: true; value: T } | { ok: false; error: string };
 
-/** Pure boundary validator for rolling series market targets (rejects intervalSeconds <= 0, invalid outcomeRole, and unsafe keys). */
+/** Pure boundary validator for rolling series market targets (rejects intervalSeconds outside 60 to 2678400, invalid outcomeRole, and unsafe keys). */
 export function validateSeriesTarget(value: unknown): TargetValidationResult<SeriesTarget> {
   if (!isRecord(value) || hasForbiddenOwnKey(value)) {
     return { ok: false, error: 'series target must be a safe object' };

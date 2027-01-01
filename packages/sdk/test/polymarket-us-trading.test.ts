@@ -453,7 +453,7 @@ describe('Polymarket US venue-direct trading', () => {
       }),
     ).rejects.toBeInstanceOf(ValidationError);
 
-    await expect(accounts.polymarketUs.fetchBalance()).rejects.toMatchObject({
+    await expect(accounts.polymarketUs.fetchClosedOrders()).rejects.toMatchObject({
       constructor: NotSupportedError,
       code: 'NOT_SUPPORTED',
     });

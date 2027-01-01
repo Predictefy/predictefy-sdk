@@ -129,7 +129,7 @@ describe('golden parity across all 6 MCP domain tool modules', () => {
     const { tools } = await rig.client.listTools();
     const sorted = [...tools].sort((a, b) => a.name.localeCompare(b.name));
     expect(sorted.length).toBeGreaterThanOrEqual(70);
-    expect(sha256(sorted)).toBe('cb7b6b8ec7463c532c1ae949e1cf767f6d64baad7abace3ddaf0fbfd3804011c');
+    expect(sha256(sorted)).toBe('33fa9ea12c50caa49a056604546e7cc2bee619dd6aae2cf121e50e80c08aac7f');
   });
 
   it('pins data-tools golden outputs, wire requests, and refusals', async () => {
@@ -454,7 +454,7 @@ describe('golden parity across all 6 MCP domain tool modules', () => {
     }
     const wire = rig.calls.map((c) => ({ method: c.method, url: c.url, body: c.body }));
     expect(sha256({ outputs, log, wire })).toBe(
-      '1f2dd1d5725280f570a9ff91f89d791905e74b584f3e8de8646b60dd16d92252',
+      '93d9d91bd2dddaa84a7c0979c1fc22123a7843b19b6cf36f77b2d33d88148a49',
     );
   });
 

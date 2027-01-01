@@ -212,8 +212,9 @@ Every error, 4xx or 5xx, uses one shape. `code`, `message`, and `retryable` are 
 - **Public trades tape:** polymarket, kalshi, hyperliquid, limitless, sxbet, myriad, gemini,
   predictfun, pascal, predictstreet. Every other served venue answers `501 NOT_SUPPORTED` rather
   than synthesizing trades.
-- **Hosted execution:** check `GET /v1/exec/venues` for the live armed list. `pred` is not served;
-  `sxbet` remains client-side only. Pascal and PredictStreet both have proven history coverage.
+- **Hosted execution:** all 16 served venues support hosted execution. `GET /v1/exec/venues`
+  lists `pred` and `sxbet` with `readiness.buildable: true` and `submit: true`.
+  Pascal and PredictStreet both have proven history coverage.
   Venue-side access limits and compliance gates still apply.
 - **sxbet caveat:** it has a real CLOB, but hosted `fetchOrderBook` can currently return an empty
   book. Its tape, OHLCV, and capture capabilities are independent of that.
@@ -441,8 +442,14 @@ not look for one.
   Predictefy does not invent one. No venue accepts a price in cents.
 - New keys default to `read`; opt into `trade` per key in the console. Existing keys keep their scopes; a key without `trade` gets `403 SCOPE_MISSING` on trade-scoped routes.
 - Hosted `fetchBalance` intentionally returns `501 NOT_SUPPORTED`.
-- SX Bet has no hosted execution. Its client-side SDK integration keeps keys in your process and
-  requires a registered sx.bet account plus one-time betting enablement.
+- For `pred` and `sxbet`, sign orders locally and send venue credentials with each hosted
+  submission. Predictefy never stores those credentials. Your wallet private key stays local.
+- PRED (`pred`, Base CTF/CLOB) uses your Safe as maker (`owner`). Its controlling EOA (`signer`)
+  signs the type-2 EIP-712 order. Request your own API key from PRED and sign in to obtain both
+  JWTs. Submit `apiKey`, `accessToken`, and `refreshToken` with the signed order.
+- SX Bet (`sxbet`, V3 on SX Network mainnet) requires a registered wallet, betting enablement,
+  and a funded proxy. Submit the wallet's EIP-712 signature and your V3 `apiKey`.
+  The venue-direct SDK helper `client.accounts.sxbet` remains available.
 
 Validate every unsigned artifact before signing. For cross-venue rows, read the label and
 `executable` field for the execution status.

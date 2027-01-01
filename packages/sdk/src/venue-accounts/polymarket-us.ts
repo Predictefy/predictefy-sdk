@@ -17,18 +17,24 @@ import {
   type PolymarketUsSigner as PolymarketUsNativeSigner,
 } from '../direct-transport/adapters/shared.js';
 import { NetworkError, NotSupportedError, PredictefyError, ValidationError } from '../errors.js';
+import type { AccountBalanceRow, AccountFillRow, AccountPositionRow } from '../account/types.js';
 import type {
   PolymarketUsCreateOrderParams,
   PolymarketUsOrder,
   PolymarketUsVenueCredentials,
 } from './types.js';
 import {
-  accountBaseUrl,
-  fetchVenueJson,
-  finiteNumber,
-  orderWrite,
-  resolveFetch,
-} from './shared.js';
+  fetchPmusOpenOrders,
+  fetchPmusOrder,
+  resolvePmusTimeInForce,
+  type PmusReadTransport,
+  type PolymarketUsFillsOptions,
+  type PolymarketUsOpenOrdersOptions,
+  type PolymarketUsPositionsOptions,
+  type PolymarketUsReadOptions,
+} from './pmus-order-reads.js';
+import { fetchPmusBalances, fetchPmusFills, fetchPmusPositions } from './pmus-portfolio-reads.js';
+import { accountBaseUrl, fetchVenueJson, orderWrite, resolveFetch } from './shared.js';
 import { VenueVolumeSink, type VenueVolumeOptions } from './volume-sink.js';
 import { sdkVolumeAmount } from '../volume-observations.js';
 
@@ -69,21 +75,9 @@ interface WireAmount {
   currency: 'USD';
 }
 
-// Only the create/lookup response fields this path reads. Full SDK shapes are not needed.
+// Only the create response field this path reads. Full SDK shapes are not needed.
 interface CreateOrderResponse {
   id?: string;
-}
-interface WireOrder {
-  marketSlug?: string;
-  intent?: PolymarketUsOrderIntent;
-  price?: { value?: string };
-  quantity?: number;
-  cumQuantity?: number;
-  leavesQuantity?: number;
-  state?: string;
-}
-interface GetOrderResponse {
-  order?: WireOrder;
 }
 
 interface CachedOrderSlug {
@@ -252,29 +246,6 @@ function unsupported(verb: string, reason: string): NotSupportedError {
   });
 }
 
-function priceFromAmount(amount: { value?: string } | undefined): number {
-  if (!amount || !amount.value) return 0;
-  return parseFloat(amount.value);
-}
-
-// Official ORDER_STATE_* -> normalized status. The public status set has no 'expired'; it maps to 'canceled'.
-function mapOrderStatus(state: string | undefined): PolymarketUsOrder['status'] {
-  switch (state) {
-    case 'ORDER_STATE_FILLED':
-      return 'filled';
-    case 'ORDER_STATE_CANCELED':
-    case 'ORDER_STATE_EXPIRED':
-      return 'canceled';
-    case 'ORDER_STATE_REJECTED':
-      return 'rejected';
-    case 'ORDER_STATE_PARTIALLY_FILLED':
-    case 'ORDER_STATE_REPLACED':
-      return 'open';
-    default:
-      return 'pending';
-  }
-}
-
 function buildPolymarketUsAuthHeadersWithKey(
   keyId: string,
   signingKey: KeyObject,
@@ -316,6 +287,13 @@ export function buildPolymarketUsAuthHeaders(
     timestamp,
   );
 }
+
+export type {
+  PolymarketUsFillsOptions,
+  PolymarketUsOpenOrdersOptions,
+  PolymarketUsPositionsOptions,
+  PolymarketUsReadOptions,
+} from './pmus-order-reads.js';
 
 /** Client-side Ed25519 signer and venue-direct REST trader for Polymarket US limit orders. */
 export class PolymarketUsAccountClient {
@@ -372,13 +350,14 @@ export class PolymarketUsAccountClient {
       );
     }
     if (params.price === undefined) throw validation('Polymarket US limit orders require a price');
+    const tif = resolvePmusTimeInForce('PolymarketUS', params.timeInForce, 'Polymarket US');
     const credentials = this.requireCredentials();
     const { slug, intent } = resolveIntent(params);
     const quantity = this.checkedQuantity(params.amount);
 
     const priceAmount = limitAmount(intent, params.price, params.tickSize);
 
-    const body = limitBody(slug, intent, priceAmount, quantity);
+    const body = limitBody(slug, intent, priceAmount, quantity, tif.wire);
 
     // The request carries no client order id, so a repeated call is always a second order.
     const write = this.authedJson<CreateOrderResponse | undefined>(
@@ -403,6 +382,7 @@ export class PolymarketUsAccountClient {
       });
     }
 
+    const immediate = tif.short === 'IOC' || tif.short === 'FOK';
     const order: PolymarketUsOrder = {
       id,
       marketId: slug,
@@ -411,12 +391,13 @@ export class PolymarketUsAccountClient {
       type: 'limit',
       price: params.price,
       amount: quantity,
-      status: 'open',
+      status: immediate ? 'pending' : 'open',
       filled: 0,
-      remaining: quantity,
+      remaining: immediate ? 0 : quantity,
       timestamp: this.clock(),
     };
-    this.cacheOrder(id, slug, order);
+    // Immediate orders cannot rest on the book; do not cache them as open orders.
+    if (!immediate) this.cacheOrder(id, slug, order);
     // 2026-12-02: one placed observation after the venue accepts; never changes this result.
     this.volume.placed({
       instrumentId: slug,
@@ -426,7 +407,7 @@ export class PolymarketUsAccountClient {
       limitPrice: sdkVolumeAmount(params.price, 'USD/contract', 'USD'),
       side: params.side,
       orderType: 'limit',
-      timeInForce: 'GTC',
+      timeInForce: tif.short,
     });
     return order;
   }
@@ -468,37 +449,56 @@ export class PolymarketUsAccountClient {
   async buildOrder(_params: PolymarketUsCreateOrderParams): Promise<never> {
     throw unsupported('buildOrder', 'createOrder signs and submits atomically in-process');
   }
-
   async submitOrder(_built: unknown): Promise<never> {
     throw unsupported('submitOrder', 'detached signed artifacts are intentionally not exposed');
   }
-
-  async fetchOrder(_orderId: string): Promise<never> {
-    throw unsupported('fetchOrder', 'this client exposes venue-direct trading writes only');
+  fetchOrder(orderId: string, opts?: PolymarketUsReadOptions): Promise<PolymarketUsOrder> {
+    return fetchPmusOrder(this.readTransport(), orderId, opts);
   }
-
-  async fetchOpenOrders(_marketId?: string): Promise<never> {
-    throw unsupported('fetchOpenOrders', 'this client exposes venue-direct trading writes only');
+  refreshOrderStatus(orderId: string, opts?: PolymarketUsReadOptions): Promise<PolymarketUsOrder> {
+    return fetchPmusOrder(this.readTransport(), orderId, opts);
   }
-
+  fetchOpenOrders(
+    marketId?: string | PolymarketUsOpenOrdersOptions,
+    opts?: PolymarketUsOpenOrdersOptions,
+  ): Promise<PolymarketUsOrder[]> {
+    return fetchPmusOpenOrders(this.readTransport(), marketId, opts);
+  }
   async fetchClosedOrders(): Promise<never> {
-    throw unsupported('fetchClosedOrders', 'this client exposes venue-direct trading writes only');
+    throw unsupported('fetchClosedOrders', 'Polymarket US exposes open orders and activity fills');
   }
-
   async fetchAllOrders(): Promise<never> {
-    throw unsupported('fetchAllOrders', 'this client exposes venue-direct trading writes only');
+    throw unsupported('fetchAllOrders', 'Polymarket US exposes open orders and activity fills');
   }
-
-  async fetchMyTrades(): Promise<never> {
-    throw unsupported('fetchMyTrades', 'this client exposes venue-direct trading writes only');
+  fetchFills(opts?: PolymarketUsFillsOptions): Promise<AccountFillRow[]> {
+    return fetchPmusFills(this.readTransport(), opts);
   }
-
-  async fetchPositions(): Promise<never> {
-    throw unsupported('fetchPositions', 'this client exposes venue-direct trading writes only');
+  fetchMyTrades(opts?: PolymarketUsFillsOptions): Promise<AccountFillRow[]> {
+    return fetchPmusFills(this.readTransport(), opts);
   }
-
-  async fetchBalance(): Promise<never> {
-    throw unsupported('fetchBalance', 'this client exposes venue-direct trading writes only');
+  fetchPositions(opts?: PolymarketUsPositionsOptions): Promise<AccountPositionRow[]> {
+    return fetchPmusPositions(this.readTransport(), opts);
+  }
+  fetchBalances(opts?: PolymarketUsReadOptions): Promise<AccountBalanceRow[]> {
+    return fetchPmusBalances(this.readTransport(), opts);
+  }
+  fetchBalance(opts?: PolymarketUsReadOptions): Promise<AccountBalanceRow[]> {
+    return fetchPmusBalances(this.readTransport(), opts);
+  }
+  private readTransport(): PmusReadTransport {
+    return {
+      venue: 'polymarket_us',
+      exchange: 'PolymarketUS',
+      label: 'Polymarket US',
+      clock: this.clock,
+      resolveCredentials: (override) =>
+        override !== undefined
+          ? { credentials: this.requireCredentials(override), transient: true }
+          : { credentials: this.requireCredentials(), transient: false },
+      request: (method, path, credentials, body) =>
+        this.authedJson(method, path, credentials, body),
+      onOrderLoaded: (id, slug, order) => this.cacheOrder(id, slug, order),
+    };
   }
 
   /** Sign the request path and POST/GET JSON directly to the authenticated Polymarket US origin. */
@@ -526,11 +526,14 @@ export class PolymarketUsAccountClient {
       pathname = url.pathname;
     }
     const currentSecret = credentials.secretKey;
-    let signingKey = this.#signingKey;
-    if (!signingKey || this.#signingSecretKey !== currentSecret) {
+    const isConfigured = credentials === this.#credentials;
+    let signingKey = isConfigured ? this.#signingKey : undefined;
+    if (!signingKey || (isConfigured && this.#signingSecretKey !== currentSecret)) {
       signingKey = ed25519PrivateKey(currentSecret);
-      this.#signingKey = signingKey;
-      this.#signingSecretKey = currentSecret;
+      if (isConfigured) {
+        this.#signingKey = signingKey;
+        this.#signingSecretKey = currentSecret;
+      }
     }
     const authHeaders = buildPolymarketUsAuthHeadersWithKey(
       credentials.keyId,
@@ -555,8 +558,11 @@ export class PolymarketUsAccountClient {
     });
   }
 
-  private requireCredentials(): PolymarketUsVenueCredentials {
-    if (!this.#credentials?.keyId || !this.#credentials?.secretKey) {
+  private requireCredentials(
+    override?: PolymarketUsVenueCredentials,
+  ): PolymarketUsVenueCredentials {
+    const creds = override ?? this.#credentials;
+    if (!creds?.keyId || !creds?.secretKey) {
       throw new PredictefyError({
         status: 0,
         code: 'VENUE_CREDENTIALS_REQUIRED',
@@ -565,7 +571,7 @@ export class PolymarketUsAccountClient {
         exchange: 'PolymarketUS',
       });
     }
-    return this.#credentials;
+    return creds;
   }
 
   private checkedQuantity(amount: number): number {
@@ -629,44 +635,9 @@ export class PolymarketUsAccountClient {
     orderId: string,
     credentials: PolymarketUsVenueCredentials,
   ): Promise<OrderForCancel> {
-    const res = await this.authedJson<GetOrderResponse>(
-      'GET',
-      `/v1/order/${encodeURIComponent(orderId)}`,
-      credentials,
-    );
-    const raw = res.order;
-    const intent = raw?.intent;
-    if (
-      !raw ||
-      typeof raw.marketSlug !== 'string' ||
-      !raw.marketSlug ||
-      (intent !== 'ORDER_INTENT_BUY_LONG' &&
-        intent !== 'ORDER_INTENT_SELL_LONG' &&
-        intent !== 'ORDER_INTENT_BUY_SHORT' &&
-        intent !== 'ORDER_INTENT_SELL_SHORT')
-    ) {
-      throw validation('Polymarket US order lookup did not return the original order');
-    }
-    const slug = raw.marketSlug;
-    const short = intent === 'ORDER_INTENT_BUY_SHORT' || intent === 'ORDER_INTENT_SELL_SHORT';
-    const side =
-      intent === 'ORDER_INTENT_BUY_LONG' || intent === 'ORDER_INTENT_BUY_SHORT' ? 'buy' : 'sell';
-    const amount = finiteNumber(raw.quantity) ?? 0;
-    const order: PolymarketUsOrder = {
-      id: orderId,
-      marketId: slug,
-      outcomeId: short ? `${slug}:short` : `${slug}:long`,
-      side,
-      type: 'limit',
-      price: fromLongSidePrice(intent, priceFromAmount(raw.price)),
-      amount,
-      status: mapOrderStatus(raw.state),
-      filled: finiteNumber(raw.cumQuantity) ?? 0,
-      remaining: finiteNumber(raw.leavesQuantity) ?? amount,
-      timestamp: this.clock(),
-    };
-    this.cacheOrder(orderId, slug, order);
-    return { slug, order };
+    const order = await fetchPmusOrder(this.readTransport(), orderId, { credentials });
+    this.cacheOrder(orderId, order.marketId, order);
+    return { slug: order.marketId, order };
   }
 }
 

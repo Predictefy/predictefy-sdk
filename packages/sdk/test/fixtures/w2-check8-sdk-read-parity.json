@@ -1,0 +1,918 @@
+{
+  "markets": {
+    "success": true,
+    "data": [
+      {
+        "sourceExchange": "venue-a",
+        "marketId": "842701",
+        "title": "Will Bitcoin reach $110,000 in December?",
+        "displayTitle": "Will Bitcoin reach $110,000 in December?",
+        "description": "Resolves to Yes if BTC/USD trades at or above $110,000 before cutoff.",
+        "status": "open",
+        "outcomes": [
+          {
+            "outcomeId": "912345678901234567890123456789",
+            "label": "Yes",
+            "side": "yes",
+            "price": 0.6275
+          },
+          {
+            "outcomeId": "912345678901234567890123456790",
+            "label": "No",
+            "side": "no",
+            "price": 0.3725
+          }
+        ],
+        "volume": 2450120.875,
+        "volume24h": 182934.625,
+        "liquidity": 41356.75,
+        "resolutionDate": "2027-01-01T00:00:00.000Z",
+        "expectedResolutionDate": "2027-01-01T02:00:00.000Z",
+        "closeDatePassed": false,
+        "createdAt": "2026-12-21T18:30:00.000Z",
+        "asOf": "2026-12-27T12:00:05.127Z",
+        "provenance": { "source": "venue-rest" },
+        "capabilities": { "read": true, "trade": true, "depth": true, "history": true },
+        "url": "https://venue-a.example.test/markets/842701",
+        "eventTitle": "Bitcoin December Milestones",
+        "eventSlug": "bitcoin-december-milestones",
+        "imageResolved": null,
+        "imageSource": null
+      },
+      {
+        "sourceExchange": "venue-b",
+        "marketId": "KXHIGHNY-26DEC26-T50",
+        "title": "Did New York reach 50 degrees on December 26?",
+        "displayTitle": "Did New York reach 50 degrees on December 26?",
+        "description": "Resolves to Yes if NWS Central Park daily high is at least 50F.",
+        "status": "closed",
+        "outcomes": [
+          {
+            "outcomeId": "KXHIGHNY-26DEC26-T50",
+            "label": "Yes",
+            "side": "yes",
+            "price": null,
+            "priceUnavailable": true
+          },
+          {
+            "outcomeId": "KXHIGHNY-26DEC26-T50-NO",
+            "label": "No",
+            "side": "no",
+            "price": null,
+            "priceUnavailable": true
+          }
+        ],
+        "volume": 98412,
+        "volume24h": 0,
+        "liquidity": null,
+        "resolutionDate": "2026-12-27T05:00:00.000Z",
+        "expectedResolutionDate": null,
+        "closeDatePassed": false,
+        "createdAt": "2026-12-21T18:30:00.000Z",
+        "asOf": null,
+        "provenance": { "source": "venue-rest" },
+        "capabilities": { "read": true, "trade": true, "depth": true, "history": true },
+        "url": "https://venue-b.example.test/markets/KXHIGHNY-26DEC26-T50",
+        "eventTitle": null,
+        "eventSlug": null,
+        "imageResolved": null,
+        "imageSource": null
+      },
+      {
+        "sourceExchange": "venue-c",
+        "marketId": "eth-above-4000-1798372800000",
+        "title": "Will ETH close above $4,000 today?",
+        "displayTitle": "Will ETH close above $4,000 today?",
+        "description": "Resolves to Yes if ETH reference close exceeds $4,000.",
+        "status": "open",
+        "outcomes": [
+          {
+            "outcomeId": "eth-above-4000-1798372800000:yes",
+            "label": "Yes",
+            "side": "yes",
+            "price": 0.415
+          },
+          {
+            "outcomeId": "eth-above-4000-1798372800000:no",
+            "label": "No",
+            "side": "no",
+            "price": 0.585
+          }
+        ],
+        "volume": 14250.5,
+        "volume24h": null,
+        "liquidity": 0,
+        "resolutionDate": "2026-12-28T00:00:00.000Z",
+        "expectedResolutionDate": null,
+        "closeDatePassed": false,
+        "createdAt": "2026-12-21T18:30:00.000Z",
+        "asOf": "2026-12-27T12:00:05.413Z",
+        "provenance": { "source": "venue-rest" },
+        "capabilities": { "read": true, "trade": true, "depth": true, "history": true },
+        "url": "https://venue-c.example.test/markets/eth-above-4000-1798372800000",
+        "eventTitle": null,
+        "eventSlug": null,
+        "imageResolved": null,
+        "imageSource": null
+      },
+      {
+        "sourceExchange": "venue-d",
+        "marketId": "amm:56:307",
+        "title": "Which asset leads Q1 total return?",
+        "displayTitle": "Which asset leads Q1 total return?",
+        "description": "Multi-outcome AMM market covering Gold, BTC, and S&P 500.",
+        "status": "open",
+        "outcomes": [
+          {
+            "outcomeId": "venue-d:amm:56:307:0",
+            "label": "Gold",
+            "price": 0.30000000000000004
+          },
+          {
+            "outcomeId": "venue-d:amm:56:307:1",
+            "label": "Bitcoin",
+            "price": 0.45
+          },
+          {
+            "outcomeId": "venue-d:amm:56:307:2",
+            "label": "S&P 500",
+            "price": 0.25
+          }
+        ],
+        "volume": 8412.25,
+        "volume24h": 67.875,
+        "liquidity": 560.125,
+        "resolutionDate": null,
+        "expectedResolutionDate": null,
+        "closeDatePassed": false,
+        "createdAt": "2026-12-21T18:30:00.000Z",
+        "asOf": "2026-12-27T12:00:05.556Z",
+        "provenance": { "source": "venue-rest" },
+        "capabilities": { "read": true, "trade": true, "depth": false, "history": true },
+        "url": "https://venue-d.example.test/markets/amm:56:307",
+        "eventTitle": "Q1 Macro Leaders",
+        "eventSlug": "q1-macro-leaders",
+        "imageResolved": null,
+        "imageSource": null
+      },
+      {
+        "sourceExchange": "venue-e",
+        "marketId": "nvg-nfl-2026-kc-buf",
+        "title": "Kansas City vs Buffalo: Match Winner",
+        "displayTitle": "NFL Playoffs: Kansas City vs Buffalo: Match Winner",
+        "description": "Moneyline market on official final score including overtime.",
+        "status": "open",
+        "outcomes": [
+          {
+            "outcomeId": "nvg-nfl-2026-kc-buf:kc",
+            "label": "Kansas City",
+            "side": "yes",
+            "price": 0.5125
+          },
+          {
+            "outcomeId": "nvg-nfl-2026-kc-buf:buf",
+            "label": "Buffalo",
+            "side": "no",
+            "price": 0.4875
+          }
+        ],
+        "volume": 318940.125,
+        "volume24h": 92410.5,
+        "liquidity": 27450.25,
+        "resolutionDate": "2026-12-27T11:30:00.000Z",
+        "expectedResolutionDate": "2026-12-27T15:00:00.000Z",
+        "closeDatePassed": true,
+        "createdAt": "2026-12-20T14:00:00.000Z",
+        "asOf": "2026-12-27T12:00:05.610Z",
+        "provenance": { "source": "venue-rest" },
+        "capabilities": { "read": true, "trade": true, "depth": true, "history": true },
+        "url": "https://venue-e.example.test/markets/nvg-nfl-2026-kc-buf",
+        "eventTitle": "NFL Playoffs",
+        "eventSlug": "nfl-playoffs-kc-buf",
+        "imageResolved": null,
+        "imageSource": null
+      },
+      {
+        "sourceExchange": "venue-f",
+        "marketId": "op-fed-2027-q1",
+        "title": "FOMC March 2027 Rate Decision",
+        "displayTitle": "FOMC March 2027 Rate Decision",
+        "description": "Four-outcome target rate bracket market.",
+        "status": "open",
+        "outcomes": [
+          {
+            "outcomeId": "op-fed-2027-q1:cut50",
+            "label": "Cut 50+ bps",
+            "price": 0.125
+          },
+          {
+            "outcomeId": "op-fed-2027-q1:cut25",
+            "label": "Cut 25 bps",
+            "price": 0.4125
+          },
+          {
+            "outcomeId": "op-fed-2027-q1:hold",
+            "label": "Hold",
+            "price": 0.4625
+          },
+          {
+            "outcomeId": "op-fed-2027-q1:hike",
+            "label": "Hike 25+ bps",
+            "price": null,
+            "priceUnavailable": true
+          }
+        ],
+        "volume": 55100.0,
+        "volume24h": 4820.75,
+        "liquidity": 6120.5,
+        "resolutionDate": "2027-03-17T18:00:00.000Z",
+        "expectedResolutionDate": "2027-03-17T18:30:00.000Z",
+        "closeDatePassed": false,
+        "createdAt": "2026-12-15T09:00:00.000Z",
+        "asOf": "2026-12-27T12:00:05.655Z",
+        "provenance": { "source": "venue-rest" },
+        "capabilities": { "read": true, "trade": true, "depth": true, "history": true },
+        "url": "https://venue-f.example.test/markets/op-fed-2027-q1",
+        "eventTitle": "FOMC March 2027",
+        "eventSlug": "fomc-march-2027",
+        "imageResolved": null,
+        "imageSource": null
+      },
+      {
+        "sourceExchange": "venue-g",
+        "marketId": "hl-outcome-71",
+        "title": "Will the home team score at least three goals?",
+        "displayTitle": "Will the home team score at least three goals?",
+        "description": "Resolves to Yes if the home team scores 3+ goals in regulation.",
+        "status": "open",
+        "outcomes": [
+          {
+            "outcomeId": "100000710",
+            "label": "Yes",
+            "side": "yes",
+            "price": 0.78123
+          },
+          {
+            "outcomeId": "100000711",
+            "label": "No",
+            "side": "no",
+            "price": 0.21877
+          }
+        ],
+        "volume": 12840.9,
+        "volume24h": 739.4,
+        "liquidity": 932.5,
+        "resolutionDate": "2026-12-27T21:30:00.000Z",
+        "expectedResolutionDate": "2026-12-27T22:00:00.000Z",
+        "closeDatePassed": false,
+        "createdAt": "2026-12-21T18:30:00.000Z",
+        "asOf": "2026-12-27T12:00:05.699Z",
+        "provenance": { "source": "venue-rest" },
+        "capabilities": { "read": true, "trade": true, "depth": true, "history": true },
+        "url": "https://venue-g.example.test/markets/hl-outcome-71",
+        "eventTitle": null,
+        "eventSlug": null,
+        "imageResolved": null,
+        "imageSource": null
+      }
+    ],
+    "page": {
+      "limit": 7,
+      "offset": 0,
+      "total": 7,
+      "hasMore": false
+    },
+    "meta": {
+      "asOf": "2026-12-27T12:00:06.001Z"
+    }
+  },
+  "reads": [
+    {
+      "venue": "venue-a",
+      "marketId": "842701",
+      "outcomeId": "912345678901234567890123456789",
+      "expectedBook": {
+        "bestBid": 0.625,
+        "bestAsk": 0.63,
+        "spread": 0.005,
+        "bidCount": 2,
+        "askCount": 2,
+        "isEmpty": false,
+        "isSynthetic": false
+      },
+      "expectedOhlcv": {
+        "count": 3,
+        "timestamps": [1798362000000, 1798365600000, 1798369200000],
+        "volumes": [null, 0, 1250.125],
+        "carryForwardCount": 0
+      },
+      "orderBook": {
+        "success": true,
+        "data": {
+          "bids": [
+            { "price": 0.625, "size": 185.82 },
+            { "price": 0.62, "size": 1e-6 }
+          ],
+          "asks": [
+            { "price": 0.63, "size": 90.5 },
+            { "price": 0.635, "size": 108.01 }
+          ],
+          "timestamp": 1798372805127,
+          "datetime": "2026-12-27T12:00:05.127Z",
+          "asOf": "2026-12-27T12:00:05.127Z",
+          "provenance": { "source": "predictefy-live" },
+          "sourceMetadata": { "synthetic": false, "cached": false }
+        }
+      },
+      "ohlcv": {
+        "success": true,
+        "data": [
+          {
+            "timestamp": 1798362000000,
+            "open": 0.59,
+            "high": 0.605,
+            "low": 0.585,
+            "close": 0.6,
+            "volume": null,
+            "source": "official",
+            "sourceType": "point-derived",
+            "quality": "ok",
+            "isTrueCandle": false
+          },
+          {
+            "timestamp": 1798365600000,
+            "open": 0.6,
+            "high": 0.6,
+            "low": 0.6,
+            "close": 0.6,
+            "volume": 0,
+            "source": "official",
+            "sourceType": "true-candle",
+            "quality": "ok",
+            "isTrueCandle": true
+          },
+          {
+            "timestamp": 1798369200000,
+            "open": 0.6,
+            "high": 0.64,
+            "low": 0.595,
+            "close": 0.6275,
+            "volume": 1250.125,
+            "source": "derived",
+            "sourceType": "trade-derived",
+            "quality": "ok",
+            "isTrueCandle": false
+          }
+        ],
+        "meta": {
+          "provenance": "merged",
+          "asOf": "2026-12-27T11:00:00.000Z"
+        }
+      }
+    },
+    {
+      "venue": "venue-b",
+      "marketId": "KXHIGHNY-26DEC26-T50",
+      "outcomeId": "KXHIGHNY-26DEC26-T50",
+      "expectedBook": {
+        "bestBid": null,
+        "bestAsk": null,
+        "spread": null,
+        "bidCount": 0,
+        "askCount": 0,
+        "isEmpty": true,
+        "isSynthetic": false
+      },
+      "expectedOhlcv": {
+        "count": 2,
+        "timestamps": [1798333200000, 1798336800000],
+        "volumes": [124, 0],
+        "carryForwardCount": 0
+      },
+      "orderBook": {
+        "success": true,
+        "data": {
+          "bids": [],
+          "asks": [],
+          "timestamp": 1798372805270,
+          "datetime": "2026-12-27T12:00:05.270Z",
+          "asOf": "2026-12-27T12:00:05.270Z",
+          "provenance": { "source": "predictefy-live" },
+          "sourceMetadata": { "synthetic": false, "cached": true }
+        }
+      },
+      "ohlcv": {
+        "success": true,
+        "data": [
+          {
+            "timestamp": 1798333200000,
+            "open": 0.52,
+            "high": 0.54,
+            "low": 0.44,
+            "close": 0.47,
+            "volume": 124,
+            "source": "official",
+            "sourceType": "true-candle",
+            "quality": "ok",
+            "isTrueCandle": true
+          },
+          {
+            "timestamp": 1798336800000,
+            "open": 0.47,
+            "high": 0.49,
+            "low": 0.43,
+            "close": 0.45,
+            "volume": 0,
+            "source": "official",
+            "sourceType": "true-candle",
+            "quality": "ok",
+            "isTrueCandle": true
+          }
+        ],
+        "meta": {
+          "provenance": "venue-native",
+          "asOf": "2026-12-27T02:00:00.000Z"
+        }
+      }
+    },
+    {
+      "venue": "venue-c",
+      "marketId": "eth-above-4000-1798372800000",
+      "outcomeId": "eth-above-4000-1798372800000:yes",
+      "expectedBook": {
+        "bestBid": 0.41,
+        "bestAsk": null,
+        "spread": null,
+        "bidCount": 1,
+        "askCount": 0,
+        "isEmpty": false,
+        "isSynthetic": false
+      },
+      "expectedOhlcv": {
+        "count": 2,
+        "timestamps": [1798365600000, 1798369200000],
+        "volumes": [null, null],
+        "carryForwardCount": 0
+      },
+      "orderBook": {
+        "success": true,
+        "data": {
+          "bids": [{ "price": 0.41, "size": 20.125 }],
+          "asks": [],
+          "timestamp": 1798372805413,
+          "datetime": "2026-12-27T12:00:05.413Z",
+          "asOf": "2026-12-27T12:00:05.413Z",
+          "provenance": { "source": "predictefy-live" },
+          "sourceMetadata": { "synthetic": false, "cached": false }
+        }
+      },
+      "ohlcv": {
+        "success": true,
+        "data": [
+          {
+            "timestamp": 1798365600000,
+            "open": 0.395,
+            "high": 0.395,
+            "low": 0.395,
+            "close": 0.395,
+            "volume": null,
+            "source": "official",
+            "sourceType": "point-derived",
+            "quality": "partial",
+            "isTrueCandle": false
+          },
+          {
+            "timestamp": 1798369200000,
+            "open": 0.415,
+            "high": 0.415,
+            "low": 0.415,
+            "close": 0.415,
+            "volume": null,
+            "source": "official",
+            "sourceType": "point-derived",
+            "quality": "ok",
+            "isTrueCandle": false
+          }
+        ],
+        "meta": {
+          "provenance": "predictefy-store",
+          "asOf": "2026-12-27T11:00:00.000Z",
+          "complete": false,
+          "coveredFrom": "2026-12-27T10:00:00.000Z"
+        }
+      }
+    },
+    {
+      "venue": "venue-d",
+      "marketId": "amm:56:307",
+      "outcomeId": "venue-d:amm:56:307:0",
+      "expectedBook": {
+        "bestBid": 0.30000000000000004,
+        "bestAsk": 0.30000000000000004,
+        "spread": 0,
+        "bidCount": 1,
+        "askCount": 1,
+        "isEmpty": false,
+        "isSynthetic": true
+      },
+      "expectedOhlcv": {
+        "count": 3,
+        "timestamps": [1798362000000, 1798365600000, 1798369200000],
+        "volumes": [null, null, null],
+        "carryForwardCount": 2
+      },
+      "orderBook": {
+        "success": true,
+        "data": {
+          "bids": [{ "price": 0.30000000000000004, "size": 560.125 }],
+          "asks": [{ "price": 0.30000000000000004, "size": 560.125 }],
+          "timestamp": 1798372805556,
+          "datetime": "2026-12-27T12:00:05.556Z",
+          "asOf": "2026-12-27T12:00:05.556Z",
+          "provenance": { "source": "venue-rest" },
+          "sourceMetadata": { "synthetic": true, "cached": true }
+        }
+      },
+      "ohlcv": {
+        "success": true,
+        "data": [
+          {
+            "timestamp": 1798362000000,
+            "open": 0.28,
+            "high": 0.28,
+            "low": 0.28,
+            "close": 0.28,
+            "volume": null,
+            "source": "onchain",
+            "sourceType": "point-derived",
+            "quality": "ok",
+            "isTrueCandle": false
+          },
+          {
+            "timestamp": 1798365600000,
+            "open": 0.28,
+            "high": 0.28,
+            "low": 0.28,
+            "close": 0.28,
+            "volume": null,
+            "source": "write-forward",
+            "sourceType": "point-derived",
+            "quality": "partial",
+            "isTrueCandle": false
+          },
+          {
+            "timestamp": 1798369200000,
+            "open": 0.30000000000000004,
+            "high": 0.30000000000000004,
+            "low": 0.30000000000000004,
+            "close": 0.30000000000000004,
+            "volume": null,
+            "source": "write-forward",
+            "sourceType": "point-derived",
+            "quality": "ok",
+            "isTrueCandle": false
+          }
+        ],
+        "meta": {
+          "provenance": "predictefy-store",
+          "asOf": "2026-12-27T11:00:00.000Z",
+          "complete": false
+        }
+      }
+    },
+    {
+      "venue": "venue-e",
+      "marketId": "nvg-nfl-2026-kc-buf",
+      "outcomeId": "nvg-nfl-2026-kc-buf:kc",
+      "expectedBook": {
+        "bestBid": 0.512,
+        "bestAsk": 0.513,
+        "spread": 0.001,
+        "bidCount": 2,
+        "askCount": 2,
+        "isEmpty": false,
+        "isSynthetic": false
+      },
+      "expectedOhlcv": {
+        "count": 2,
+        "timestamps": [1798365600000, 1798369200000],
+        "volumes": [4102.5, 5890.25],
+        "carryForwardCount": 0
+      },
+      "orderBook": {
+        "success": true,
+        "data": {
+          "bids": [
+            { "price": 0.512, "size": 420.5, "orderCount": 3 },
+            { "price": 0.509, "size": 815.0, "orderCount": 5 }
+          ],
+          "asks": [
+            { "price": 0.513, "size": 310.25, "orderCount": 2 },
+            { "price": 0.517, "size": 950.0, "orderCount": 4 }
+          ],
+          "timestamp": 1798372805610,
+          "datetime": "2026-12-27T12:00:05.610Z",
+          "lastTradePrice": 0.5125,
+          "asOf": "2026-12-27T12:00:05.610Z",
+          "provenance": { "source": "predictefy-live" },
+          "sourceMetadata": { "synthetic": false, "cached": false }
+        }
+      },
+      "ohlcv": {
+        "success": true,
+        "data": [
+          {
+            "timestamp": 1798365600000,
+            "open": 0.505,
+            "high": 0.518,
+            "low": 0.499,
+            "close": 0.511,
+            "volume": 4102.5,
+            "source": "derived",
+            "sourceType": "rollup",
+            "quality": "mixed",
+            "isTrueCandle": false
+          },
+          {
+            "timestamp": 1798369200000,
+            "open": 0.511,
+            "high": 0.516,
+            "low": 0.508,
+            "close": 0.5125,
+            "volume": 5890.25,
+            "source": "derived",
+            "sourceType": "trade-derived",
+            "quality": "ok",
+            "isTrueCandle": false
+          }
+        ],
+        "meta": {
+          "provenance": "predictefy-store",
+          "asOf": "2026-12-27T11:00:00.000Z"
+        }
+      }
+    },
+    {
+      "venue": "venue-f",
+      "marketId": "op-fed-2027-q1",
+      "outcomeId": "op-fed-2027-q1:cut25",
+      "expectedBook": {
+        "bestBid": null,
+        "bestAsk": 0.42,
+        "spread": null,
+        "bidCount": 0,
+        "askCount": 2,
+        "isEmpty": false,
+        "isSynthetic": false
+      },
+      "expectedOhlcv": {
+        "count": 0,
+        "timestamps": [],
+        "volumes": [],
+        "carryForwardCount": 0
+      },
+      "orderBook": {
+        "success": true,
+        "data": {
+          "bids": [],
+          "asks": [
+            { "price": 0.42, "size": 75.5 },
+            { "price": 0.435, "size": 150.25 }
+          ],
+          "timestamp": 1798372805655,
+          "datetime": "2026-12-27T12:00:05.655Z",
+          "asOf": "2026-12-27T12:00:05.655Z",
+          "provenance": { "source": "predictefy-live" },
+          "sourceMetadata": { "synthetic": false, "cached": false }
+        }
+      },
+      "ohlcv": {
+        "success": true,
+        "data": [],
+        "meta": {
+          "provenance": "predictefy-store",
+          "asOf": "2026-12-27T11:00:00.000Z",
+          "emptyReason": "no_records_in_window"
+        }
+      }
+    },
+    {
+      "venue": "venue-g",
+      "marketId": "hl-outcome-71",
+      "outcomeId": "100000710",
+      "expectedBook": {
+        "bestBid": 0.78122,
+        "bestAsk": 0.78124,
+        "spread": 0.00002,
+        "bidCount": 2,
+        "askCount": 2,
+        "isEmpty": false,
+        "isSynthetic": false
+      },
+      "expectedOhlcv": {
+        "count": 2,
+        "timestamps": [1798365600000, 1798369200000],
+        "volumes": [320.5, 418.9],
+        "carryForwardCount": 0
+      },
+      "orderBook": {
+        "success": true,
+        "data": {
+          "bids": [
+            { "price": 0.78122, "size": 64 },
+            { "price": 0.7812, "size": 23 }
+          ],
+          "asks": [
+            { "price": 0.78124, "size": 12 },
+            { "price": 0.782, "size": 19 }
+          ],
+          "timestamp": 1798372805699,
+          "datetime": "2026-12-27T12:00:05.699Z",
+          "asOf": "2026-12-27T12:00:05.699Z",
+          "provenance": { "source": "predictefy-live" },
+          "sourceMetadata": { "synthetic": false, "cached": false }
+        }
+      },
+      "ohlcv": {
+        "success": true,
+        "data": [
+          {
+            "timestamp": 1798365600000,
+            "open": 0.75,
+            "high": 0.766,
+            "low": 0.74,
+            "close": 0.765,
+            "volume": 320.5,
+            "source": "official",
+            "sourceType": "true-candle",
+            "quality": "ok",
+            "isTrueCandle": true
+          },
+          {
+            "timestamp": 1798369200000,
+            "open": 0.765,
+            "high": 0.79,
+            "low": 0.76,
+            "close": 0.78123,
+            "volume": 418.9,
+            "source": "official",
+            "sourceType": "true-candle",
+            "quality": "ok",
+            "isTrueCandle": true
+          }
+        ],
+        "meta": {
+          "provenance": "venue-native",
+          "asOf": "2026-12-27T11:00:00.000Z"
+        }
+      }
+    }
+  ],
+  "batchMarkets": {
+    "rawIds": [" venue-a:842701 ", "venue-e:nvg-nfl-2026-kc-buf", " venue-f:op-fed-2027-q1 "],
+    "expectedIdsQuery": "venue-a:842701,venue-e:nvg-nfl-2026-kc-buf,venue-f:op-fed-2027-q1",
+    "expectedMarketIds": ["842701", "nvg-nfl-2026-kc-buf", "op-fed-2027-q1"]
+  },
+  "archiveOrderBook": {
+    "venue": "venue-a",
+    "outcomeId": "912345678901234567890123456789",
+    "pointAt": "2026-12-27T11:30:00.000Z",
+    "pointResponse": {
+      "success": true,
+      "data": {
+        "bids": [{ "price": 0.621, "size": 50.0 }],
+        "asks": [{ "price": 0.629, "size": 45.25 }],
+        "timestamp": 1798371000000,
+        "datetime": "2026-12-27T11:30:00.000Z"
+      },
+      "meta": {
+        "snapshotTs": "2026-12-27T11:30:00.000Z",
+        "source": "tape",
+        "gapsInWindow": 0,
+        "provenance": { "source": "archive" },
+        "reconstruction": "snapshot-series"
+      }
+    },
+    "rangeSince": "2026-12-27T11:00:00.000Z",
+    "rangeUntil": "2026-12-27T12:00:00.000Z",
+    "rangeResponse": {
+      "success": true,
+      "data": [
+        {
+          "bids": [{ "price": 0.615, "size": 100 }],
+          "asks": [{ "price": 0.625, "size": 80 }],
+          "timestamp": 1798369200000,
+          "datetime": "2026-12-27T11:00:00.000Z"
+        },
+        {
+          "bids": [{ "price": 0.621, "size": 50 }],
+          "asks": [{ "price": 0.629, "size": 45.25 }],
+          "timestamp": 1798371000000,
+          "datetime": "2026-12-27T11:30:00.000Z"
+        }
+      ],
+      "meta": {
+        "count": 2,
+        "truncated": false,
+        "coverage": {
+          "from": "2026-12-27T11:00:00.000Z",
+          "to": "2026-12-27T12:00:00.000Z"
+        },
+        "provenance": { "source": "archive" },
+        "reconstruction": "snapshot-series"
+      }
+    }
+  },
+  "adversarialInvalidBatchIds": [
+    null,
+    "venue-a:842701",
+    123,
+    {},
+    [],
+    ["venue-a:842701", ""],
+    ["venue-a:842701", "   "],
+    ["venue-a:842701", null],
+    ["venue-a:842701", 42],
+    ["venue-a:842701,venue-b:KXHIGHNY-26DEC26-T50"],
+    [" venue-a:842701 , venue-b:KXHIGHNY-26DEC26-T50 "]
+  ],
+  "adversarialMalformedEnvelopes": [
+    { "name": "fetchMarkets missing data", "verb": "fetchMarkets", "body": { "success": true } },
+    {
+      "name": "fetchMarkets object data",
+      "verb": "fetchMarkets",
+      "body": { "success": true, "data": {} }
+    },
+    {
+      "name": "fetchMarkets null meta",
+      "verb": "fetchMarkets",
+      "body": { "success": true, "data": [], "meta": null }
+    },
+    {
+      "name": "fetchMarkets null page",
+      "verb": "fetchMarkets",
+      "body": { "success": true, "data": [], "page": null }
+    },
+    { "name": "fetchMarket missing data", "verb": "fetchMarket", "body": { "success": true } },
+    {
+      "name": "fetchMarket null data",
+      "verb": "fetchMarket",
+      "body": { "success": true, "data": null }
+    },
+    {
+      "name": "fetchMarket array data",
+      "verb": "fetchMarket",
+      "body": { "success": true, "data": [] }
+    },
+    {
+      "name": "fetchMarket null meta",
+      "verb": "fetchMarket",
+      "body": { "success": true, "data": { "marketId": "842701" }, "meta": null }
+    },
+    {
+      "name": "fetchOrderBook null data",
+      "verb": "fetchOrderBook",
+      "body": { "success": true, "data": null }
+    },
+    {
+      "name": "fetchOrderBook array data for single",
+      "verb": "fetchOrderBook",
+      "body": { "success": true, "data": [] }
+    },
+    {
+      "name": "fetchOrderBook null meta",
+      "verb": "fetchOrderBook",
+      "body": { "success": true, "data": { "bids": [], "asks": [] }, "meta": null }
+    },
+    {
+      "name": "fetchOrderBooks missing data",
+      "verb": "fetchOrderBooks",
+      "body": { "success": true }
+    },
+    {
+      "name": "fetchOrderBooks array data",
+      "verb": "fetchOrderBooks",
+      "body": { "success": true, "data": [] }
+    },
+    {
+      "name": "fetchOrderBooks null meta",
+      "verb": "fetchOrderBooks",
+      "body": { "success": true, "data": {}, "meta": null }
+    },
+    {
+      "name": "fetchOHLCV null data",
+      "verb": "fetchOHLCV",
+      "body": { "success": true, "data": null }
+    },
+    {
+      "name": "fetchOHLCV object data",
+      "verb": "fetchOHLCV",
+      "body": { "success": true, "data": {} }
+    },
+    {
+      "name": "fetchOHLCV null meta",
+      "verb": "fetchOHLCV",
+      "body": { "success": true, "data": [], "meta": null }
+    }
+  ]
+}

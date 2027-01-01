@@ -254,7 +254,7 @@ def _target(val: object, name: str) -> None:
     for key in ("venue", "seriesId"):
         if not _str(target[key], f"{name}.{key}").strip():
             raise _bad(f"blank {name}.{key}")
-    _int(target["intervalSeconds"], f"{name}.intervalSeconds", lo=1, hi=2**53 - 1)
+    _int(target["intervalSeconds"], f"{name}.intervalSeconds", lo=60, hi=2_678_400)
     _enum(target["outcomeRole"], frozenset({"yes", "no", "up", "down"}), f"{name}.outcomeRole")
 
 

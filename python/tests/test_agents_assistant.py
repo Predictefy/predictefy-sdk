@@ -851,3 +851,48 @@ def test_transport_error_without_attached_request_still_redacts_jar_and_preserve
         invoke(api_error_handler, "get_proposal", PROPOSAL_ID, configure_session=add_cookies)
     assert auth_err.value.code == "UNAUTHORIZED"
     assert auth_err.value.message == "HTTP 401 denied"
+
+
+@pytest.mark.parametrize("interval_seconds", [60, 300, 2_678_400])
+def test_assistant_proposal_accepts_series_interval_seconds_bounds(
+    invoke, interval_seconds: int
+) -> None:
+    series = {**SERIES, "intervalSeconds": interval_seconds}
+    proposal = {
+        **PROPOSAL,
+        "after": {**DEFINITION, "targets": [series]},
+        "changes": [{**PROPOSAL["changes"][0], "after": series}],
+    }
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"ok": True, "data": {"proposal": proposal}})
+
+    result = invoke(handler, "get_proposal", PROPOSAL_ID)
+    assert result["proposal"]["after"]["targets"][0]["intervalSeconds"] == interval_seconds
+
+
+@pytest.mark.parametrize("interval_seconds", [0, 1, 59, 2_678_401, True, 60.5])
+def test_assistant_proposal_rejects_invalid_series_interval_seconds(
+    invoke, interval_seconds: object
+) -> None:
+    bad_series = {**SERIES, "intervalSeconds": interval_seconds}
+    proposal_in_after = {**PROPOSAL, "after": {**DEFINITION, "targets": [bad_series]}}
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"ok": True, "data": {"proposal": proposal_in_after}})
+
+    with pytest.raises(NetworkError) as caught_after:
+        invoke(handler, "get_proposal", PROPOSAL_ID)
+    assert caught_after.value.code == "INVALID_RESPONSE"
+    assert caught_after.value.status == 200
+    assert caught_after.value.retryable is False
+
+    proposal_in_change = {
+        **PROPOSAL,
+        "changes": [{**PROPOSAL["changes"][0], "after": bad_series}],
+    }
+    with pytest.raises(NetworkError) as caught_change:
+        parse_assistant_proposal_response({"proposal": proposal_in_change}, 200)
+    assert caught_change.value.code == "INVALID_RESPONSE"
+    assert caught_change.value.status == 200
+    assert caught_change.value.retryable is False

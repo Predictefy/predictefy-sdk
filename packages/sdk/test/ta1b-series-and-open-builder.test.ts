@@ -214,11 +214,44 @@ describe('TA1B strategy builder', () => {
     expect((await agents.getCapabilities()).schema.templates[0]?.params).toEqual([param]);
   });
 
+  it.each([60, 300, 2_678_400])(
+    'accepts valid series intervalSeconds %p in v2 alongside sub-minute windowSeconds',
+    async (intervalSeconds) => {
+      const validSeries = { ...series, intervalSeconds };
+      const validDef = {
+        ...definition,
+        params: { windowSeconds: intervalSeconds === 60 ? 1 : 30, entryPriceCents: 90 },
+        targets: [validSeries],
+      };
+      const stored = {
+        ...rules,
+        ...proposal,
+        kind: 'definition',
+        origin: 'assistant',
+        proposalHash: null,
+        after: validDef,
+      };
+      const agents = new AgentsV2Client({ request: async () => ({ data: { proposal: stored } }) });
+      expect((await agents.getProposal(id)).proposal.after).toEqual(validDef);
+    },
+  );
+
   it.each([
     null,
     { ...series, seriesId: ' ' },
+    { ...series, intervalSeconds: -1 },
     { ...series, intervalSeconds: 0 },
+    { ...series, intervalSeconds: 1 },
+    { ...series, intervalSeconds: 15 },
+    { ...series, intervalSeconds: 30 },
+    { ...series, intervalSeconds: 59 },
+    { ...series, intervalSeconds: 60.5 },
+    { ...series, intervalSeconds: Number.NaN },
+    { ...series, intervalSeconds: Number.POSITIVE_INFINITY },
+    { ...series, intervalSeconds: 2_678_401 },
     { ...series, intervalSeconds: 1e100 },
+    { ...series, intervalSeconds: '300' },
+    { ...series, intervalSeconds: null },
     { ...series, outcomeRole: 'other' },
   ])('rejects malformed series %j in v2', async (target) => {
     const stored = {

@@ -4,7 +4,13 @@
 // Exchange union so venue drift is a compile error; notes mirror
 // docs/venue-capabilities.md. A `dark` row stays here with honest notes but is
 // absent from PRODUCT_VENUES, so list_venues advertises the 16 SERVED venues.
-import { makeHyperliquidSigner, type Exchange } from '@predictefy/sdk';
+import {
+  NOVIG_CALLER_SIGNED_HEADER_NAMES,
+  buildApproveAgent,
+  makeHyperliquidSigner,
+  signNovigCallerRequest,
+  type Exchange,
+} from '@predictefy/sdk';
 
 export interface VenueInfo {
   /**
@@ -224,9 +230,15 @@ export function assertOrderAmounts(venue: Exchange, order: Record<string, unknow
   }
 }
 
-/** Local L1 EVM signer venue slug and SDK signer constructor (centralized here for venue-spread hygiene). */
+/** Local L1 EVM signer venue slug and SDK signer helpers (centralized here for venue-spread hygiene). */
 export const L1_EVM_SIGNER_VENUE: Exchange = 'hyperliquid';
 export const createL1EvmSigner = makeHyperliquidSigner;
+export const buildL1ApproveAgent = buildApproveAgent;
+
+/** Caller-signed V3 venue slug and SDK header-signing helpers (centralized here for venue-spread hygiene). */
+export const CALLER_SIGNED_V3_VENUE: Exchange = 'novig';
+export const CALLER_SIGNED_V3_HEADER_NAMES = NOVIG_CALLER_SIGNED_HEADER_NAMES;
+export const signCallerSignedV3Request = signNovigCallerRequest;
 
 /** The only supported venue for each live agent binding lane. */
 export const LIVE_BINDING_VENUES = {

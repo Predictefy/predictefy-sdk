@@ -25,12 +25,34 @@ import type { VenueResponse } from '../direct-transport/warm-pool.js';
 import {
   DirectExecutionOutcomeUnknownError,
   NetworkError,
-  NotSupportedError,
   PredictefyError,
   ValidationError,
 } from '../errors.js';
 import { normalizeOpinionOrder, normalizeOpinionOrders } from '../account/normalize-opinion.js';
-import type { AccountOpenOrderRow } from '../account/types.js';
+import type {
+  AccountBalanceRow,
+  AccountFillRow,
+  AccountOpenOrderRow,
+  AccountPositionRow,
+} from '../account/types.js';
+import {
+  addScaledNonNeg,
+  compareScaledNonNeg,
+  isDecimalMultipleStr,
+  mulScaledNonNeg,
+  parseNonNegDecimalStr,
+  scaledCloseWithinTolerance,
+  scaledRatioToPrice,
+  scaledToSafePositiveNumber,
+  type ScaledNonNeg,
+} from './scaled-nonneg.js';
+import {
+  fetchOpenApiBalances,
+  fetchOpenApiFills,
+  fetchOpenApiPositions,
+  type WalletBalanceReadOptions as OpinionBalanceReadOptions,
+  type WalletPagedReadOptions as OpinionWalletReadOptions,
+} from './openapi-wallet-reads.js';
 import type {
   ClobOrderSignature,
   ClobTypedDataSigner,
@@ -281,15 +303,7 @@ export type OpinionMarketTokenMappingResolver = (
 
 export type OpinionBuildOrder = (params: ExecClobBuildOrderParams) => Promise<ExecutionDTO>;
 
-function unsupported(verb: string): NotSupportedError {
-  return new NotSupportedError({
-    status: 0,
-    code: 'NOT_SUPPORTED',
-    message: `Opinion ${verb} is served by the hosted public account path, not this owner-orders path`,
-    retryable: false,
-    exchange: 'opinion',
-  });
-}
+export type { OpinionBalanceReadOptions, OpinionWalletReadOptions };
 
 function invalidServerOrder(message: string): ValidationError {
   return new ValidationError({
@@ -1291,16 +1305,64 @@ export class OpinionAccountClient {
     return { orderId: id, canceled: result.result, raw };
   }
 
-  async fetchPositions(): Promise<never> {
-    throw unsupported('positions');
+  fetchPositions(
+    walletAddress: string,
+    opts?: OpinionWalletReadOptions,
+  ): Promise<AccountPositionRow[]> {
+    return fetchOpenApiPositions({
+      venue: 'opinion',
+      exchange: 'opinion',
+      maxPages: OPINION_ORDER_MAX_PAGES,
+      clock: this.clock,
+      getEnvelope: (path, params, apiKey) =>
+        this.readEnvelope(path, params, 'read positions', apiKey),
+      walletAddress,
+      opts,
+    });
   }
-
-  async fetchMyTrades(): Promise<never> {
-    throw unsupported('trades');
+  fetchFills(walletAddress: string, opts?: OpinionWalletReadOptions): Promise<AccountFillRow[]> {
+    return fetchOpenApiFills({
+      venue: 'opinion',
+      exchange: 'opinion',
+      maxPages: OPINION_ORDER_MAX_PAGES,
+      getEnvelope: (path, params, apiKey) => this.readEnvelope(path, params, 'read trades', apiKey),
+      walletAddress,
+      opts,
+    });
   }
-
-  async fetchBalance(): Promise<never> {
-    throw unsupported('balances');
+  fetchMyTrades(walletAddress: string, opts?: OpinionWalletReadOptions): Promise<AccountFillRow[]> {
+    return this.fetchFills(walletAddress, opts);
+  }
+  fetchBalances(
+    walletOrOpts?: string | OpinionBalanceReadOptions,
+    opts?: OpinionBalanceReadOptions,
+  ): Promise<AccountBalanceRow[]> {
+    return fetchOpenApiBalances({
+      venue: 'opinion',
+      exchange: 'opinion',
+      chainId: this.#credentials?.chainId ?? OPINION_CHAIN_ID,
+      clock: this.clock,
+      getEnvelope: (path, params, apiKey) =>
+        this.readEnvelope(path, params, 'read balances', apiKey),
+      walletOrOpts,
+      maybeOpts: opts,
+    });
+  }
+  fetchBalance(
+    walletOrOpts?: string | OpinionBalanceReadOptions,
+    opts?: OpinionBalanceReadOptions,
+  ): Promise<AccountBalanceRow[]> {
+    return this.fetchBalances(walletOrOpts, opts);
+  }
+  private readEnvelope(
+    path: string,
+    params: Record<string, unknown>,
+    verb: string,
+    apiKey?: string,
+  ): Promise<Record<string, unknown>> {
+    const key =
+      apiKey !== undefined ? this.accountApiKey({ apiKey }, verb) : this.configuredApiKey(verb);
+    return this.get<Record<string, unknown>>(path, params, key);
   }
 
   private async fetchOrders(
@@ -1495,7 +1557,6 @@ const DIRECT_DECIMAL_RE = /^\d+(?:\.\d+)?$/;
 const POSITIVE_INT_RE = /^[1-9]\d*$/;
 const SECP256K1_HALF_N = 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0n;
 const MAX_DECIMAL_STR_LEN = 64;
-const DIRECT_RECONCILE_TOLERANCE_UNITS = 1_000_000_000_000n; // 1e-6 at 1e18 scale
 
 const OPINION_STATUS_CODE_TO_BUCKET: Readonly<
   Record<number, 'open' | 'filled' | 'canceled' | 'expired' | 'rejected'>
@@ -1589,11 +1650,6 @@ export interface OpinionDirectAdapterOptions {
   postOnly?: boolean;
 }
 
-interface ScaledNonNeg {
-  units: bigint;
-  scale: number;
-}
-
 function isOpinionDirectId(value: unknown): value is string {
   return validId(value) && value !== '.' && value !== '..' && !/\p{Cs}/u.test(value);
 }
@@ -1607,82 +1663,11 @@ function directOpinionOrigin(raw = OPINION_DIRECT_ORIGIN): string {
   return url.origin;
 }
 
-function parseNonNegDecimalStr(raw: unknown): ScaledNonNeg {
-  directCheck(
-    typeof raw === 'string' && raw.length <= MAX_DECIMAL_STR_LEN && DIRECT_DECIMAL_RE.test(raw),
-  );
-  const dot = raw.indexOf('.');
-  const scale = dot < 0 ? 0 : raw.length - dot - 1;
-  const units = BigInt(dot < 0 ? raw : raw.slice(0, dot) + raw.slice(dot + 1));
-  return { units, scale };
-}
-
-function compareScaledNonNeg(a: ScaledNonNeg, b: ScaledNonNeg): number {
-  const scale = Math.max(a.scale, b.scale);
-  const au = a.units * 10n ** BigInt(scale - a.scale);
-  const bu = b.units * 10n ** BigInt(scale - b.scale);
-  return au < bu ? -1 : au > bu ? 1 : 0;
-}
-
-function addScaledNonNeg(a: ScaledNonNeg, b: ScaledNonNeg): ScaledNonNeg {
-  const scale = Math.max(a.scale, b.scale);
-  return {
-    units: a.units * 10n ** BigInt(scale - a.scale) + b.units * 10n ** BigInt(scale - b.scale),
-    scale,
-  };
-}
-
-function mulScaledNonNeg(a: ScaledNonNeg, b: ScaledNonNeg): ScaledNonNeg {
-  return { units: a.units * b.units, scale: a.scale + b.scale };
-}
-
-function isDecimalMultipleStr(value: string, step: string): boolean {
-  const v = parseNonNegDecimalStr(value);
-  const s = parseNonNegDecimalStr(step);
-  directCheck(s.units > 0n);
-  const scale = Math.max(v.scale, s.scale);
-  return (
-    (v.units * 10n ** BigInt(scale - v.scale)) % (s.units * 10n ** BigInt(scale - s.scale)) === 0n
-  );
-}
-
 function opinionDirectPlainDecimal(value: number): string {
   directCheck(typeof value === 'number' && Number.isFinite(value) && value > 0);
   const text = plainDecimal(value);
   directCheck(text.length <= MAX_DECIMAL_STR_LEN && DIRECT_DECIMAL_RE.test(text));
   return text;
-}
-
-function scaledCloseWithinTolerance(a: ScaledNonNeg, b: ScaledNonNeg): boolean {
-  const scale = Math.max(a.scale, b.scale, 18);
-  const au = a.units * 10n ** BigInt(scale - a.scale);
-  const bu = b.units * 10n ** BigInt(scale - b.scale);
-  const diff = au >= bu ? au - bu : bu - au;
-  const tol = DIRECT_RECONCILE_TOLERANCE_UNITS * 10n ** BigInt(scale - 18);
-  return diff <= tol;
-}
-
-function scaledToSafePositiveNumber(val: ScaledNonNeg): number {
-  const scalePow = 10n ** BigInt(val.scale);
-  const raw =
-    val.scale === 0
-      ? val.units.toString()
-      : `${(val.units / scalePow).toString()}.${(val.units % scalePow).toString().padStart(val.scale, '0')}`;
-  const num = Number(raw);
-  directCheck(Number.isFinite(num) && num > 0 && num <= Number.MAX_SAFE_INTEGER);
-  return num;
-}
-
-function scaledRatioToPrice(numerator: ScaledNonNeg, denominator: ScaledNonNeg): number {
-  directCheck(numerator.units > 0n && denominator.units > 0n);
-  const precision = 12;
-  const scale = Math.max(numerator.scale, denominator.scale);
-  const num = numerator.units * 10n ** BigInt(scale - numerator.scale + precision);
-  const den = denominator.units * 10n ** BigInt(scale - denominator.scale);
-  const scaled = (num + den / 2n) / den;
-  const value = Number(scaled) / 10 ** precision;
-  directCheck(Number.isFinite(value) && value > 0 && value < 1);
-  return value;
 }
 
 function parsePositiveMarketId(value: unknown): number {

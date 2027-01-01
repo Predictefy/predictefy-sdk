@@ -54,7 +54,16 @@ import {
   venueCredentialPrefix,
   venueCredentials,
 } from './venue-credentials.js';
-import { prepareExtras, submitExtras, submitLocally, type LocalSigning } from './local-signer.js';
+import {
+  capLifecycle,
+  prepareOrder,
+  prepareExtras,
+  submitCredentials,
+  submitExtras,
+  submitLocally,
+  type LocalSigning,
+} from './local-signer.js';
+import { resolveSubmitRelay, tryCallerSignedRefresh } from './caller-signed.js';
 import {
   extractBookEvidence,
   parsePositiveFiniteSize,
@@ -220,21 +229,6 @@ function requireVenueCredentials(deps: TradeToolDeps, venue: string): Record<str
   return credentials;
 }
 
-/** True when the stored execution is a cancel. Some venues authorize a cancel with the caller's venue
- *  credential alone, so its artifact has nothing to sign. The execution service still refuses a
- *  cancel whose venue does need a signature. */
-async function isStoredCancel(
-  exec: ExecClient,
-  input: { venue: string; executionId: string },
-): Promise<boolean> {
-  const stored = (await exec.getOrder(input)) as Record<string, unknown> | null | undefined;
-  return (
-    stored?.intent === 'cancel' &&
-    stored.executionId === input.executionId &&
-    stored.venue === input.venue
-  );
-}
-
 /** Validate a client-chosen idempotency key before placing it in an HTTP header. */
 function requireIdempotencyKey(
   value: string,
@@ -364,7 +358,7 @@ export function registerTradeTools(server: McpServer, deps: TradeToolDeps): void
         order: z
           .record(z.string(), z.unknown())
           .describe(
-            'Venue-shaped build input (e.g. the venue SDK build result). Forwarded verbatim to ' +
+            'Venue-shaped input. For a Safe maker, set owner to the Safe and signer to its EOA for ' +
               'the execution BUILD endpoint. Never put a credential here; it is refused.',
           ),
       },
@@ -377,7 +371,13 @@ export function registerTradeTools(server: McpServer, deps: TradeToolDeps): void
         assertOrderAmounts(args.venue, args.order);
         const idempotencyKey = requireIdempotencyKey(args.idempotencyKey);
         const exec = requireExec(deps.exec);
-        const data = await exec.build({ venue: args.venue, idempotencyKey, body: args.order });
+        const body = prepareOrder(
+          args.venue,
+          args.order,
+          deps.localSigning,
+          deps.venueCredentialEnv,
+        );
+        const data = await exec.build({ venue: args.venue, idempotencyKey, body });
         // Digest + local-signer facts ride OUTSIDE `data`, so the built artifact stays unsigned.
         const extras = prepareExtras(data, deps.localSigning);
         return capPayload(data, {
@@ -398,9 +398,9 @@ export function registerTradeTools(server: McpServer, deps: TradeToolDeps): void
   server.registerTool(
     'exec_submit',
     {
-      title: 'Submit a CLIENT-SIGNED order',
+      title: 'Submit a signed or venue-authorized order',
       description:
-        'RELAY a CLIENT-signed order to the venue via the ISOLATED execution service. DRY-RUN BY ' +
+        'RELAY a signed or credential-authorized order via the execution service. DRY-RUN BY ' +
         'DEFAULT: without `confirm: true` this previews the submission and sends NOTHING. Set ' +
         '`confirm: true` to actually submit. Requires the `trade` scope + an Idempotency-Key; the ' +
         'server re-checks spend caps and validates that the signature matches the order built at ' +
@@ -421,7 +421,7 @@ export function registerTradeTools(server: McpServer, deps: TradeToolDeps): void
           .describe(
             'YOUR wallet signature over the exec_prepare `unsigned` artifact. Omit it only when ' +
               'PREDICTEFY_EVM_PRIVATE_KEY is set in the MCP server env (local signing), when you ' +
-              'pass `signedTransaction`, or for a cancel whose artifact has nothing to sign.',
+              'pass `signedTransaction`, or for credential-only orders and unsigned cancels.',
           ),
         artifactDigest: z
           .string()
@@ -468,19 +468,13 @@ export function registerTradeTools(server: McpServer, deps: TradeToolDeps): void
       runWithSigned(deps, args.signedTransaction, args.signature, async () => {
         assertVenue(args.venue);
         assertNoCredentialFields('action', args.action);
-        // An ORDER submit always requires the CLIENT-signed artifact (checked even for a dry run so
-        // the preview reflects a real, signed submission). A signed raw transaction carries its own
-        // signature, and a stored cancel can have nothing to sign.
+        // A signed transaction carries its own signature. Check other relays against storage.
         const executionId = requireExecutionId(args.executionId);
         const signature = args.signature === undefined ? undefined : fastTrim(args.signature);
+        const v3 = await resolveSubmitRelay(deps, args, executionId, signature);
+        if (v3.kind === 'handled') return v3.payload;
         // Board #94: an omitted signature selects opt-in local signing when it is configured.
-        const unsignedRelay =
-          signature === undefined &&
-          args.artifactDigest === undefined &&
-          (args.signedTransaction !== undefined
-            ? fastTrim(args.signedTransaction) !== ''
-            : deps.exec !== undefined &&
-              (await isStoredCancel(deps.exec, { venue: args.venue, executionId })));
+        const unsignedRelay = v3.unsignedRelay;
         const local = signature === undefined && !unsignedRelay ? deps.localSigning : undefined;
         if (!local && !signature && !unsignedRelay) {
           throw new Error(
@@ -521,7 +515,7 @@ export function registerTradeTools(server: McpServer, deps: TradeToolDeps): void
               note:
                 'DRY RUN \u2014 nothing was submitted. Re-call exec_submit with confirm:true to relay ' +
                 (unsignedRelay && !signedTransaction
-                  ? 'this cancel to the venue.'
+                  ? 'this request with venue credentials.'
                   : 'this client-signed order to the venue.'),
             },
           );
@@ -543,7 +537,11 @@ export function registerTradeTools(server: McpServer, deps: TradeToolDeps): void
         if (signature) body.signature = signature;
 
         const exec = requireExec(deps.exec);
-        const data = await exec.submit({ venue: args.venue, idempotencyKey, body });
+        const data = await exec.submit({
+          venue: args.venue,
+          idempotencyKey,
+          body: submitCredentials(args.venue, body),
+        });
         return capPayload(data, submitExtras(data));
       }),
   );
@@ -766,6 +764,8 @@ export function registerTradeTools(server: McpServer, deps: TradeToolDeps): void
                 'idempotencyKey must not be blank; omit it instead.',
               );
         const exec = requireExec(deps.exec);
+        const v3 = await tryCallerSignedRefresh(exec, deps, args, executionId, idempotencyKey);
+        if (v3 !== undefined) return v3;
         const body: Record<string, unknown> = {
           ...venueCredentials(deps.venueCredentialEnv ?? EMPTY_CRED_ENV, args.venue),
         };
@@ -823,7 +823,7 @@ export function registerTradeTools(server: McpServer, deps: TradeToolDeps): void
           idempotencyKey,
           body: args.order ?? {},
         });
-        return capPayload(data, CANCEL_INSTRUCTION_EXTRA);
+        return capLifecycle(args.venue, data, deps.localSigning, CANCEL_INSTRUCTION_EXTRA);
       }),
   );
 
@@ -866,7 +866,7 @@ export function registerTradeTools(server: McpServer, deps: TradeToolDeps): void
           idempotencyKey,
           body: args.order,
         });
-        return capPayload(data, MODIFY_INSTRUCTION_EXTRA);
+        return capLifecycle(args.venue, data, deps.localSigning, MODIFY_INSTRUCTION_EXTRA);
       }),
   );
 

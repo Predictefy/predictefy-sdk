@@ -58,7 +58,7 @@ export interface GeminiTitanCreateOrderParams {
   side: 'buy' | 'sell';
   type: 'market' | 'limit' | 'stop-limit';
   amount: number;
-  price?: number;
+  price: number;
   /** Trigger price in (0, 1). Required for `stop-limit`, refused on every other type. */
   stopPrice?: number;
   denom?: 'usdc' | 'shares';
@@ -351,11 +351,10 @@ function orderBody(params: GeminiTitanCreateOrderParams | undefined): Record<str
   if (type !== 'stop-limit' && params.stopPrice !== undefined) {
     throw invalidOrder("stopPrice is only accepted with type 'stop-limit'");
   }
-  if (type === 'stop-limit' && params.price === undefined) {
-    throw invalidOrder('price is required for a stop-limit order');
+  if (params.price === undefined) {
+    throw invalidOrder(`price is required for a ${type} order`);
   }
-  // An unpriced market or limit order keeps its pre-existing 0.50 default.
-  const price = params.price === undefined ? '0.50' : priceDecimal(params.price, 'price');
+  const price = priceDecimal(params.price, 'price');
   let stopPrice: string | undefined;
   if (type === 'stop-limit') {
     stopPrice = priceDecimal(params.stopPrice, 'stopPrice');

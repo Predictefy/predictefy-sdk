@@ -29,7 +29,8 @@ export const AGENT_PARAM_UNITS: readonly AgentParamUnit[] = [
 
 export const SERIES_OUTCOME_ROLES: readonly SeriesOutcomeRole[] = ['up', 'down', 'yes', 'no'];
 
-export const MAX_SERIES_INTERVAL_SECONDS = 31_536_000;
+export const MIN_SERIES_INTERVAL_SECONDS = 60;
+export const MAX_SERIES_INTERVAL_SECONDS = 2_678_400;
 export const MAX_SERIES_ID_LENGTH = 120;
 export const MAX_TARGETS = 8;
 export const MAX_WATCHLIST_MARKETS = 25;
@@ -148,12 +149,12 @@ export function validateSeriesTarget(value: unknown): ValidationResult<AgentSeri
   if (
     typeof interval !== 'number' ||
     !Number.isSafeInteger(interval) ||
-    interval < 1 ||
+    interval < MIN_SERIES_INTERVAL_SECONDS ||
     interval > MAX_SERIES_INTERVAL_SECONDS
   ) {
     return {
       ok: false,
-      error: `series target intervalSeconds must be an integer from 1 to ${MAX_SERIES_INTERVAL_SECONDS}`,
+      error: `series target intervalSeconds must be an integer from ${MIN_SERIES_INTERVAL_SECONDS} to ${MAX_SERIES_INTERVAL_SECONDS}`,
     };
   }
   if (!isSeriesOutcomeRole(value.outcomeRole)) {

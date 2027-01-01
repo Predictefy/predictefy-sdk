@@ -1,3 +1,11 @@
+import type {
+  ExecAckOrderParams,
+  ExecClobBuildOrderParams,
+  ExecReservationDTO,
+  ExecReserveOrderParams,
+  ExecutionDTO,
+} from '../types.js';
+import type { SdkVolumeReporter } from '../volume-reporter.js';
 import { HyperliquidAccountClient } from './hyperliquid.js';
 import { KalshiAccountClient } from './kalshi.js';
 import { OpinionAccountClient } from './opinion.js';
@@ -10,8 +18,27 @@ import { MyriadAccountClient } from './myriad.js';
 import { PolymarketUsAccountClient } from './polymarket-us.js';
 import { LimitlessAccountClient } from './limitless.js';
 import { SxbetAccountClient } from './sxbet.js';
-import { PascalAccountClient } from './pascal.js';
-import type { VenueAccountsClientOptions } from './types.js';
+import {
+  PascalAccountClient,
+  type PascalDirectCancelParams,
+  type PascalDirectCreateOrderParams,
+} from './pascal.js';
+import { NovigAccountClient, type NovigVenueCredentials } from './novig-caller-signed.js';
+import type {
+  GeminiTitanVenueCredentials,
+  HyperliquidVenueCredentials,
+  KalshiVenueCredentials,
+  LimitlessVenueCredentials,
+  MyriadVenueCredentials,
+  OpinionVenueCredentials,
+  PascalVenueCredentials,
+  PolymarketUsVenueCredentials,
+  PolymarketVenueCredentials,
+  PredictfunVenueCredentials,
+  RainVenueCredentials,
+  SmarketsVenueCredentials,
+  SxbetVenueCredentials,
+} from './types.js';
 
 export {
   HyperliquidAccountClient,
@@ -65,10 +92,18 @@ export {
   type SignKalshiCallerRequestResult,
 } from './kalshi-caller-signed.js';
 export {
+  DEFAULT_NOVIG_V3_API_URL,
   NOVIG_CALLER_SIGNED_HEADER_NAMES,
+  NovigAccountClient,
   buildNovigCanonicalString,
   signNovigCallerRequest,
+  type NovigBalanceReadOptions,
   type NovigCallerSignedRequest,
+  type NovigFillsReadOptions,
+  type NovigOpenOrdersReadOptions,
+  type NovigPositionsReadOptions,
+  type NovigReadOptions,
+  type NovigVenueCredentials,
   type SignNovigCallerRequestParams,
   type SignNovigCallerRequestResult,
 } from './novig-caller-signed.js';
@@ -84,6 +119,7 @@ export {
   buildOpinionOrderPayload,
   signOpinionServerOrder,
   type OpinionAccountAuth,
+  type OpinionBalanceReadOptions,
   type OpinionBuildOrder,
   type OpinionCtfDomain,
   type OpinionCtfNativeSigner,
@@ -96,6 +132,7 @@ export {
   type OpinionMarketTokenMapping,
   type OpinionMarketTokenMappingResolver,
   type OpinionOrderData,
+  type OpinionWalletReadOptions,
 } from './opinion.js';
 export {
   PREDICTFUN_API_URL,
@@ -204,6 +241,7 @@ export {
   isMyriadTimestampWithinWindow,
   signMyriadOrder,
   type MyriadCanonicalRequestArgs,
+  type MyriadReadOptions,
   type MyriadRequestHeadersArgs,
 } from './myriad.js';
 export {
@@ -211,6 +249,10 @@ export {
   PolymarketUsDirectAdapter,
   buildPolymarketUsAuthHeaders,
   type PolymarketUsDirectAdapterOptions,
+  type PolymarketUsFillsOptions,
+  type PolymarketUsOpenOrdersOptions,
+  type PolymarketUsPositionsOptions,
+  type PolymarketUsReadOptions,
 } from './polymarket-us.js';
 export {
   LIMITLESS_APPROVAL_CONTRACTS,
@@ -292,6 +334,110 @@ export {
 } from './pascal.js';
 export * from './types.js';
 
+export interface VenueCredentials {
+  /** Hyperliquid public-address reads. No credential material is sent to Predictefy. */
+  hyperliquid?: HyperliquidVenueCredentials;
+  /** Polymarket public reads and local CLOB L2 auth. Credentials never reach Predictefy. */
+  polymarket?: PolymarketVenueCredentials;
+  /** Kalshi user-key reads and trading. The key signs direct Kalshi requests only, in-process. */
+  kalshi?: KalshiVenueCredentials;
+  /** Opinion owner orders and direct submit. The API key reaches only Opinion's fixed OpenAPI host. */
+  opinion?: OpinionVenueCredentials;
+  /** predict.fun owner reads and direct submit. API-key/JWT auth stays in-process and venue-direct. */
+  predictfun?: PredictfunVenueCredentials;
+  /** Rain EVM trading. The key never leaves this process or reaches Predictefy. */
+  rain?: RainVenueCredentials;
+  /** Gemini Titan credentials sign venue-direct trading requests in-process. */
+  gemini?: GeminiTitanVenueCredentials;
+  /** Smarkets full-account login. Used only for direct Smarkets requests in-process. */
+  smarkets?: SmarketsVenueCredentials;
+  /** Myriad Order Book credentials stay local; only signed orders reach Myriad. */
+  myriad?: MyriadVenueCredentials;
+  /** SX Bet credentials stay local; its API key is used only for the heartbeat dead-man switch. */
+  sxbet?: SxbetVenueCredentials;
+  /** Polymarket US credentials stay local; the secret only signs venue requests in-process. */
+  polymarketUs?: PolymarketUsVenueCredentials;
+  /** Limitless owner reads and Base CTF trading. HMAC/EIP-712 signing stays in-process. */
+  limitless?: LimitlessVenueCredentials;
+  /** Pascal owner reads and binary permit submit. Signing key stays in-process. */
+  pascal?: PascalVenueCredentials;
+  /** Novig V3 caller-signed credentials (WebCrypto Ed25519 or P-256 key). Never leaves process. */
+  novig?: NovigVenueCredentials;
+}
+
+export interface VenueAccountsClientOptions {
+  /**
+   * Venue credentials. They are used only for direct venue requests and
+   * local signing, never sent to Predictefy reads, stream, or exec origins.
+   */
+  venueCredentials?: VenueCredentials;
+  /**
+   * Trusted direct-venue transport. It may receive venue credentials and authentication headers;
+   * never point it at an observability proxy or other untrusted wrapper. Defaults to global fetch.
+   */
+  venueFetch?: typeof fetch;
+  /** @deprecated Use `venueFetch`. This lower-level alias is also treated as credential-trusted. */
+  fetchImpl?: typeof fetch;
+  /** Injectable ms clock for deterministic venue-auth tests. Defaults to Date.now. */
+  clock?: () => number;
+  /**
+   * Optional best-effort volume reporting for accepted venue-direct orders. Reporting is
+   * synchronous, never awaited, and never changes a trade request or result. It does nothing
+   * when either this reporter or `volumeAccountAlias` is absent.
+   */
+  volumeReporter?: SdkVolumeReporter;
+  /** Predictefy-issued account alias (`acct_` plus 32 hexadecimal characters). */
+  volumeAccountAlias?: string;
+  /** Server-build seam for Polymarket venue-direct submit. */
+  polymarketBuildOrder?: (params: ExecClobBuildOrderParams) => Promise<ExecutionDTO>;
+  /** Reserve spend capacity immediately before a caller-side Polymarket submission. */
+  polymarketReserveOrder?: (params: ExecReserveOrderParams) => Promise<ExecReservationDTO>;
+  /** Persist one direct venue receipt after a successful caller-side submission on Polymarket. */
+  polymarketAckOrder?: (params: ExecAckOrderParams) => Promise<ExecutionDTO>;
+  /** Server-build seam for Opinion venue-direct submit. */
+  opinionBuildOrder?: (params: ExecClobBuildOrderParams) => Promise<ExecutionDTO>;
+  /** Reserve spend capacity immediately before a caller-side Opinion submission. */
+  opinionReserveOrder?: (params: ExecReserveOrderParams) => Promise<ExecReservationDTO>;
+  /** Persist one direct venue receipt after a successful caller-side submission on Opinion. */
+  opinionAckOrder?: (params: ExecAckOrderParams) => Promise<ExecutionDTO>;
+  /** Server-build seam for predict.fun venue-direct submit. */
+  predictfunBuildOrder?: (params: ExecClobBuildOrderParams) => Promise<ExecutionDTO>;
+  /** Reserve spend capacity immediately before a caller-side predict.fun submission. */
+  predictfunReserveOrder?: (params: ExecReserveOrderParams) => Promise<ExecReservationDTO>;
+  /** Persist one direct venue receipt after a successful caller-side submit on predict.fun. */
+  predictfunAckOrder?: (params: ExecAckOrderParams) => Promise<ExecutionDTO>;
+  /** Server-build seam for Pascal venue-direct submit. */
+  pascalBuildOrder?: (params: PascalDirectCreateOrderParams) => Promise<ExecutionDTO>;
+  /** Reserve spend capacity immediately before a caller-side Pascal submission. */
+  pascalReserveOrder?: (params: ExecReserveOrderParams) => Promise<ExecReservationDTO>;
+  /** Server-build seam for Pascal venue-direct cancel. */
+  pascalBuildCancel?: (params: PascalDirectCancelParams) => Promise<ExecutionDTO>;
+  /** Persist one direct venue receipt after a successful caller-side submission. */
+  pascalAckOrder?: (params: ExecAckOrderParams) => Promise<ExecutionDTO>;
+  /** Advanced/testing override for Hyperliquid's public API origin. */
+  hyperliquidBaseUrl?: string;
+  /** Advanced/testing override for Polymarket's public data API origin. */
+  polymarketDataApiUrl?: string;
+  /** Advanced/testing override for Kalshi's API origin. */
+  kalshiBaseUrl?: string;
+  /** Advanced/testing override for Rain's venue API origin. */
+  rainApiUrl?: string;
+  /** Injectable ms clock for deterministic Gemini nonce/signing tests. */
+  geminiClock?: () => number;
+  /** Advanced/testing override for Myriad's direct API origin. */
+  myriadBaseUrl?: string;
+  /** Advanced/testing override for SX Bet's direct API origin. */
+  sxbetBaseUrl?: string;
+  /** Advanced/testing override for Polymarket US's authenticated API origin. */
+  polymarketUsBaseUrl?: string;
+  /** Advanced/testing override for Limitless's direct API origin. */
+  limitlessBaseUrl?: string;
+  /** Injectable salt source for deterministic Limitless EIP-712 tests. */
+  limitlessSalt?: () => number;
+  /** Advanced/testing override for Novig V3 direct API origin. */
+  novigBaseUrl?: string;
+}
+
 export interface VenueAccountsClient {
   hyperliquid: HyperliquidAccountClient;
   polymarket: PolymarketAccountClient;
@@ -306,6 +452,7 @@ export interface VenueAccountsClient {
   limitless: LimitlessAccountClient;
   sxbet: SxbetAccountClient;
   pascal: PascalAccountClient;
+  novig: NovigAccountClient;
 }
 
 /**
@@ -431,5 +578,21 @@ export function createVenueAccountsClient(
       volumeReporter: options.volumeReporter,
       volumeAccountAlias: options.volumeAccountAlias,
     }),
+    novig: new NovigAccountClient({
+      credentials: credentials.novig,
+      fetchImpl: venueFetch,
+      baseUrl: options.novigBaseUrl,
+      clock: options.clock,
+    }),
   };
 }
+
+import { LIMITLESS_BASE_CHAIN_ID, LIMITLESS_V3_SIMPLE_EXCHANGE } from './limitless.js';
+
+export const BASE_CLOB_EXCHANGE_CONFIG = Object.freeze({
+  venue: 'limitless',
+  domainName: 'Limitless CTF Exchange',
+  domainVersion: '1',
+  chainId: LIMITLESS_BASE_CHAIN_ID,
+  verifyingContracts: [LIMITLESS_V3_SIMPLE_EXCHANGE] as const,
+});

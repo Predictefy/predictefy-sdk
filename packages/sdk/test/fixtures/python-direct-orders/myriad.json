@@ -1,0 +1,218 @@
+{
+  "about": "Shared Myriad order signing and HMAC request fixture verified byte-for-byte by both the TypeScript SDK and Python MyriadDirectAdapter.",
+  "venue": "myriad",
+  "source": {
+    "checkedOn": "2026-12-31",
+    "documentation": [
+      "https://api-v2.myriadprotocol.com/docs",
+      "https://bscscan.com/address/0xa0b6f8ef8EdB64f395018D1933f2273Ce9f0f16A"
+    ]
+  },
+  "eip712": {
+    "domain": {
+      "name": "MyriadCTFExchange",
+      "version": "1",
+      "chainId": 56,
+      "verifyingContract": "0xa0b6f8ef8EdB64f395018D1933f2273Ce9f0f16A"
+    },
+    "primaryType": "Order",
+    "types": {
+      "Order": [
+        { "name": "trader", "type": "address" },
+        { "name": "marketId", "type": "uint256" },
+        { "name": "outcomeId", "type": "uint8" },
+        { "name": "side", "type": "uint8" },
+        { "name": "amount", "type": "uint256" },
+        { "name": "price", "type": "uint256" },
+        { "name": "minFillAmount", "type": "uint256" },
+        { "name": "nonce", "type": "uint256" },
+        { "name": "expiration", "type": "uint256" }
+      ]
+    }
+  },
+  "throwawayPrivateKey": "0x1111111111111111111111111111111111111111111111111111111111111111",
+  "trader": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+  "credentials": {
+    "apiKey": "example-key",
+    "apiSecret": "example-secret"
+  },
+  "nowMs": 1786380000123,
+  "options": {
+    "collateralDecimals": 18
+  },
+  "cases": [
+    {
+      "name": "buy-yes",
+      "order": {
+        "id": "myriad-buy-yes",
+        "marketId": "myriad:ob:56:42",
+        "outcomeId": "myriad:ob:56:42:0",
+        "side": "buy",
+        "price": 0.55,
+        "size": 10
+      },
+      "spec": {
+        "version": 1,
+        "venue": "myriad",
+        "marketId": "myriad:ob:56:42",
+        "outcomeId": "myriad:ob:56:42:0",
+        "exchangeContract": "0xa0b6f8ef8EdB64f395018D1933f2273Ce9f0f16A",
+        "tickSize": "0.01",
+        "minOrderSize": "1",
+        "feeRateBps": 0,
+        "negRisk": false,
+        "takerDelayMs": 0,
+        "issuedAtMs": 1786380000123,
+        "expiresAtMs": 1786380060123,
+        "specSeq": 1
+      },
+      "salt": 12884901895,
+      "expected": {
+        "origin": "https://api-v2.myriadprotocol.com",
+        "method": "POST",
+        "path": "/orders",
+        "orderHash": "0x2c006b152378f7be447e8cfae0a10b7edfe821276a22a65fa7bc63dfbc5d8a5f",
+        "headerNames": [
+          "accept",
+          "content-type",
+          "x-api-key",
+          "x-api-signature",
+          "x-api-timestamp"
+        ],
+        "signedHeaders": {
+          "x-api-key": "example-key",
+          "x-api-timestamp": "1786380000",
+          "x-api-signature": "c976d610d8a2f13190ad4b116e8b4596dd0258711df717ba0d792be88319328f"
+        },
+        "body": {
+          "order": {
+            "trader": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+            "marketId": "42",
+            "outcomeId": 0,
+            "side": 0,
+            "amount": "10000000000000000000",
+            "price": "550000000000000000",
+            "minFillAmount": "0",
+            "nonce": "12884901895",
+            "expiration": "0"
+          },
+          "signature": "0xf4e8181478bdc173887f66cd7bc25e24f099be79eaae08bc7b1863aef2070edb4f269d6a163a582fa1f934168e8755b2a0174eacbd6d14e5b1cf8dbf4c3751171c",
+          "network_id": 56,
+          "time_in_force": "GTC"
+        }
+      }
+    },
+    {
+      "name": "sell-no-fractional",
+      "order": {
+        "id": "myriad-sell-no-fractional",
+        "marketId": "myriad:ob:56:42",
+        "outcomeId": "myriad:ob:56:42:1",
+        "side": "sell",
+        "price": 0.57,
+        "size": 1.25
+      },
+      "spec": {
+        "version": 1,
+        "venue": "myriad",
+        "marketId": "myriad:ob:56:42",
+        "outcomeId": "myriad:ob:56:42:1",
+        "exchangeContract": "0xa0b6f8ef8EdB64f395018D1933f2273Ce9f0f16A",
+        "tickSize": "0.01",
+        "minOrderSize": "1",
+        "feeRateBps": 0,
+        "negRisk": false,
+        "takerDelayMs": 0,
+        "issuedAtMs": 1786380000123,
+        "expiresAtMs": 1786380060123,
+        "specSeq": 1
+      },
+      "salt": 7,
+      "expected": {
+        "origin": "https://api-v2.myriadprotocol.com",
+        "method": "POST",
+        "path": "/orders",
+        "orderHash": "0x98a81506111b29dbbc8a5e1cdec17c8cd230a37f9d9c4f40be303bc95aa424d4",
+        "headerNames": [
+          "accept",
+          "content-type",
+          "x-api-key",
+          "x-api-signature",
+          "x-api-timestamp"
+        ],
+        "signedHeaders": {
+          "x-api-key": "example-key",
+          "x-api-timestamp": "1786380000",
+          "x-api-signature": "40f88337a3de8e2d49c07f214d846ae1360086f9e07972fd1399702f078fa968"
+        },
+        "body": {
+          "order": {
+            "trader": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+            "marketId": "42",
+            "outcomeId": 1,
+            "side": 1,
+            "amount": "1250000000000000000",
+            "price": "570000000000000000",
+            "minFillAmount": "0",
+            "nonce": "7",
+            "expiration": "0"
+          },
+          "signature": "0x257eb50f864dde06f198a34e1ad9f157ea220743b4ce80dca6a264fdbae77b59097f1122a70b1080fd60f245ca093322e486b24ab1b9102d1986c4798cf899d01b",
+          "network_id": 56,
+          "time_in_force": "GTC"
+        }
+      }
+    },
+    {
+      "name": "cancel",
+      "venueOrderId": "0x2c006b152378f7be447e8cfae0a10b7edfe821276a22a65fa7bc63dfbc5d8a5f",
+      "orderPayload": {
+        "order": {
+          "trader": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+          "marketId": "42",
+          "outcomeId": 0,
+          "side": 0,
+          "amount": "10000000000000000000",
+          "price": "550000000000000000",
+          "minFillAmount": "0",
+          "nonce": "12884901895",
+          "expiration": "0"
+        },
+        "signature": "0xf4e8181478bdc173887f66cd7bc25e24f099be79eaae08bc7b1863aef2070edb4f269d6a163a582fa1f934168e8755b2a0174eacbd6d14e5b1cf8dbf4c3751171c",
+        "network_id": 56
+      },
+      "expected": {
+        "origin": "https://api-v2.myriadprotocol.com",
+        "method": "DELETE",
+        "path": "/orders/0x2c006b152378f7be447e8cfae0a10b7edfe821276a22a65fa7bc63dfbc5d8a5f",
+        "headerNames": [
+          "accept",
+          "content-type",
+          "x-api-key",
+          "x-api-signature",
+          "x-api-timestamp"
+        ],
+        "signedHeaders": {
+          "x-api-key": "example-key",
+          "x-api-timestamp": "1786380000",
+          "x-api-signature": "bbdf0bd6adaec5f59ef0559f7c9787c3e3ce1cdd32729b80a6da809091c5aa11"
+        },
+        "body": {
+          "order": {
+            "trader": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+            "marketId": "42",
+            "outcomeId": 0,
+            "side": 0,
+            "amount": "10000000000000000000",
+            "price": "550000000000000000",
+            "minFillAmount": "0",
+            "nonce": "12884901895",
+            "expiration": "0"
+          },
+          "signature": "0xf4e8181478bdc173887f66cd7bc25e24f099be79eaae08bc7b1863aef2070edb4f269d6a163a582fa1f934168e8755b2a0174eacbd6d14e5b1cf8dbf4c3751171c",
+          "network_id": 56
+        }
+      }
+    }
+  ]
+}

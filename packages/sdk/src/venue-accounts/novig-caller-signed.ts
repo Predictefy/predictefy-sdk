@@ -13,8 +13,23 @@
 //   {lowercase_hex(sha256(raw_body))}
 // Ed25519 signs the string itself. P-256 signs ECDSA/SHA-256 and must be DER-encoded; WebCrypto
 // returns raw r||s, which Novig never accepts. The result is standard padded base64.
+import type {
+  AccountBalanceRow,
+  AccountFillRow,
+  AccountOpenOrderRow,
+  AccountPositionRow,
+} from '../account/types.js';
 import { PredictefyError } from '../errors.js';
 import type { ExecNovigCallerSigningKey } from '../types.js';
+import { accountBaseUrl, fetchVenueJson, resolveFetch } from './shared.js';
+import {
+  normalizeV3Balances,
+  normalizeV3Fills,
+  normalizeV3OpenOrders,
+  normalizeV3Positions,
+} from './v3-account-normalizers.js';
+
+export const DEFAULT_NOVIG_V3_API_URL = 'https://api.novig.com';
 
 export const NOVIG_CALLER_SIGNED_HEADER_NAMES = [
   'Novig-Key-Id',
@@ -262,4 +277,226 @@ export async function signNovigCallerRequest(
     'Novig-Timestamp': String(timestamp),
     'Novig-Signature': base64(isP256(params.privateKey) ? rawEcdsaToDer(signature) : signature),
   };
+}
+
+export interface NovigVenueCredentials {
+  /** Caller's Novig V3 key UUID. */
+  keyId: string;
+  /** Non-extractable or extractable Ed25519 or P-256 WebCrypto private key. */
+  privateKey: ExecNovigCallerSigningKey;
+}
+
+export interface NovigReadOptions {
+  /** Optional transient caller credentials; never stored on the client. */
+  credentials?: NovigVenueCredentials;
+}
+
+export interface NovigBalanceReadOptions extends NovigReadOptions {
+  /** Optional subaccount trading key UUID for /v3/account/subaccounts/{keyId}/balance. */
+  subaccountKeyId?: string;
+}
+
+export interface NovigPositionsReadOptions extends NovigReadOptions {
+  eventId?: string;
+  marketId?: string;
+  outcomeId?: string;
+  limit?: number;
+  cursor?: string;
+}
+
+export interface NovigOpenOrdersReadOptions extends NovigReadOptions {
+  status?: 'OPEN' | 'FILLED' | 'CANCELED' | 'REJECTED' | 'PENDING';
+  marketId?: string;
+  eventId?: string;
+  outcomeId?: string;
+  limit?: number;
+  cursor?: string;
+}
+
+export interface NovigFillsReadOptions extends NovigReadOptions {
+  marketId?: string;
+  orderId?: string;
+  outcomeId?: string;
+  limit?: number;
+  cursor?: string;
+}
+
+const NOVIG_EDGE_RESERVED_QUERY_KEYS = new Set(['Expires', 'Key-Pair-Id', 'Policy', 'Signature']);
+const NOVIG_ORDER_STATUSES = new Set(['OPEN', 'FILLED', 'CANCELED', 'REJECTED', 'PENDING']);
+
+function encodeRfc3986(value: string): string {
+  return encodeURIComponent(value).replace(
+    /[!'()*]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+}
+
+function canonicalNovigQuery(params: Record<string, string | number | undefined>): string {
+  const queryEntries: Array<{ name: string; value: string }> = [];
+  for (const [key, raw] of Object.entries(params)) {
+    if (raw === undefined) continue;
+    if (NOVIG_EDGE_RESERVED_QUERY_KEYS.has(key)) {
+      throw validation(`Novig query parameter ${key} is reserved`);
+    }
+    const text = String(raw);
+    if (/[\r\n\0]/.test(text) || !text.trim()) {
+      throw validation(`Novig query parameter ${key} must be a non-empty single-line value`);
+    }
+    queryEntries.push({ name: encodeRfc3986(key), value: encodeRfc3986(text) });
+  }
+  queryEntries.sort((a, b) =>
+    a.name < b.name ? -1 : a.name > b.name ? 1 : a.value < b.value ? -1 : a.value > b.value ? 1 : 0,
+  );
+  return queryEntries.map(({ name, value }) => `${name}=${value}`).join('&');
+}
+
+function novigOptText(value: unknown, field: string): string | undefined {
+  if (value === undefined) return undefined;
+  if (
+    typeof value !== 'string' ||
+    !value.trim() ||
+    value.trim() !== value ||
+    /[\r\n\0]/.test(value)
+  ) {
+    throw validation(`Novig ${field} must be a non-empty string`);
+  }
+  return value;
+}
+
+function novigOptLimit(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > 1_000) {
+    throw validation('Novig limit must be an integer between 1 and 1000');
+  }
+  return value;
+}
+
+/** Browser-safe Novig V3 caller-signed direct account reader (Ed25519 / P-256 WebCrypto). */
+export class NovigAccountClient {
+  readonly #credentials?: NovigVenueCredentials;
+  private readonly fetchImpl: typeof fetch;
+  readonly #baseUrl: string;
+  private readonly clock?: () => number;
+
+  constructor(
+    opts: {
+      credentials?: NovigVenueCredentials;
+      fetchImpl?: typeof fetch;
+      baseUrl?: string;
+      clock?: () => number;
+    } = {},
+  ) {
+    this.#credentials = opts.credentials;
+    this.fetchImpl = resolveFetch(opts.fetchImpl);
+    this.#baseUrl = accountBaseUrl(opts.baseUrl ?? DEFAULT_NOVIG_V3_API_URL);
+    this.clock = opts.clock;
+  }
+
+  isConfigured(): boolean {
+    return Boolean(this.#credentials?.keyId && this.#credentials?.privateKey);
+  }
+
+  async fetchBalances(opts?: NovigBalanceReadOptions): Promise<AccountBalanceRow[]> {
+    const subKey = opts?.subaccountKeyId;
+    if (subKey !== undefined && (typeof subKey !== 'string' || !UUID_RE.test(subKey))) {
+      throw validation('Novig subaccountKeyId must be a valid key UUID');
+    }
+    const path = subKey ? `/v3/account/subaccounts/${subKey}/balance` : '/v3/account/balance';
+    const raw = await this.signedGet(path, {}, opts?.credentials);
+    return normalizeV3Balances(
+      raw,
+      'novig',
+      subKey ?? 'owner',
+      new Date((this.clock ?? Date.now)()).toISOString(),
+    );
+  }
+
+  fetchBalance(opts?: NovigBalanceReadOptions): Promise<AccountBalanceRow[]> {
+    return this.fetchBalances(opts);
+  }
+
+  async fetchPositions(opts?: NovigPositionsReadOptions): Promise<AccountPositionRow[]> {
+    const raw = await this.signedGet(
+      '/v3/portfolio/positions',
+      {
+        eventId: novigOptText(opts?.eventId, 'eventId'),
+        marketId: novigOptText(opts?.marketId, 'marketId'),
+        outcomeId: novigOptText(opts?.outcomeId, 'outcomeId'),
+        limit: novigOptLimit(opts?.limit),
+        cursor: novigOptText(opts?.cursor, 'cursor'),
+      },
+      opts?.credentials,
+    );
+    return normalizeV3Positions(raw, 'novig', new Date((this.clock ?? Date.now)()).toISOString());
+  }
+
+  async fetchOpenOrders(opts?: NovigOpenOrdersReadOptions): Promise<AccountOpenOrderRow[]> {
+    const status = opts?.status ?? 'OPEN';
+    if (typeof status !== 'string' || !NOVIG_ORDER_STATUSES.has(status)) {
+      throw validation('Novig order status must be OPEN, FILLED, CANCELED, REJECTED, or PENDING');
+    }
+    const raw = await this.signedGet(
+      '/v3/orders',
+      {
+        status,
+        marketId: novigOptText(opts?.marketId, 'marketId'),
+        eventId: novigOptText(opts?.eventId, 'eventId'),
+        outcomeId: novigOptText(opts?.outcomeId, 'outcomeId'),
+        limit: novigOptLimit(opts?.limit),
+        cursor: novigOptText(opts?.cursor, 'cursor'),
+      },
+      opts?.credentials,
+    );
+    return normalizeV3OpenOrders(raw, 'novig', status);
+  }
+
+  async fetchFills(opts?: NovigFillsReadOptions): Promise<AccountFillRow[]> {
+    const raw = await this.signedGet(
+      '/v3/portfolio/fills',
+      {
+        marketId: novigOptText(opts?.marketId, 'marketId'),
+        orderId: novigOptText(opts?.orderId, 'orderId'),
+        outcomeId: novigOptText(opts?.outcomeId, 'outcomeId'),
+        limit: novigOptLimit(opts?.limit),
+        cursor: novigOptText(opts?.cursor, 'cursor'),
+      },
+      opts?.credentials,
+    );
+    return normalizeV3Fills(raw, 'novig');
+  }
+
+  private async signedGet(
+    path: string,
+    params: Record<string, string | number | undefined>,
+    override?: NovigVenueCredentials,
+  ): Promise<unknown> {
+    const creds = override ?? this.#credentials;
+    if (!creds?.keyId || !creds?.privateKey) {
+      throw new PredictefyError({
+        status: 0,
+        code: 'VENUE_CREDENTIALS_REQUIRED',
+        message: 'Novig V3 keyId and privateKey are required for signed account reads',
+        retryable: false,
+        exchange: 'novig',
+      });
+    }
+    const canonicalQuery = canonicalNovigQuery(params);
+    const headers = await signNovigCallerRequest({
+      keyId: creds.keyId,
+      privateKey: creds.privateKey,
+      method: 'GET',
+      path,
+      canonicalQuery,
+      ...(this.clock ? { timestamp: this.clock() } : {}),
+    });
+    const url = `${this.#baseUrl}${path}${canonicalQuery ? `?${canonicalQuery}` : ''}`;
+    return fetchVenueJson<unknown>(this.fetchImpl, url, {
+      method: 'GET',
+      headers: {
+        accept: 'application/json',
+        ...headers,
+      },
+      redirect: 'error',
+    });
+  }
 }

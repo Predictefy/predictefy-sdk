@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Predictefy Unified Data and Execution API",
-    "version": "1.0.0-beta.27",
+    "version": "1.0.0-beta.28",
     "description": "Read prediction-market data at `https://data.predictefy.com`. Set `{exchange}` to a venue ID such as `polymarket`. A venue is the exchange that lists the market. The API covers all 16 public venues plus `router` for operations that combine venues. Send your Predictefy API key in the `Authorization: Bearer` header.\nSend trading requests to `https://exec.predictefy.com` with a key that has `trade` permission. Check [venue coverage](/reference/venues/) for data and `GET /v1/exec/venues` for trading.\n`asOf` tells you when data was observed. `provenance` tells you where it came from. Market responses include freshness timestamps (`asOf`), data source labels (`provenance`), and venue capabilities (`capabilities`). The event schemas declare optional `asOf` and `provenance`. The order-book schemas declare optional `asOf`, `provenance`, and `sourceMetadata`. `null` means the venue or system affirmatively knows an applicable value is absent. Field omission means the field is not applicable to that venue or record class.\nFor live updates over WebSocket, see the [WebSocket API reference](/reference/streaming/)."
   },
   "servers": [
@@ -16411,7 +16411,7 @@
           "Billing & Webhooks"
         ],
         "summary": "Get credit balance and usage",
-        "description": "Get your remaining credits, current billing-period totals, and recent changes to your balance.\nThis request costs 1 credit and uses a key with `read` permission. `balance` already reflects\nthe charge. Period totals can lag and may include the request on a later read.\n\nFor an active or trialing paid plan, `period` follows your current billing period. Other accounts\nuse the UTC calendar month. `weightKey` names a billing category, such as `catalog` for market listings.\n\nUse `data.ledger[].effect` to reconcile your balance. A negative value is a charge.\nA positive value is a grant, purchase, or refund. `limit` and `cursor` apply only to credit\nentries, from newest to oldest. Pass `page.nextCursor` as `cursor` for the next page.",
+        "description": "Get your remaining credits, current billing-period totals, and recent changes to your balance.\nUse a key with `read` permission. On metered accounts this request costs 1 credit.\n`balance` already reflects the charge. Period totals can lag until a later read.\n\nFor an active or trialing paid plan, `period` follows your current billing period. Other accounts\nuse the UTC calendar month. `weightKey` names a billing category, such as `catalog` for market listings.\n\nUse `data.ledger[].effect` to reconcile your balance. A negative value is a charge.\nA positive value is a grant, purchase, or refund. `limit` and `cursor` apply only to credit\nentries, from newest to oldest. Pass `page.nextCursor` as `cursor` for the next page.",
         "parameters": [
           {
             "name": "limit",
@@ -19059,7 +19059,7 @@
           "Execution"
         ],
         "summary": "List available execution venues",
-        "description": "Check available trading venues and the order operations each one supports. A key with `read` or `trade` permission can call this. Every other execution request needs `trade`. If a venue is absent, you cannot trade there through this API.",
+        "description": "Hosted execution is enabled for all 16 served venues, including `pred` and `sxbet`. Check each venue for `readiness.buildable: true` and `submit: true` before trading. Venue credentials, funding and eligibility requirements still apply. A key with `read` or `trade` permission can call this. Every other execution request needs `trade`. If a venue is absent, you cannot trade there through this API.",
         "servers": [
           {
             "url": "https://exec.predictefy.com",
@@ -19181,7 +19181,7 @@
           "Execution"
         ],
         "summary": "Preview or build an order",
-        "description": "Prepare an order or a redemption request for the selected venue. Set `dryRun: true` to validate and preview it without placing an order or moving funds. Check `unsigned` for the prepared venue request and `notionalUsd` for its dollar value. Build again without `dryRun` to get the `executionId` used for signing or submission.\nUse a key with `trade` permission. Builds and previews use zero credits. Send an `Idempotency-Key`, a unique request identifier. A preview requires this header but never looks up, replays, or binds a request to that key. You can reuse the preview key for the build. If a saved request is no longer compatible, rebuild with a new key after a 409 response.\nUse `intent: redeem` where a venue supports redemption. Otherwise the default is `order`. Follow the request fields for your venue. A build needs all fields for the selected order type. If your account has a per-user spend limit, send `endUserRef`, a 1 to 128 character identifier you assign to your user. Use letters, digits, periods, underscores, colons, and hyphens. Keep names and email addresses out of this value.\n- **Polymarket and Opinion.** Pass `outcome` and `outcomeSide`, or `asset`, with `isBuy`, `price`, `size`, and `owner`. You can also send `buildResult`, the payload from a previous SDK build. Polymarket Proxy and Safe signatures require `funder`. Opinion Safe orders require `safeAddress`. Where available, Opinion accepts market orders and post-only limit orders.\n- **Limitless.** Pass `owner`, `tokenId`, `marketSlug`, `orderSide`, `orderType`, `price`, and `shares`. Where supported, `FAK` fills what it can and cancels the rest. `postOnly` is for `GTC` orders. With advanced order types, use no more than three decimal places for price and six for shares or dollar amount. The price times shares must convert to an exact token amount. Supply the account's effective fee rate for a fee-bearing market.\n- **Predict.fun.** Where available, market orders use `strategy: MARKET` with `slippageBps` and either `size` or, for buys, `value`. Set `isFillOrKill` to require a full fill. Limit orders support `isPostOnly`. Check venue capabilities for smart wallet support.\n- **Gemini.** Build a limit order with the market outcome, side, price, and size. Where supported, use `makerOrCancel` for a post-only limit order, or `orderType: stop-limit` with `stopPrice`. For buys, the stop price must be at or below the limit price. For sells, it must be at or above the limit price.\n- **Kalshi** returns 404 when execution at this venue is not available. Use the outcome ticker in `outcome`, a whole-cent price, and a whole number of contracts. Check support for immediate-or-cancel and fill-or-kill before using them. Sign the returned request separately.\n- **Polymarket US.** Use `marketId`, `outcomeId`, `side`, `type`, `amount`, and `price`. Pass credentials only during submission.\n- **XO, PRED, and Pascal.** XO uses its smart account as `owner` and `signatureType: 3`. PRED uses its Safe as `owner` and the controlling wallet as `signer`. Pascal uses the wallet as `owner` and the trading key as `signer`. It returns a permit to sign.\n- **Rain.** Limit buys use `amount` and sells use `shares`. For market orders, send a positive `slippageBps` and `deadlineSecondsFromNow` to set the maximum slippage and how long the quote may be used.\n- **Hyperliquid.** Check trading availability before using a multi-order build. Where available, send 2 to 20 orders for one asset, each with a price, size, order timing or trigger, and client order ID. Submit the group using the top-level `executionId`. Individual and daily spend limits both apply.\nCheck `warnings` before funding or signing. They may report regional relay restrictions or insufficient Hyperliquid spot USDC. A regional restriction can return `403 GEO_BLOCKED` on build or submit. A venue may still allow closing trades or redemptions.",
+        "description": "Prepare an order or a redemption request for the selected venue. Set `dryRun: true` to validate and preview it without placing an order or moving funds. Check `unsigned` for the prepared venue request and `notionalUsd` for its dollar value. Build again without `dryRun` to get the `executionId` used for signing or submission.\nUse a key with `trade` permission. Builds and previews use zero credits. Send an `Idempotency-Key`, a unique request identifier. A preview requires this header but never looks up, replays, or binds a request to that key. You can reuse the preview key for the build. If a saved request is no longer compatible, rebuild with a new key after a 409 response.\nUse `intent: redeem` where a venue supports redemption. Otherwise the default is `order`. Follow the request fields for your venue. A build needs all fields for the selected order type. If your account has a per-user spend limit, send `endUserRef`, a 1 to 128 character identifier you assign to your user. Use letters, digits, periods, underscores, colons, and hyphens. Keep names and email addresses out of this value.\n- **Polymarket and Opinion.** Pass `outcome` and `outcomeSide`, or `asset`, with `isBuy`, `price`, `size`, and `owner`. You can also send `buildResult`, the payload from a previous SDK build. Polymarket Proxy and Safe signatures require `funder`. Opinion Safe orders require `safeAddress`. Where available, Opinion accepts market orders and post-only limit orders.\n- **Limitless.** Pass `owner`, `tokenId`, `marketSlug`, `orderSide`, `orderType`, `price`, and `shares`. Where supported, `FAK` fills what it can and cancels the rest. `postOnly` is for `GTC` orders. With advanced order types, use no more than three decimal places for price and six for shares or dollar amount. The price times shares must convert to an exact token amount. Supply the account's effective fee rate for a fee-bearing market.\n- **Predict.fun.** Where available, market orders use `strategy: MARKET` with `slippageBps` and either `size` or, for buys, `value`. Set `isFillOrKill` to require a full fill. Limit orders support `isPostOnly`. Check venue capabilities for smart wallet support.\n- **Gemini.** Build a limit order with the market outcome, side, price, and size. Where supported, use `makerOrCancel` for a post-only limit order, or `orderType: stop-limit` with `stopPrice`. For buys, the stop price must be at or below the limit price. For sells, it must be at or above the limit price.\n- **Kalshi** returns 404 when execution at this venue is not available. Use the outcome ticker in `outcome`, a whole-cent price, and a whole number of contracts. Check support for immediate-or-cancel and fill-or-kill before using them. Sign the returned request separately.\n- **Polymarket US.** Use `marketId`, `outcomeId`, `side`, `type`, `amount`, and `price`. Pass credentials only during submission.\n- **XO, PRED, and Pascal.** XO uses its smart account as `owner` and `signatureType: 3`. PRED uses its Safe as `owner` and the controlling wallet as `signer`. Pascal uses the wallet as `owner` and the trading key as `signer`. It returns a permit to sign.\n- **SX Bet.** Send the outcome ID (`{marketHash}#0` or `{marketHash}#1`) in `asset` or `outcome`, plus `side` (`buy` or `sell`), `price`, `amount` in USDC and the signing wallet as `owner`. Use `type: limit` with `timeInForce: GTC` or `type: market` with `IOC` or `FOK`. Sign the returned V3 order locally on SX Network mainnet (chain 4162).\n- **Rain.** Limit buys use `amount` and sells use `shares`. For market orders, send a positive `slippageBps` and `deadlineSecondsFromNow` to set the maximum slippage and how long the quote may be used.\n- **Hyperliquid.** Check trading availability before using a multi-order build. Where available, send 2 to 20 orders for one asset, each with a price, size, order timing or trigger, and client order ID. Submit the group using the top-level `executionId`. Individual and daily spend limits both apply.\nCheck `warnings` before funding or signing. They may report regional relay restrictions or insufficient Hyperliquid spot USDC. A regional restriction can return `403 GEO_BLOCKED` on build or submit. A venue may still allow closing trades or redemptions.",
         "servers": [
           {
             "url": "https://exec.predictefy.com",
@@ -19499,7 +19499,7 @@
           "Execution"
         ],
         "summary": "Submit a prepared venue request",
-        "description": "Submit a built order, cancellation, change, or redemption using the `executionId` returned by build. Use a key with `trade` permission and send a unique `Idempotency-Key`. `acked` means Predictefy recorded acceptance. Check order status or refresh to see whether the order is open or has filled.\nRead the request fields for your venue:\n- **Polymarket and XO** use your venue `apiKey`, `apiSecret`, and `apiPassphrase` for this request only.\n- **Gemini** uses your `apiKey` and `apiSecret`. Enable time-based nonces and disable the heartbeat requirement on your key.\n- **Kalshi** uses either per-request credentials or caller-signed headers. For per-request credentials send `apiKeyId`, `privateKeyPem`, and optionally `subaccount`. For caller-signed requests, get the required `KALSHI-ACCESS-*` headers from the caller-auth-request operation and sign in your application. Use fresh headers for each submission.\n- **Novig** uses `callerAccessToken` for credential-based requests. For caller-signed requests, send the three `Novig-*` headers and the exact `bodyString` from caller-auth-request when it supplies one. Keep the signing key in your application.\n- **Polymarket US** uses your `keyId` and `secretKey` for this request only. The venue signature does not cover the body. Protect your credentials and never log these headers or request bodies.\n- **Pascal** uses the base58 signature over the permit and the owner from build. **Predict.fun** uses your `authToken` and the order signature. **PRED** execution is unavailable.\n- **Rain** verifies the signed transaction and records `signed`. Broadcast the transaction from your wallet.\n- **Hyperliquid groups** use the top-level execution ID. The response lists each order's result under `executions`.\nPRED refuses platform-key submissions for caller-owned Safe makers. For direct trading, credentials must come from your own arrangement with PRED.",
+        "description": "Submit a built order, cancellation, change, or redemption using the `executionId` returned by build. Use a key with `trade` permission and send a unique `Idempotency-Key`. `acked` means Predictefy recorded acceptance. Check order status or refresh to see whether the order is open or has filled.\nRead the request fields for your venue:\n- **Polymarket and XO** use your venue `apiKey`, `apiSecret`, and `apiPassphrase` for this request only.\n- **Gemini** uses your `apiKey` and `apiSecret`. Enable time-based nonces and disable the heartbeat requirement on your key.\n- **Kalshi** uses either per-request credentials or caller-signed headers. For per-request credentials send `apiKeyId`, `privateKeyPem`, and optionally `subaccount`. For caller-signed requests, get the required `KALSHI-ACCESS-*` headers from the caller-auth-request operation and sign in your application. Use fresh headers for each submission.\n- **Novig** uses `callerAccessToken` for credential-based requests. For caller-signed requests, send the three `Novig-*` headers and the exact `bodyString` from caller-auth-request when it supplies one. Keep the signing key in your application.\n- **Polymarket US** uses your `keyId` and `secretKey` for this request only. The venue signature does not cover the body. Protect your credentials and never log these headers or request bodies.\n- **Pascal** uses the base58 signature over the permit and the owner from build. **Predict.fun** uses your `authToken` and the order signature.\n- **PRED.** Sign the Base order locally with the externally owned account (EOA) that controls the Safe. Send the Safe as `owner`, the `signature`, your PRED `apiKey` and both JWTs (`accessToken` and `refreshToken`). To submit a cancellation, send the Safe `owner` and `accessToken` with the cancellation's `executionId`. PRED refuses platform-key submissions for caller-owned Safe makers. Your credentials must come from your own arrangement with PRED.\n- **SX Bet.** Send the signing wallet as `owner`, its EIP-712 `signature` and your SX Bet V3 `apiKey`. To submit a cancellation, send the cancellation's `executionId` and `apiKey`. Predictefy uses PRED and SX Bet credentials only for the request and never stores them.\n- **Rain** verifies the signed transaction and records `signed`. Broadcast the transaction from your wallet.\n- **Hyperliquid groups** use the top-level execution ID. The response lists each order's result under `executions`.",
         "servers": [
           {
             "url": "https://exec.predictefy.com",
@@ -20413,7 +20413,7 @@
           "Execution"
         ],
         "summary": "Refresh an order from the venue",
-        "description": "Check the venue for newer status and fills for the given order. Use a key with `trade` permission. Supply venue credentials for this request when required. This operation does not require an `Idempotency-Key`.\nHyperliquid, Limitless, Myriad, Pascal, and Rain accept an empty body when a status read is available. For Kalshi and Novig, use either the per-request credential fields or freshly signed headers from caller-auth-request with `purpose=refresh`, depending on the supported mode. Gemini needs a time-based nonce key with the heartbeat requirement disabled.\n`observation` may describe the venue check even when the recorded status stays the same. For example, if a PRED order does not appear in open orders, the last recorded status is kept. PredictStreet reports whether its fills account for the venue's filled quantity. Myriad may return a single aggregate fill without a price. Pascal can report `filled` or `acked` from its public data.\nAn order without a venue ID returns 400. A venue without a status check returns 501. A rejected order has no venue reference. A failure after acceptance keeps its venue reference.",
+        "description": "Check the venue for newer status and fills for the given order. Use a key with `trade` permission. Supply venue credentials for this request when required. This operation does not require an `Idempotency-Key`.\nHyperliquid, Limitless, Myriad, Pascal, and Rain accept an empty body when a status read is available. For Kalshi and Novig, use either the per-request credential fields or freshly signed headers from caller-auth-request with `purpose=refresh`, depending on the supported mode. Gemini needs a time-based nonce key with the heartbeat requirement disabled. For PRED, send the Safe `owner` and `accessToken`. For SX Bet, send only the V3 `apiKey`.\n`observation` may describe the venue check even when the recorded status stays the same. For example, if a PRED order does not appear in open orders, the last recorded status is kept. PredictStreet reports whether its fills account for the venue's filled quantity. Myriad may return a single aggregate fill without a price. Pascal can report `filled` or `acked` from its public data.\nAn order without a venue ID returns 400. A venue without a status check returns 501. A rejected order has no venue reference. A failure after acceptance keeps its venue reference.",
         "servers": [
           {
             "url": "https://exec.predictefy.com",
@@ -25142,8 +25142,10 @@
                       ],
                       "contracts": 100,
                       "totalCost": 93,
-                      "worstCaseNetProfit": 7,
-                      "bestCaseNetProfit": 107,
+                      "worstCaseNetProfit": null,
+                      "bestCaseNetProfit": null,
+                      "normalResolutionProfit": null,
+                      "voidRefundModel": "independent_leg_refund",
                       "legs": [
                         {
                           "venue": "polymarket",
@@ -26135,7 +26137,7 @@
         "name": "exchange",
         "in": "path",
         "required": true,
-        "description": "Venue ID such as `polymarket` or `kalshi`. Choose from 16 served product venues. Use `router` only on operations that support a combined result. See [Venue coverage](/reference/venues/) for the full list and GET /v1/exec/venues for trading availability.\nUnavailable venues, currently smarkets, return 404 EXCHANGE_NOT_AVAILABLE. SX Bet has no server execution and no venue-official history through this API. Trade with the client SDK after registering your wallet and enabling betting at the venue.\nPascal, XO, and PRED offer market listings and order books, with a public trades tape on `pascal` only. XO trade history is caller-scoped, meaning only the account owner can access it. Pascal supports build, submit, and signed cancel permits. XO supports hosted build, submit, client-credentialed status refresh, and cancel. PRED execution is unavailable. Its trading requests return 404 VENUE_NOT_SUPPORTED.\nCheck venue terms and regional rules with your operator/compliance team. Predict Street Limited states it operates under Gibraltar licence 167. FIFA names it the prediction-market partner of the FIFA World Cup 2026.",
+        "description": "Venue ID such as `polymarket` or `kalshi`. Choose from 16 served product venues. Use `router` only on operations that support a combined result. See [Venue coverage](/reference/venues/) for the full list and GET /v1/exec/venues for trading availability.\nUnavailable venues, currently smarkets, return 404 EXCHANGE_NOT_AVAILABLE. All 16 served venues support hosted execution. SX Bet supports hosted V3 orders on SX Network mainnet with your EIP-712 signature and per-request V3 API key. You can also trade directly through `client.accounts.sxbet`. This API provides derived SX Bet candles but no venue-official history.\nPascal, XO, and PRED offer market listings and order books, with a public trades tape on `pascal` only. XO trade history is caller-scoped, meaning only the account owner can access it. Pascal supports build, submit, and signed cancel permits. XO supports hosted build, submit, client-credentialed status refresh, and cancel. PRED supports hosted orders on its Base order book (CTF/CLOB). Your Safe is the maker and its controlling EOA signs locally. Request your own API key from PRED and submit it with your access and refresh JWTs.\nCheck venue terms and regional rules with your operator/compliance team. Predict Street Limited states it operates under Gibraltar licence 167. FIFA names it the prediction-market partner of the FIFA World Cup 2026.",
         "schema": {
           "type": "string",
           "enum": [
@@ -26320,7 +26322,8 @@
             "rain",
             "myriad",
             "predictstreet",
-            "novig"
+            "novig",
+            "sxbet"
           ]
         }
       },
@@ -31092,7 +31095,8 @@
             "const": 1
           },
           "template": {
-            "type": "string"
+            "type": "string",
+            "description": "The versioned template key. For example, `directional-rule@1` trades one outcome when its price and the time to close meet the settings in `params`."
           },
           "nodes": {
             "type": "array",
@@ -31312,6 +31316,7 @@
         ]
       },
       "AgentsTarget": {
+        "description": "What the strategy watches. Use `kind: series` for a rolling series, such as a market that repeats every five minutes. A `series` target needs the `directional-rule@1` template.",
         "anyOf": [
           {
             "type": "object",
@@ -37600,7 +37605,7 @@
       },
       "ExecSubmitRequest": {
         "type": "object",
-        "description": "The built execution ID plus venue-specific authorization or signed artifact. The service compares the signed or authenticated facts with the server-persisted build before any relay. Pascal verifies the base58 Ed25519 signature over its stored permit bytes. Polymarket and XO consume the caller's own write-only API credential triple only in-process for L2 HMAC auth. PredictStreet first recovers the signature over the server-stored digest, then consumes one caller `apiKey` for the allowlisted relay. Gemini consumes the caller's write-only `apiKey` + `apiSecret` to HMAC one allowlisted request. Polymarket US consumes write-only `keyId` and `secretKey` only after version, bounds, and integrity checks, signs the stored method/path in-process, and persists no credential or auth header. PRED consumes the caller's partner key plus access/refresh JWTs only after artifact and signer verification. Credentials and generated headers are never included in `submittedArtifact`.",
+        "description": "The built execution ID plus venue-specific authorization or signed artifact. The service compares the signed or authenticated facts with the server-persisted build before any relay. Pascal verifies the base58 Ed25519 signature over its stored permit bytes. Polymarket and XO consume the caller's own write-only API credential triple only in-process for L2 HMAC auth. PredictStreet first recovers the signature over the server-stored digest, then consumes one caller `apiKey` for the allowlisted relay. Gemini consumes the caller's write-only `apiKey` + `apiSecret` to HMAC one allowlisted request. Polymarket US consumes write-only `keyId` and `secretKey` only after version, bounds, and integrity checks, signs the stored method/path in-process, and persists no credential or auth header. PRED uses your API key and access and refresh JWTs only after verifying your order and signer. SX Bet verifies the V3 order signature before using your SX Bet API key for the request. Credentials and generated headers are never included in `submittedArtifact`.",
         "required": [
           "executionId"
         ],
@@ -38203,7 +38208,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Optional pre-signing advisories. Polymarket and Opinion order builds currently warn that venue regional restrictions reject hosted submission from Predictefy. Rain warns when a pool's official origin cannot be verified. Hyperliquid warns when spendable spot USDC (total minus hold) is below order notional. It names the shortfall and points to POST /v1/funding/hyperliquid/steps. A failed balance read omits this advisory and does not block the build. PRED build currently returns 404, so no advisory is returned. If PRED execution becomes available, its advisory warns that venue key binding rejects platform-key submission for a caller-owned Safe maker. Builds and client signing remain available for supported venues. Callers may use their own submit path or, for PRED, credentials from their own venue arrangement."
+            "description": "Optional pre-signing advisories. Polymarket and Opinion order builds currently warn that venue regional restrictions reject hosted submission from Predictefy. Rain warns when a pool's official origin cannot be verified. Hyperliquid warns when spendable spot USDC (total minus hold) is below order notional. It names the shortfall and points to POST /v1/funding/hyperliquid/steps. A failed balance read omits this advisory and does not block the build. PRED warns that it rejects platform-key submissions for caller-owned Safes. You can sign locally and submit with your own PRED API key and JWTs."
           }
         }
       },
@@ -39521,6 +39526,149 @@
           }
         ]
       },
+      "AssistantDailyBudgetAvailable": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "status",
+          "day",
+          "requests",
+          "tokens"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "available"
+            ]
+          },
+          "day": {
+            "type": "string",
+            "format": "date",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+            "description": "UTC calendar day (`YYYY-MM-DD`)."
+          },
+          "requests": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "used",
+              "limit",
+              "remaining"
+            ],
+            "properties": {
+              "used": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "limit": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0
+              },
+              "remaining": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0
+              }
+            }
+          },
+          "tokens": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "inputUsed",
+              "outputUsed",
+              "reserved",
+              "totalUsed",
+              "limit",
+              "remaining"
+            ],
+            "properties": {
+              "inputUsed": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "outputUsed": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "reserved": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "totalUsed": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "limit": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "minimum": 0
+              },
+              "remaining": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "minimum": 0
+              }
+            }
+          }
+        }
+      },
+      "AssistantDailyBudgetUnavailable": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "status",
+          "reason"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "unavailable"
+            ]
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "permission_denied",
+              "schema_unavailable"
+            ]
+          }
+        }
+      },
+      "AssistantBudgetStatus": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/AssistantDailyBudgetAvailable"
+          },
+          {
+            "$ref": "#/components/schemas/AssistantDailyBudgetUnavailable"
+          }
+        ],
+        "discriminator": {
+          "propertyName": "status",
+          "mapping": {
+            "available": "#/components/schemas/AssistantDailyBudgetAvailable",
+            "unavailable": "#/components/schemas/AssistantDailyBudgetUnavailable"
+          }
+        }
+      },
       "UsageResponse": {
         "allOf": [
           {
@@ -39546,6 +39694,13 @@
                     "type": "integer",
                     "format": "int64"
                   },
+                  "billingMode": {
+                    "type": "string",
+                    "enum": [
+                      "unmetered"
+                    ],
+                    "description": "Present only when Predictefy counts requests without deducting credits."
+                  },
                   "period": {
                     "$ref": "#/components/schemas/UsagePeriod"
                   },
@@ -39554,6 +39709,9 @@
                     "items": {
                       "$ref": "#/components/schemas/CreditLedgerEntry"
                     }
+                  },
+                  "assistantBudget": {
+                    "$ref": "#/components/schemas/AssistantBudgetStatus"
                   }
                 }
               },
@@ -53379,6 +53537,22 @@
                 "items": {
                   "$ref": "#/components/schemas/PmScannerPhase3PairScore"
                 }
+              },
+              "normalResolutionProfit": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "description": "Worst-case net profit under normal (non-void) resolution in USD, rounded to 6 decimal places, or null when economics are unverified. May be absent on cached snapshots produced before this field was added."
+              },
+              "voidRefundModel": {
+                "type": "string",
+                "enum": [
+                  "independent_leg_refund",
+                  "explicit_states",
+                  "none_reachable"
+                ],
+                "description": "Void-refund model used to derive worstCaseNetProfit alongside normalResolutionProfit. Under independent_leg_refund, worstCaseNetProfit can be far below normalResolutionProfit because one leg can refund at cost while the paired leg loses. May be absent on cached snapshots produced before this field was added."
               }
             }
           }

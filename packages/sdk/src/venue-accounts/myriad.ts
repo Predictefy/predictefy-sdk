@@ -3,7 +3,6 @@ import {
   Interface,
   TypedDataEncoder,
   Wallet,
-  formatUnits,
   getAddress,
   hexlify,
   keccak256,
@@ -19,11 +18,35 @@ import {
   mapApiError,
 } from '../errors.js';
 import type {
+  AccountBalanceRow,
+  AccountFillRow,
+  AccountOpenOrderRow,
+  AccountPositionRow,
+} from '../account/types.js';
+import type {
   MyriadCreateOrderParams,
   MyriadOrder,
   MyriadRawOrder,
   MyriadVenueCredentials,
 } from './types.js';
+import { OldestFirstLruCache as LruCache } from './bsc-wallet-reads.js';
+import {
+  canonicalObOrderIds,
+  canonicalOrderHash,
+  checkedObTrader,
+  loadObStoredOrder,
+  normalizeObOrderStatus as normalizeStatus,
+  parseObUintString,
+  unwrapObEnvelope as unwrap,
+  type ObStoredOrderResponse,
+} from './ob-order-reads.js';
+import {
+  fetchObBscBalances,
+  fetchObFills,
+  fetchObOpenOrders,
+  fetchObPositions,
+  type ObFillPaginationState,
+} from './ob-wallet-reads.js';
 import { fetchVenueJson, orderWrite, resolveFetch, venueTransportReason } from './shared.js';
 import { plainDecimal } from './lossless-decimal.js';
 import { VenueVolumeSink, type VenueVolumeOptions } from './volume-sink.js';
@@ -36,7 +59,6 @@ export const MYRIAD_AUTH_CLOCK_WINDOW_SECONDS = 30;
 
 const DEFAULT_MYRIAD_BASE_URL = 'https://api-v2.myriadprotocol.com';
 const DEFAULT_BNB_RPC_URL = 'https://bsc-dataseed.binance.org';
-const UINT256_MAX = (1n << 256n) - 1n;
 const ORDER_HASH_RE = /^0x[0-9a-fA-F]{64}$/;
 const CLIENT_ORDER_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const HTTP_METHOD_RE = /^[A-Z]+$/;
@@ -147,13 +169,6 @@ interface MyriadPlaceResponse {
   status?: string;
 }
 
-interface MyriadStoredOrderResponse {
-  orderHash?: string;
-  order?: Partial<MyriadRawOrder>;
-  status?: string;
-  createdAt?: string;
-}
-
 interface MyriadMarketResponse {
   executionMode?: number;
   tradingModel?: string;
@@ -180,92 +195,6 @@ function cacheCap(name: string, value: number | undefined): number {
   return value;
 }
 
-interface LruNode<K, V> {
-  key: K;
-  value: V;
-  prev?: LruNode<K, V>;
-  next?: LruNode<K, V>;
-}
-
-/**
- * Bounded LRU cache: a Map for lookup plus a doubly linked list for recency, so get, set,
- * delete, and eviction are all O(1). A Map-iterator eviction (`keys().next()`) rescans deleted
- * leading slots under churn, so recency is tracked in the list instead.
- */
-class LruCache<K, V> {
-  private readonly nodes = new Map<K, LruNode<K, V>>();
-  private head?: LruNode<K, V>; // least recently used
-  private tail?: LruNode<K, V>; // most recently used
-
-  constructor(private readonly cap: number) {}
-
-  get size(): number {
-    return this.nodes.size;
-  }
-
-  has(key: K): boolean {
-    return this.nodes.has(key);
-  }
-
-  /** Read an entry and mark it most recently used. */
-  get(key: K): V | undefined {
-    const node = this.nodes.get(key);
-    if (!node) return undefined;
-    if (node !== this.tail) {
-      this.unlink(node);
-      this.append(node);
-    }
-    return node.value;
-  }
-
-  /** Insert as most recently used, evicting the least recently used entry at the cap. */
-  set(key: K, value: V): void {
-    const existing = this.nodes.get(key);
-    if (existing) {
-      existing.value = value;
-      if (existing !== this.tail) {
-        this.unlink(existing);
-        this.append(existing);
-      }
-      return;
-    }
-    if (this.nodes.size >= this.cap && this.head) this.delete(this.head.key);
-    const node: LruNode<K, V> = { key, value };
-    this.nodes.set(key, node);
-    this.append(node);
-  }
-
-  delete(key: K): boolean {
-    const node = this.nodes.get(key);
-    if (!node) return false;
-    this.unlink(node);
-    this.nodes.delete(key);
-    return true;
-  }
-
-  /** Keys from least to most recently used. */
-  *keys(): IterableIterator<K> {
-    for (let node = this.head; node; node = node.next) yield node.key;
-  }
-
-  private unlink(node: LruNode<K, V>): void {
-    if (node.prev) node.prev.next = node.next;
-    else this.head = node.next;
-    if (node.next) node.next.prev = node.prev;
-    else this.tail = node.prev;
-    node.prev = undefined;
-    node.next = undefined;
-  }
-
-  private append(node: LruNode<K, V>): void {
-    node.prev = this.tail;
-    node.next = undefined;
-    if (this.tail) this.tail.next = node;
-    else this.head = node;
-    this.tail = node;
-  }
-}
-
 function sameAsciiIgnoreCase(left: string, right: string): boolean {
   if (left === right) return true;
   const len = left.length;
@@ -279,29 +208,6 @@ function sameAsciiIgnoreCase(left: string, right: string): boolean {
     if (aLower !== bLower) return false;
   }
   return true;
-}
-
-/** Order hashes are hex, so one lowercase spelling keys every cache access. */
-function canonicalOrderHash(id: string): string {
-  const len = id.length;
-  if (len === 0) return id;
-  const first = id.charCodeAt(0);
-  const last = id.charCodeAt(len - 1);
-  const trimmed = first > 32 && first < 127 && last > 32 && last < 127 ? id : id.trim();
-  for (let i = 0; i < trimmed.length; i++) {
-    const c = trimmed.charCodeAt(i);
-    if (c >= 65 && c <= 90) return trimmed.toLowerCase();
-  }
-  return trimmed;
-}
-
-/** Canonical Order Book ids, shared by the cached and the reloaded cancel paths. */
-function canonicalOrderIds(
-  marketId: number | string,
-  outcomeId: number,
-): { marketId: string; outcomeId: string } {
-  const market = `myriad:ob:${MYRIAD_BNB_CHAIN_ID}:${marketId}`;
-  return { marketId: market, outcomeId: `${market}:${outcomeId}` };
 }
 
 function validation(message: string): ValidationError {
@@ -493,21 +399,6 @@ function unsupported(verb: string, reason: string): NotSupportedError {
   });
 }
 
-function uintString(value: number | string, label: string): string {
-  if (typeof value === 'number') {
-    if (!Number.isSafeInteger(value) || value < 0) {
-      throw validation(`${label} must be an unsigned integer`);
-    }
-    return String(value);
-  }
-  if (typeof value !== 'string' || !UINT_RE.test(value)) {
-    throw validation(`${label} must be an unsigned integer`);
-  }
-  const parsed = BigInt(value);
-  if (parsed > UINT256_MAX) throw validation(`${label} exceeds uint256`);
-  return parsed.toString();
-}
-
 function amountUnits(amount: number, decimals: number): string {
   if (!Number.isFinite(amount) || amount <= 0) {
     throw validation('Myriad order amount must be greater than 0');
@@ -536,15 +427,6 @@ function priceUnits(price: number): string {
   return MYRIAD_PRICE_STRINGS[cents]!;
 }
 
-function checkedTrader(trader: string): string {
-  if (typeof trader !== 'string') throw validation('Myriad trader must be a valid EVM address');
-  try {
-    return getAddress(trader);
-  } catch {
-    throw validation('Myriad trader must be a valid EVM address');
-  }
-}
-
 /** Build the exact documented Myriad EIP-712 order without signing or I/O. */
 export function buildMyriadOrder(args: MyriadOrderBuildArgs): MyriadRawOrder {
   if (args.side !== 'buy' && args.side !== 'sell') {
@@ -554,14 +436,14 @@ export function buildMyriadOrder(args: MyriadOrderBuildArgs): MyriadRawOrder {
     throw validation('Myriad Order Book outcomeId must be 0 (YES) or 1 (NO)');
   }
   return {
-    trader: checkedTrader(args.trader),
-    marketId: uintString(args.marketId, 'Myriad marketId'),
+    trader: checkedObTrader('Myriad', args.trader),
+    marketId: parseObUintString('Myriad', args.marketId, 'Myriad marketId'),
     outcomeId: args.outcomeId,
     side: args.side === 'buy' ? 0 : 1,
     amount: amountUnits(args.amount, args.amountDecimals),
     price: priceUnits(args.price),
     minFillAmount: '0',
-    nonce: uintString(args.nonce, 'Myriad order nonce'),
+    nonce: parseObUintString('Myriad', args.nonce, 'Myriad order nonce'),
     expiration: '0',
   };
 }
@@ -589,7 +471,7 @@ function signMyriadOrderWithWallet(
   order: MyriadRawOrder,
 ): { orderHash: string; signature: string } {
   validateSignableMyriadOrder(order);
-  if (wallet.address !== checkedTrader(order.trader)) {
+  if (wallet.address !== checkedObTrader('Myriad', order.trader)) {
     throw validation('Myriad order trader does not match the signing private key');
   }
   const orderHash = hashMyriadOrder(order);
@@ -609,7 +491,7 @@ export async function signMyriadOrder(
   } catch {
     throw validation('Myriad privateKey is invalid');
   }
-  if (wallet.address !== checkedTrader(order.trader)) {
+  if (wallet.address !== checkedObTrader('Myriad', order.trader)) {
     throw validation('Myriad order trader does not match the signing private key');
   }
   const orderHash = hashMyriadOrder(order);
@@ -668,43 +550,11 @@ function parseIds(params: MyriadCreateOrderParams): { marketId: number; outcomeI
   return { marketId, outcomeId: outcomeIndex === '0' ? 0 : 1 };
 }
 
-function unwrap<T>(body: T | { data?: T }): T {
-  if (body && typeof body === 'object' && 'data' in body && body.data !== undefined) {
-    return body.data;
-  }
-  return body as T;
-}
-
-function normalizeStatus(status: string | undefined): MyriadOrder['status'] {
-  if (!status) return 'open';
-  switch (status) {
-    case 'open':
-      return 'open';
-    case 'filled':
-      return 'filled';
-    case 'cancelled':
-    case 'canceled':
-      return 'canceled';
-    case 'rejected':
-      return 'rejected';
-    case 'pending':
-      return 'pending';
-    default:
-      break;
-  }
-  switch (status.toLowerCase()) {
-    case 'filled':
-      return 'filled';
-    case 'cancelled':
-    case 'canceled':
-      return 'canceled';
-    case 'rejected':
-      return 'rejected';
-    case 'pending':
-      return 'pending';
-    default:
-      return 'open';
-  }
+export interface MyriadReadOptions {
+  walletAddress?: string;
+  page?: number;
+  limit?: number;
+  credentials?: Pick<MyriadVenueCredentials, 'apiKey' | 'apiSecret' | 'accessToken'>;
 }
 
 /** Client-side signer and venue-direct REST client for Myriad's official Order Book. */
@@ -717,6 +567,7 @@ export class MyriadAccountClient {
   private readonly clock: () => number;
   private readonly decimalsByMarket: LruCache<number, number>;
   private readonly orders: LruCache<string, CachedOrder>;
+  private readonly fillPagination = new LruCache<string, ObFillPaginationState>(64);
   #wallet?: Wallet;
   private rpcId = 0;
   private chainVerified = false;
@@ -833,7 +684,10 @@ export class MyriadAccountClient {
     // The cache keeps canonical ids so a later cancel reports the same shape as a reloaded one.
     this.orders.set(canonicalOrderHash(id), {
       request,
-      normalized: { ...normalized, ...canonicalOrderIds(ids.marketId, ids.outcomeId) },
+      normalized: {
+        ...normalized,
+        ...canonicalObOrderIds('myriad', MYRIAD_BNB_CHAIN_ID, ids.marketId, ids.outcomeId),
+      },
     });
     // 2026-12-02: one placed observation after the venue accepts; never changes this result.
     this.volume.placed({
@@ -898,37 +752,102 @@ export class MyriadAccountClient {
   async buildOrder(_params: MyriadCreateOrderParams): Promise<never> {
     throw unsupported('buildOrder', 'createOrder signs and submits atomically in-process');
   }
-
   async submitOrder(_built: unknown): Promise<never> {
     throw unsupported('submitOrder', 'detached signed artifacts are intentionally not exposed');
   }
-
-  async fetchOrder(_orderId: string): Promise<never> {
-    throw unsupported('fetchOrder', 'this client exposes venue-direct trading writes only');
+  async fetchOrder(orderId: string): Promise<MyriadOrder> {
+    if (!ORDER_HASH_RE.test(orderId)) throw validation('Myriad orderId must be an order hash');
+    const auth = resolveMyriadRequestAuth(this.#credentials);
+    const loaded = await this.loadStoredOrder(orderId, canonicalOrderHash(orderId), auth);
+    if (this.#credentials?.privateKey) {
+      const wallet = this.requireWallet();
+      if (wallet.address !== loaded.order.trader) {
+        throw validation('Myriad order belongs to another trader');
+      }
+    }
+    return loaded.normalized;
   }
-
-  async fetchOpenOrders(_marketId?: string): Promise<never> {
-    throw unsupported('fetchOpenOrders', 'this client exposes venue-direct trading writes only');
+  fetchOpenOrders(marketId?: string, opts?: MyriadReadOptions): Promise<AccountOpenOrderRow[]> {
+    return fetchObOpenOrders({
+      venue: 'myriad',
+      exchange: 'Myriad',
+      accountId: this.resolveReadAddress(opts?.walletAddress),
+      marketId,
+      page: opts?.page,
+      limit: opts?.limit,
+      getJson: (pathWithQuery) => this.readAccountJson(pathWithQuery, opts?.credentials),
+      cachedDecimals: (id) => this.decimalsByMarket.get(id),
+    });
   }
-
   async fetchClosedOrders(): Promise<never> {
-    throw unsupported('fetchClosedOrders', 'this client exposes venue-direct trading writes only');
+    throw unsupported('fetchClosedOrders', 'Myriad exposes open orders and account events');
   }
-
   async fetchAllOrders(): Promise<never> {
-    throw unsupported('fetchAllOrders', 'this client exposes venue-direct trading writes only');
+    throw unsupported('fetchAllOrders', 'Myriad exposes open orders and account events');
   }
-
-  async fetchMyTrades(): Promise<never> {
-    throw unsupported('fetchMyTrades', 'this client exposes venue-direct trading writes only');
+  fetchFills(walletAddress?: string, opts?: MyriadReadOptions): Promise<AccountFillRow[]> {
+    return fetchObFills({
+      venue: 'myriad',
+      exchange: 'Myriad',
+      accountId: this.resolveReadAddress(walletAddress ?? opts?.walletAddress),
+      page: opts?.page,
+      limit: opts?.limit,
+      paginationCache: this.fillPagination,
+      getJson: (pathWithQuery) => this.readAccountJson(pathWithQuery, opts?.credentials),
+    });
   }
-
-  async fetchPositions(): Promise<never> {
-    throw unsupported('fetchPositions', 'this client exposes venue-direct trading writes only');
+  fetchMyTrades(walletAddress?: string, opts?: MyriadReadOptions): Promise<AccountFillRow[]> {
+    return this.fetchFills(walletAddress, opts);
   }
-
-  async fetchBalance(): Promise<never> {
-    throw unsupported('fetchBalance', 'the Order Book docs do not expose spendable balance truth');
+  fetchPositions(walletAddress?: string, opts?: MyriadReadOptions): Promise<AccountPositionRow[]> {
+    return fetchObPositions({
+      venue: 'myriad',
+      exchange: 'Myriad',
+      accountId: this.resolveReadAddress(walletAddress ?? opts?.walletAddress),
+      page: opts?.page,
+      limit: opts?.limit,
+      clock: this.clock,
+      getJson: (pathWithQuery) => this.readAccountJson(pathWithQuery, opts?.credentials),
+    });
+  }
+  fetchBalances(walletAddress?: string): Promise<AccountBalanceRow[]> {
+    return fetchObBscBalances({
+      venue: 'myriad',
+      exchange: 'Myriad',
+      accountId: this.resolveReadAddress(walletAddress),
+      clock: this.clock,
+      assertChain: () => this.assertBnbChain(),
+      ethCall: (to, data) => this.ethCall(to, data),
+    });
+  }
+  fetchBalance(walletAddress?: string): Promise<AccountBalanceRow[]> {
+    return this.fetchBalances(walletAddress);
+  }
+  private resolveReadAddress(walletAddress?: string): string {
+    return walletAddress !== undefined ? walletAddress : this.requireWallet().address;
+  }
+  private readAccountJson(
+    pathWithQuery: string,
+    override?: Pick<MyriadVenueCredentials, 'apiKey' | 'apiSecret' | 'accessToken'>,
+  ): Promise<unknown> {
+    const creds = override ?? this.#credentials;
+    if (
+      creds?.apiKey !== undefined ||
+      creds?.apiSecret !== undefined ||
+      creds?.accessToken !== undefined
+    ) {
+      return this.authenticatedJson<unknown>(
+        'GET',
+        pathWithQuery,
+        undefined,
+        resolveMyriadRequestAuth(creds),
+      );
+    }
+    return fetchVenueJson<unknown>(this.fetchImpl, `${this.#baseUrl}${pathWithQuery}`, {
+      method: 'GET',
+      headers: { accept: 'application/json' },
+      redirect: 'error',
+    });
   }
 
   private requireWallet(): Wallet {
@@ -1034,42 +953,49 @@ export class MyriadAccountClient {
     return response.result;
   }
 
+  private loadStoredOrder(
+    orderId: string,
+    orderHashLower: string,
+    auth: MyriadRequestAuth,
+  ): Promise<{ order: MyriadRawOrder; normalized: MyriadOrder }> {
+    return loadObStoredOrder({
+      venue: 'myriad',
+      exchange: 'Myriad',
+      chainId: MYRIAD_BNB_CHAIN_ID,
+      orderId,
+      orderHashLower,
+      fetchOrderEnvelope: () =>
+        this.authenticatedJson<ObStoredOrderResponse | { data?: ObStoredOrderResponse }>(
+          'GET',
+          `/orders/${orderId}`,
+          undefined,
+          auth,
+        ),
+      hashOrder: hashMyriadOrder,
+      resolveMarketDecimals: (marketId) => this.marketDecimals(marketId),
+      clock: this.clock,
+    });
+  }
+
   private async loadOrderForCancel(
     orderId: string,
     orderHashLower: string,
     auth: MyriadRequestAuth,
   ): Promise<CachedOrder> {
     const wallet = this.requireWallet();
-    const raw = unwrap(
-      await this.authenticatedJson<
-        MyriadStoredOrderResponse | { data?: MyriadStoredOrderResponse }
-      >('GET', `/orders/${orderId}`, undefined, auth),
-    );
-    const order = this.storedOrder(raw.order);
-    const { signature, orderHash } = signMyriadOrderWithWallet(wallet, order);
+    const loaded = await this.loadStoredOrder(orderId, orderHashLower, auth);
+    if (wallet.address !== loaded.order.trader) {
+      throw validation('Myriad order belongs to another trader');
+    }
+    const { signature, orderHash } = signMyriadOrderWithWallet(wallet, loaded.order);
     // The reloaded payload must hash to the requested id, or a different order would be signed and canceled.
     if (canonicalOrderHash(orderHash) !== orderHashLower) {
       throw validation('Myriad order payload does not match the requested order hash');
     }
-    const decimals = await this.marketDecimals(Number(order.marketId));
-    const amount = Number(formatUnits(order.amount, decimals));
-    const price = Number(formatUnits(order.price, 18));
-    const normalized: MyriadOrder = {
-      id: raw.orderHash ?? orderId,
-      ...canonicalOrderIds(order.marketId, order.outcomeId),
-      side: order.side === 0 ? 'buy' : 'sell',
-      type: 'limit',
-      price,
-      amount,
-      status: normalizeStatus(raw.status),
-      filled: 0,
-      remaining: amount,
-      timestamp: raw.createdAt ? Date.parse(raw.createdAt) : this.clock(),
-      txHash: null,
-      chain: 'bsc',
+    return {
+      request: { order: loaded.order, signature, network_id: 56 },
+      normalized: loaded.normalized,
     };
-    if (wallet.address !== order.trader) throw validation('Myriad order belongs to another trader');
-    return { request: { order, signature, network_id: 56 }, normalized };
   }
 
   private requestTimestampSeconds(): number {
@@ -1136,25 +1062,5 @@ export class MyriadAccountClient {
     }
     if (!response.ok) throw authenticatedHttpError(response, body, timestampSeconds);
     return body as T;
-  }
-
-  private storedOrder(raw: Partial<MyriadRawOrder> | undefined): MyriadRawOrder {
-    if (!raw) throw validation('Myriad order lookup did not return the original order');
-    const outcomeId = Number(raw.outcomeId);
-    const side = Number(raw.side);
-    if ((outcomeId !== 0 && outcomeId !== 1) || (side !== 0 && side !== 1)) {
-      throw validation('Myriad order lookup returned invalid side or outcome');
-    }
-    return {
-      trader: checkedTrader(String(raw.trader ?? '')),
-      marketId: uintString(String(raw.marketId ?? ''), 'Myriad marketId'),
-      outcomeId: outcomeId as 0 | 1,
-      side: side as 0 | 1,
-      amount: uintString(String(raw.amount ?? ''), 'Myriad amount'),
-      price: uintString(String(raw.price ?? ''), 'Myriad price'),
-      minFillAmount: uintString(String(raw.minFillAmount ?? '0'), 'Myriad minFillAmount'),
-      nonce: uintString(String(raw.nonce ?? ''), 'Myriad nonce'),
-      expiration: uintString(String(raw.expiration ?? ''), 'Myriad expiration'),
-    };
   }
 }

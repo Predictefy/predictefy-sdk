@@ -149,9 +149,9 @@ export const SDK_OWNER_ACCOUNT_CAPABILITIES: Readonly<
   },
   predictfun: {
     balances: {
-      state: 'derived',
-      served: false,
-      notes: 'The venue documents no balance endpoint; no local derivation is built.',
+      state: 'public',
+      served: true,
+      notes: 'BNB Chain USDT spendable wallet balance (ERC-20 balanceOf).',
     },
     positions: {
       state: 'public',

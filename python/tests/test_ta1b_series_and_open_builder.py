@@ -173,3 +173,28 @@ def test_v2_rejects_malformed_series(target):
     with pytest.raises(NetworkError) as caught:
         parse_proposal_response({"proposal": proposal})
     assert caught.value.code == "INVALID_RESPONSE"
+
+
+@pytest.mark.parametrize("interval_seconds", [60, 300, 2_678_400])
+def test_v2_accepts_series_interval_seconds_bounds(interval_seconds):
+    series = {**SERIES, "intervalSeconds": interval_seconds}
+    definition = {**DEFINITION, "targets": [series]}
+    changes = [{**PROPOSAL["changes"][0], "after": series}, PROPOSAL["changes"][1]]
+    proposal = {**STORED, "after": definition, "changes": changes}
+    parsed = parse_proposal_response({"proposal": proposal})
+    assert parsed["proposal"]["after"]["targets"][0]["intervalSeconds"] == interval_seconds
+
+
+@pytest.mark.parametrize("interval_seconds", [0, 1, 59, 2_678_401, True, 60.5])
+def test_v2_rejects_invalid_series_interval_seconds(interval_seconds):
+    bad_series = {**SERIES, "intervalSeconds": interval_seconds}
+    proposal_in_after = {**STORED, "after": {**DEFINITION, "targets": [bad_series]}}
+    with pytest.raises(NetworkError) as caught_after:
+        parse_proposal_response({"proposal": proposal_in_after})
+    assert caught_after.value.code == "INVALID_RESPONSE"
+
+    changes = [{**PROPOSAL["changes"][0], "after": bad_series}, PROPOSAL["changes"][1]]
+    proposal_in_change = {**STORED, "changes": changes}
+    with pytest.raises(NetworkError) as caught_change:
+        parse_proposal_response({"proposal": proposal_in_change})
+    assert caught_change.value.code == "INVALID_RESPONSE"

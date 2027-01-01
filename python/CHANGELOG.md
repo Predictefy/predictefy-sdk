@@ -5,6 +5,30 @@ and Deprecations first, with a sunset date when one is set, or says None.
 
 ## Unreleased
 
+## 1.0.0b28 (2027-01-01)
+
+Matches `@predictefy/sdk` 1.0.0-beta.28.
+
+### Breaking Changes
+
+- The strategy and assistant parsers now require an integer `intervalSeconds` from 60 to
+  2,678,400 (one minute to 31 days) for rolling series targets.
+
+### Deprecations
+
+None.
+
+### Added
+
+- Sign Novig V3 requests locally with `sign_novig_v3_headers` and submit direct Myriad orders
+  with `MyriadDirectAdapter`.
+- Read account data for Rain, Gemini and Myriad.
+
+### Fixed
+
+- Market batch ID validation and response checks for market and order book reads now match the
+  TypeScript SDK.
+
 ## 1.0.0b27 (2026-12-30)
 
 Matches `@predictefy/sdk` 1.0.0-beta.27.

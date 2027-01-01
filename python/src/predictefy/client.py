@@ -72,6 +72,11 @@ from ._pm_scanner_validators import (
     is_pm_scanner_middles_item,
     is_pm_scanner_plus_ev_item,
 )
+from ._read_boundary import (
+    serialize_csv_list_items,
+    unwrap_object_response,
+    with_normalized_batch_ids,
+)
 from .agents import AgentsClient
 from .errors import (
     NetworkError,
@@ -119,6 +124,7 @@ from .pm_scanner_phase3 import (
     build_pm_scanner_futures_hedge_body,
     build_pm_scanner_phase3_query,
 )
+from .signers import _caller_auth
 from .sports import (
     SportsFacetsResponse,
     SportsFixtureResponse,
@@ -923,6 +929,7 @@ class UnifiedMarket(_RequiredUnifiedMarket, total=False):
     volume24hAsOf: Optional[str]
     # 2026-10-05: Track oldest cached enrichment (ISO date-time); None without enrichment or in SQL.
     priceChangeAsOf: Optional[str]
+    priceChange24h: Optional[float]
     dollarVolume24h: Optional[float]
     dollarVolume24hBasis: Literal["exact", "estimated", "unknown"]
     # 2026-10-19 (terminal catalog): row write time (RFC 3339, UTC); older servers may omit it.
@@ -2313,34 +2320,17 @@ def _csv_list_params(query: JsonDict, keys: tuple[str, ...]) -> JsonDict:
         value = query.get(key)
         if not isinstance(value, (list, tuple)):
             continue
-        parts: list[str] = []
-        for item in value:
-            if _is_non_finite(item):
-                raise ValidationError(
-                    status=400,
-                    code="INVALID_QUERY_PARAM",
-                    message=f"query parameter {key} must be a finite number",
-                    retryable=False,
-                )
-            if isinstance(item, bool):
-                parts.append("true" if item else "false")
-            elif isinstance(item, (datetime, date)):
-                parts.append(item.isoformat())
-            else:
-                parts.append(str(item))
-        query[key] = ",".join(parts)
+        query[key] = serialize_csv_list_items(key, value)
     return query
 
 
 # 2026-10-19 (terminal catalog): The ids parameter is form style and not exploded, so Python
 # lists must become one comma-separated value instead of repeated query keys.
 def _market_list_params(params: Params) -> JsonDict:
-    """Serialize market list controls: close bounds and list filters as CSV.
-
-    Whitespace is preserved inside each id; the server trims only around each item.
-    """
+    """Serialize market list controls: close bounds, validated batch ids, and CSV list filters."""
+    query = with_normalized_batch_ids(_read_times(params, ("closeAfter", "closeBefore")))
     return _csv_list_params(
-        _read_times(params, ("closeAfter", "closeBefore")),
+        query,
         ("ids", "incentives", "venues", "categories", "excludeCategories", "tags", "excludeTags"),
     )
 
@@ -2769,9 +2759,9 @@ class ExchangeClient:
         # A copy, so the check reads what was sent even if the caller changes params in flight.
         query = {"marketId": params} if isinstance(params, str) else dict(params)
         env = self._http.request("GET", self._path("fetchMarket"), query=query)
-        data = _unwrap_data(env)
+        data = unwrap_object_response(env, label="market")
         _assert_native_lookup_acknowledged(query, env.get("meta"), data)
-        return data
+        return data  # type: ignore[return-value]
 
     def fetch_events(self, params: Optional[FetchEventsParams] = None) -> PageList[UnifiedEvent]:
         """GET /api/{exchange}/fetchEvents — a page of catalog-derived events."""
@@ -2881,10 +2871,11 @@ class ExchangeClient:
         return _checked_envelope(env, rows=is_range)
 
     def fetch_order_books(self, outcome_ids: list[str]) -> dict[str, JsonDict]:
-        """POST /api/{exchange}/fetchOrderBooks — batch books, keyed by outcome id."""
-        return self._http.request(
+        """POST /api/{exchange}/fetchOrderBooks - batch books, keyed by outcome id."""
+        env = self._http.request(
             "POST", self._path("fetchOrderBooks"), body={"args": [outcome_ids]}
-        )["data"]
+        )
+        return unwrap_object_response(env, label="order books")
 
     def fetch_trades(self, params: Union[str, Mapping[str, Any]]) -> PageList:
         """GET /api/{exchange}/fetchTrades - the recent-trades tape for one outcome."""
@@ -4046,6 +4037,7 @@ class ExecClient:
         idempotency_key: Optional[str],
         *,
         method: str = "exec",
+        headers: Optional[Mapping[str, str]] = None,
     ) -> Any:
         """POST one execution route with the route-mandatory Idempotency-Key header."""
         key = _optional_idempotency_key(idempotency_key, method)
@@ -4054,7 +4046,7 @@ class ExecClient:
                 "POST",
                 self._path(venue, suffix),
                 body=body,
-                headers={"idempotency-key": key},
+                headers={**(headers or {}), "idempotency-key": key},
             )
         )
 
@@ -4117,14 +4109,20 @@ class ExecClient:
         params: Mapping[str, Any],
         *,
         idempotency_key: Optional[str] = None,
+        headers: Optional[Mapping[str, str]] = None,
+        caller_auth_request: Optional[ExecCallerAuthRequest] = None,
     ) -> ExecutionWithFills:
         """POST /v1/exec/{venue}/orders/submit — relay the caller's ALREADY-SIGNED artifact.
 
         ``params`` carries the built ``executionId`` plus that venue's authorization fields:
         a signature produced elsewhere, or the caller's own transient venue credentials.
-        Signing never happens in this SDK. ``acked`` means accepted and relayed, not filled.
+        Pass signed headers and the caller_auth_request to echo Novig's exact bodyString.
+        ``acked`` means accepted and relayed, not filled.
         """
-        return self._post(venue, "/orders/submit", dict(params), idempotency_key, method="submit_order")
+        with _caller_auth(venue, "submit", params, headers, caller_auth_request) as (body, auth):
+            return self._post(
+                venue, "/orders/submit", body, idempotency_key, method="submit_order", headers=auth
+            )
 
     def fetch_order(self, venue: str, execution_id: str) -> ExecutionWithFills:
         """GET /v1/exec/{venue}/orders/{executionId} — persisted state and observed fills.
@@ -4189,16 +4187,19 @@ class ExecClient:
         return self._post(venue, suffix, dict(params), idempotency_key, method="build_modify")
 
     def refresh_order_status(
-        self, venue: str, execution_id: str, params: Params = None
+        self, venue: str, execution_id: str, params: Params = None, *,
+        headers: Optional[Mapping[str, str]] = None,
+        caller_auth_request: Optional[ExecCallerAuthRequest] = None,
     ) -> ExecutionWithFills:
         """POST .../orders/{executionId}/refresh — fold venue truth into the stored row.
 
         No Idempotency-Key: this only reads venue state. Lanes that cannot be reconciled
         without one take the caller's own transient venue credential in ``params``; it is
-        used for this read only and is never persisted.
+        used for this read only. For Novig V3 pass headers signed for purpose ``refresh``.
         """
         path = self._path(venue, self._order_path(execution_id, "/refresh"))
-        return self._http.request("POST", path, body=dict(params or {}))["data"]
+        with _caller_auth(venue, "refresh", params or {}, headers, caller_auth_request) as (body, auth):
+            return self._http.request("POST", path, body=body, headers=auth)["data"]
 
     def caller_auth_request(
         self,
@@ -4212,7 +4213,7 @@ class ExecClient:
 
         Returns the exact method, path, body and header names. The caller authenticates that
         request with its own tooling and passes the header values to submit or refresh; this
-        SDK never receives the key. ``purpose`` defaults to ``submit`` on the server.
+        client never receives the key. ``purpose`` defaults to ``submit`` on the server.
         ``subaccount`` is the submit-only Kalshi subaccount. A venue without a caller-signed
         path answers 501.
         """
@@ -4276,20 +4277,27 @@ class ExecClient:
         query = {"cursor": cursor, "limit": limit}
         return _unwrap_list(self._http.request("GET", self._path(venue, "/trades"), query=query))
 
-    def fetch_positions(self, venue: str) -> PageList:
+    def _account_read(self, venue: str, suffix: str, params: Params) -> Any:
+        path = self._path(venue, suffix)
+        if params is None:
+            return self._http.request("GET", path)
+        return self._http.request("POST", path, body=dict(params))
+
+    def fetch_positions(self, venue: str, params: Params = None) -> PageList:
         """GET /v1/exec/{venue}/positions — lane-native rows, or derived from owned fills.
 
+        Supply ``params`` to POST transient credentials and filters in the body.
         The derived fallback discloses itself as ``result.meta['derivation'] == 'fills'``.
         """
-        return _unwrap_list(self._http.request("GET", self._path(venue, "/positions")))
+        return _unwrap_list(self._account_read(venue, "/positions", params))
 
-    def fetch_balance(self, venue: str) -> Any:
+    def fetch_balance(self, venue: str, params: Params = None) -> Any:
         """GET /v1/exec/{venue}/balance — venue-native balance when the lane serves one.
 
-        Current lanes expose no native balance reader and honestly answer the typed
-        ``NOT_SUPPORTED`` (:class:`NotSupportedError`) rather than fabricating a figure.
+        Supply ``params`` to POST transient credentials and filters in the body.
+        Unsupported lanes raise :class:`NotSupportedError`.
         """
-        return self._http.request("GET", self._path(venue, "/balance"))["data"]
+        return self._account_read(venue, "/balance", params)["data"]
 
     # -- Conditional (take-profit / stop-loss) orders ----------------------
     # ``conditional`` is a reserved venue slug, so ``_path`` builds the whole family's

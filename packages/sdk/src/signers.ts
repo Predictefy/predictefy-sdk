@@ -27,6 +27,8 @@ import {
   type HyperliquidSignature,
   type SubmitHyperliquidTransferParams,
 } from './venue-accounts/hyperliquid.js';
+import { assertClobVenueSpecificGuards } from './clob-envelope-guards.js';
+import { BASE_CLOB_EXCHANGE_CONFIG } from './venue-accounts/index.js';
 import { MYRIAD_ORDER_DOMAIN } from './venue-accounts/myriad.js';
 import {
   OPINION_CHAIN_ID,
@@ -43,6 +45,7 @@ import {
   POLYMARKET_TYPED_DATA_SIGN_TYPES,
   polymarketDepositWalletSignatureSuffix,
 } from './venue-accounts/polymarket.js';
+import { EXCHANGE as PREDICT_EXCHANGE } from './venue-accounts/predictfun-protocol.js';
 import { PREDICTFUN_KNOWN_EXCHANGES } from './venue-accounts/predictfun.js';
 
 export interface HyperliquidPrivateKeySignerOptions {
@@ -165,10 +168,35 @@ export interface ClobSigningEnvelope {
    *  signing account itself. A third-party address here hands an attacker the proceeds, or
    *  guarantees them the other side of the fill, without touching maker/signer/side. */
   readonly selfOrZeroFields?: readonly string[];
+  /** When true, message.maker must match the signing account (EOA-only venues). */
+  readonly makerMustEqualSigner?: boolean;
+  /** When set, message.signatureType must equal this exact uint8 value. */
+  readonly requiredSignatureType?: number;
+  readonly requiredBaseToken?: string;
 }
 
 /** BUY/SELL as every CTF-Exchange-derived Order struct encodes it. */
 const CTF_SIDE = { field: 'side', buy: '0', sell: '1' } as const;
+const CTF_V1_ORDER_TYPE =
+  'Order(uint256 salt,address maker,address signer,address taker,uint256 tokenId,uint256 makerAmount,uint256 takerAmount,uint256 expiration,uint256 nonce,uint256 feeRateBps,uint8 side,uint8 signatureType)';
+const ctfV1Envelope = (
+  domainName: string,
+  domainVersion: string,
+  chainId: number,
+  verifyingContracts: readonly string[],
+  extra?: Pick<ClobSigningEnvelope, 'makerMustEqualSigner' | 'requiredSignatureType'>,
+): ClobSigningEnvelope => ({
+  primaryType: 'Order',
+  encodedType: CTF_V1_ORDER_TYPE,
+  domainName,
+  domainVersion,
+  chainId,
+  verifyingContracts,
+  signerField: 'signer',
+  side: CTF_SIDE,
+  selfOrZeroFields: ['taker'],
+  ...extra,
+});
 const XO_CHAIN_ID = 3223;
 const XO_SMART_ACCOUNT_VALIDATOR = '0x845ADb2C711129d4f3966735eD98a9F09fC4cE57';
 
@@ -178,16 +206,12 @@ function venueMap<T>(entries: Record<string, T>): Readonly<Record<string, T>> {
   return Object.freeze(Object.assign(Object.create(null) as Record<string, T>, entries));
 }
 
-/**
- * Per-venue signing envelopes. A venue absent from this map cannot be structurally signed:
- * the refusal is fail-closed by construction, so a new route must land here deliberately.
- * `predictfun` is deliberately absent — it keeps its own stronger refusal below.
- */
+/** Per-venue signing envelopes. Venues absent from this map fail closed by construction.
+ *  `predictfun` is deliberately absent so server-built orders keep mandatory intent verification. */
 export const CLOB_SIGNING_ENVELOPES: Readonly<Record<string, ClobSigningEnvelope>> =
   venueMap<ClobSigningEnvelope>({
     polymarket: {
       primaryType: 'Order',
-      // CLOB V2: 11 signed fields, no taker/nonce/feeRateBps, `expiration` wire-only.
       encodedType:
         'Order(uint256 salt,address maker,address signer,uint256 tokenId,uint256 makerAmount,uint256 takerAmount,uint8 side,uint8 signatureType,uint256 timestamp,bytes32 metadata,bytes32 builder)',
       domainName: POLYMARKET_DOMAIN_NAME,
@@ -196,19 +220,30 @@ export const CLOB_SIGNING_ENVELOPES: Readonly<Record<string, ClobSigningEnvelope
       verifyingContracts: [POLYMARKET_CTF_EXCHANGE, POLYMARKET_NEG_RISK_CTF_EXCHANGE],
       signerField: 'signer',
       side: CTF_SIDE,
-      // The V2 struct carries no taker and no beneficiary: nothing to route value with.
     },
-    opinion: {
+    opinion: ctfV1Envelope(
+      OPINION_DOMAIN_NAME,
+      OPINION_DOMAIN_VERSION,
+      OPINION_CHAIN_ID,
+      OPINION_KNOWN_EXCHANGES,
+    ),
+    [BASE_CLOB_EXCHANGE_CONFIG.venue]: ctfV1Envelope(
+      BASE_CLOB_EXCHANGE_CONFIG.domainName,
+      BASE_CLOB_EXCHANGE_CONFIG.domainVersion,
+      BASE_CLOB_EXCHANGE_CONFIG.chainId,
+      BASE_CLOB_EXCHANGE_CONFIG.verifyingContracts,
+      { makerMustEqualSigner: true, requiredSignatureType: 0 },
+    ),
+    sxbet: {
+      requiredBaseToken: '0x6629Ce1Cf35Cc1329ebB4F63202F3f197b3F050B',
       primaryType: 'Order',
       encodedType:
-        'Order(uint256 salt,address maker,address signer,address taker,uint256 tokenId,uint256 makerAmount,uint256 takerAmount,uint256 expiration,uint256 nonce,uint256 feeRateBps,uint8 side,uint8 signatureType)',
-      domainName: OPINION_DOMAIN_NAME,
-      domainVersion: OPINION_DOMAIN_VERSION,
-      chainId: OPINION_CHAIN_ID,
-      verifyingContracts: OPINION_KNOWN_EXCHANGES,
-      signerField: 'signer',
-      side: CTF_SIDE,
-      selfOrZeroFields: ['taker'],
+        'Order(bytes32 marketHash,address baseToken,uint256 totalBetSize,uint256 percentageOdds,uint256 salt,uint256 expiry,address maker,bool isMakerBettingOutcomeOne)',
+      domainName: 'OBv3 Escrow',
+      domainVersion: '1',
+      chainId: 4162,
+      verifyingContracts: ['0x890482680C3a0116aBB003B17e7D694D13a6c1eB'],
+      signerField: 'maker',
     },
     myriad: {
       primaryType: 'Order',
@@ -218,13 +253,11 @@ export const CLOB_SIGNING_ENVELOPES: Readonly<Record<string, ClobSigningEnvelope
       domainVersion: MYRIAD_ORDER_DOMAIN.version,
       chainId: MYRIAD_ORDER_DOMAIN.chainId,
       verifyingContracts: [MYRIAD_ORDER_DOMAIN.verifyingContract],
-      // Myriad's struct names the maker `trader`, and its side is a uint8 0/1 like the CTF pair.
       signerField: 'trader',
       side: CTF_SIDE,
     },
     xo: {
       primaryType: 'Order',
-      // The migrated 13-field CTFOrder (buildVersion 2); `taker`/`feeRateBps` are gone.
       encodedType:
         'Order(uint256 salt,address maker,address signer,address beneficiary,uint256 tokenId,uint256 makerAmount,uint256 takerAmount,uint256 expiration,uint128 nonce,bytes16 identifier,bytes32 metadata,uint8 side,uint8 signatureType)',
       domainName: 'XO Market CLOB',
@@ -233,7 +266,6 @@ export const CLOB_SIGNING_ENVELOPES: Readonly<Record<string, ClobSigningEnvelope
       verifyingContracts: ['0x4bC5E872256D12E6017dfe466E04c867DC761B77'],
       signerField: 'signer',
       side: CTF_SIDE,
-      // Zero pays the maker; a third-party beneficiary routes the fill proceeds away.
       selfOrZeroFields: ['beneficiary'],
     },
     predictstreet: {
@@ -246,7 +278,6 @@ export const CLOB_SIGNING_ENVELOPES: Readonly<Record<string, ClobSigningEnvelope
       verifyingContracts: [
         '0x90EA87493E208A14011EC700Ac9cbAf4d064acc0',
         '0x79ACbb874dd01044FA38a89c1478E60FaAB40D00',
-        // Gen-2 CTF and NegRisk exchanges from /api/platform/contracts.
         '0x636467b389af2d0a8cce63d19204b215d9a2fae3',
         '0x8f5a0317fd6371101221f47b8b1594859f8024a2',
       ],
@@ -256,7 +287,6 @@ export const CLOB_SIGNING_ENVELOPES: Readonly<Record<string, ClobSigningEnvelope
     },
     pred: {
       primaryType: 'Order',
-      // Byte-identical to the route's own PRED_ORDER_TYPE literal.
       encodedType:
         'Order(uint256 salt,address maker,address signer,address taker,uint256 price,uint256 quantity,uint256 expiration,uint256 nonce,bytes32 questionId,uint256 feeRateBps,uint8 intent,uint8 signatureType)',
       domainName: 'Pred CTF Exchange',
@@ -267,10 +297,7 @@ export const CLOB_SIGNING_ENVELOPES: Readonly<Record<string, ClobSigningEnvelope
         '0x90B036c618196634200F0323c420C50CdBBCf07C',
         '0x03C6c6fbdc0c719Dc878fCe24deBaBC31B2B4a27',
       ],
-      // PRED's Safe model: `maker` is the Safe, `signer` is the EOA holding the key.
       signerField: 'signer',
-      // No side pin: PRED's `intent` is isBuy XOR outcomeIndex, so it is not the caller's
-      // buy/sell decision on its own and a direct comparison would refuse valid orders.
       selfOrZeroFields: ['taker'],
     },
   });
@@ -287,6 +314,8 @@ export interface ClobSigningIntent {
    *  the signing functions refuse if it is absent, equals the owner, or disagrees with
    *  the server-returned order.maker. Omit for signatureType 0/1/2. */
   funder?: string;
+  /** Optional caller-pinned outcome identifier (e.g. SX Bet `${marketHash}#0` or `#1`). */
+  outcomeId?: string;
 }
 
 function refuseClobEnvelope(message: string, exchange: string): ValidationError {
@@ -375,53 +404,25 @@ function hasExactTypedDataFields(
   return true;
 }
 
-/**
- * Refuse anything that is not this venue's own order envelope, BEFORE a signature exists.
- * Every check names the field it rejected so a refusal is diagnosable without a debugger.
- */
-function assertSigningEnvelope(
-  payload: Record<string, unknown>,
-  domain: Record<string, unknown>,
-  types: Record<string, readonly ClobTypedDataField[]>,
-  message: Record<string, unknown>,
+function assertEnvelopeDomainAndSide(
+  venue: string,
+  envelope: ClobSigningEnvelope,
+  precomputed: PrecomputedClobEnvelopeHash | undefined,
   primaryType: string,
+  domain: Record<string, unknown>,
+  fields: readonly ClobTypedDataField[] | undefined,
+  message: Record<string, unknown>,
   intent: ClobSigningIntent,
 ): void {
-  const venue = intent.venue;
-  if (!venue) throw refuseClobEnvelope('CLOB signing requires the caller-chosen venue', 'unknown');
-  if (typeof intent.isBuy !== 'boolean') {
-    throw refuseClobEnvelope('CLOB signing requires the caller-chosen buy/sell intent', venue);
-  }
-  const envelope = CLOB_SIGNING_ENVELOPES[venue];
-  if (!envelope) {
+  const expectedFields = precomputed?.fields ?? parseFlatEncodedTypeFields(envelope.encodedType);
+  if (!hasExactTypedDataFields(fields, expectedFields)) {
+    const encoded = encodeType(primaryType, fields ?? []);
     throw refuseClobEnvelope(
-      `${venue} has no pinned CLOB signing envelope, so its server-built typed data cannot be ` +
-        `signed locally. Structurally signable venues: ${SIGNABLE_VENUES_LIST}.`,
-      venue,
-    );
-  }
-  // The artifact may name its own venue; it must AGREE with the caller, never replace them.
-  if (typeof payload.venue === 'string' && payload.venue !== venue) {
-    throw refuseClobEnvelope(
-      `artifact declares venue '${payload.venue}' but the caller asked for '${venue}'`,
-      venue,
-    );
-  }
-  if (primaryType !== envelope.primaryType) {
-    throw refuseClobEnvelope(
-      `primaryType is '${primaryType}', not ${venue}'s '${envelope.primaryType}'`,
-      venue,
-    );
-  }
-  const expectedFields =
-    PRECOMPUTED_CLOB_HASHES[venue]?.fields ?? parseFlatEncodedTypeFields(envelope.encodedType);
-  if (!hasExactTypedDataFields(types[primaryType], expectedFields)) {
-    const encoded = encodeType(primaryType, types[primaryType] ?? []);
-    const detail =
       encoded === envelope.encodedType
         ? `types.${primaryType} has malformed field definitions that do not match ${venue}'s deployed struct '${envelope.encodedType}'`
-        : `types.${primaryType} is '${encoded}', not ${venue}'s deployed struct '${envelope.encodedType}'`;
-    throw refuseClobEnvelope(detail, venue);
+        : `types.${primaryType} is '${encoded}', not ${venue}'s deployed struct '${envelope.encodedType}'`,
+      venue,
+    );
   }
   if (domain.name !== envelope.domainName) {
     throw refuseClobEnvelope(
@@ -447,14 +448,6 @@ function assertSigningEnvelope(
       venue,
     );
   }
-  // The signature must bind the SIGNER'S OWN account, never a third party's.
-  const declaredSigner = message[envelope.signerField];
-  if (!sameAddress(declaredSigner, intent.owner)) {
-    throw refuseClobEnvelope(
-      `message.${envelope.signerField} '${String(declaredSigner)}' is not the signing account '${intent.owner}'`,
-      venue,
-    );
-  }
   if (envelope.side) {
     const expected = intent.isBuy ? envelope.side.buy : envelope.side.sell;
     const actual = String(message[envelope.side.field]);
@@ -465,7 +458,72 @@ function assertSigningEnvelope(
       );
     }
   }
-  // Value routing: proceeds go to the maker (zero) or to this account, never to a third party.
+}
+
+/**
+ * Refuse anything that is not this venue's own order envelope, BEFORE a signature exists.
+ * Every check names the field it rejected so a refusal is diagnosable without a debugger.
+ */
+function assertSigningEnvelope(
+  payload: Record<string, unknown>,
+  domain: Record<string, unknown>,
+  types: Record<string, readonly ClobTypedDataField[]>,
+  message: Record<string, unknown>,
+  primaryType: string,
+  intent: ClobSigningIntent,
+): void {
+  const venue = intent.venue;
+  if (!venue) throw refuseClobEnvelope('CLOB signing requires the caller-chosen venue', 'unknown');
+  if (typeof intent.isBuy !== 'boolean') {
+    throw refuseClobEnvelope('CLOB signing requires the caller-chosen buy/sell intent', venue);
+  }
+  const envelope = CLOB_SIGNING_ENVELOPES[venue];
+  if (!envelope) {
+    throw refuseClobEnvelope(
+      `${venue} has no pinned CLOB signing envelope, so its server-built typed data cannot be ` +
+        `signed locally. Structurally signable venues: ${SIGNABLE_VENUES_LIST}.`,
+      venue,
+    );
+  }
+  if (typeof payload.venue === 'string' && payload.venue !== venue) {
+    throw refuseClobEnvelope(
+      `artifact declares venue '${payload.venue}' but the caller asked for '${venue}'`,
+      venue,
+    );
+  }
+  if (primaryType !== envelope.primaryType) {
+    throw refuseClobEnvelope(
+      `primaryType is '${primaryType}', not ${venue}'s '${envelope.primaryType}'`,
+      venue,
+    );
+  }
+  assertEnvelopeDomainAndSide(
+    venue,
+    envelope,
+    PRECOMPUTED_CLOB_HASHES[venue],
+    primaryType,
+    domain,
+    types[primaryType],
+    message,
+    intent,
+  );
+  const declaredSigner = message[envelope.signerField];
+  if (!sameAddress(declaredSigner, intent.owner)) {
+    throw refuseClobEnvelope(
+      `message.${envelope.signerField} '${String(declaredSigner)}' is not the signing account '${intent.owner}'`,
+      venue,
+    );
+  }
+  assertClobVenueSpecificGuards({
+    venue,
+    envelope,
+    payload,
+    message,
+    intent,
+    sameHex: sameAddress,
+    wireInteger,
+    refuse: refuseClobEnvelope,
+  });
   const selfOrZeroFields = envelope.selfOrZeroFields;
   if (selfOrZeroFields) {
     for (let i = 0; i < selfOrZeroFields.length; i++) {
@@ -543,27 +601,30 @@ interface PrecomputedClobEnvelopeHash {
   }>;
 }
 
+function precomputeEnvelopeHash(envelope: ClobSigningEnvelope): PrecomputedClobEnvelopeHash {
+  const fields = parseFlatEncodedTypeFields(envelope.encodedType);
+  const frozenFields = Object.freeze(
+    fields.map((field) => Object.freeze({ name: field.name, type: field.type })),
+  );
+  const encoder = TypedDataEncoder.from({ [envelope.primaryType]: fields });
+  const contractPrefixes = envelope.verifyingContracts.map((address) => ({
+    address,
+    prefix: buildEip712Prefix(
+      TypedDataEncoder.hashDomain({
+        name: envelope.domainName,
+        version: envelope.domainVersion,
+        chainId: envelope.chainId,
+        verifyingContract: address,
+      }),
+    ),
+  }));
+  return { fields: frozenFields, encoder, contractPrefixes };
+}
+
 const PRECOMPUTED_CLOB_HASHES: Readonly<Record<string, PrecomputedClobEnvelopeHash>> = (() => {
   const entries: Record<string, PrecomputedClobEnvelopeHash> = {};
   for (const venue of Object.keys(CLOB_SIGNING_ENVELOPES)) {
-    const envelope = CLOB_SIGNING_ENVELOPES[venue]!;
-    const fields = parseFlatEncodedTypeFields(envelope.encodedType);
-    const frozenFields = Object.freeze(
-      fields.map((field) => Object.freeze({ name: field.name, type: field.type })),
-    );
-    const encoder = TypedDataEncoder.from({ [envelope.primaryType]: fields });
-    const contractPrefixes = envelope.verifyingContracts.map((address) => ({
-      address,
-      prefix: buildEip712Prefix(
-        TypedDataEncoder.hashDomain({
-          name: envelope.domainName,
-          version: envelope.domainVersion,
-          chainId: envelope.chainId,
-          verifyingContract: address,
-        }),
-      ),
-    }));
-    entries[venue] = { fields: frozenFields, encoder, contractPrefixes };
+    entries[venue] = precomputeEnvelopeHash(CLOB_SIGNING_ENVELOPES[venue]!);
   }
   return venueMap(entries);
 })();
@@ -634,7 +695,8 @@ export async function signClobOrder(
   if (
     payload.venue === 'predictfun' ||
     venue === 'predictfun' ||
-    hasAnyAddress(PREDICTFUN_KNOWN_EXCHANGES, verifyingContract)
+    hasAnyAddress(PREDICTFUN_KNOWN_EXCHANGES, verifyingContract) ||
+    sameAddress(PREDICT_EXCHANGE, verifyingContract)
   ) {
     throw invalidPredictfunStructuralSigning();
   }
@@ -811,50 +873,61 @@ function assertPolymarketOrderEnvelope(
 ): void {
   const venue = intent.venue;
   const envelope = CLOB_SIGNING_ENVELOPES[venue]!;
-  const expectedFields =
-    PRECOMPUTED_CLOB_HASHES[venue]?.fields ?? parseFlatEncodedTypeFields(envelope.encodedType);
-  if (!hasExactTypedDataFields(types.Order, expectedFields)) {
-    const encoded = encodeType('Order', types.Order ?? []);
-    const detail =
-      encoded === envelope.encodedType
-        ? `types.Order has malformed field definitions that do not match ${venue}'s deployed struct '${envelope.encodedType}'`
-        : `types.Order is '${encoded}', not ${venue}'s deployed struct '${envelope.encodedType}'`;
-    throw refuseClobEnvelope(detail, venue);
-  }
-  if (domain.name !== envelope.domainName) {
+  assertEnvelopeDomainAndSide(
+    venue,
+    envelope,
+    PRECOMPUTED_CLOB_HASHES[venue],
+    'Order',
+    domain,
+    types.Order,
+    message,
+    intent,
+  );
+}
+
+function assertDepositWalletFunder(intent: ClobSigningIntent, maker: unknown, venue: string): void {
+  if (typeof intent.funder !== 'string' || !EVM_ADDRESS.test(intent.funder)) {
     throw refuseClobEnvelope(
-      `domain.name is '${String(domain.name)}', not ${venue}'s '${envelope.domainName}'`,
+      'deposit wallet signing requires the caller-declared funder address',
       venue,
     );
   }
-  if (domain.version !== envelope.domainVersion) {
+  if (sameAddress(intent.funder, intent.owner)) {
+    throw refuseClobEnvelope('deposit wallet funder must differ from the signing account', venue);
+  }
+  if (!sameAddress(maker, intent.funder)) {
     throw refuseClobEnvelope(
-      `domain.version is '${String(domain.version)}', not ${venue}'s '${envelope.domainVersion}'`,
+      'deposit wallet order maker does not match the caller-declared funder',
       venue,
     );
   }
-  if (wireInteger(domain.chainId) !== envelope.chainId) {
-    throw refuseClobEnvelope(
-      `domain.chainId is '${String(domain.chainId)}', not ${venue}'s ${envelope.chainId}`,
-      venue,
-    );
-  }
-  if (!hasAnyAddress(envelope.verifyingContracts, domain.verifyingContract)) {
-    throw refuseClobEnvelope(
-      `domain.verifyingContract '${String(domain.verifyingContract)}' is not a known ${venue} exchange`,
-      venue,
-    );
-  }
-  if (envelope.side) {
-    const expected = intent.isBuy ? envelope.side.buy : envelope.side.sell;
-    const actual = String(message[envelope.side.field]);
-    if (actual !== expected) {
-      throw refuseClobEnvelope(
-        `message.${envelope.side.field} is '${actual}', not the requested ${intent.isBuy ? 'buy' : 'sell'} ('${expected}')`,
-        venue,
-      );
-    }
-  }
+}
+
+function depositWalletSuffix(
+  order: Record<string, unknown>,
+  domain: Record<string, unknown>,
+): string {
+  return polymarketDepositWalletSignatureSuffix(
+    {
+      salt: String(order.salt),
+      maker: String(order.maker),
+      signer: String(order.signer),
+      tokenId: String(order.tokenId),
+      makerAmount: String(order.makerAmount),
+      takerAmount: String(order.takerAmount),
+      side: String(order.side),
+      signatureType: String(order.signatureType),
+      timestamp: String(order.timestamp),
+      metadata: String(order.metadata),
+      builder: String(order.builder),
+    },
+    {
+      name: String(domain.name),
+      version: String(domain.version),
+      chainId: Number(domain.chainId),
+      verifyingContract: String(domain.verifyingContract),
+    },
+  );
 }
 
 async function signPolymarketDepositWalletClobOrder(
@@ -880,21 +953,7 @@ async function signPolymarketDepositWalletClobOrder(
   if (!sameAddress(ownerAddress, intent.owner)) {
     throw refuseClobEnvelope('deposit wallet owner does not match the signing account', venue);
   }
-  if (typeof intent.funder !== 'string' || !EVM_ADDRESS.test(intent.funder)) {
-    throw refuseClobEnvelope(
-      'deposit wallet signing requires the caller-declared funder address',
-      venue,
-    );
-  }
-  if (sameAddress(intent.funder, intent.owner)) {
-    throw refuseClobEnvelope('deposit wallet funder must differ from the signing account', venue);
-  }
-  if (!sameAddress(message.maker, intent.funder)) {
-    throw refuseClobEnvelope(
-      'deposit wallet order maker does not match the caller-declared funder',
-      venue,
-    );
-  }
+  assertDepositWalletFunder(intent, message.maker, venue);
   const typedDataSignMessage = {
     contents: message,
     name: 'DepositWallet',
@@ -931,26 +990,7 @@ async function signPolymarketDepositWalletClobOrder(
   if (!sameAddress(recovered, ownerAddress)) {
     throw refuseClobEnvelope('deposit wallet signature does not recover to the order owner', venue);
   }
-  const orderObj = {
-    salt: String(message.salt),
-    maker: String(message.maker),
-    signer: String(message.signer),
-    tokenId: String(message.tokenId),
-    makerAmount: String(message.makerAmount),
-    takerAmount: String(message.takerAmount),
-    side: String(message.side),
-    signatureType: String(message.signatureType),
-    timestamp: String(message.timestamp),
-    metadata: String(message.metadata),
-    builder: String(message.builder),
-  };
-  const suffix = polymarketDepositWalletSignatureSuffix(orderObj, {
-    name: String(domain.name),
-    version: String(domain.version),
-    chainId: Number(domain.chainId),
-    verifyingContract: String(domain.verifyingContract),
-  });
-  return { signature: innerSig + suffix.slice(2) };
+  return { signature: innerSig + depositWalletSuffix(message, domain).slice(2) };
 }
 
 async function signPolymarketTypedDataSignClobOrder(
@@ -1006,21 +1046,7 @@ async function signPolymarketTypedDataSignClobOrder(
       venue,
     );
   }
-  if (typeof intent.funder !== 'string' || !EVM_ADDRESS.test(intent.funder)) {
-    throw refuseClobEnvelope(
-      'deposit wallet signing requires the caller-declared funder address',
-      venue,
-    );
-  }
-  if (sameAddress(intent.funder, intent.owner)) {
-    throw refuseClobEnvelope('deposit wallet funder must differ from the signing account', venue);
-  }
-  if (!sameAddress(contents.maker, intent.funder)) {
-    throw refuseClobEnvelope(
-      'deposit wallet order maker does not match the caller-declared funder',
-      venue,
-    );
-  }
+  assertDepositWalletFunder(intent, contents.maker, venue);
   const innerSig = await signer.signTypedData({
     domain,
     types,
@@ -1047,26 +1073,7 @@ async function signPolymarketTypedDataSignClobOrder(
       venue,
     );
   }
-  const orderObj = {
-    salt: String(contents.salt),
-    maker: String(contents.maker),
-    signer: String(contents.signer),
-    tokenId: String(contents.tokenId),
-    makerAmount: String(contents.makerAmount),
-    takerAmount: String(contents.takerAmount),
-    side: String(contents.side),
-    signatureType: String(contents.signatureType),
-    timestamp: String(contents.timestamp),
-    metadata: String(contents.metadata),
-    builder: String(contents.builder),
-  };
-  const suffix = polymarketDepositWalletSignatureSuffix(orderObj, {
-    name: String(domain.name),
-    version: String(domain.version),
-    chainId: Number(domain.chainId),
-    verifyingContract: String(domain.verifyingContract),
-  });
-  return { signature: innerSig + suffix.slice(2) };
+  return { signature: innerSig + depositWalletSuffix(contents, domain).slice(2) };
 }
 
 function record(value: unknown, label: string): Record<string, unknown> {

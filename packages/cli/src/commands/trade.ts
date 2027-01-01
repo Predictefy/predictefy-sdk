@@ -19,7 +19,11 @@ import {
   signClobOrder,
   type ClobTypedDataSigner,
   type ExecBuildOrderParams,
+  type ExecClient,
   type ExecDryRunBuild,
+  type ExecGeminiBuildOrderParams,
+  type ExecKalshiCallerSignedParams,
+  type ExecNovigCallerSignedParams,
   type ExecSigner,
   type ExecutionDTO,
   type ExecVenueCapability,
@@ -35,6 +39,27 @@ import {
 } from '../args.js';
 import { formatTable } from '../output.js';
 import { defined, requiredVenue, type CommandContext } from './context.js';
+import {
+  accountCredentials,
+  apiKeyAuth,
+  assertBookSide,
+  assertV3Buy,
+  binaryOutcome,
+  catalogOutcome,
+  credentials,
+  idCarriesSide,
+  isPermitVenue,
+  orderSize,
+  outcomeId,
+  signPermit,
+  signPoolOrder,
+  submitTransit,
+  tradesWithoutWallet,
+  transitCredentials,
+  v3Auth,
+  validateTargetId,
+  venueOrder,
+} from './trade-venue-builders.js';
 import { registerTradeDoctor } from './trade-doctor.js';
 import { assertComparablePreview, assertL1Side, assertReplayMatches } from './trade-replay.js';
 
@@ -48,6 +73,9 @@ export interface TradeDependencies {
   home: string;
   loadTradingEnabled: (env: NodeJS.ProcessEnv, home: string) => Promise<boolean>;
   makeSigner: (options: { privateKey: string }) => LocalSigner;
+  geminiVenue: ExecGeminiBuildOrderParams['venue'];
+  kalshiVenue: ExecKalshiCallerSignedParams['venue'];
+  novigVenue: ExecNovigCallerSignedParams['venue'];
 }
 
 interface OrderOptions {
@@ -73,10 +101,6 @@ interface CancelOptions {
 
 const EVM_ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 const ZERO_ADDRESS_RE = /^0x0{40}$/i;
-const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
-const MAX_TARGET_ID_LEN = 512;
-const MAX_EXECUTION_ID_LEN = 128;
-
 /** Strict EVM address parser for --owner and --funder flags. Never echoes the rejected value. */
 function evmAddress(flag: '--owner' | '--funder'): (value: string) => string {
   return (value: string): string => {
@@ -85,34 +109,6 @@ function evmAddress(flag: '--owner' | '--funder'): (value: string) => string {
     }
     return value;
   };
-}
-
-/** Validate target positional IDs before any network call without echoing raw values. */
-function validateTargetId(value: string, name: string, venue: string): void {
-  const trimmed = value.trim();
-  if (!trimmed) {
-    throw new UsageError(`${venue} ${name} must not be blank`);
-  }
-  if (CONTROL_CHAR_RE.test(value)) {
-    throw new UsageError(`${venue} ${name} must not contain control characters`);
-  }
-  if (name === 'executionId') {
-    if (trimmed !== value) {
-      throw new UsageError(`${venue} executionId must not be whitespace-padded`);
-    }
-    if (value.length > MAX_EXECUTION_ID_LEN) {
-      throw new UsageError(
-        `${venue} executionId must be at most ${MAX_EXECUTION_ID_LEN} characters`,
-      );
-    }
-    if (value === '.' || value === '..') {
-      throw new UsageError(`${venue} executionId must not be a dot segment`);
-    }
-    return;
-  }
-  if (value.length > MAX_TARGET_ID_LEN) {
-    throw new UsageError(`${venue} ${name} must be at most ${MAX_TARGET_ID_LEN} characters`);
-  }
 }
 
 /** Resolve owner with CLI flag > env venue owner > local signer EOA precedence. */
@@ -126,6 +122,12 @@ function resolveOwner(
   return signerOwner;
 }
 
+// The SDK pins the Base Safe order by its question id and intent, separately from side-based orders.
+function usesPredSafe(venue: string): boolean {
+  const envelope = CLOB_SIGNING_ENVELOPES[venue];
+  return envelope?.chainId === 8453 && envelope.encodedType.includes('bytes32 questionId,');
+}
+
 /** Resolve and validate order owner consistently across preview (buy/sell) and submit. */
 function resolveOrderOwner(options: {
   venue: string;
@@ -135,10 +137,11 @@ function resolveOrderOwner(options: {
   signerOwner: string;
 }): string {
   const resolvedOwner = resolveOwner(options.flagOwner, options.envOwner, options.signerOwner);
-  if (
-    options.venue === HYPERLIQUID &&
-    resolvedOwner.toLowerCase() !== options.signerOwner.toLowerCase()
-  ) {
+  const sameSigner = resolvedOwner.toLowerCase() === options.signerOwner.toLowerCase();
+  if (usesPredSafe(options.venue) && sameSigner) {
+    throw new UsageError('Use --owner to specify a Safe distinct from the signing EOA.');
+  }
+  if (options.venue === HYPERLIQUID && !sameSigner) {
     throw new UsageError(`--owner must match the local signing account on ${HYPERLIQUID}`);
   }
   if (
@@ -206,25 +209,80 @@ function l1OutcomeAsset(
   return asset;
 }
 
-/** Only hyperliquid's builder takes `tif`; ten of the other paths hard-reject the key and
- *  pascal rejects the VALUE (its enum is GTC|GTT|IOC). The flag is therefore venue-scoped
- *  rather than translated — translating would invent an order the caller did not describe. */
 const TIF_VENUE = HYPERLIQUID;
 
-/** Venues whose builder does not take the CLI's generic order body at all. polymarket_us
- *  speaks marketId/outcomeId/side/type/amount, so every field this surface derives would be
- *  rejected; a named refusal beats a 400 that looks like an outage.
- *  Null-prototype: `--venue constructor` must miss, not inherit a match from Object.prototype. */
-const GENERIC_BODY_UNSUPPORTED: Readonly<Record<string, string>> = Object.freeze(
-  Object.assign(Object.create(null) as Record<string, string>, {
-    polymarket_us:
-      'its builder takes marketId/outcomeId/side/type/amount, not outcome/outcomeSide/isBuy/price/size/owner',
-  }),
-);
+// The registry arms each verb. Only the requested venue selects the wire protocol.
+function walletlessLane(venue: string, deps: TradeDependencies) {
+  if (venue === deps.novigVenue) return { venue, kind: 'v3' } as const;
+  if (venue === deps.kalshiVenue) return { venue, kind: 'api-key-id' } as const;
+  if (venue === deps.geminiVenue) return { venue, kind: 'api-key-pair' } as const;
+  if (venue === 'polymarket_us') return { venue, kind: 'long-short' } as const;
+  return undefined;
+}
 
-/** A venue-qualified outcome id whose last part is the outcome index: 0 is YES, 1 is NO. A builder
- *  that takes this id rejects a separate `outcomeSide`. The index is absent on a bare market id. */
-const INDEXED_OUTCOME_ID = /^([a-z0-9_]+):(?:amm|ob):\d+:\d+(?::(-?\d+))?$/;
+function venueCredentials(deps: TradeDependencies, venue: string, row?: ExecVenueCapability) {
+  return transitCredentials(deps.env, venue, walletlessLane(venue, deps)?.kind, row);
+}
+
+async function refreshStatus(
+  exec: ExecClient,
+  venue: string,
+  executionId: string,
+  deps: TradeDependencies,
+) {
+  const fields = credentials(deps.env, venue);
+  const lane = walletlessLane(venue, deps);
+  let row: ExecVenueCapability | undefined;
+  if (lane?.kind === 'api-key-id' && (fields.privateKey || fields.privateKeyPem)) {
+    row = (await exec.execListVenues()).find((entry) => entry.venue === venue);
+    if (row?.submissionAuth === 'caller-signed' || fields.privateKey) {
+      const auth = await apiKeyAuth(fields);
+      return exec.refreshKalshiCallerSigned({ venue: lane.venue, executionId, ...auth });
+    }
+  }
+  if (lane?.kind === 'v3' && (fields.keyId || !fields.callerAccessToken)) {
+    const auth = await v3Auth(fields);
+    return exec.refreshNovigCallerSigned({ venue: lane.venue, executionId, ...auth });
+  }
+  return exec.refreshOrderStatus({
+    venue,
+    executionId,
+    ...venueCredentials(deps, venue, row),
+  } as Parameters<typeof exec.refreshOrderStatus>[0]);
+}
+
+async function submitWalletless(
+  exec: ExecClient,
+  row: ExecVenueCapability,
+  built: ExecutionDTO,
+  deps: TradeDependencies,
+  side: string,
+  outcomeSide?: 'YES' | 'NO',
+  idempotencyKey?: string,
+) {
+  const { venue } = row;
+  const { executionId } = built;
+  const unsigned = record(built.unsigned);
+  if (!unsigned) throw new Error('REFUSED: missing order artifact.');
+  const fields = credentials(deps.env, venue);
+  const lane = walletlessLane(venue, deps);
+  const order = { executionId, ...defined({ idempotencyKey }) };
+  const callerSigned = row.submissionAuth === 'caller-signed';
+  if (lane?.kind === 'v3' && (callerSigned || fields.keyId || !fields.callerAccessToken)) {
+    assertV3Buy(unsigned, side);
+    const auth = await v3Auth(fields);
+    return exec.submitNovigCallerSigned({ venue: lane.venue, ...order, ...auth });
+  }
+  if (lane?.kind === 'api-key-id') {
+    assertBookSide(unsigned, side, outcomeSide, record(built)?.side);
+    if (callerSigned) {
+      const auth = await apiKeyAuth(fields);
+      return exec.submitKalshiCallerSigned({ venue: lane.venue, ...order, ...auth });
+    }
+  }
+  if (callerSigned) throw new Error('Unsupported caller signing protocol.');
+  return submitTransit(exec, lane?.kind, { venue, ...order }, unsigned, fields, side);
+}
 
 export function registerTrade(context: CommandContext, deps: TradeDependencies): void {
   const { program, client, remote, stdout, stderr } = context;
@@ -272,6 +330,34 @@ export function registerTrade(context: CommandContext, deps: TradeDependencies):
     return row;
   };
 
+  async function orderAccount(venue: string, verb: 'build' | 'submit', flags: OrderOptions) {
+    await requireTrading(deps, false);
+    function wallet() {
+      const signer = deps.makeSigner({ privateKey: evmKey(deps.env) });
+      const creds = venueCredentials(deps, venue);
+      const owner = resolveOrderOwner({
+        venue,
+        flagOwner: flags.owner,
+        flagFunder: flags.funder,
+        signerOwner: signer.owner,
+        envOwner: creds.owner ?? (usesPredSafe(venue) ? creds.safeAddress : undefined),
+      });
+      return { signer, owner };
+    }
+    // Preserve local rejection of a mismatched L1 account before contacting execution.
+    const local = venue === HYPERLIQUID ? wallet() : undefined;
+    const row = await requireArmed(venue, [verb], verb === 'submit');
+    if (tradesWithoutWallet(row) || isPermitVenue(venue)) {
+      if (flags.owner !== undefined || flags.funder !== undefined) {
+        throw new UsageError(
+          `--owner and --funder are not supported on ${venue}, which does not use a wallet signer`,
+        );
+      }
+      return { row, wallet: undefined };
+    }
+    return { row, wallet: local ?? wallet() };
+  }
+
   const trade = program.command('trade').description('preview and submit guarded trades');
 
   trade.hook('preAction', (_trade, command) => {
@@ -287,6 +373,10 @@ export function registerTrade(context: CommandContext, deps: TradeDependencies):
     const command = trade
       .command(`${name} <marketId> <outcome> <size>`)
       .description(`${name} an outcome contract on any armed venue`);
+    command.addHelpText(
+      'after',
+      'Use a catalog outcome ID for limit orders that require one. V3 sells require --field oppositeOutcomeId=<id> and confirm a complementary buy.',
+    );
     command.option('--price <price>', 'limit price in dollars', probability);
     command.addOption(
       new Option('--tif <tif>', 'time in force (hyperliquid only)').choices(['Alo', 'Ioc', 'Gtc']),
@@ -317,13 +407,6 @@ export function registerTrade(context: CommandContext, deps: TradeDependencies):
       const local = command.opts<OrderOptions>();
       const key = local.idempotencyKey ?? local.idem;
       const venue = requiredVenue(context, command, `trade ${name}`);
-      const unsupported = GENERIC_BODY_UNSUPPORTED[venue];
-      if (unsupported) {
-        throw new UsageError(
-          `NOT_SUPPORTED: the CLI's generic order body does not fit ${venue} — ${unsupported}. ` +
-            `Use the REST API or the SDK for ${venue} orders.`,
-        );
-      }
       if (local.tif !== undefined && venue !== TIF_VENUE) {
         throw new UsageError(tifRefusal(venue));
       }
@@ -346,60 +429,55 @@ export function registerTrade(context: CommandContext, deps: TradeDependencies):
           `--field cannot set tif on trade ${name} for ${venue}: use --tif to set time in force.`,
         );
       }
-      const outcomeSide = binaryOutcome(outcome);
-      const sideInId = idCarriesSide(venue, marketId, outcomeSide);
+      const protocol = walletlessLane(venue, deps)?.kind;
+      const outcomeSide = catalogOutcome(protocol) ? undefined : binaryOutcome(outcome);
+      const sideInId = outcomeSide && idCarriesSide(venue, marketId, outcomeSide);
       const outcomeValue = outcomeId(marketId);
       const l1Asset =
         key !== undefined
           ? l1OutcomeAsset({ venue, outcome: outcomeValue, outcomeSide })
           : undefined;
-      // Local gates and usage errors first: a disabled config must never cost a network call.
-      // The signing key is read even for a preview because the artifact is built FOR that
-      // account -- its address is the only thing taken from the key, and nothing is signed.
-      const privateKey = await requireTrading(deps, true);
       if (local.price === undefined) throw new UsageError('--price is required for a limit order');
       const contracts = orderSize(size);
-      const envCreds = venueCredentials(deps.env, venue);
-      const signer = deps.makeSigner({ privateKey: privateKey! });
-      if (venue === HYPERLIQUID) {
-        resolveOrderOwner({
-          venue,
-          flagOwner: local.owner,
-          envOwner: envCreds.owner,
-          flagFunder: local.funder,
-          signerOwner: signer.owner,
-        });
-      }
-      const row = await requireArmed(venue, ['build']);
-      const withoutWallet = tradesWithoutWallet(row);
-      if (withoutWallet && (local.owner !== undefined || local.funder !== undefined)) {
-        throw new UsageError(
-          `--owner and --funder are not supported on ${venue}, which does not use a wallet signer`,
-        );
-      }
-      const resolvedOwner = withoutWallet
-        ? undefined
-        : resolveOrderOwner({
-            venue,
-            flagOwner: local.owner,
-            envOwner: envCreds.owner,
-            flagFunder: local.funder,
-            signerOwner: signer.owner,
-          });
-      const params = {
-        ...fields,
+      const order = {
         venue,
-        outcome: outcomeValue,
-        ...(sideInId ? {} : { outcomeSide }),
-        isBuy: name === 'buy',
+        protocol,
+        marketId,
+        outcome,
+        side: name,
         price: local.price,
         size: contracts,
-        ...(resolvedOwner === undefined ? {} : { owner: resolvedOwner }),
+      };
+      const special = venueOrder(order, fields, deps.env);
+      const { wallet } = await orderAccount(venue, 'build', local);
+      const safe = usesPredSafe(venue);
+      if (safe) delete fields.safeAddress;
+      const params = {
+        ...(special ?? {
+          ...fields,
+          outcome: outcomeValue,
+          ...(sideInId ? {} : { outcomeSide }),
+          isBuy: name === 'buy',
+          price: local.price,
+          size: contracts,
+        }),
+        venue,
+        ...(wallet
+          ? { owner: wallet.owner, ...(safe ? { signer: wallet.signer.owner } : {}) }
+          : {}),
         ...defined({ funder: local.funder, tif: local.tif, idempotencyKey: key }),
       };
-
+      const confirmSide = protocol === 'v3' ? 'buy' : name;
+      if (confirmSide !== name)
+        stderr(
+          'V3 only buys. This preview buys the opposite outcome at the complementary price.\n',
+        );
       const json = command.optsWithGlobals<{ json?: boolean }>().json ?? false;
-      const confirmFlags = { owner: local.owner, funder: local.funder };
+      const confirmFlags = {
+        owner: local.owner,
+        funder: local.funder,
+        outcomeSide: isPermitVenue(venue) || protocol === 'api-key-id' ? outcomeSide : undefined,
+      };
       let builtOrder: ExecutionDTO | undefined;
       return remote(
         command,
@@ -411,11 +489,11 @@ export function registerTrade(context: CommandContext, deps: TradeDependencies):
           let preview: ExecDryRunBuild | undefined;
           if (key !== undefined && venue !== HYPERLIQUID) {
             try {
-              preview = (await exec.buildOrder({
+              preview = await exec.buildOrder({
                 ...params,
                 idempotencyKey: undefined,
                 dryRun: true,
-              })) as ExecDryRunBuild;
+              });
               assertComparablePreview(preview);
             } catch (error) {
               stderr(
@@ -426,15 +504,16 @@ export function registerTrade(context: CommandContext, deps: TradeDependencies):
               throw error;
             }
           }
-          const built = persistedBuild((await exec.buildOrder(params)) as ExecutionDTO, venue);
+          const built = persistedBuild(await exec.buildOrder(params), venue);
           if (key !== undefined) {
             assertReplayMatches(built, params, preview, l1Asset);
           }
           builtOrder = built;
-          if (json) stderr(confirmation(built, name, confirmFlags));
+          if (json) stderr(confirmation(built, confirmSide, confirmFlags));
           return built;
         },
-        (value) => (builtOrder ? confirmation(builtOrder, name, confirmFlags) : artifact(value)),
+        (value) =>
+          builtOrder ? confirmation(builtOrder, confirmSide, confirmFlags) : artifact(value),
       );
     });
   };
@@ -447,6 +526,7 @@ export function registerTrade(context: CommandContext, deps: TradeDependencies):
   submit.addOption(
     new Option('--side <side>', 'caller-confirmed order side').choices(['buy', 'sell']),
   );
+  submit.option('--outcome-side <side>', 'confirmed outcome (YES or NO)', binaryOutcome);
   submit.option('--artifact-digest <digest>', 'digest printed by the persisted preview');
   submit.option(
     '--owner <address>',
@@ -465,6 +545,7 @@ export function registerTrade(context: CommandContext, deps: TradeDependencies):
     const local = submit.opts<{
       side?: 'buy' | 'sell';
       artifactDigest?: string;
+      outcomeSide?: 'YES' | 'NO';
       owner?: string;
       funder?: string;
       idempotencyKey?: string;
@@ -488,22 +569,18 @@ export function registerTrade(context: CommandContext, deps: TradeDependencies):
     ) {
       throw new UsageError('--funder must differ from --owner');
     }
-    const privateKey = await requireTrading(deps, true);
-    const signer = deps.makeSigner({ privateKey: privateKey! });
-    const envCreds = venueCredentials(deps.env, venue);
-    const resolvedOwner = resolveOrderOwner({
-      venue,
-      flagOwner: local.owner,
-      envOwner: envCreds.owner,
-      flagFunder: local.funder,
-      signerOwner: signer.owner,
-    });
-    await requireArmed(venue, ['submit'], true);
+    const { row, wallet } = await orderAccount(venue, 'submit', local);
+    const { side, outcomeSide } = local;
     const json = submit.optsWithGlobals<{ json?: boolean }>().json ?? false;
     return remote(submit, async () => {
       const sdk = await client();
       const built = persistedBuild(await sdk.exec.fetchOrder({ venue, executionId }), venue);
-      if (built.status !== 'built' || built.intent !== 'order') {
+      if (
+        built.executionId !== executionId ||
+        built.venue !== venue ||
+        built.status !== 'built' ||
+        built.intent !== 'order'
+      ) {
         throw new Error(
           `REFUSED: execution ${executionId} is not a built order. Nothing was signed or sent.`,
         );
@@ -515,20 +592,33 @@ export function registerTrade(context: CommandContext, deps: TradeDependencies):
             'Nothing was signed or sent.',
         );
       }
+      const idempotencyKey = local.idempotencyKey ?? local.idem;
+      const declared = record(built.unsigned)?.venue;
+      // A mismatched venue must never receive a signature or transit credentials.
+      if (declared !== undefined && declared !== venue) {
+        throw new Error(
+          `REFUSED: --venue ${venue} but the execution service returned an artifact for '${declared}'. Nothing was signed or sent.`,
+        );
+      }
       (json ? stderr : stdout)(signing(built));
-      return submitSigned(
-        sdk,
-        venue,
-        built,
-        signer,
-        deps.env,
-        {
-          owner: resolvedOwner,
-          isBuy: local.side === 'buy',
-          ...defined({ funder: local.funder }),
-        },
-        local.idempotencyKey ?? local.idem,
-      );
+      if (isPermitVenue(venue)) {
+        const signed = await signPermit(
+          built.unsigned,
+          deps.env,
+          side === 'buy',
+          outcomeSide ?? 'YES',
+        );
+        const params = { venue, executionId, ...signed, ...defined({ idempotencyKey }) };
+        return sdk.exec.submitOrder(params);
+      }
+      if (!wallet)
+        return submitWalletless(sdk.exec, row, built, deps, side, outcomeSide, idempotencyKey);
+      const intent = {
+        owner: wallet.owner,
+        isBuy: side === 'buy',
+        ...defined({ funder: local.funder }),
+      };
+      return submitSigned(sdk, venue, built, wallet.signer, deps, intent, idempotencyKey);
     });
   });
 
@@ -607,7 +697,7 @@ export function registerTrade(context: CommandContext, deps: TradeDependencies):
         `--owner is not supported on ${venue}, which does not use a wallet signer`,
       );
     }
-    const envCreds = venueCredentials(deps.env, venue);
+    const envCreds = venueCredentials(deps, venue, row);
     const { owner: envOwner, signature: _ignoredSignature, ...safeCreds } = envCreds;
     const resolvedOwner = withoutWallet
       ? undefined
@@ -696,20 +786,13 @@ export function registerTrade(context: CommandContext, deps: TradeDependencies):
   status.action(async (executionId: string) => {
     const venue = requiredVenue(context, status, 'trade status');
     const local = status.opts<{ refresh?: boolean }>();
-    // Reading status signs nothing, so it takes the same rule as `exec *`: the execution
-    // origin must be configured, and nothing else.
     requireExecOrigin(deps);
-    return remote(status, () =>
-      client().then((sdk) =>
-        local.refresh
-          ? sdk.exec.refreshOrderStatus({
-              venue,
-              executionId,
-              ...venueCredentials(deps.env, venue),
-            } as Parameters<typeof sdk.exec.refreshOrderStatus>[0])
-          : sdk.exec.fetchOrder({ venue, executionId }),
-      ),
-    );
+    return remote(status, async () => {
+      const { exec } = await client();
+      return local.refresh
+        ? refreshStatus(exec, venue, executionId, deps)
+        : exec.fetchOrder({ venue, executionId });
+    });
   });
 
   registerTradeDoctor(
@@ -717,12 +800,16 @@ export function registerTrade(context: CommandContext, deps: TradeDependencies):
     trade,
     (venue) => venue === HYPERLIQUID || Boolean(CLOB_SIGNING_ENVELOPES[venue]),
   );
-  registerExec(context, deps);
+  registerExec(context, deps, trade);
 }
 
 /** `predictefy exec *` — the read-only execution lifecycle surface. Reads sign nothing, so
  *  they take only the execution-origin requirement, exactly like `trade status`. */
-function registerExec(context: CommandContext, deps: TradeDependencies): void {
+function registerExec(
+  context: CommandContext,
+  deps: TradeDependencies,
+  trade: CommandContext['program'],
+): void {
   const { program, client, remote } = context;
   const exec = program
     .command('exec')
@@ -766,6 +853,7 @@ function registerExec(context: CommandContext, deps: TradeDependencies): void {
   });
 
   const list = (
+    parent: typeof exec,
     name: 'trades' | 'positions' | 'balance',
     description: string,
     call: (
@@ -773,24 +861,33 @@ function registerExec(context: CommandContext, deps: TradeDependencies): void {
       params: { venue: string; limit?: number; cursor?: string },
     ) => Promise<unknown>,
   ) => {
-    const command = exec.command(name).description(description);
+    // Keep account reads listed under exec. Trade also accepts both aliases.
+    const command = parent.command(name, { hidden: parent === trade }).description(description);
     if (name !== 'balance') addCursorOptions(command);
     command.action(() => {
       const local = command.opts<{ limit?: number; cursor?: string }>();
-      const venue = requiredVenue(context, command, `exec ${name}`);
+      const venue = requiredVenue(context, command, `${parent.name()} ${name}`);
       requireExecOrigin(deps);
       return remote(command, () =>
         client().then((sdk) =>
-          call(sdk, { venue, ...defined({ limit: local.limit, cursor: local.cursor }) }),
+          call(sdk, {
+            venue,
+            ...defined({ limit: local.limit, cursor: local.cursor }),
+            ...(name === 'trades' ? {} : accountCredentials(venueCredentials(deps, venue))),
+          }),
         ),
       );
     });
   };
-  list('trades', 'list execution fills', (sdk, params) => sdk.exec.fetchMyTrades(params));
-  list('positions', 'list execution positions', (sdk, params) => sdk.exec.fetchPositions(params));
-  list('balance', 'show the execution account balance', (sdk, params) =>
-    sdk.exec.fetchBalance(params),
-  );
+  list(exec, 'trades', 'list execution fills', (sdk, params) => sdk.exec.fetchMyTrades(params));
+  for (const parent of [trade, exec]) {
+    list(parent, 'positions', 'list execution positions', (sdk, params) =>
+      sdk.exec.fetchPositions(params),
+    );
+    list(parent, 'balance', 'show the execution account balance', (sdk, params) =>
+      sdk.exec.fetchBalance(params),
+    );
+  }
 }
 
 /** Sign the SERVER-BUILT artifact locally and submit it — the SDK buildSignSubmit flow,
@@ -800,19 +897,20 @@ async function submitSigned(
   venue: string,
   built: ExecutionDTO,
   signer: LocalSigner,
-  env: NodeJS.ProcessEnv,
+  deps: TradeDependencies,
   intent: { owner: string; isBuy: boolean; funder?: string },
   key: string | undefined,
 ): Promise<ExecutionDTO> {
   const unsigned = built.unsigned;
-  // A server that returns an artifact stamped for another venue is either confused or
-  // hostile. Either way it does not get a signature.
-  const declared = record(unsigned)?.venue;
-  if (typeof declared === 'string' && declared !== venue) {
-    throw new Error(
-      `REFUSED: --venue ${venue} but the execution service returned an artifact for ` +
-        `'${declared}'. Nothing was signed or sent.`,
-    );
+  const signedTransaction = await signPoolOrder(venue, unsigned, intent, signer.owner, deps.env);
+  if (signedTransaction) {
+    return sdk.exec.submitOrder({
+      venue,
+      executionId: built.executionId,
+      signedTransaction,
+      owner: intent.owner,
+      ...defined({ idempotencyKey: key }),
+    });
   }
   if (venue === HYPERLIQUID) {
     assertL1Side(venue, unsigned, intent.isBuy);
@@ -825,14 +923,19 @@ async function submitSigned(
     });
   }
   if (CLOB_SIGNING_ENVELOPES[venue]) {
-    // signClobOrder matches the envelope against this venue's pinned exchange domain and
-    // the caller's own intent BEFORE any signature exists.
-    const { signature } = await signClobOrder(unsigned, signer, { venue, ...intent });
-    const {
-      owner: _ignoredOwner,
-      signature: _ignoredSignature,
-      ...safeCreds
-    } = venueCredentials(env, venue);
+    const safeCreds = venueCredentials(deps, venue);
+    const safe = usesPredSafe(venue);
+    if (safe) {
+      delete safeCreds.safeAddress;
+      delete safeCreds.signer;
+      const maker = record(record(unsigned)?.message)?.maker;
+      if (typeof maker !== 'string' || maker.toLowerCase() !== intent.owner.toLowerCase()) {
+        throw new Error('REFUSED: Order maker does not match the requested Safe owner.');
+      }
+    }
+    // The SDK checks the pinned signer and wraps smart-account orders in Kernel.
+    const owner = safe ? signer.owner : intent.owner;
+    const { signature } = await signClobOrder(unsigned, signer, { venue, ...intent, owner });
     return sdk.exec.submitOrder({
       // Venue API credentials the path requires at submit time: env-only, never argv.
       ...safeCreds,
@@ -1110,15 +1213,14 @@ function localSigningRefusal(venue: string): string {
     `NOT_SUPPORTED: ${venue} has no local signing path in this CLI. ` +
     'PREDICTEFY_EVM_PRIVATE_KEY is an EVM key: it signs Hyperliquid L1 order envelopes and the ' +
     `pinned EIP-712 CLOB envelopes of ${Object.keys(CLOB_SIGNING_ENVELOPES).sort().join(', ')}. ` +
-    'Venues authenticating with venue-issued API credentials, or signing with a non-EVM key, ' +
-    'are not signable from this command surface. Nothing was signed or sent.'
+    'Nothing was signed or sent.'
   );
 }
 
 /** Port of the SDK's `persistedBuildData` guard: a preview is not a submittable execution.
  *  Signing one produces a real signature over an order the server never persisted. */
 function persistedBuild(built: ExecutionDTO, venue: string): ExecutionDTO {
-  if ((built as unknown as { dryRun?: unknown }).dryRun === true) {
+  if (record(built)?.dryRun === true) {
     throw new Error(
       `REFUSED: a ${venue} dry-run preview cannot be signed or submitted. Nothing was signed or sent.`,
     );
@@ -1133,37 +1235,9 @@ function persistedBuild(built: ExecutionDTO, venue: string): ExecutionDTO {
 }
 
 function tifRefusal(venue: string): string {
-  if (venue === 'pascal') {
-    return (
-      '--tif is a hyperliquid order field. pascal has its own time-in-force vocabulary ' +
-      "(GTC|GTT|IOC, uppercase) which this flag does NOT translate — 'Gtc' is not 'GTC'. " +
-      'Omit --tif and let the pascal builder apply its own default.'
-    );
-  }
-  return (
-    `--tif is a hyperliquid order field; the ${venue} builder rejects the key outright. ` +
-    'Omit --tif.'
-  );
-}
-
-/** Venue API credentials come from the environment ONLY — never argv, where they would land
- *  in the process list, shell history, and CI logs. One variable per field:
- *  PREDICTEFY_VENUE_CRED_<VENUE>_<FIELD>, venue upper-cased with separators removed
- *  (polymarket_us -> POLYMARKETUS) and field SCREAMING_SNAKE (API_KEY -> apiKey). */
-function venueCredentials(env: NodeJS.ProcessEnv, venue: string): Record<string, string> {
-  const prefix = `PREDICTEFY_VENUE_CRED_${venue.toUpperCase().replace(/[^A-Z0-9]/g, '')}_`;
-  const credentials: Record<string, string> = {};
-  for (const [name, value] of Object.entries(env)) {
-    if (!name.startsWith(prefix) || !value?.trim()) continue;
-    credentials[camelCase(name.slice(prefix.length))] = value.trim();
-  }
-  return credentials;
-}
-
-function camelCase(screamingSnake: string): string {
-  return screamingSnake
-    .toLowerCase()
-    .replace(/_([a-z0-9])/g, (_match, character: string) => character.toUpperCase());
+  return isPermitVenue(venue)
+    ? '--tif is a hyperliquid order field. This venue uses GTC|GTT|IOC. Omit --tif.'
+    : `--tif is a hyperliquid order field; the ${venue} builder rejects the key outright. Omit --tif.`;
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -1196,7 +1270,11 @@ async function requireTrading(
   }
   requireExecOrigin(deps);
   if (!signingKey) return undefined;
-  const key = deps.env.PREDICTEFY_EVM_PRIVATE_KEY?.trim();
+  return evmKey(deps.env);
+}
+
+function evmKey(env: NodeJS.ProcessEnv): string {
+  const key = env.PREDICTEFY_EVM_PRIVATE_KEY?.trim();
   if (!key) {
     throw new Error(
       'this verb requires PREDICTEFY_EVM_PRIVATE_KEY: the order is built for, and signed by, ' +
@@ -1231,7 +1309,7 @@ function isSafeShellToken(value: unknown): value is string {
 function confirmation(
   value: ExecutionDTO,
   side: 'buy' | 'sell',
-  flags?: { owner?: string; funder?: string },
+  flags?: { owner?: string; funder?: string; outcomeSide?: string },
 ): string {
   const safeCommandTarget = isSafeShellToken(value.executionId) && isSafeShellToken(value.venue);
   // A reused --idempotency-key returns its original execution, which may be past the preview stage.
@@ -1247,10 +1325,11 @@ function confirmation(
   }
   const digest = executionArtifactDigest(value);
   const ownerFlag = flags?.owner ? ` --owner ${flags.owner}` : '';
+  const outcomeFlag = flags?.outcomeSide ? ` --outcome-side ${flags.outcomeSide}` : '';
   const funderFlag = flags?.funder ? ` --funder ${flags.funder}` : '';
   const command = safeCommandTarget
     ? `Confirm this exact artifact with: predictefy trade submit ${value.executionId} ` +
-      `--venue ${value.venue} --side ${side} --artifact-digest ${digest}${ownerFlag}${funderFlag} --yes\n`
+      `--venue ${value.venue} --side ${side} --artifact-digest ${digest}${ownerFlag}${funderFlag}${outcomeFlag} --yes\n`
     : 'Copyable submit command omitted because the server returned an unexpected executionId or venue.\n';
   return `${artifact(value)}Nothing was signed or sent.\n${command}`;
 }
@@ -1372,71 +1451,5 @@ function formatVenueLanes(value: unknown): string {
       row.redeem,
       row.gating?.geoRestricted,
     ]),
-  );
-}
-
-/** Convert numeric IDs only when the number preserves both precision and spelling. */
-function outcomeId(value: string): string | number {
-  if (!/^\d+$/.test(value)) return value;
-  const numeric = Number(value);
-  return Number.isSafeInteger(numeric) && String(numeric) === value ? numeric : value;
-}
-
-/** Commander reports parser errors only while it parses flags, so a bad positional size thrown as
- *  one from inside the action would exit 2 with no message. */
-function orderSize(value: string): number {
-  try {
-    return positiveNumber(value);
-  } catch {
-    throw new UsageError('size must be a positive number');
-  }
-}
-
-function binaryOutcome(value: string): 'YES' | 'NO' {
-  const normalized = value.toUpperCase();
-  if (normalized !== 'YES' && normalized !== 'NO') {
-    throw new UsageError('outcome must be YES or NO');
-  }
-  return normalized;
-}
-
-/** True when the id itself names the side, so `outcomeSide` must stay off the wire. The server then
- *  never sees the typed side, so an id that contradicts it is refused here instead of building the
- *  opposite outcome. */
-function idCarriesSide(venue: string, id: string, side: 'YES' | 'NO'): boolean {
-  const match = INDEXED_OUTCOME_ID.exec(id);
-  if (match?.[1] !== venue) return false;
-  const index = side === 'YES' ? '0' : '1';
-  if (match[2] !== index) {
-    throw new UsageError(
-      `a ${side} order on ${venue} needs an outcome id ending in :${index} ` +
-        '(<venue>:ob:<networkId>:<marketId>:<index>, where 0 is YES and 1 is NO). ' +
-        'Nothing was built, signed or sent.',
-    );
-  }
-  return true;
-}
-
-/** Every credential kind the registry publishes except wallet_signer. An unlisted kind keeps `owner`. */
-const NON_WALLET_CREDENTIAL_KINDS: ReadonlySet<unknown> = new Set([
-  'venue_api_key',
-  'venue_api_secret',
-  'venue_api_passphrase',
-  'session_token',
-  'oauth_client_pair',
-  'access_token',
-  'none',
-]);
-
-/** The registry lists a wallet_signer credential for every venue whose orders belong to a wallet.
- *  Builders without one authenticate with venue-issued keys and reject `owner` as an unknown field.
- *  A row whose requirements are missing, malformed or unrecognized proves nothing, so it keeps
- *  `owner`. An empty list is valid: caller-signed venues publish no body credential. */
-function tradesWithoutWallet(row: ExecVenueCapability): boolean {
-  const credentials: unknown = record(row.requirements)?.credentials;
-  if (!Array.isArray(credentials)) return false;
-  // Array.from visits holes too, which `every` would skip.
-  return Array.from(credentials, (entry) => record(entry)?.kind).every((kind) =>
-    NON_WALLET_CREDENTIAL_KINDS.has(kind),
   );
 }

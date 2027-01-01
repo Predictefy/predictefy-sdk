@@ -1,8 +1,8 @@
 import { describe, expect, it } from '@jest/globals';
 import {
-  NotSupportedError,
   OpinionAccountClient,
   Predictefy,
+  ValidationError,
   createVenueAccountsClient,
 } from '../src/index.js';
 import { fakeFetch, jsonResponse, parseUrl } from './helpers.js';
@@ -139,7 +139,7 @@ describe('Opinion owner-orders account path', () => {
     expect(calls[0]!.headers.apikey).toBe(API_KEY);
   });
 
-  it('keeps already-hosted account resources honestly unsupported on this local path', async () => {
+  it('validates wallet addresses strictly before making direct Opinion account reads', async () => {
     const { fn, calls } = fakeFetch();
     const accounts = createVenueAccountsClient({
       fetchImpl: fn,
@@ -147,13 +147,13 @@ describe('Opinion owner-orders account path', () => {
     });
 
     for (const request of [
-      accounts.opinion.fetchPositions(),
-      accounts.opinion.fetchMyTrades(),
-      accounts.opinion.fetchBalance(),
+      accounts.opinion.fetchPositions('not-an-address'),
+      accounts.opinion.fetchMyTrades('not-an-address'),
+      accounts.opinion.fetchBalance('not-an-address'),
     ]) {
       await expect(request).rejects.toMatchObject({
-        constructor: NotSupportedError,
-        code: 'NOT_SUPPORTED',
+        constructor: ValidationError,
+        code: 'VALIDATION_ERROR',
         exchange: 'opinion',
       });
     }

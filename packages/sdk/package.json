@@ -1,6 +1,6 @@
 {
   "name": "@predictefy/sdk",
-  "version": "1.0.0-beta.27",
+  "version": "1.0.0-beta.28",
   "description": "Official TypeScript client for the Predictefy unified prediction-market API. Thin and global-fetch based, with ethers for client-side signing.",
   "keywords": [
     "prediction-markets",
@@ -46,7 +46,7 @@
     "ethers": "^6.17.0"
   },
   "optionalDependencies": {
-    "ws": "^8.23.2"
+    "ws": "^8.23.4"
   },
   "devDependencies": {
     "viem": "^2.55.1"

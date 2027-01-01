@@ -5,6 +5,26 @@ Changes and Deprecations first, with a sunset date when one is set, or says None
 
 ## Unreleased
 
+## 1.0.0-beta.28 (2027-01-01)
+
+Requires `@predictefy/sdk` 1.0.0-beta.28.
+
+### Breaking Changes
+
+- Trading Agent tools now require an integer `intervalSeconds` from 60 to 2,678,400
+  (one minute to 31 days) for rolling series targets.
+
+### Deprecations
+
+None.
+
+### Changed
+
+- With a Portal session, tool descriptions explain optional backtest progress and how to tell
+  when a live run is still selling positions. MCP cannot start Stop-and-Flatten.
+- Trade tools support caller-signed Novig V3 requests and skip wallet signing when the venue
+  accepts an unsigned relay request.
+
 ## 1.0.0-beta.27 (2026-12-30)
 
 Requires `@predictefy/sdk` 1.0.0-beta.27.

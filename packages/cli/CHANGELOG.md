@@ -5,6 +5,24 @@ Changes and Deprecations first, with a sunset date when one is set, or says None
 
 ## Unreleased
 
+## 1.0.0-beta.28 (2027-01-01)
+
+Requires `@predictefy/sdk` 1.0.0-beta.28.
+
+### Breaking Changes
+
+- Trading Agent commands now reject rolling series targets unless `intervalSeconds` is an integer
+  from 60 to 2,678,400 (one minute to 31 days). The error shows both limits.
+
+### Deprecations
+
+None.
+
+### Changed
+
+- Trade commands support locally signed Novig V3 submissions and order refreshes. Venues that
+  accept unsigned relay requests no longer require a wallet signature for those requests.
+
 ## 1.0.0-beta.27 (2026-12-30)
 
 Requires `@predictefy/sdk` 1.0.0-beta.27.

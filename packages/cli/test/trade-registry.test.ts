@@ -310,6 +310,20 @@ describe('venue order body', () => {
     expect(exec.buildOrder.mock.calls[0]?.[0]).toMatchObject({ owner: SMART_ACCOUNT });
   });
 
+  it('sends the PRED Safe as owner and the local EOA as signer', async () => {
+    const safe = `0x${'22'.repeat(20)}`;
+    const { code, exec } = await buildFor('pred', '42', 'yes', WALLET, '--owner', safe);
+    expect(code).toBe(0);
+    expect(exec.buildOrder.mock.calls[0]?.[0]).toStrictEqual({
+      venue: 'pred',
+      outcome: 42,
+      outcomeSide: 'YES',
+      owner: safe,
+      signer: SMART_ACCOUNT,
+      ...common,
+    });
+  });
+
   it.each([
     'polymarket',
     'limitless',
@@ -318,7 +332,6 @@ describe('venue order body', () => {
     'opinion',
     'predictfun',
     'predictstreet',
-    'pred',
   ])('keeps owner and outcomeSide for %s', async (venue) => {
     const { code, exec } = await buildFor(venue, '42', 'yes');
     expect(code).toBe(0);
